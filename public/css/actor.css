@@ -233,6 +233,13 @@ html[data-ov-motion="off"] .tk-row a, html[data-ov-motion="off"] .tk-meter span,
 .ag-fold { margin: 10px 0; padding: 4px 14px; border-radius: 12px; border: 1px solid var(--border, #1f2d47); }
 .ag-fold > summary { cursor: pointer; padding: 8px 0; font-weight: 650; }
 
+/* Tables above a phone (tablet sweep, 2026-11-28): a cell breaks only between words. With overflow-wrap:anywhere the API
+   reference at 820 px gave Capability 66 px ("actor. / task.c / reate") and broke routes inside a path while the
+   description took 579 px; now each column is as wide as its longest word and the description wraps. A table wider than
+   its box scrolls in it (.table-wrap). */
+@media (min-width: 641px) {
+    .page .table-wrap :is(td, th), .page .table-wrap td code { overflow-wrap: normal; }
+}
 /* Tables on a phone (phone sweep, 2026-11-01): a table of three columns or more whose cells name their column (data-label) shows each row as a card, the first
    cell its title and every other cell named by its column (html.js gives each cell its data-label). Narrower tables
    stay tables. Nothing is left out and nothing scrolls sideways. */
