@@ -125,9 +125,7 @@ function availability(agent, config) {
     if (agent.id === 'openvibe-runtime' && runtimeOverride(config)) return { available: true };
     if (agent.providerKey === 'deepseek') return p.deepseek && p.deepseek.apiKey ? { available: true } : { available: false, reason: 'no DeepSeek key is configured on this server' };
     if (agent.providerKey === 'openai') return p.openai && p.openai.apiKey ? { available: true } : { available: false, reason: 'no OpenAI key is configured on this server' };
-    // The open model: a server of this host's own (ACTOR_LOCAL_LLM_URL), else AI's private policy when the router is on
-    // (11-29: hosted Actor had no local server, so /agents said "Not running here now" for Private).
-    if (agent.providerKey === 'local') return (p.local && p.local.url && p.local.model) || routerOn(config) ? { available: true } : { available: false, reason: 'no open model is running on this server' };
+    if (agent.providerKey === 'local') return p.local && p.local.url && p.local.model ? { available: true } : { available: false, reason: 'no open model is running on this server' };
     if (agent.providerKey === 'codes') {
         const s = config.services || {};
         return s.codesUrl && config.oauth && config.oauth.clientSecret ? { available: true } : { available: false, reason: 'OpenVibe.Codes is not connected to this server' };
@@ -140,7 +138,6 @@ function modelOf(agent, config) {
     if (agent.id === 'openvibe-runtime' && routerOn(config)) return config.ai.models && config.ai.models.smart ? config.ai.models.smart : 'openvibe';
     if (agent.id === 'openvibe-runtime' && runtimeOverride(config)) return runtimeOverride(config).model;
     const p = (config.providers || {})[agent.providerKey];
-    if (agent.providerKey === 'local' && !(p && p.url && p.model) && routerOn(config)) return (config.ai.models && config.ai.models.private) || 'openvibe/private';
     return p && p.model ? p.model : undefined;
 }
 
@@ -218,4 +215,4 @@ const RATES = {
     local: { input_usd_per_mtok: 0, output_usd_per_mtok: 0 },
 };
 
-module.exports = { AGENTS, TYPICAL, RATES, availability, list, listResult, toOffer, typicalCost, modelOf, byId, effective, runtimeOverride, routerOn, VERIFIED };
+module.exports = { AGENTS, TYPICAL, RATES, availability, list, listResult, toOffer, typicalCost, modelOf, byId, effective, runtimeOverride, VERIFIED };
