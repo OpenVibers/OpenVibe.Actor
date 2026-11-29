@@ -143,7 +143,7 @@ async function createApp(opts = {}) {
     // Specialists (plan §AD.25): Design's brief and tools on the same loop.
     const specialists = opts.specialists || require('./specialists').createSpecialists({ config, log, guard: opts.guard || {} });
     const loop = opts.loop || createLoop({ config, models, registry, log, store: s, stats, checkpoints, connectors, skillRun, media, specialists });
-    const adapters = opts.adapters || createAdapters({ config, rates: catalog.RATES, fetchImpl: providerFetch, log, agentCard: (taskId) => agentCards.cardForTaskId(s, taskId) });
+    const adapters = opts.adapters || createAdapters({ config, rates: catalog.RATES, fetchImpl: providerFetch, log, models, agentCard: (taskId) => agentCards.cardForTaskId(s, taskId) });
     // Task webhooks (plan T17): the only connections to an address a caller chose, through server/net/webhook-post.js.
     // A webhook naming a project secret (ADR-056) is signed by OpenVibe.Network (server/net/secret-signer.js).
     const signer = opts.secretSigner || require('./net/secret-signer').createSecretSigner({ config, fetchImpl });
