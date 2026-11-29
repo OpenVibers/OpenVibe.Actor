@@ -555,7 +555,7 @@ ${raw(showcase.features({ id: 'watch', title: 'Watch it work, from anywhere', le
                 { icon: 'ov:bell', title: 'It asks before it acts', text: 'Spending money, posting, applying or messaging someone waits for your yes, on any OpenVibe page or your phone.' },
             ] }))}
 ${raw(showcase.features({ id: 'brains', title: 'The model is your call', lede: 'Pick what it thinks with for each job, and change it any time.', items: [
-                { icon: 'ov:wand', title: 'OpenVibe\'s models', text: 'DeepSeek, GPT and open models, at cost, through OpenVibe.Exchange.' },
+                { icon: 'ov:wand', title: 'OpenVibe\'s models', text: 'Any model on OpenVibe.Exchange, at cost: open models, GPT, Claude, Gemini and more. You pick, or Auto does.' },
                 { icon: 'ov:key', title: 'Your own keys, no fee', text: 'Claude, OpenAI, DeepSeek or Gemini on your own account: OpenVibe adds nothing.' },
                 { icon: 'ov:terminal', title: 'Your Codex or Claude Code plan', text: 'Coding jobs run through OpenVibe.Codes on the plan you already pay for.' },
                 { icon: 'ov:computer', title: 'On your own computer', text: 'With OpenVibe Link it can work on your machine, with your models, from your own internet address.' },
@@ -629,7 +629,7 @@ ${raw(foldBlock({
 <p class="hm-now-step"><span class="hm-now-dot" aria-hidden="true"></span> Tailoring a cover letter for a remote junior video editor job</p>
 <ol class="hm-now-done"><li>Read 14 new posts on OpenVibe.Work and two job boards</li><li>Kept 4 that match your CV and your pay floor</li></ol>
 <div class="hm-now-ask"><b>It asks you</b><span>Send this application?</span><span class="hm-now-btns"><span class="hm-now-btn is-yes">Send</span><span class="hm-now-btn">Change it</span></span></div>
-<p class="hm-now-meta">Model: DeepSeek · today $0.21 of your $2 cap</p>
+<p class="hm-now-meta">Model: Auto, through OpenVibe.Exchange · today $0.21 of your $2 cap</p>
 </div>`;
     }
 
