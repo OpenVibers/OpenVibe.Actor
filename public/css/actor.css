@@ -280,7 +280,10 @@ html[data-ov-motion="off"] .tk-row a, html[data-ov-motion="off"] .tk-meter span,
 a.aw-row:hover { border-color: color-mix(in srgb, var(--accent, #3b82f6) 55%, var(--border, #1f2d47)); background: color-mix(in srgb, var(--accent, #3b82f6) 5%, var(--bg-card, #131c2e)); }
 a.aw-row:active { transform: scale(.985); }
 a.aw-row:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
-.aw-way.is-off .aw-row { grid-template-columns: 44px minmax(0, 1fr); opacity: .7; }
+/* A way that is not running here now keeps its words at full contrast (11-29: opacity .7 failed axe color-contrast on
+ * the release check); the grey tile, the dashed edge and its line say it is off. */
+.aw-way.is-off .aw-row { grid-template-columns: 44px minmax(0, 1fr); border-style: dashed; background: transparent; }
+.aw-way.is-off .aw-ic { background: color-mix(in srgb, var(--text-muted, #7d8aa0) 14%, transparent); color: var(--text-secondary, #96a7c2); }
 .aw-ic { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 14px; background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); color: var(--accent-light, #60a5fa); }
 .aw-ic svg { width: 24px; height: 24px; }
 .aw-t { display: grid; gap: 3px; min-width: 0; }
@@ -288,7 +291,7 @@ a.aw-row:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offs
 .aw-t small { font-size: 14px; line-height: 1.4; color: var(--text-secondary, #96a7c2); }
 .aw-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
 .aw-chips span { padding: 3px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary, #a8b3c4); background: color-mix(in srgb, var(--text-primary, #e6edf7) 7%, transparent); }
-.aw-off { font-style: normal; font-size: 12.5px; color: var(--text-muted, #7d8aa0); }
+.aw-off { font-style: normal; font-size: 12.5px; font-weight: 600; color: var(--text-secondary, #96a7c2); }
 .aw-go { display: grid; place-items: center; color: var(--text-muted, #7d8aa0); transition: transform .2s cubic-bezier(.2, 1.2, .3, 1); }
 .aw-go svg { width: 18px; height: 18px; }
 a.aw-row:hover .aw-go { transform: translateX(calc(3px * var(--ov-move, 1))); color: var(--accent-light, #60a5fa); }
