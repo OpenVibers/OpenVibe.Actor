@@ -9,12 +9,14 @@
  *   openvibe-runtime   DeepSeek with OpenVibe's services as tools (agents/tools.js), up to MAX_TURNS model calls; a
  *                      signed-in person's task also gets their own robots (agents/robots.js)
  *   openai-agent       OpenAI's Responses agent with its hosted web search
- *   open-model         the open model on OpenVibe's own server, one call, no tools
+ *   open-model         the open model on OpenVibe's own hardware, one call, no tools: this host's server, else AI's
+ *                      private policy (OpenVibe-run capacity only) through the runtime's models
  *   codes              OpenVibe.Codes: the person's coding task on their own machine (agents/codes.js)
  */
 const { chatClient, responsesAgent, ProviderError } = require('./providers');
 const { createOpenVibeTools } = require('./tools');
 const { createCodes } = require('./codes');
+const { routerOn } = require('./catalog');
 
 const MAX_TURNS = 10;
 
@@ -78,7 +80,7 @@ const searchFound = (query, sources, citations) => {
     return `${head} The answer cites ${found.length} source${found.length === 1 ? '' : 's'}:\n${lines.join('\n')}`.slice(0, 1200);
 };
 
-function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = console, tools: toolsOverride, codes: codesOverride, agentCard = null }) {
+function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = console, tools: toolsOverride, codes: codesOverride, agentCard = null, models = null }) {
     const p = config.providers;
     // The runtime reads a computer's screen through a vision model (agents/tools.js computer_screen): OpenAI's.
     const vision = p.openai.apiKey ? chatClient({ baseUrl: p.openai.baseUrl, apiKey: p.openai.apiKey, model: p.openai.visionModel || p.openai.model, rates: rates.openai, fetchImpl, timeoutMs: 60_000 }) : null;
@@ -153,12 +155,19 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         return { text: r.text, sources: r.sources, model: r.model };
     }
 
-    async function openModel({ task, signal, meter }) {
-        if (!local) throw new ProviderError('no open model is running on this server', { code: 'actor.agent.unavailable' });
-        const r = await local({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal });
+    // Without a server here, the open model is AI's private policy (runtime/models.js, tier "private"): the person the
+    // task belongs to rides along so their allowance pays, as on every routed call.
+    const privateModel = !local && models && typeof models.chat === 'function' && routerOn(config)
+        ? ({ messages, maxTokens, signal, subject }) => models.chat({ tier: 'private', messages, maxTokens, signal, subject })
+        : null;
+    async function openModel({ task, requester = null, signal, meter }) {
+        const ask = local || privateModel;
+        if (!ask) throw new ProviderError('no open model is running on this server', { code: 'actor.agent.unavailable' });
+        const subject = typeof requester === 'string' && requester.startsWith('user:') ? requester.slice(5) : null;
+        const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal, subject });
         await meter(r.cost_usd);
-        if (!r.text.trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
-        return { text: r.text.trim(), sources: [], model: r.model };
+        if (!String(r.text || '').trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
+        return { text: String(r.text).trim(), sources: [], model: r.model };
     }
 
     const codes = codesOverride || createCodes({ config, fetchImpl });
