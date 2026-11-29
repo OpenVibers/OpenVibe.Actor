@@ -136,9 +136,6 @@ function load(env = process.env) {
                 best: env.ACTOR_AI_MODEL_BEST || 'openvibe/auto',
                 check: env.ACTOR_AI_MODEL_CHECK || 'openvibe/economy',
                 vision: env.ACTOR_AI_MODEL_VISION || 'openvibe/auto',
-                // The open model ("Private", 11-29): AI's private policy answers on OpenVibe-run capacity only (the
-                // shared node's own models through Link), never an outside provider.
-                private: env.ACTOR_AI_MODEL_PRIVATE || 'openvibe/private',
             },
             // The per-call liability ceiling (USD, exact decimal) AI holds against the person's Balance. Unset: no cap.
             maxCostUsd: optNum(env.ACTOR_AI_MAX_COST_USD),
