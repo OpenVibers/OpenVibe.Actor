@@ -85,7 +85,9 @@ function renderPage(o) {
     const account = signedIn
         ? html`Signed in as <strong>${viewer.displayName || viewer.username || 'you'}</strong> · <a href="/auth/logout?next=${loginNext}">Sign out</a>`
         : html`<a href="/auth/login?next=${loginNext}">Sign in with OpenVibe</a>`;
-    const crumbs = (o.crumbs || []).length
+    // A trail shows when it leads somewhere: one crumb is the page's own name, already its title (11-30: "Experts"
+    // over "Experts", "Your tasks" over "Your tasks").
+    const crumbs = (o.crumbs || []).length > 1
         ? html`<nav class="crumbs" aria-label="Breadcrumbs">${o.crumbs.map((c, i) => html`${i ? ' / ' : ''}${c.href ? html`<a href="${c.href}">${c.label}</a>` : c.label}`)}</nav>`
         : '';
     const scripts = (o.sharedScripts || []).map((name) => html`<script src="${ovServe.url(name)}" defer></script>`).concat((o.scripts || []).map((rel) => html`<script src="${asset(rel)}" defer></script>`));
