@@ -21,7 +21,7 @@
 .ex-who { font-style: italic; color: var(--text, #e8ecf3); line-height: 1.4; }
 .ex-sum { color: var(--text-secondary, #9aa4b2); line-height: 1.45; font-size: 14px; }
 .ex-try { display: inline-flex; align-items: center; gap: 6px; justify-self: start; margin-top: 4px; padding: 4px 10px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #5b8cff) 12%, transparent); color: var(--text, #e8ecf3); font-size: 13px; }
-.ex-try svg { width: 14px; height: 14px; flex: none; }
+.ex-try svg { width: 18px; height: 18px; flex: none; }
 .ex-foot { color: var(--text-secondary, #9aa4b2); margin: 24px 0 8px; }
 
 .ex-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 16px; align-items: start; margin: 4px 0 8px; }
