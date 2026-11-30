@@ -285,7 +285,7 @@ a.aw-row:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offs
 .aw-way.is-off .aw-row { grid-template-columns: 44px minmax(0, 1fr); border-style: dashed; background: transparent; }
 .aw-way.is-off .aw-ic { background: color-mix(in srgb, var(--text-muted, #7d8aa0) 14%, transparent); color: var(--text-secondary, #96a7c2); }
 .aw-ic { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 14px; background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); color: var(--accent-light, #60a5fa); }
-.aw-ic svg { width: 24px; height: 24px; }
+.aw-ic svg { width: 28px; height: 28px; }
 .aw-t { display: grid; gap: 3px; min-width: 0; }
 .aw-t b { font-size: 16.5px; line-height: 1.25; }
 .aw-t small { font-size: 14px; line-height: 1.4; color: var(--text-secondary, #96a7c2); }
@@ -315,5 +315,6 @@ a.aw-row:hover .aw-go { transform: translateX(calc(3px * var(--ov-move, 1))); co
 .aw-card b { font-size: 16px; }
 .aw-card p { margin: 4px 0 0; font-size: 14.5px; line-height: 1.45; color: var(--text-secondary, #96a7c2); }
 .aw-foot { margin: 22px 2px 8px; font-size: 13px; color: var(--text-muted, #7d8aa0); }
+.aw-foot code { font-size: 12px; }
 @keyframes aw-in { from { opacity: 0; transform: translateY(calc(8px * var(--ov-move, 1))); } to { opacity: 1; transform: none; } }
 html[data-ov-motion=off] .aw-way, html[data-ov-motion=off] .aw-row, html[data-ov-motion=off] .aw-go, html[data-ov-motion=off] .aw-btn { animation: none; transition: none; }
