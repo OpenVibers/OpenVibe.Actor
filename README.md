@@ -266,6 +266,6 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 
 <!-- versions:start -->
 - openvibe-contracts: v0.458.0
-- openvibe-sdk: v0.198.0
+- openvibe-sdk: v0.198.1
 - openvibe-shared: v4.366.1
 <!-- versions:end -->
