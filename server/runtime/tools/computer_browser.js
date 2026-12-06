@@ -3,6 +3,7 @@
 const { serviceFor, json, personOf } = require('./_openvibe');
 const { prepareDesk } = require('./_person');
 const driving = require('../../agents/driving');
+const operator = require('openvibe-sdk/operator');
 
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
 
@@ -25,6 +26,14 @@ module.exports = {
         const core = serviceFor(ctx);
         const person = personOf(ctx.requester);
         if (!core.pcs.enabled || !person) return { text: json({ error: 'computers are only for a signed-in person\'s task' }), isError: true };
+        // A robot check is the person's to answer, never the agent's (openvibe-sdk/operator's policy; the automation
+        // handbook, 2026-12-06): refused before the click, with what to do instead.
+        if (input && input.action === 'click' && input.text) {
+            const p = operator.policy({ verb: 'click', text: String(input.text) });
+            if (p.cls === 'owner-only' && /robot/.test(p.why)) {
+                return { text: json({ error: 'This is a robot check (CAPTCHA): only the person answers it. Ask them to take over the desk for it, then read the page again.' }), isError: true };
+            }
+        }
         const a = await prepareDesk('computer_browser', input, person, core, ctx);
         if (a.error) return { text: json(a), isError: true };
         const data = await core.pcs.browser(person, a.machine, a, { signal: ctx.signal });
@@ -34,8 +43,18 @@ module.exports = {
         const setup = require('../../setup/grants');
         // Every string of the answer, not only its text fields (the 11-15 review): an element's line can carry a field's
         // value, a click's receipt the lines that appeared, an address a query.
-        const shown = setup.guardFor(ctx.taskId) && data && typeof data === 'object'
+        const guarded = setup.guardFor(ctx.taskId) && data && typeof data === 'object'
             ? setup.maskDeep(data, setup.grantFor(ctx.taskId) ? '[the new key: call setup_save_key]' : '[a key: hidden]') : data;
+        // Every task: setup keys (either case, spaced or not), recovery-code lists and provider keys a page shows never
+        // reach the model (12-05: five such leaks through ordinary reads); a hidden value says only its length.
+        const shown = operator.maskDeep(guarded);
+        // A click after which nothing changed, or whose page answered with an error, says so (§4.2: rc 1 on anything
+        // that looks wrong), so the agent never takes "clicked" for "done".
+        if (shown && typeof shown === 'object' && input.action === 'click' && shown.changed) {
+            const v = operator.verdict({ action: 'click', state_changing: true,
+                page: { url_changed: shown.changed.url, text_added: shown.changed.appeared || [], text_removed: shown.changed.gone ? ['…'] : [] } });
+            if (v.rc) shown.looks_wrong = v.why;
+        }
         return { text: json(shown), data: shown, sources: shown && shown.url ? [{ url: shown.url, title: shown.title || '' }] : [] };
     },
 };

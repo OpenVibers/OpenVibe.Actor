@@ -387,6 +387,27 @@ const as = { requester: `user:${ME}` };
         assert.strictEqual(bot.calls.length, before, 'nothing went to Bot');
     });
 
+    await check('computer_browser and the shared operator rules (openvibe-sdk/operator, 12-06): a setup key or recovery codes on the page never reach the model, a click that changed nothing says so, and a robot check is the person\'s', async () => {
+        const bot = fakeBot({ machines: [{ id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'trusted', browser: { level: 'trusted' } } }] });
+        const inner = bot.fetchImpl;
+        bot.fetchImpl = async (url, init = {}) => {
+            const body = init.body ? JSON.parse(init.body) : null;
+            if (body && body.kind === 'browser' && body.value.action === 'click') {
+                bot.calls.push({ method: 'POST', path: new URL(url).pathname, body });
+                return new Response(JSON.stringify({ result: 'ack', data: { url: 'https://example.org/2fa', title: '2FA', text: "Can't scan? Enter jbswy3dpehpk3pxpjbswy3dpehpk3pxp. Recovery codes: 4f8a2-9b1c3 7d2e9-c4a1b", truncated: false, elements: ['e1 button "Next"'], receipt: { url_changed: false, appeared: [], gone: 0 } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            return inner(url, init);
+        };
+        const t = createOpenVibeTools({ config, fetchImpl: bot.fetchImpl, robots: createRobots({ config, fetchImpl: bot.fetchImpl, tokens }), computers: createComputers({ config, fetchImpl: bot.fetchImpl, tokens }) });
+        const out = await t.call('computer_browser', { machine: PC, action: 'click', ref: 'e1' }, as);
+        assert.ok(!/jbswy3dpehpk3pxp|4f8a2-9b1c3/.test(out), 'the setup key and the recovery codes are hidden: ' + out.slice(0, 300));
+        assert.match(out, /\[secret: 32 chars\]/);
+        assert.match(JSON.parse(out).looks_wrong, /nothing on the page changed/);
+        const sent = bot.calls.length;
+        assert.match(JSON.parse(await t.call('computer_browser', { machine: PC, action: 'click', text: "I'm not a robot" }, as)).error, /robot check/);
+        assert.strictEqual(bot.calls.length, sent, 'the robot check never reaches the machine');
+    });
+
     await check('a new Actor profile starts under Actor control; reusing a session never steals control', async () => {
         const id='ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A', taskId='tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
         let existing=false; const calls=[];
