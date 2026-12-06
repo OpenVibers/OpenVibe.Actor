@@ -1,5 +1,6 @@
 'use strict';
 
+const operator = require('openvibe-sdk/operator');
 const crypto = require('crypto');
 const looks = require('./looks');
 const { createNotifier } = require('../notify/client');
@@ -476,7 +477,21 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
                 if (name === 'computer_run') return json(await pcs.run(person, a.machine, a.argv, { cwd: a.cwd, timeoutS: a.timeout_s, desk: a.desk, detach: a.detach === true, signal }));
                 if (name === 'computer_screen') return json(await lookAtScreen(person, a, { signal, meter, budgetLeft, desks }));
                 if (name === 'computer_input') return json(await pcs.input(person, a.machine, a, { signal }));
-                if (name === 'computer_browser') return json(await pcs.browser(person, a.machine, a, { signal }));
+                if (name === 'computer_browser') {
+                    // The shared operator rules (openvibe-sdk/operator, 12-06), the same as the runtime's tool: a robot
+                    // check is the person's; a page's setup keys, recovery codes and provider keys never reach the model;
+                    // a click after which nothing changed says so.
+                    if (a.action === 'click' && a.text) {
+                        const p = operator.policy({ verb: 'click', text: String(a.text) });
+                        if (p.cls === 'owner-only' && /robot/.test(p.why)) return json({ error: 'This is a robot check (CAPTCHA): only the person answers it. Ask them to take over the desk for it, then read the page again.' });
+                    }
+                    const shown = operator.maskDeep(await pcs.browser(person, a.machine, a, { signal }));
+                    if (shown && typeof shown === 'object' && a.action === 'click' && shown.changed) {
+                        const v = operator.verdict({ action: 'click', state_changing: true, page: { url_changed: shown.changed.url, text_added: shown.changed.appeared || [], text_removed: shown.changed.gone ? ['…'] : [] } });
+                        if (v.rc) shown.looks_wrong = v.why;
+                    }
+                    return json(shown);
+                }
                 if (name === 'computer_desk') {
                     const out = await pcs.desk(person, a.machine, a, { signal });
                     // The machine the task's desk is on, for its later "any" (Desks plan D6).
