@@ -6,7 +6,9 @@
  *   /                      the gallery            (Actor's /experts)
  *   /new, /mine            make one, your own     (/experts/new, /experts/mine)
  *   /<bp_id>[/…]           an Expert, its install (/experts/<bp_id>[/…])
- *   /experts/…             as on Actor (the pages' own links)
+ *   /experts, /experts/<bp_id>   moved for good to / and /<bp_id>: the pages' own links use Actor's addresses, both answered, each
+ *                          named itself as the canonical, and Google took the other one for 8 of 13 Experts (2026-12-06)
+ *   /experts/…             the rest as on Actor (edit, install, new, mine, every POST)
  *   /auth/*, /api/*, files the same as on Actor, with openvibe.expert's own sign-in (http: the caller picks the session)
  *   anything else          openvibe.actor, the same path (tasks, chat and settings live there)
  *
@@ -53,6 +55,8 @@ function createExpertHost({ config }) {
         // The crawler files are openvibe.expert's own: its pages and its address (11-28: it answered Actor's, which named
         // only openvibe.actor pages, so no Expert page was in any sitemap).
         if (/^\/(?:robots\.txt|sitemap\.xml|llms\.txt)$/.test(p)) { req.url = `/experts${p}${q}`; return next(); }
+        const own = req.method === 'GET' || req.method === 'HEAD' ? /^\/experts(?:\/(bp_[a-z0-9_]{1,80})?)?$/.exec(p) : null;
+        if (own) return res.set('Cache-Control', 'public, max-age=3600').redirect(301, `/${own[1] || ''}${q}`);
         if (PASS.test(p) || p.startsWith('/experts')) return next();
         if (p === '/' || p === '') { req.url = `/experts${q}`; return next(); }
         if (p === '/new' || p === '/mine') { req.url = `/experts${p}${q}`; return next(); }
