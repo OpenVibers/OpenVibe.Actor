@@ -158,7 +158,7 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
 
     async function chatsFor(requester) {
         const rows = await s.db.many(
-            'SELECT id, parent_id, fork_of_step, task, state, created_at FROM tasks WHERE requester = $1 ORDER BY id DESC LIMIT $2',
+            'SELECT id, parent_id, fork_of_step, task, state, created_at FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2',
             [requester, SIDEBAR_ROWS],
         );
         return chatsOf(rows);
@@ -829,7 +829,9 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
         const turnHtmls = await Promise.all(turns.map((t) => turnHtml(t, { files: fileMap.get(t.id) || [], readOnly: shared })));
         const title = first ? clip(first.task, 60) : 'New chat';
         // The run settings are in Settings now (one-agent system, stage 1); the chat only carries the model in its head.
-        const actions = `${row ? String(shareButton(row, !shared)) : ''}${shared ? '' : `<a class="ovt-btn" href="/chat/settings" title="Settings" aria-label="Settings">${glyphs.svg('gear', { size: 18 })}</a>`}`;
+        // Remove (2026-12-07): off your lists, with an Undo on the next page (POST /tasks/:id/remove). Not while it works: Stop comes first.
+        const remove = first && !shared && !busy ? String(html`<form class="ct-remove" method="post" action="/tasks/${first.id}/remove"><button class="ovt-btn" type="submit" title="Remove this chat" aria-label="Remove this chat">${raw(glyphs.svg('trash', { size: 18 }))}</button></form>`) : '';
+        const actions = `${row ? String(shareButton(row, !shared)) : ''}${remove}${shared ? '' : `<a class="ovt-btn" href="/chat/settings" title="Settings" aria-label="Settings">${glyphs.svg('gear', { size: 18 })}</a>`}`;
         return send(res, status, {
             viewer: req.viewer, config, path: req.originalUrl, title, app: true, noReferrer: true,
             // The network's sidebar (kit.css, kit-web.js) and its conversation UI (thread.css, ov-thread.js); composer

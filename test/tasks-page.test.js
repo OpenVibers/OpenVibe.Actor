@@ -4,7 +4,8 @@
 //   - today's allowance is one meter with its numbers once;
 //   - the task box offers the mode as a row of pills (plain radios) with the chosen one's meaning, not five cards;
 //   - the tasks are rows with their state in words, and the filters show only their states;
-//   - an unknown filter is All, and an empty filter says so with a way back.
+//   - an unknown filter is All, and an empty filter says so with a way back;
+//   - a task or a whole chat can be removed from your lists and put back (2026-12-07), by its owner only, never while it works.
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 
@@ -49,6 +50,31 @@ const { boot, check, done } = require('./helpers/boot');
             assert.ok(odd.includes('aria-current="page">All</a>'));
             const none = (await t.get('/tasks?show=needs_you', { as: ada })).text;
             assert.ok(none.includes('Nothing here') && none.includes('href="/tasks">Show all your tasks'));
+        });
+        await check('Remove takes a chat off every list, Undo brings it back; only yours, and not while it works', async () => {
+            const own = { 'sec-fetch-site': 'same-origin' };
+            const post = (path, as, headers = own) => t.get(path, { as, headers, form: { show: 'all' } });
+            const follow = async (id, task) => { const r = await t.get(`/tasks/${id}/follow-up`, { as: ada, headers: own, form: { task, mode: 'private' } }); assert.strictEqual(r.status, 303, r.text); return t.waitFor(/tsk_\w+/.exec(r.headers.get('location'))[0]); };
+            const turn2 = await follow(done1.id, 'And the fifth?');
+            const shown = async (id) => ({ page: (await t.get('/tasks', { as: ada })).text.includes(`href="/tasks/${id}"`), chat: (await t.get('/chat', { as: ada })).text.includes(`/chat/${done1.id}`), api: (await t.get('/api/v1/tasks', { as: ada })).json().tasks.some((x) => x.id === id) });
+            assert.deepStrictEqual(await shown(turn2.id), { page: true, chat: true, api: true });
+            assert.ok((await t.get(`/chat/${turn2.id}`, { as: ada })).text.includes(`action="/tasks/${done1.id}/remove"`), 'the chat has the button too');
+            const bob = t.network.addUser('tasks-page-bob');
+            await post(`/tasks/${done1.id}/remove`, bob);
+            assert.strictEqual((await post(`/tasks/${done1.id}/remove`, ada, { ...own, 'sec-fetch-site': 'cross-site' })).status, 403);
+            assert.deepStrictEqual(await shown(done1.id), { page: true, chat: true, api: true }, 'somebody else, or another site, removes nothing');
+            await t.ctx.s.db.query("UPDATE tasks SET state = 'running' WHERE id = $1", [turn2.id]);
+            assert.match((await post(`/tasks/${done1.id}/remove`, ada)).headers.get('location'), /busy=1/);
+            await t.ctx.s.db.query("UPDATE tasks SET state = 'succeeded' WHERE id = $1", [turn2.id]);
+            const gone = await post(`/tasks/${turn2.id}/remove`, ada);
+            assert.deepStrictEqual([gone.status, gone.headers.get('location')], [303, `/tasks?removed=${turn2.id}`]);
+            for (const id of [done1.id, turn2.id]) assert.deepStrictEqual(await shown(id), { page: false, chat: false, api: false }, 'every turn is off every list');
+            assert.ok((await t.get(`/tasks?removed=${turn2.id}`, { as: ada })).text.includes(`action="/tasks/${turn2.id}/restore"`), 'with an Undo');
+            await post(`/tasks/${turn2.id}/restore`, ada);
+            assert.deepStrictEqual(await shown(done1.id), { page: true, chat: true, api: true });
+            await post(`/tasks/${done1.id}/remove`, ada);
+            await follow(turn2.id, 'And the sixth?');
+            assert.deepStrictEqual(await shown(done1.id), { page: true, chat: true, api: true }, 'carrying it on brings it back');
         });
     } finally { await t.close(); }
     done('tasks page');

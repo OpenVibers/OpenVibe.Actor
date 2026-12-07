@@ -31,6 +31,8 @@ async function insertTask(s, t) {
             t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null, t.tier || null,
             t.run_settings ? JSON.stringify(t.run_settings) : null, t.engine ? JSON.stringify(t.engine) : null, t.comparison_id || null]);
     await addSpend(s, t.requester, 0, { tasks: 1 });
+    // Carrying on a chat you removed puts it back on your lists.
+    if (t.parent_id && t.fork_of_step == null && await s.db.value('SELECT hidden_at FROM tasks WHERE id = $1 AND requester = $2', [t.parent_id, t.requester])) await hideConversation(s, t.requester, t.parent_id, false);
     return getTask(s, t.id);
 }
 
@@ -67,9 +69,37 @@ const recentSucceeded = (s, requester, exceptId, limit = 5) => s.db.many(
 );
 const byIdempotency = (s, requester, key) => s.db.maybe('SELECT * FROM tasks WHERE requester = $1 AND idem_key = $2', [requester, key]);
 
-/** A requester's tasks, newest first; `via` narrows to the ones that service started for them. */
+/** Every turn of the conversation a task belongs to: up to its first turn, then down through the follow-ups. A fork is a conversation of its own. */
+const CONVERSATION = `WITH RECURSIVE up AS (
+        SELECT id, parent_id, fork_of_step, 0 AS depth FROM tasks WHERE id = $1 AND requester = $2
+        UNION ALL
+        SELECT p.id, p.parent_id, p.fork_of_step, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+        WHERE up.fork_of_step IS NULL AND p.requester = $2 AND up.depth < 500
+    ), root AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1), turns AS (
+        SELECT id, 0 AS depth FROM root
+        UNION ALL
+        SELECT c.id, turns.depth + 1 FROM tasks c JOIN turns ON c.parent_id = turns.id
+        WHERE c.fork_of_step IS NULL AND c.requester = $2 AND turns.depth < 500
+    ) SELECT id FROM turns`;
+
+/**
+ * Take a conversation off its person's lists, or put it back. One that still works or waits for an answer is not hidden: it would go on spending
+ * out of sight. → 'ok' | 'busy' | 'none'
+ */
+async function hideConversation(s, requester, id, hide = true) {
+    const ids = (await s.db.many(CONVERSATION, [id, requester])).map((r) => r.id);
+    if (!ids.length) return 'none';
+    if (hide) {
+        const open = Number(await s.db.value("SELECT count(*) FROM tasks WHERE id = ANY($1) AND state IN ('queued', 'running', 'verifying', 'needs_you')", [ids]));
+        if (open) return 'busy';
+    }
+    await s.db.query('UPDATE tasks SET hidden_at = $2 WHERE id = ANY($1)', [ids, hide ? s.iso() : null]);
+    return 'ok';
+}
+
+/** A requester's tasks, newest first, without the ones they removed; `via` narrows to the ones that service started for them. */
 async function listTasks(s, requester, { limit = 20, before = null, via = null, states = null } = {}) {
-    const where = ['requester = $1'];
+    const where = ['requester = $1', 'hidden_at IS NULL'];
     const args = [requester];
     if (via) { args.push(via); where.push(`via = $${args.length}`); }
     // Your tasks' filters (2026-11-19): only these states.
@@ -380,4 +410,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

@@ -485,7 +485,7 @@ function createRunsRoutes(ctx) {
             if (!states) return problem(req, res, 400, 'agents.run.status', 'status must be one of planning, running, waiting, done, failed, stopped.');
         }
         const agent = typeof req.query.agent === 'string' && req.query.agent.trim() ? req.query.agent.trim().slice(0, 160) : null;
-        const where = ['t.requester = $1'];
+        const where = ['t.requester = $1', 't.hidden_at IS NULL'];
         const args = [req.principal.requester];
         if (before) { args.push(before); where.push(`t.id < $${args.length}`); }
         if (wantsConversations(req)) {
