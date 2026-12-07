@@ -28,15 +28,19 @@ const EXPERT = { host: 'openvibe.expert', 'x-forwarded-host': 'openvibe.expert' 
         });
 
         await check('an Expert and the make pages at short addresses; Actor-only pages go to openvibe.actor', async () => {
-            const list = await t.get('/experts', { headers: EXPERT });
+            const list = await t.get('/', { headers: EXPERT });
             const id = (/href="\/experts\/(bp_[a-z0-9_]+)"/.exec(list.text) || [])[1];
             if (id) {
                 const one = await t.get(`/${id}`, { headers: EXPERT });
                 assert.equal(one.status, 200, `/${id}`);
                 assert.match(one.text, /<title>[^<]*· OpenVibe Expert<\/title>/, 'named for its own site');
                 assert.match(one.text, new RegExp(`<link rel="canonical" href="https://openvibe\\.expert/${id}">`));
-                assert.equal((await t.get(`/experts/${id}`, { headers: EXPERT })).status, 200, 'the pages\' own links work too');
+                // One address per Expert: both answered and each named itself, so Google chose for 8 of them (2026-12-06).
+                const long = await t.get(`/experts/${id}?from=x`, { headers: EXPERT });
+                assert.deepEqual([long.status, long.headers.get('location')], [301, `/${id}?from=x`], 'the pages\' own links lead to it');
+                assert.equal((await t.get(`/experts/${id}`)).status, 200, 'on openvibe.actor the long one is the page');
             }
+            for (const p of ['/experts', '/experts/']) assert.deepEqual([(await t.get(p, { headers: EXPERT })).status, (await t.get(p, { headers: EXPERT })).headers.get('location')], [301, '/'], p);
             const make = await t.get('/new', { headers: EXPERT });
             assert.ok([200, 302, 303].includes(make.status), `/new answers (${make.status})`);
             const away = await t.get('/tasks?x=1', { headers: EXPERT });
@@ -54,7 +58,7 @@ const EXPERT = { host: 'openvibe.expert', 'x-forwarded-host': 'openvibe.expert' 
             assert.match(map.headers.get('content-type'), /xml/);
             assert.match(map.text, /<loc>https:\/\/openvibe\.expert\/<\/loc>/);
             assert.doesNotMatch(map.text, /openvibe\.actor/, 'nothing at another host');
-            const list = await t.get('/experts', { headers: EXPERT });
+            const list = await t.get('/', { headers: EXPERT });
             const ids = [...list.text.matchAll(/href="\/experts\/(bp_[a-z0-9_]+)"/g)].map((m) => m[1]);
             assert.ok(ids.length > 0, 'the gallery has Experts to list (OpenVibe\'s own are seeded)');
             for (const id of new Set(ids)) assert.ok(map.text.includes(`<loc>https://openvibe.expert/${id}</loc>`), `${id} is in the sitemap`);
