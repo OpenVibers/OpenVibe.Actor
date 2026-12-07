@@ -356,3 +356,5 @@ html.ac-has-messenger, html.ac-has-messenger body { overflow: hidden; }
 html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 .ct-viewer-bar .ct-viewer-private[aria-pressed="true"] { border-color: var(--accent, #f97316); background: color-mix(in srgb, var(--accent, #f97316) 22%, #0f1729); }
 .ct-viewer-bar .ct-viewer-private[aria-pressed="true"]::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--accent, #f97316); vertical-align: middle; }
+/* Remove this chat, in the head beside Share (POST /tasks/:id/remove) */
+.ct-remove { display: grid; margin: 0; }

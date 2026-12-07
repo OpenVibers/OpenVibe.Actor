@@ -951,8 +951,12 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
             const result = t.result ? (typeof t.result === 'string' ? JSON.parse(t.result) : t.result) : null;
             const agent = result && result.agent ? ((catalog.byId(result.agent) || {}).name || result.agent) : null;
             const cost = t.cost_usd == null ? null : usd(Number(t.cost_usd));
-            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${ROW_KIND[t.state] || 'plain'}"><i aria-hidden="true"></i>${TASK_STATE_WORD[t.state] || t.state}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a></li>`;
+            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${ROW_KIND[t.state] || 'plain'}"><i aria-hidden="true"></i>${TASK_STATE_WORD[t.state] || t.state}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
         });
+        // After a Remove: what happened, and the way back.
+        const removed = typeof req.query.removed === 'string' && TASK_ID.test(req.query.removed) ? req.query.removed : null;
+        const notice = removed ? html`<div class="tk-notice" role="status"><span>Removed from your lists.</span><form method="post" action="/tasks/${removed}/restore"><input type="hidden" name="show" value="${show}"><button class="sc-btn" type="submit">Undo</button></form></div>`
+            : req.query.busy === '1' ? html`<div class="tk-notice" role="status"><span>That one is still working. Stop it first, then remove it.</span></div>` : '';
         page(req, res, {
             title: 'Your tasks', styles: [showcase.STYLESHEET], scripts: ['js/tasks.js'],
             body: html`<div class="tk-page">
@@ -962,6 +966,7 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
 <p class="tk-links"><a href="/memory">Memory</a><a href="/me/spend">What you have spent</a><a href="/chat">Chat</a></p></div>
 </header>
 ${taskForm(req.viewer, { today })}
+${notice}
 <nav class="tk-filters" aria-label="Show tasks">${TASK_FILTERS.map(([key, label]) => html`<a class="tk-chip" href="${showHref(key)}"${key === show ? raw(' aria-current="page"') : ''}>${label}</a>`)}</nav>
 ${rows.length ? html`<ul class="tk-list" data-tk-list>${rows}</ul>`
         : html`<div class="tk-empty"><p>${show === 'all' ? 'No tasks yet. Write one above, or ask in Chat.' : `Nothing here: no tasks are ${filter[1].toLowerCase()}.`}</p>${show === 'all' ? '' : html`<p><a href="/tasks">Show all your tasks</a></p>`}</div>`}
@@ -1436,6 +1441,18 @@ ${table(['Agent', 'Could take it', 'Estimated cost', 'Why not'], (p.candidates |
         if (row && row.requester === requesterOf(req)) await engine.cancel(row.id, requesterOf(req));
         return res.redirect(303, `/tasks/${req.params.id}`);
     });
+
+    /** Remove a chat or task from your own lists, and put it back (store.hideConversation: every turn of it). Nothing is refunded or undone. */
+    const listHref = (req, extra) => { const show = TASK_FILTERS.some((f) => f[0] === (req.body || {}).show && f[0] !== 'all') ? req.body.show : null; const q = new URLSearchParams({ ...(show ? { show } : {}), ...extra }).toString(); return `/tasks${q ? `?${q}` : ''}`; };
+    for (const [action, hide] of [['remove', true], ['restore', false]]) {
+        r.post(`/tasks/:id/${action}`, require('express').urlencoded({ extended: false, limit: '1kb' }), async (req, res) => {
+            res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+            if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+            if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('This must come from openvibe.actor itself.');
+            const out = await store.hideConversation(s, requesterOf(req), req.params.id, hide);
+            return res.redirect(303, listHref(req, out === 'ok' && hide ? { removed: req.params.id } : out === 'busy' ? { busy: '1' } : {}));
+        });
+    }
 
     // ── The agents ───────────────────────────────────────────
     // 2026-11-21 (the owner's phone: "improve this for mobile especially … make it more modular … choose different models

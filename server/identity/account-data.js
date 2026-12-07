@@ -84,7 +84,7 @@ const TABLES = [
             // A fork's parent step and the one change it was made with (stage V2-9), and how often it resumed.
             'fork_of_step', 'fork_change', 'resumes', 'agent_id', 'level', 'assignment_id',
             // The way the person chose (an engine) and the comparison a task is one side of (migration 0080).
-            'engine', 'comparison_id',
+            'engine', 'comparison_id', 'hidden_at',
             // An answer's receipt (migration 0082): what a turn took and what paid for it, by rung.
             'receipt',
             // The catalogue skill a task was started from (migration 0057): its slug, name and the subject's title.
