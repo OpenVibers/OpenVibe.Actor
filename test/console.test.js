@@ -60,7 +60,8 @@ const store = require('../server/tasks/store');
             assert.strictEqual((await t.get('/me/approvals', { as: ada })).status, 200);
             assert.strictEqual((await t.get('/me/agents', { as: ada })).status, 200);
             assert.match((await t.get('/memory', { as: ada })).text, /href="\/chat\/settings"/, 'the old Console link is Settings');
-            assert.ok(!(await t.get('/chat', { as: bo })).text.includes('ada'), 'the Now strip is the person\'s own');
+            // A whole word: a content hash in the page (a script's ?v=) may hold the letters a, d, a (12-09, Shared 4.380.0).
+            assert.ok(!/\bada\b/.test((await t.get('/chat', { as: bo })).text), 'the Now strip is the person\'s own');
         });
     } finally { await t.close(); }
     done();
