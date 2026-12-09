@@ -328,7 +328,10 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 
 /* The messenger full-page (public/js/messenger.js, openvibe-shared ov-run.js OpenVibeRun.page): it fills the screen under
    the navbar and above a phone's app bar; each side scrolls on its own. */
-.ac-messenger { height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: 420px; box-sizing: border-box; }
+/* The messenger fills what is left between the navbar and the app bar, and never more (Codex's UI note #32, 12-08, ranked
+   second worst: at 320x480 it had 370 px but kept a 420 px minimum, so the prompt sat 50 px under the app bar; a phone
+   with its keyboard up has the same short height). Its log scrolls inside; the composer stays in sight. */
+.ac-messenger { height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: min(420px, calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px))); box-sizing: border-box; }
 html.ac-has-messenger, html.ac-has-messenger body { overflow: hidden; }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
 @media (max-width: 640px) { .cm-lede, .ct-settings-lede { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } }
