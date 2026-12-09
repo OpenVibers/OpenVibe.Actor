@@ -75,7 +75,7 @@
 .ay-dock .ovt-send{width:44px;height:44px;border-radius:50%}
 @media (max-width:420px){.ay-bar{gap:8px;padding:7px 7px 7px 9px}.ay-bar .ay-avatar{width:36px;height:36px}.ay-bar-spend small{display:none}}
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
-/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes #274, #153, 12-09). */
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
 
 /* Where your Actor works (2026-11-15): three cards; your computers only for "Your computer". */
 .ay-places{display:grid;gap:8px;border:0;margin:0 0 12px;padding:0}

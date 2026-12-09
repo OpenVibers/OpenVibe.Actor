@@ -92,4 +92,4 @@
 .hm-now-meta { margin: 0; font-size: .82rem; color: var(--text-muted, #8b93a7); }
 .hm-compare-src { position: relative; clear: both; margin: 22px 0 28px; font-size: .78rem; color: var(--text-muted, #8b93a7); max-width: 70ch; }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
-/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes #274, #153, 12-09). */
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
