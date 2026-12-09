@@ -139,6 +139,15 @@ async function saveDraft(s, owner, id, input) {
     return rowFor(s, id);
 }
 
+/** The owner deletes an Expert (12-09, Codex's walk: there was no way to remove a draft). It leaves every list and page;
+ *  agents already installed from it keep their own copy. Returns false when it is not the owner's. */
+async function remove(s, owner, id) {
+    const row = await rowFor(s, id);
+    if (!row || row.owner !== owner) return false;
+    await s.db.query("UPDATE agent_blueprints SET deleted_at = $2, visibility = 'private' WHERE id = $1 AND deleted_at IS NULL", [id, new Date().toISOString()]);
+    return true;
+}
+
 async function publish(s, owner, id) {
     const row = await rowFor(s, id);
     if (!row || row.owner !== owner) return null;
@@ -374,4 +383,4 @@ function installWire(inst) {
     };
 }
 
-module.exports = { create, list, get, saveDraft, publish, remix, asks, install, trial, sampleInput, update, installOf, wire, installWire, contactOf, BlueprintError, check, gallery, card };
+module.exports = { create, list, get, saveDraft, publish, remove, remix, asks, install, trial, sampleInput, update, installOf, wire, installWire, contactOf, BlueprintError, check, gallery, card };
