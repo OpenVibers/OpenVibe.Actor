@@ -7,7 +7,7 @@
 .ex-tag { flex: none; display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--border, #1f2937); color: var(--text-secondary, #9aa4b2); text-decoration: none; font-size: 14px; text-transform: capitalize; transition: background .16s ease, color .16s ease, transform .12s ease; }
 .ex-tag:hover { color: var(--text, #e8ecf3); }
 .ex-tag:active { transform: scale(.96); }
-.ex-tag.is-on { background: var(--accent, #5b8cff); border-color: transparent; color: var(--accent-contrast, #fff); }
+.ex-tag.is-on { background: var(--accent, #5b8cff); border-color: transparent; color: var(--on-accent, var(--accent-contrast, #fff)); }
 
 .ex-grid { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
 .ex-card { display: grid; gap: 8px; align-content: start; height: 100%; box-sizing: border-box; padding: 16px; border-radius: 16px; border: 1px solid var(--border, #1f2937); background: var(--bg-card, #131c2e); color: inherit; text-decoration: none; transition: border-color .16s ease, transform .16s ease, box-shadow .16s ease; }
@@ -35,7 +35,7 @@
 .ex-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 12px; border: 1px solid var(--border, #1f2937); background: transparent; color: inherit; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; transition: transform .12s ease, filter .16s ease; }
 .ex-btn svg { width: 18px; height: 18px; flex: none; }
 .ex-btn:active { transform: scale(.97); }
-.ex-btn--primary { background: var(--accent, #5b8cff); border-color: transparent; color: var(--accent-contrast, #fff); }
+.ex-btn--primary { background: var(--accent, #5b8cff); border-color: transparent; color: var(--on-accent, var(--accent-contrast, #fff)); }
 .ex-btn--primary:hover { filter: brightness(1.08); }
 
 .ex-sec { margin: 20px 0; padding: 16px; border-radius: 16px; border: 1px solid var(--border, #1f2937); background: var(--bg-card, #131c2e); }
@@ -113,7 +113,7 @@ html[data-ov-motion="off"] .ex-mine-row:active { transform: none; }
 .ex-vis-opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
 .ex-vis-opt span { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--border, #1f2937);
     color: var(--text-secondary, #9aa4b2); font-size: 14px; transition: background .12s ease, color .12s ease; }
-.ex-vis-opt input:checked + span { background: var(--accent, #5b8cff); border-color: transparent; color: var(--accent-contrast, #fff); }
+.ex-vis-opt input:checked + span { background: var(--accent, #5b8cff); border-color: transparent; color: var(--on-accent, var(--accent-contrast, #fff)); }
 .ex-vis-opt input:focus-visible + span { outline: 2px solid var(--accent, #5b8cff); outline-offset: 2px; }
 html[data-ov-motion="off"] .ex-vis-opt span { transition: none; }
 /* Checked on its own examples (plan §AD.28 item 9). */
