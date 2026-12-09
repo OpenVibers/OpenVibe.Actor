@@ -136,7 +136,7 @@ img.ac-face { background: var(--bg-card, #131c2e); }
 .pa-panel .ac-lv-line { grid-column: 1 / -1; font-size: 12.5px; line-height: 1.35; }
 @media (max-width: 22rem) { .pa-panel .ac-levels { grid-template-columns: 1fr; } }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
-@media (max-width: 640px) { .pa-lede { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } }
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
 
 /* 11-18 redesign of the create form (the owner's phone: "one long plain form of native selects"): folds, chips, switches. */
 .pa-fold > summary { list-style: none; cursor: pointer; display: grid; gap: .2rem; min-height: 44px; align-content: center; }
