@@ -116,6 +116,18 @@ const store = require('../server/tasks/store');
                 assert.strictEqual(card.headers.get('location'), `/chat/${stop}`);
                 assert.deepStrictEqual(cancelled, [stop], 'the run was stopped');
                 assert.strictEqual((await store.getTask(s, stop)).state, 'cancelled');
+                // UI note #278 (12-08): the fold over a stopped or failed run says how it ended, never "Worked".
+                const step = (id, body) => store.appendEvent(s, id, { kind: 'output', at: s.iso(), ...body });
+                await step(stop, { step: 'tool_call', tool: 'read_page', input: 'https://example.com' });
+                const stopped = await t.get(`/chat/${stop}`, { as: kim });
+                assert.match(stopped.text, /<details class="ovt-work"><summary><span>Stopped/, 'the fold of a stopped run says Stopped');
+                assert.ok(!/>Worked(?: for [^<]*)?</.test(stopped.text), 'not Worked');
+                const failed = await task('Summarise a page that will fail');
+                await step(failed, { step: 'tool_call', tool: 'read_page', input: 'https://example.org' });
+                await store.updateTask(s, failed, { state: 'failed' });
+                const lost = await t.get(`/chat/${failed}`, { as: kim });
+                assert.match(lost.text, /<details class="ovt-work"><summary><span>Didn(?:'|&#39;|&#x27;)t finish/, 'the fold of a failed run says Didn\'t finish');
+                assert.ok(!/>Worked(?: for [^<]*)?</.test(lost.text), 'not Worked');
                 const theirs = await t.get(`/chat/${stop}/cancel`, { as: bo, form: { do: 'stop' }, headers: SAME });
                 assert.deepStrictEqual([theirs.status, theirs.headers.get('location')], [303, '/chat'], 'another person: nothing');
                 assert.strictEqual((await t.get(`/chat/${stop}/cancel`, { as: kim, form: { do: 'stop' }, headers: { 'sec-fetch-site': 'cross-site' } })).status, 403);
