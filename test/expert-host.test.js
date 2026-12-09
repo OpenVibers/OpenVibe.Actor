@@ -25,6 +25,10 @@ const EXPERT = { host: 'openvibe.expert', 'x-forwarded-host': 'openvibe.expert' 
             assert.match(actorHome.text, /<link rel="canonical" href="https:\/\/openvibe\.actor\/">/, 'Actor\'s own pages keep theirs');
             const www = await t.get('/', { headers: { host: 'www.openvibe.expert', 'x-forwarded-host': 'www.openvibe.expert' } });
             assert.match(www.text, /Agents with a personality and a job/, 'www. is the same site');
+            // Its cards link the address each Expert is served at, never /experts/<bp> (a 301 there; plan-crawl-1206 d).
+            assert.doesNotMatch(gallery.text, /href="\/experts\/bp_/, 'no card links the redirecting address');
+            assert.match(gallery.text, /class="ex-card" href="\/bp_[a-z0-9_]+"/, 'cards link /<bp>');
+            assert.match((await t.get('/experts')).text, /class="ex-card" href="\/experts\/bp_/, 'on Actor the gallery keeps its /experts links');
         });
 
         await check('an Expert and the make pages at short addresses; Actor-only pages go to openvibe.actor', async () => {
@@ -59,7 +63,7 @@ const EXPERT = { host: 'openvibe.expert', 'x-forwarded-host': 'openvibe.expert' 
             assert.match(map.text, /<loc>https:\/\/openvibe\.expert\/<\/loc>/);
             assert.doesNotMatch(map.text, /openvibe\.actor/, 'nothing at another host');
             const list = await t.get('/', { headers: EXPERT });
-            const ids = [...list.text.matchAll(/href="\/experts\/(bp_[a-z0-9_]+)"/g)].map((m) => m[1]);
+            const ids = [...list.text.matchAll(/class="ex-card" href="\/(bp_[a-z0-9_]+)"/g)].map((m) => m[1]);
             assert.ok(ids.length > 0, 'the gallery has Experts to list (OpenVibe\'s own are seeded)');
             for (const id of new Set(ids)) assert.ok(map.text.includes(`<loc>https://openvibe.expert/${id}</loc>`), `${id} is in the sitemap`);
             const llms = await t.get('/llms.txt', { headers: EXPERT });
