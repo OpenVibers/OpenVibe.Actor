@@ -99,6 +99,22 @@ Warm and brief. I ask one question at a time.
             assert.match(edit.text, /Your copy/);
         });
 
+        await check('its owner deletes it (12-09): another person cannot, a cross-site post is refused, and it leaves every page', async () => {
+            const edit = await t.get(`/experts/${id}/edit`, { as: ada });
+            assert.match(edit.text, new RegExp(`action="/experts/${id}/delete"`), 'the edit page offers Delete');
+            assert.strictEqual((await t.get(`/experts/${id}/delete`, { as: bo, method: 'POST', headers: SAME, form: {} })).status, 404, 'not yours to delete');
+            const cross = await t.get(`/experts/${id}/delete`, { as: ada, method: 'POST', headers: { 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' }, form: {} });
+            assert.ok(cross.status >= 400, `cross-site refused (${cross.status})`);
+            assert.strictEqual((await t.get(`/experts/${id}`)).status, 200, 'still there after the refusals');
+            const r = await t.get(`/experts/${id}/delete`, { as: ada, method: 'POST', headers: SAME, form: {} });
+            assert.strictEqual(r.status, 303);
+            assert.strictEqual(r.headers.get('location'), '/experts/mine?deleted=1');
+            const mine = await t.get('/experts/mine?deleted=1', { as: ada });
+            assert.match(mine.text, /Deleted\./);
+            assert.ok(!mine.text.includes(`/experts/${id}/edit`), 'gone from Your Experts');
+            assert.strictEqual((await t.get(`/experts/${id}`)).status, 404, 'its page is gone');
+        });
+
         await check('signed out: the pages sign you in first', async () => {
             assert.strictEqual((await t.get('/experts/mine')).status, 303);
             assert.strictEqual((await t.get('/experts/new')).status, 303);

@@ -123,3 +123,8 @@ html[data-ov-motion="off"] .ex-vis-opt span { transition: none; }
 .ex-graded { margin: 6px 0 0; }
 .ex-graded summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--accent, #5b8cff); font-weight: 600; font-size: 14px; }
 .ex-graded p { margin: 4px 0 0; white-space: pre-wrap; color: var(--text-secondary, #9aa4b2); font-size: 14px; line-height: 1.5; max-height: 18em; overflow: auto; }
+/* Delete, folded under the form: one more press to confirm, no script needed (12-09). */
+.ex-delete { margin: 22px 0 0; padding: 12px 14px; border: 1px solid var(--line, rgba(148, 163, 184, .22)); border-radius: 12px; }
+.ex-delete summary { cursor: pointer; color: var(--danger, #fca5a5); font-weight: 650; min-height: 32px; display: flex; align-items: center; }
+.ex-delete p { margin: 8px 0 10px; color: var(--muted, #9fb0c8); }
+.ex-btn--danger { border-color: var(--danger, #b91c1c); color: var(--danger, #fca5a5); }

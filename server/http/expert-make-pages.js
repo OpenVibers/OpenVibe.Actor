@@ -65,6 +65,7 @@ function createExpertMakePages(ctx) {
         const state = (row) => (row.latest ? `published, version ${row.latest}${row.draft && row.draft.version > row.latest ? ', with changes not published' : ''}` : 'a draft, not published');
         const body = html`<header class="ex-top"><h1>Your Experts</h1>
 <p class="ex-lede">Agents with a personality and a job, made by you. Publish one to the gallery, or keep it to yourself.</p>
+${req.query.deleted ? html`<p class="ex-said" role="status">Deleted.</p>` : ''}
 <p class="ex-cta"><a class="ex-btn ex-btn--primary" href="/experts/new">${raw(glyphs.svg('plus', { size: 18 }))}<span>Make an Expert</span></a></p></header>
 ${rows.length ? html`<ul class="ex-mine">${rows.map((row) => html`<li><a class="ex-mine-row" href="/experts/${row.id}/edit"><b>${(row.draft && row.draft.name) || row.id}</b>
 <span>${state(row)} · ${VISIBILITY[row.visibility] || row.visibility}</span></a></li>`)}</ul>`
@@ -126,7 +127,8 @@ ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}${said ? html
 <fieldset class="ex-vis"><legend>Who sees it</legend><div class="ex-vis-opts">${Object.entries(VISIBILITY).map(([v, words]) => html`<label class="ex-vis-opt"><input type="radio" name="visibility" value="${v}"${(doc.visibility || 'private') === v ? raw(' checked') : ''}><span>${words}</span></label>`)}</div></fieldset>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit" name="action" value="publish">${raw(glyphs.svg('upload', { size: 18 }))}<span>Save and publish</span></button>
 <button class="ex-btn" type="submit" name="action" value="save">Save the draft</button><a class="ex-btn" href="/experts/mine">Back</a></p>
-</form>` }, status);
+</form>
+<details class="ex-delete"><summary>Delete this Expert…</summary><form method="post" action="/experts/${got.row.id}/delete"><p>It leaves Your Experts and every page. Agents already installed from it keep working.</p><button class="ex-btn ex-btn--danger" type="submit">Delete it</button></form></details>` }, status);
     };
 
     r.get('/experts/:id/edit', async (req, res) => {
@@ -166,6 +168,15 @@ ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}${said ? html
             if (said) return editForm(req, res, shown, { error: said }, e.status >= 400 && e.status < 500 ? e.status : 422);
             throw e;
         }
+    });
+
+    r.post('/experts/:id/delete', async (req, res) => {
+        if (!signed(req)) return login(req, res);
+        if (refuseCross(req, res)) return;
+        const got = await mine(req, req.params.id);
+        if (!got) return page(req, res, { title: 'No such Expert of yours', body: html`<h1>No such Expert of yours</h1><p><a href="/experts/mine">Your Experts</a></p>` }, 404);
+        await blueprints.remove(s, owner(req), got.row.id);
+        return res.redirect(303, '/experts/mine?deleted=1');
     });
 
     r.post('/experts/:id/remix', async (req, res) => {
