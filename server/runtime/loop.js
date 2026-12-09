@@ -495,6 +495,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.model = r.model;
         state.family = r.family;
         state.provider = r.provider;
+        state.offer = r.offer || null;
         state.calls += 1;
         return r;
     }
@@ -671,6 +672,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             plan: state.plan,
             model: state.model,
             provider: state.provider || null,
+            offer: state.offer || null,
             family: state.family || null,
             tier: state.tier,
             turns: state.calls,

@@ -734,7 +734,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     await emit(id, { kind: 'output', step: 'text', agent: engineId, text: why, is_error: true });
                     return await setState(id, 'failed', { error_code: (err && /^actor\./.test(String(err.code)) ? err.code : 'actor.engine.failed'), error_detail: why, finished_at: iso() });
                 }
-                const result = { answer: out.text, sources: out.sources || [], agent: engineId, model: out.model || null, class: cls, engine: chosenEngine, ...(out.a2a ? { a2a: out.a2a } : {}), ...(out.decision ? { decision: out.decision } : {}) };
+                const result = { answer: out.text, sources: out.sources || [], agent: engineId, model: out.model || null, offer: out.offer || null, class: cls, engine: chosenEngine, ...(out.a2a ? { a2a: out.a2a } : {}), ...(out.decision ? { decision: out.decision } : {}) };
                 return await setState(id, 'succeeded', { result, finished_at: iso() });
             }
             // A chosen agent system other than the loop (OpenAI's agent, the open model, a Codes harness) runs as chosen:
@@ -1136,7 +1136,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 if (verdict.ok) {
                     let answer = out.text;
                     if (row.via && /^agent:agt_/.test(row.via)) answer = await absorbClosingLines(answer, row, id, out);
-                    const result = { answer, sources: out.sources || [], agent: agentId, model: out.model || catalog.modelOf(agent, config) || null, class: cls, artifacts: Array.isArray(out.artifacts) ? out.artifacts : [], checked: { by: verdict.by, cross_family: !!verdict.cross, reason: verdict.reason } };
+                    const result = { answer, sources: out.sources || [], agent: agentId, model: out.model || catalog.modelOf(agent, config) || null, offer: out.offer || null, class: cls, artifacts: Array.isArray(out.artifacts) ? out.artifacts : [], checked: { by: verdict.by, cross_family: !!verdict.cross, reason: verdict.reason } };
                     if (verdict.unchecked) result.checked = false;
                     return await setState(id, 'succeeded', { result, finished_at: iso() });
                 }
