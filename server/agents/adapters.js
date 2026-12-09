@@ -117,7 +117,7 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
                 await meter(r.cost_usd);
                 messages.push(r.message);
                 if (r.text && r.text.trim()) { last = r.text.trim(); }
-                if (!r.toolCalls.length) return { text: last, sources: [], model: r.model, evidence };
+                if (!r.toolCalls.length) return { text: last, sources: [], model: r.model, offer: r.offer || null, evidence };
                 if (r.text && r.text.trim()) await emit({ step: 'text', text: r.text.trim().slice(0, 2000) });
                 for (const call of r.toolCalls) {
                     const name = call.function && call.function.name;
@@ -167,7 +167,7 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal, subject });
         await meter(r.cost_usd);
         if (!String(r.text || '').trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
-        return { text: String(r.text).trim(), sources: [], model: r.model };
+        return { text: String(r.text).trim(), sources: [], model: r.model, offer: r.offer || null };
     }
 
     const codes = codesOverride || createCodes({ config, fetchImpl });

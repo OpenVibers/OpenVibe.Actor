@@ -640,6 +640,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             finish: first.finish_reason || null,
             model: resolved || answer.model || choice.model || 'openvibe',
             resolved_model: resolved,
+            // The offer that answered, as AI names it (its provenance): Exchange's chat receipt shows it (plan AD.43 B).
+            offer: typeof x.provider === 'string' && x.provider ? x.provider.slice(0, 120) : null,
             usage,
             // AI prices the call (it knows the provider, and whether the person's own key paid for it).
             cost_usd: Number(x.cost_usd) || 0,
@@ -765,6 +767,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             toolCalls: Array.isArray(message.tool_calls) ? message.tool_calls : [],
             finish: first.finish_reason || null,
             model: run.output.model || (run.provenance && run.provenance.model) || input.model,
+            // The offer that answered, as AI names it (its provenance): Exchange's chat receipt shows it (plan AD.43 B).
+            offer: run.provenance && typeof run.provenance.provider === 'string' && run.provenance.provider ? run.provenance.provider.slice(0, 120) : null,
             usage: { input: u.tokens_in || 0, cached: u.tokens_cached || 0, output: u.tokens_out || 0 },
             cost_usd: Number(u.cost_usd) || 0,
             // The class the run really took (AI says so; today's AI has no classes and says nothing).
@@ -816,6 +820,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             toolCalls: Array.isArray(message.tool_calls) ? message.tool_calls : [],
             finish: first.finish_reason || null,
             model: x.resolved_model || answer.model || body.model,
+            // The offer that answered, as AI names it (its provenance): Exchange's chat receipt shows it (plan AD.43 B).
+            offer: typeof x.provider === 'string' && x.provider ? x.provider.slice(0, 120) : null,
             usage: { input: u.prompt_tokens || 0, cached: 0, output: u.completion_tokens || 0 },
             cost_usd: Number(x.cost_usd) || 0,
             latency_class: null,

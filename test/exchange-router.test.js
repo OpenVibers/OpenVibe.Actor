@@ -13,11 +13,11 @@ const fetchImpl = async (url, opts = {}) => {
         const chunks = [
             { model: 'local/model', choices: [{ index: 0, delta: { content: 'canary ' } }] },
             { choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] },
-            { usage: { prompt_tokens: 8, completion_tokens: 3 }, x_openvibe: { cost_usd: 0.00002, receipt_id: 'rcpt_test' } },
+            { usage: { prompt_tokens: 8, completion_tokens: 3 }, x_openvibe: { cost_usd: 0.00002, receipt_id: 'rcpt_test', provider: 'groq' } },
         ];
         return new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
     }
-    return new Response(JSON.stringify({ model: 'local/model', choices: [{ message: { role: 'assistant', content: 'canary ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 8, completion_tokens: 3 }, x_openvibe: { cost_usd: 0.00002, receipt_id: 'rcpt_test' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ model: 'local/model', choices: [{ message: { role: 'assistant', content: 'canary ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 8, completion_tokens: 3 }, x_openvibe: { cost_usd: 0.00002, receipt_id: 'rcpt_test', provider: 'groq' } }), { status: 200, headers: { 'content-type': 'application/json' } });
 };
 
 (async () => {
@@ -37,12 +37,15 @@ const fetchImpl = async (url, opts = {}) => {
     assert.strictEqual(result.text, 'canary ok');
     assert.strictEqual(result.model, 'local/model');
     assert.strictEqual(result.cost_usd, 0.00002);
+    // The offer that answered, as Exchange names it, rides along for the chat receipt (plan AD.43 B).
+    assert.strictEqual(result.offer, 'groq');
     assert.deepStrictEqual(result.usage, { input: 8, cached: 0, output: 3 });
     const pieces = [];
     const streamed = await models.chat({ tier: 'fast', subject, messages: [{ role: 'user', content: 'Stream' }], onDelta: (piece) => pieces.push(piece) });
     assert.deepStrictEqual(pieces, ['canary ', 'ok']);
     assert.strictEqual(streamed.text, 'canary ok');
     assert.strictEqual(streamed.cost_usd, 0.00002);
+    assert.strictEqual(streamed.offer, 'groq');
     assert.strictEqual(calls[1].body.stream, true);
     console.log('exchange-router: all passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; });
