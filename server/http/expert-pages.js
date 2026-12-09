@@ -87,13 +87,16 @@ function createExpertPages(ctx) {
     const page = (req, res, o, status = 200) => send(res, status, {
         viewer: req.viewer, config, path: req.originalUrl, styles: ['kit.css'], css: ['css/agents.css', 'css/experts.css'], ...o,
     });
-    const notFound = (req, res) => page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1><p><a href="/experts">See all the Experts</a></p>` }, 404);
+    const notFound = (req, res) => page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1><p><a href="${here(req, '/experts')}">See all the Experts</a></p>` }, 404);
     const load = async (id) => (ID.test(String(id || '')) ? blueprints.get(s, null, id) : null);
 
     // openvibe.expert's crawler files (expert-host.js sends its /robots.txt, /sitemap.xml and /llms.txt here): the
     // gallery and every Expert in it, at openvibe.expert's own addresses. On any other host these are not pages.
     const expertBase = String((config.expert && config.expert.baseUrl) || 'https://openvibe.expert').replace(/\/+$/, '');
     const onExpert = (req) => isExpertRequest(req, expertHostOf(config));
+    // A link to a gallery page names the address it is served at: on openvibe.expert /experts and /experts/<bp> only
+    // answer 301 to / and /<bp> (Search Console counted them as duplicates, plan-crawl-1206 d). Elsewhere, unchanged.
+    const here = (req, p) => (onExpert(req) ? (String(p).replace(/^\/experts(?=\/|\?|$)/, '') || '/') : p);
     const TEXT = cache.htmlHeaders({ maxAge: 3600 });
     const listed = async () => ((await blueprints.gallery(s).catch(() => null)) || []).filter((x) => x && x.row && /^bp_[a-z0-9_]{1,80}$/.test(String(x.row.id)) && x.doc && x.doc.name);
     r.get('/experts/robots.txt', (req, res) => {
@@ -129,11 +132,11 @@ function createExpertPages(ctx) {
 <p class="ex-lede">Agents with a personality and a job. Read who each one is and what it may do, then install it as your own agent, or remix it into your own.</p>
 </header>
 ${tags.length ? html`<nav class="ex-tags" aria-label="Show Experts about">
-<a class="ex-tag${tag ? '' : ' is-on'}" href="/experts"${tag ? '' : raw(' aria-current="page"')}>All</a>${tags.map((t) => html`<a class="ex-tag${t === tag ? ' is-on' : ''}" href="/experts?tag=${t}"${t === tag ? raw(' aria-current="page"') : ''}>${t}</a>`)}
+<a class="ex-tag${tag ? '' : ' is-on'}" href="${here(req, '/experts')}"${tag ? '' : raw(' aria-current="page"')}>All</a>${tags.map((t) => html`<a class="ex-tag${t === tag ? ' is-on' : ''}" href="${here(req, '/experts')}?tag=${t}"${t === tag ? raw(' aria-current="page"') : ''}>${t}</a>`)}
 </nav>` : ''}
 ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could not be read', text: 'Try again in a minute.' }))
     : !shown.length ? raw(kit.empty({ icon: 'robot', title: 'No Experts here yet', text: 'Make one on Actor and share it in public.' }))
-        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="/experts/${row.id}">
+        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
@@ -184,11 +187,11 @@ ${check ? html`<p class="ex-check"><b>Checked on these: ${check.mean.toFixed(1)}
 <ul class="ex-tries">${doc.knows.examples.map((e, i) => html`<li><p class="ex-ask">“${e.ask}”</p><p class="ex-good">${e.good}</p>${graded.has(i) ? html`<details class="ex-graded"><summary>${graded.get(i).level}, ${graded.get(i).score.toFixed(1)} of 5: read its answer</summary><p>${graded.get(i).answer.slice(0, 1500)}</p></details>` : ''}</li>`)}</ul></section>` : ''}
 ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('brain', { size: 18 }))}<span>What it remembers</span></h2>
 <p>${doc.memory.remember} You can read and forget each thing it keeps.</p></section>` : ''}
-<p class="ex-back"><a href="/experts">All the Experts</a></p>`;
+<p class="ex-back"><a href="${here(req, '/experts')}">All the Experts</a></p>`;
         page(req, res, {
             title: `${doc.name}, an Expert`, index: row.visibility === 'public', cache: PUBLIC_CACHE,
             description: String(`${doc.name}: ${doc.summary}`).slice(0, 160),
-            crumbs: [{ label: 'Experts', href: '/experts' }, { label: doc.name }], body,
+            crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name }], body,
         });
     });
 
@@ -205,9 +208,9 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
-<a class="ex-btn" href="/experts/${row.id}">Back</a></p>
+<a class="ex-btn" href="${here(req, `/experts/${row.id}`)}">Back</a></p>
 </form>`;
-        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: '/experts' }, { label: doc.name, href: `/experts/${row.id}` }, { label: 'Install' }], body }, status);
+        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name, href: here(req, `/experts/${row.id}`) }, { label: 'Install' }], body }, status);
     }
 
     r.get('/experts/:id/install', async (req, res) => {
@@ -228,8 +231,8 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
         const i = Number.parseInt(String((req.body && req.body.starter) || '0'), 10);
         const start = starters[Number.isInteger(i) && i >= 0 && i < starters.length ? i : 0];
         const text = (start && start.text) || 'Hello. What can you do for me?';
-        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: '/experts' }, { label: got.doc.name, href: `/experts/${got.row.id}` }],
-            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="/experts/${got.row.id}/install">Install it</a> <a class="ex-btn" href="/experts/${got.row.id}">Back</a></p>` }, status);
+        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: got.doc.name, href: here(req, `/experts/${got.row.id}`) }],
+            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="/experts/${got.row.id}/install">Install it</a> <a class="ex-btn" href="${here(req, `/experts/${got.row.id}`)}">Back</a></p>` }, status);
         let tried;
         try {
             tried = await blueprints.trial(s, config, owner(req), got.row.id, { username: req.viewer.username || null });
