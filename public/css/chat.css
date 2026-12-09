@@ -334,7 +334,7 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ac-messenger { height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: min(420px, calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px))); box-sizing: border-box; }
 html.ac-has-messenger, html.ac-has-messenger body { overflow: hidden; }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
-@media (max-width: 640px) { .cm-lede, .ct-settings-lede { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } }
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes #274, #153, 12-09). */
 
 /* A spent free allowance: the ways to keep going (chat-pages.js waysBlock), one row each, 44 px targets. */
 .ct-ways-list { display: grid; gap: 6px; margin: 10px 0 2px; padding: 0; list-style: none; }
