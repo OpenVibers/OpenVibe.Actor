@@ -243,7 +243,10 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
 
     function workBlock(row, events, open) {
         const lines = taskEvents.lines(events.slice(-EVENTS_MAX), { final: !open, state: row.state });
-        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines) }));
+        // UI note #278 (12-08): a failed task's fold said "Worked" right above "no answer was generated". The fold says how the
+        // task ended (Shared 4.376.0 thread.work ended): Didn't finish, or Stopped.
+        const ended = row.state === 'failed' ? 'failed' : row.state === 'cancelled' ? 'stopped' : null;
+        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines), ended }));
     }
 
     /**
