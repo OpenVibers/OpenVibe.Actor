@@ -402,6 +402,13 @@ function createPageRoutes(ctx) {
     const r = asyncRouter();
     const PUBLIC_CACHE = cache.htmlHeaders({ maxAge: 300 });
     const page = (req, res, o, status = 200) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o });
+    // A task that is not there, or not theirs (12-09, the error-page walk, UI note #357: a bare heading and a line, and for
+    // a signed-in person no way on at all): the network's not-found card. A stranger's task and no task answer the same.
+    const taskGone = (req, res, extra = {}) => {
+        const body = raw(kit.gone({ title: 'Task not found', text: signedIn(req) ? 'There is no task here that belongs to you. It may have been deleted, or the link is for another account.' : 'Sign in to see your task. Tasks are private to the person who gave them.',
+            actions: signedIn(req) ? [{ href: '/tasks', label: 'Your tasks' }, { href: '/', label: 'Give Actor a task' }] : [{ href: `/auth/login?next=${encodeURIComponent(req.originalUrl)}`, label: 'Sign in' }, { href: '/', label: 'Actor home' }] }));
+        return page(req, res, { title: 'Task not found', styles: [showcase.STYLESHEET, 'kit.css'], body, ...extra }, 404);
+    };
     const signedIn = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const requesterOf = (req) => `user:${req.viewer.subject}`;
     /** The one Share sheet's button: its owner gets the audience part too; a reader gets Send it only. */
@@ -701,7 +708,7 @@ ${raw(foldBlock({
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
         const row = await store.getTask(s, req.params.id);
-        if (!row || row.requester !== requesterOf(req)) return page(req, res, { title: 'Task not found', body: html`<h1>Task not found</h1><p>There is no task here that belongs to you.</p>` }, 404);
+        if (!row || row.requester !== requesterOf(req)) return taskGone(req, res);
         if (!finished(row)) return res.redirect(303, `/tasks/${row.id}`);
         if (!checkpointsOn) return page(req, res, { title: 'Fork from here', body: html`<h1>Fork from here</h1><p>Forking needs checkpoints, and this Actor does not have <code>ACTOR_CHECKPOINT_KEY</code> set.</p><p><a class="sc-btn" href="/tasks/${row.id}">Back to the task</a></p>` }, 404);
         const step = Number(req.query.step);
@@ -783,7 +790,7 @@ ${raw(foldBlock({
         const owner = requesterOf(req);
         // Owner checks on both: a stranger, or a task that is not theirs, gets the same 404 as no task at all.
         if (!rowA || !rowB || rowA.requester !== owner || rowB.requester !== owner) {
-            return page(req, res, { title: 'Task not found', body: html`<h1>Task not found</h1><p>There is no task here that belongs to you.</p>` }, 404);
+            return taskGone(req, res);
         }
         if (rowA.id === rowB.id) return res.redirect(303, `/tasks/${rowA.id}`);
         const [spansA, spansB, offerA, offerB] = await Promise.all([
@@ -1024,7 +1031,7 @@ ${table(['Case', 'Offered', ''], offers.map((o) => [
     async function benchPage(req, res, { error = null } = {}) {
         const row = TASK_ID.test(req.params.id) && signedIn(req) ? await store.getTask(s, req.params.id) : null;
         if (!row || row.requester !== requesterOf(req)) {
-            return page(req, res, { title: 'Task not found', crumbs: [{ label: 'Your tasks', href: '/tasks' }, { label: 'Task' }], body: html`<h1>Task not found</h1><p>There is no task here that belongs to you.</p>` }, 404);
+            return taskGone(req, res, { crumbs: [{ label: 'Your tasks', href: '/tasks' }, { label: 'Task' }] });
         }
         const result = row.result ? (typeof row.result === 'string' ? JSON.parse(row.result) : row.result) : null;
         if (row.state !== 'succeeded' || !result || !result.answer) return res.redirect(303, `/tasks/${row.id}`);
@@ -1084,14 +1091,14 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
         const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
         if (!row) {
-            return page(req, res, { title: 'Task not found', body: html`<h1>Task not found</h1><p>${signedIn(req) ? 'There is no task here that belongs to you.' : html`<a href="/auth/login?next=${encodeURIComponent(req.originalUrl)}">Sign in</a> to see your task.`}</p>` }, 404);
+            return taskGone(req, res);
         }
         if (!mine) {
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (!allowed) {
                 const audience = sharing ? await sharing.audienceOf(row.id).catch(() => null) : null;
                 if (audience === 'people') return sharedGate(req, res, row.id);
-                return page(req, res, { title: 'Task not found', body: html`<h1>Task not found</h1><p>There is no task here that belongs to you.</p>` }, 404);
+                return taskGone(req, res);
             }
         }
         if (mine && req.get('sec-fetch-mode') === 'navigate' && req.query.view !== 'details') {
