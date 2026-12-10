@@ -420,7 +420,10 @@ async function createApp(opts = {}) {
     });
     app.use(require('./day/page').router(ctx));
     app.use(pageRoutes);
-    app.use((req, res) => send(res, 404, { viewer: req.viewer, config, path: req.originalUrl, title: 'Not found', body: html`<h1>Not found</h1><p>No page here. Try <a href="/">giving Actor a task</a>, <a href="/agents">the agents</a> or <a href="/docs">the API</a>.</p>` }));
+    // Anything else (12-09, the error-page walk): the network's not-found card with the ways on.
+    app.use((req, res) => send(res, 404, { viewer: req.viewer, config, path: req.originalUrl, title: 'Page not found', styles: ['kit.css'],
+        body: require('openvibe-sdk/html').raw(require('openvibe-shared/kit').gone({ title: 'Page not found', text: 'There is nothing at this address. It may have moved, or the link has a typo.',
+            actions: [{ href: '/', label: 'Give Actor a task' }, { href: '/agents', label: 'The agents' }, { href: '/docs', label: 'The API' }] })) }));
 
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, _next) => {
