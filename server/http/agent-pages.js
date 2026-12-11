@@ -24,6 +24,9 @@ const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
 
 /** "22 minutes ago", "in 6 days": a person reads this, the exact UTC instant stays in the <time> element's title. */
+/** Spending Vibes is paused for now (12-11, the owner: "take this out for the time being"): no Money section. */
+const spendingOn = () => !require('../runtime/connectors').spendingPaused();
+
 function ago(iso, now = Date.now()) {
     const t = Date.parse(iso);
     if (!Number.isFinite(t)) return '';
@@ -503,11 +506,11 @@ ${teachUi.panel(a, lessons, { ready: req.query.teach === '1' })}
 <li><a href="#runs"><b>${runs.length}${runs.length === 20 ? '+' : ''}</b><span>${runs.length === 1 ? 'run' : 'runs'}</span></a></li>
 <li><a href="#always"><b>${allowRules.length}</b><span>always allowed</span></a></li>
 <li><a href="#decisions"><b>${decisions.filter((d) => d.state === 'pending').length}</b><span>waiting for you</span></a></li>
-<li><a href="#spend"><b>${allowance.left}/${allowance.weekly}</b><span>Vibes left</span></a></li>
+${spendingOn() ? html`<li><a href="#spend"><b>${allowance.left}/${allowance.weekly}</b><span>Vibes left</span></a></li>` : ''}
 <li><a href="#skills"><b>${installed.length}</b><span>${installed.length === 1 ? 'skill' : 'skills'}</span></a></li>
 <li><a href="#memory"><b>${notes.length}</b><span>${notes.length === 1 ? 'note' : 'notes'}</span></a></li>
 </ul>
-<nav class="pa-jump" aria-label="On this page"><a href="#teach">Teach</a><a href="#level">Trust</a><a href="#wake">Wake</a><a href="#runs">Runs</a><a href="#always">Allowed</a><a href="#spend">Money</a><a href="#channels">Where it listens</a><a href="#mail">Mail</a><a href="#voice">Voice</a><a href="#skills">Skills</a><a href="#memory">Memory</a><a href="#settings">Settings</a></nav>
+<nav class="pa-jump" aria-label="On this page"><a href="#teach">Teach</a><a href="#level">Trust</a><a href="#wake">Wake</a><a href="#runs">Runs</a><a href="#always">Allowed</a>${spendingOn() ? html`<a href="#spend">Money</a>` : ''}<a href="#channels">Where it listens</a><a href="#mail">Mail</a><a href="#voice">Voice</a><a href="#skills">Skills</a><a href="#memory">Memory</a><a href="#settings">Settings</a></nav>
 <section class="pa-panel" id="level" aria-labelledby="ac-level-h"><h2 id="ac-level-h">How much it may do on its own</h2>${ui.levelPicker(contact)}</section>
 <div class="pa-grid">
 <section class="pa-panel" id="wake" aria-labelledby="pa-wake-h"><h2 id="pa-wake-h">Wake it when something happens</h2><p class="pa-hint">Beside its schedule, it can run the moment a channel goes live, a post appears, a page or a price changes, or a webhook arrives. <a href="https://openvibe.watch">OpenVibe.Watch</a> does the watching.</p>
@@ -523,14 +526,14 @@ ${allowRules.length ? html`<ul class="pa-notes">${allowRules.map((r) => html`<li
 <p class="pa-hint">Every approval it asked for, and your answer: once, always, or no.</p>
 ${decisions.length ? html`<ul class="pa-notes">${decisions.map((d) => html`<li><p class="pa-note-text"><a href="/me/approvals/${d.id}">${d.summary}</a></p><p class="pa-note-meta">${kinds.label(d.kind)} · ${d.state === 'approved' ? (d.decision_scope === 'always' ? 'You approved it and allowed it always' : 'You approved it once') : d.state === 'declined' ? 'You declined it' : d.state === 'expired' ? 'It expired, nobody answered' : 'Waiting for you'} · ${time(d.decided_at || d.created_at)}</p></li>`)}</ul>` : html`<p class="muted">This agent has not asked for anything yet.</p>`}</section>
 </div>
-<section class="pa-panel" id="spend" aria-labelledby="ac-spend-h"><h2 id="ac-spend-h">What it may spend</h2>
+${spendingOn() ? html`<section class="pa-panel" id="spend" aria-labelledby="ac-spend-h"><h2 id="ac-spend-h">What it may spend</h2>
 <p class="pa-hint">It may tip creators with your Vibes: you approve each tip, and it never goes past this weekly allowance. 0 turns spending off.</p>
 <form method="post" action="/me/agents/${a.id}/spend"><label>Weekly allowance (Vibes) <input name="weekly_vibes" type="number" min="0" max="${spend.MAX_ALLOWANCE}" step="1" value="${allowance.weekly}"></label> <button type="submit" class="pa-btn">Save allowance</button></form>
 <p>Left this week: <strong>${allowance.left} of ${allowance.weekly} Vibes</strong> (${allowance.start} to ${allowance.end} UTC). The week starts on Monday.</p>
 <h3 class="pa-sub">What it spent</h3>
 ${payments.length ? html`<ul class="pa-notes">${payments.map((p2) => html`<li><p class="pa-note-text">${p2.state === 'paid' ? html`${p2.amount} Vibes to ${p2.to_label || p2.to_subject}` : html`${p2.amount} Vibes to ${p2.to_label || p2.to_subject} — not paid`}</p>
 <p class="pa-note-meta">${p2.reason ? html`${p2.reason} · ` : ''}${p2.state === 'paid' ? 'Paid' : html`Refused: ${p2.error || 'Tips did not pay it'}`} · ${time(p2.created_at)}</p></li>`)}</ul>` : raw(kit.empty({ icon: 'coin', title: 'Nothing spent yet', text: 'What it pays for appears here.' }))}
-</section>
+</section>` : ''}
 
 ${skillDrafts.map((p) => skillDraftCard.card(a.id, p))}
 ${pendingSuggestions.length || applied.length ? html`<section class="pa-panel" aria-labelledby="pa-sugg-h"><h2 id="pa-sugg-h">Suggestions from your agent</h2>
