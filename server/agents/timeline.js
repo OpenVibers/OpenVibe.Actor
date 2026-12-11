@@ -46,6 +46,9 @@ function entryOf(row) {
         title: row.title,
         started_at: iso(row.started_at),
         ended_at: iso(row.ended_at),
+        // When the step last changed (12-11): a reader can tell a step at work from one that went quiet (Shared 4.405.0's
+        // live line says "no news for 3 h" after two quiet hours).
+        updated_at: iso(row.updated_at),
         status: row.status,
         placement: (row.placement_where || row.placement_why) ? { where: row.placement_where || null, why: row.placement_why || null } : null,
         computer: row.computer == null ? null : (typeof row.computer === 'object' ? row.computer : (() => { try { return JSON.parse(row.computer); } catch { return null; } })()),
