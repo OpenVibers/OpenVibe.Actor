@@ -103,7 +103,9 @@ const CONNECTORS = [
         id: 'money',
         name: 'Spending',
         service: 'openvibe.tips',
-        what: 'Let the agent tip a creator with your Vibes, once you approve it.',
+        // 12-11, the owner: "It should be capable of spending, but just that part, like, is weird with the tips": the
+        // switch is about spending your Vibes, each payment approved by you; tipping is one way it may pay.
+        what: 'Let the agent spend your Vibes on OpenVibe, once you approve each payment.',
         risk: 'spends',
         default: false,
     },
@@ -176,9 +178,11 @@ function isConnectorId(id) {
     return typeof id === 'string' && BY_ID.has(id);
 }
 
-/** The manifest, one plain copy per caller (nobody may change it in place). */
+const isPaused = (c) => !!c && (typeof c.paused === 'function' ? c.paused() : !!c.paused);
+
+/** The manifest, one plain copy per caller (nobody may change it in place); a paused connector is in no list. */
 function manifest() {
-    return CONNECTORS.map((c) => ({ ...c }));
+    return CONNECTORS.filter((c) => !isPaused(c)).map(({ paused, ...c }) => ({ ...c }));
 }
 
 /** One connector of the manifest, or null. */
@@ -236,7 +240,7 @@ async function load(s, { requester = null, now = null } = {}) {
         const personEnabled = own2 && own2.enabled != null ? own2.enabled === true : null;
         const cap = own && own.daily_cap != null ? Number(own.daily_cap) : null;
         // The owner's switch wins; the person's own switch is read only while the owner left the connector on.
-        const enabled = ownerEnabled && (personEnabled == null ? c.default : personEnabled);
+        const enabled = !isPaused(c) && ownerEnabled && (personEnabled == null ? c.default : personEnabled);
         connectors[c.id] = {
             id: c.id,
             name: c.name,
@@ -336,6 +340,8 @@ module.exports = {
     CORE_TOOLS,
     RISK_WORDS,
     isConnectorId,
+    /** Spending Vibes is paused (12-11): the agent page hides its Money section meanwhile. */
+    spendingPaused: () => isPaused(BY_ID.get('money')),
     manifest,
     get,
     offMessage,

@@ -19,6 +19,7 @@ const BASE = { name: 'Empty panels', instructions: 'Help me.', mode: 'balanced',
             for (const text of ['No skills yet', 'No letter answered yet', 'Nothing spent yet', 'No channel accounts yet']) {
                 assert.ok(page.text.includes(text), `expected ${text}`);
             }
+            assert.ok(page.text.includes('It may spend your Vibes on OpenVibe: you approve each payment'), 'the Money section speaks of spending, not tips');
             assert.ok(page.text.includes('class="ovk-empty"'), 'the kit empty state is drawn');
             assert.ok(page.text.includes('Teach it a task'), 'the one next action is a kit button: teach it (Teach, plan §AD.33)');
             assert.match(page.text, /kit\.css/, 'the page loads kit.css');

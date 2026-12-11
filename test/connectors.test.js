@@ -27,6 +27,16 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
     const s = t.ctx.s;
     const registry = t.ctx.registry;
 
+    await check('Spending is about spending your Vibes, approved by you, not about tips (12-11, the owner: "just that part … is weird with the tips")', async () => {
+        const money = connectors.manifest().find((c) => c.id === 'money');
+        assert.ok(money, 'in the list');
+        assert.strictEqual(money.default, false, 'off until the person turns it on');
+        assert.match(money.what, /spend your Vibes/);
+        assert.match(money.what, /approve each payment/);
+        assert.ok(!/tip/i.test(money.what), 'no tip framing');
+        assert.strictEqual(connectors.spendingPaused(), false, 'not paused');
+    });
+
     await check('every tool module names a connector of the manifest, or is one of the documented core tools', async () => {
         const reg = createRegistry({ dir: TOOLS_DIR, strict: true, log: { warn() {} } });
         const core = reg.tools.filter((tool) => tool.connector == null).map((tool) => tool.name).sort();
