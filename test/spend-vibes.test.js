@@ -10,8 +10,6 @@
  * and a retry after the stale window sends the same Idempotency-Key, which Tips replays.
  */
 const assert = require('assert');
-// Spending is paused for now (12-11, server/runtime/connectors.js): this file covers the tip as it comes back.
-process.env.ACTOR_SPENDING = 'on';
 const crypto = require('crypto');
 const http = require('http');
 const { serviceAuth } = require('openvibe-contracts');

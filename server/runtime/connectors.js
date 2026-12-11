@@ -103,13 +103,11 @@ const CONNECTORS = [
         id: 'money',
         name: 'Spending',
         service: 'openvibe.tips',
-        what: 'Let the agent tip a creator with your Vibes, once you approve it.',
+        // 12-11, the owner: "It should be capable of spending, but just that part, like, is weird with the tips": the
+        // switch is about spending your Vibes, each payment approved by you; tipping is one way it may pay.
+        what: 'Let the agent spend your Vibes on OpenVibe, once you approve each payment.',
         risk: 'spends',
         default: false,
-        // Paused (12-11, the owner: "take this out for the time being … maybe spending vibes in general later … we'll
-        // need a different like approval"): in no list, off for everyone, its tool never offered. ACTOR_SPENDING=on
-        // brings it back.
-        paused: () => process.env.ACTOR_SPENDING !== 'on',
     },
     {
         id: 'logins',

@@ -24,7 +24,7 @@ const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
 
 /** "22 minutes ago", "in 6 days": a person reads this, the exact UTC instant stays in the <time> element's title. */
-/** Spending Vibes is paused for now (12-11, the owner: "take this out for the time being"): no Money section. */
+/** The Money section shows unless spending is paused (connectors.js; a connector may be paused from the manifest). */
 const spendingOn = () => !require('../runtime/connectors').spendingPaused();
 
 function ago(iso, now = Date.now()) {
@@ -527,7 +527,7 @@ ${allowRules.length ? html`<ul class="pa-notes">${allowRules.map((r) => html`<li
 ${decisions.length ? html`<ul class="pa-notes">${decisions.map((d) => html`<li><p class="pa-note-text"><a href="/me/approvals/${d.id}">${d.summary}</a></p><p class="pa-note-meta">${kinds.label(d.kind)} · ${d.state === 'approved' ? (d.decision_scope === 'always' ? 'You approved it and allowed it always' : 'You approved it once') : d.state === 'declined' ? 'You declined it' : d.state === 'expired' ? 'It expired, nobody answered' : 'Waiting for you'} · ${time(d.decided_at || d.created_at)}</p></li>`)}</ul>` : html`<p class="muted">This agent has not asked for anything yet.</p>`}</section>
 </div>
 ${spendingOn() ? html`<section class="pa-panel" id="spend" aria-labelledby="ac-spend-h"><h2 id="ac-spend-h">What it may spend</h2>
-<p class="pa-hint">It may tip creators with your Vibes: you approve each tip, and it never goes past this weekly allowance. 0 turns spending off.</p>
+<p class="pa-hint">It may spend your Vibes on OpenVibe: you approve each payment, and it never goes past this weekly allowance. 0 turns spending off.</p>
 <form method="post" action="/me/agents/${a.id}/spend"><label>Weekly allowance (Vibes) <input name="weekly_vibes" type="number" min="0" max="${spend.MAX_ALLOWANCE}" step="1" value="${allowance.weekly}"></label> <button type="submit" class="pa-btn">Save allowance</button></form>
 <p>Left this week: <strong>${allowance.left} of ${allowance.weekly} Vibes</strong> (${allowance.start} to ${allowance.end} UTC). The week starts on Monday.</p>
 <h3 class="pa-sub">What it spent</h3>

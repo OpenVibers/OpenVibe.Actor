@@ -22,26 +22,19 @@ const note = (out) => String((out && out.text) || '');
 // A write made with the session cookie must come from this site (the house rule).
 const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
 
-// Spending is paused (12-11): these checks cover it as it comes back (ACTOR_SPENDING=on); the pause has its own below.
-process.env.ACTOR_SPENDING = 'on';
-
 (async () => {
     const t = await boot();
     const s = t.ctx.s;
     const registry = t.ctx.registry;
 
-    await check('Spending is paused for now (12-11, the owner: "take this out for the time being"): in no list, off for everyone, its tool never offered', async () => {
-        process.env.ACTOR_SPENDING = 'off';
-        try {
-            assert.ok(!connectors.manifest().some((c) => c.id === 'money'), 'in no list');
-            const state = await connectors.load(s, { requester: 'user:usr_paused_check' });
-            assert.strictEqual(state.connectors.money.enabled, false, 'off');
-            assert.ok(state.off.has('money'), 'so the registry leaves spend_vibes out');
-            assert.ok(connectors.isConnectorId('money'), 'still known, so an old switch row is harmless');
-        } finally {
-            process.env.ACTOR_SPENDING = 'on';
-        }
-        assert.ok(connectors.manifest().some((c) => c.id === 'money'), 'ACTOR_SPENDING=on brings it back');
+    await check('Spending is about spending your Vibes, approved by you, not about tips (12-11, the owner: "just that part … is weird with the tips")', async () => {
+        const money = connectors.manifest().find((c) => c.id === 'money');
+        assert.ok(money, 'in the list');
+        assert.strictEqual(money.default, false, 'off until the person turns it on');
+        assert.match(money.what, /spend your Vibes/);
+        assert.match(money.what, /approve each payment/);
+        assert.ok(!/tip/i.test(money.what), 'no tip framing');
+        assert.strictEqual(connectors.spendingPaused(), false, 'not paused');
     });
 
     await check('every tool module names a connector of the manifest, or is one of the documented core tools', async () => {

@@ -16,11 +16,10 @@ const BASE = { name: 'Empty panels', instructions: 'Help me.', mode: 'balanced',
             const id = create.headers.get('location').split('/').pop();
             const page = await t.get(`/me/agents/${id}`, { as: a });
             assert.strictEqual(page.status, 200);
-            // Spending is paused (12-11): its Money section, "Nothing spent yet" included, is not on the page.
-            for (const text of ['No skills yet', 'No letter answered yet', 'No channel accounts yet']) {
+            for (const text of ['No skills yet', 'No letter answered yet', 'Nothing spent yet', 'No channel accounts yet']) {
                 assert.ok(page.text.includes(text), `expected ${text}`);
             }
-            assert.ok(!page.text.includes('id="spend"') && !page.text.includes('Nothing spent yet') && !page.text.includes('href="#spend"'), 'no Money section, glance or link while spending is paused');
+            assert.ok(page.text.includes('It may spend your Vibes on OpenVibe: you approve each payment'), 'the Money section speaks of spending, not tips');
             assert.ok(page.text.includes('class="ovk-empty"'), 'the kit empty state is drawn');
             assert.ok(page.text.includes('Teach it a task'), 'the one next action is a kit button: teach it (Teach, plan §AD.33)');
             assert.match(page.text, /kit\.css/, 'the page loads kit.css');
