@@ -465,6 +465,12 @@ const runArgs = (m, extra = {}) => ({
         assert.strictEqual(out.work.open, 0);
     });
 
+    await ok('a product turn that names its tools is never offered the work list (its allow-list is not widened)', async () => {
+        const m = make({ smart: [{ text: 'Hi.' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        await m.loop.run(runArgs(m, { allowedTools: ['lookup'] }));
+        assert.ok(m.models.chats.every((c) => !(c.tools || []).some((t) => t.function.name === 'work_list')));
+    });
+
     await ok('a run that keeps no list ends at its answer as before, and the list survives a checkpoint', async () => {
         const m = make({ smart: [{ tools: [call('lookup', { q: 'x' }, 'l1')] }, { text: 'Found it [E1].' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
         const out = await m.loop.run(runArgs(m));

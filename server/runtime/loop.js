@@ -1447,8 +1447,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.allow = new Set(state.tools.map((t) => t.function.name));
                 if (unknown.length) await emit({ step: 'plan', text: `The caller allowed ${unknown.length === 1 ? 'a tool' : 'tools'} this run does not offer (${unknown.slice(0, 8).join(', ')}): it runs without ${unknown.length === 1 ? 'it' : 'them'}.` });
             }
-            // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only.
-            if (!(config.loop && config.loop.workList === false)) {
+            // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only, and not on a
+            // product turn that named its tools (the caller's allow-list is never widened).
+            if (!allowedTools && !(config.loop && config.loop.workList === false)) {
                 state.tools = state.tools.concat([WORK_LIST]);
                 state.allow = new Set(state.tools.map((t) => t.function.name));
             }
