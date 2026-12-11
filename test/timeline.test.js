@@ -38,6 +38,7 @@ const WATCH_STEP = require('./fixtures/watch-agent-step.json');
             assert.strictEqual(body.now.mode, 'code');
             assert.strictEqual(body.now.placement.where, 'On your desktop');
             assert.strictEqual(body.now.audience, 'private');
+            assert.ok(Number.isFinite(Date.parse(body.now.updated_at)), 'when the step last changed, for "no news for 3 h"');
             assert.strictEqual(body.counts.code, 1);
         });
 
