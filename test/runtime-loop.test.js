@@ -414,6 +414,69 @@ const runArgs = (m, extra = {}) => ({
         await m.loop.close(out.state);
     });
 
+    // Plan 1.7 (12-11): open work keeps the run going. The model keeps a work list; an answer while items are open is
+    // reminded (at most twice in a row with nothing closed); a waiting item is the person's turn, not open work.
+    const workCall = (items, id) => call('work_list', { items }, id);
+    // Every model call carries the whole history: count the reminders in the longest one.
+    const nudgesIn = (m) => m.models.chats.reduce((a, c) => (c.messages.length > a.length ? c.messages : a), []).filter((msg) => msg.role === 'user' && /still open on your work list/.test(String(msg.content)));
+
+    await ok('an answer with open work is reminded, and the run goes on until the list is done', async () => {
+        const m = make({
+            smart: [
+                { tools: [workCall([{ text: 'Fix the footer', state: 'open' }, { text: 'Fix the header', state: 'open' }], 'w1')] },
+                { tools: [call('lookup', { q: 'footer' }, 'l1')] },
+                { text: 'The footer is fixed [E1].' },
+                { tools: [workCall([{ text: 'Fix the footer', state: 'done' }, { text: 'Fix the header', state: 'open' }], 'w2'), call('lookup', { q: 'header' }, 'l2')] },
+                { tools: [workCall([{ text: 'Fix the footer', state: 'done' }, { text: 'Fix the header', state: 'done' }], 'w3')] },
+                { text: 'Both are fixed [E1] [E2].' },
+            ],
+            config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' },
+        });
+        const out = await m.loop.run(runArgs(m));
+        assert.ok(m.models.chats.some((c) => (c.tools || []).some((t) => t.function.name === 'work_list')), 'the tool is offered');
+        const nudges = nudgesIn(m);
+        assert.strictEqual(nudges.length, 1, 'one reminder');
+        assert.match(nudges[0].content, /^2 items are still open on your work list; the next: Fix the footer\. Keep going/);
+        assert.deepStrictEqual(m.registry.calls.map((c) => c.input.q), ['footer', 'header'], 'it went on and did the second');
+        assert.match(out.text, /Both are fixed/);
+        assert.deepStrictEqual({ open: out.work.open, nudges: out.work.nudges }, { open: 0, nudges: 1 });
+        assert.ok(m.events.some((e) => e.step === 'plan' && /Open work:\n✓ Fix the footer\n· Fix the header/.test(String(e.text))), 'the plan shows the list');
+    });
+
+    await ok('two reminders with nothing closed end the run with the work still open', async () => {
+        const m = make({
+            smart: [{ tools: [workCall([{ text: 'Write the report', state: 'open' }], 'w1')] }, { text: 'Here is a start.' }, { text: 'Still a start.' }, { text: 'Only a start.' }, { text: 'never asked' }],
+            config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' },
+        });
+        const out = await m.loop.run(runArgs(m));
+        assert.strictEqual(nudgesIn(m).length, 2, 'reminded twice');
+        assert.match(out.text, /Only a start/);
+        assert.deepStrictEqual({ open: out.work.open, nudges: out.work.nudges }, { open: 1, nudges: 2 });
+    });
+
+    await ok('an item waiting on the person is not open work: the question ends the turn', async () => {
+        const m = make({
+            smart: [{ tools: [workCall([{ text: 'Done part', state: 'done' }, { text: 'Pick a colour', state: 'waiting', why: 'the person picks' }], 'w1')] }, { text: 'Which colour do you want?' }],
+            config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' },
+        });
+        const out = await m.loop.run(runArgs(m));
+        assert.strictEqual(nudgesIn(m).length, 0);
+        assert.match(out.text, /Which colour/);
+        assert.strictEqual(out.work.open, 0);
+    });
+
+    await ok('a run that keeps no list ends at its answer as before, and the list survives a checkpoint', async () => {
+        const m = make({ smart: [{ tools: [call('lookup', { q: 'x' }, 'l1')] }, { text: 'Found it [E1].' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        const out = await m.loop.run(runArgs(m));
+        assert.strictEqual(nudgesIn(m).length, 0);
+        assert.strictEqual(out.work, null);
+        const cs = require('../server/runtime/checkpoint-state');
+        const back = cs.restore(cs.snapshot({ task: 't', tier: 'smart', messages: [], work: [{ text: 'A', state: 'open' }], workHeld: { nudges: 1, inARow: 1, lastOpen: 1 } }));
+        assert.deepStrictEqual(back.work, [{ text: 'A', state: 'open' }]);
+        assert.deepStrictEqual(back.workHeld, { nudges: 1, inARow: 1, lastOpen: 1 });
+        assert.deepStrictEqual(back.brain.work, [{ text: 'A', state: 'open' }]);
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();

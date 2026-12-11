@@ -116,7 +116,7 @@ function make({ understand: u = { kind: 'answer', deliverable: 'Answer', risk: '
         const out = await m.loop.run(m.args);
         const first = m.chats.find((c) => /You are OpenVibe Actor's agent/.test(String((c.messages[0] || {}).content || '')));
         const names = first.tools.map((t) => t.function.name);
-        assert.deepStrictEqual(names, ['market_quote', 'search_web'], 'the demoted tool is last, never removed');
+        assert.deepStrictEqual(names, ['market_quote', 'search_web', 'work_list'], 'the demoted tool is last of the registry tools, never removed (the loop\'s own work list follows them)');
         assert.match(String(first.messages[0].content), /Offered last .*search_web/);
         assert.ok(m.runs.some((r) => r.name === 'search_web'), 'and it still ran when the model chose it');
         assert.ok(out.state.allow.has('search_web'));

@@ -65,6 +65,55 @@ const DELEGATE = Object.freeze({
         },
     },
 });
+// Plan 1.7 (12-11; the owner, 12-09: "I don't understand why you keep stopping"): the run's own open work. The model keeps
+// a short list; an answer while items are open is not the end: the loop reminds it, at most WORK_NUDGES times in a row
+// with nothing closed, the way openvibe-sdk/agents' `until` does. An item waiting on the person is not open, so a
+// question still ends the turn; the budget, the clock and the loop detector still stop it.
+const WORK_LIST = Object.freeze({
+    type: 'function',
+    function: {
+        name: 'work_list',
+        description: 'Your open work for this task, as a short list you keep. Write the whole list each time: what is still open, what is done, what you dropped (say why) and what waits on the person (say what). While an item is open the task goes on: an answer with open items gets a reminder. Use it when the task has several things to deliver; skip it for a one-step answer.',
+        parameters: {
+            type: 'object',
+            properties: {
+                items: {
+                    type: 'array', maxItems: 30,
+                    items: {
+                        type: 'object',
+                        properties: {
+                            text: { type: 'string', description: 'The item, in a few words' },
+                            state: { type: 'string', enum: ['open', 'done', 'dropped', 'waiting'] },
+                            why: { type: 'string', description: 'For dropped: why. For waiting: what the person must do.' },
+                        },
+                        required: ['text', 'state'],
+                    },
+                },
+            },
+            required: ['items'],
+        },
+    },
+});
+const WORK_NUDGES = 2;
+const WORK_STATES = new Set(['open', 'done', 'dropped', 'waiting']);
+
+/** The list the model wrote, cleaned: at most 30 items of 200 characters, a known state each. */
+function workOf(args) {
+    const items = args && Array.isArray(args.items) ? args.items : null;
+    if (!items) return null;
+    return items.slice(0, 30).map((it) => ({
+        text: String((it && it.text) || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+        state: WORK_STATES.has(it && it.state) ? it.state : 'open',
+        ...(it && it.why ? { why: String(it.why).replace(/\s+/g, ' ').trim().slice(0, 200) } : {}),
+    })).filter((it) => it.text);
+}
+
+/** The list as the plan shows it and the tool answers it. */
+function workText(work) {
+    const mark = { open: '·', done: '✓', dropped: '✗', waiting: '…' };
+    return (work || []).map((it) => `${mark[it.state] || '·'} ${it.text}${it.why ? ` (${it.why})` : ''}`).join('\n');
+}
+
 const CHILD_NOTE = '\n\nYou are a sub-agent working on one part of a bigger task. Do only your part, briefly, and cite [E#] for every fact. You cannot hand work to anyone else.';
 const MAX_PLAN_CHARS = 8000;
 
@@ -176,6 +225,7 @@ function planText(plan, brain = null) {
     });
     // The ledgers ride in the existing plan event (stage V2-8), so the live plan shows them without a second event.
     if (brain && brain.ledger) lines.push(ledgerText(brain.ledger, brain.progress));
+    if (brain && Array.isArray(brain.work) && brain.work.length) lines.push(`Open work:\n${workText(brain.work)}`);
     return lines.join('\n').slice(0, MAX_PLAN_CHARS);
 }
 
@@ -265,7 +315,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * hidden list is kept off the checkpoint (non-enumerable): a resume builds it again from what is offered.
      */
     function applyCodeMode(state, ctx, defs) {
-        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && !isActing(t.function.name, ctx));
+        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && !isActing(t.function.name, ctx));
         if (reads.length < 2) return false;
         Object.defineProperty(state, 'codeTools', { value: reads, enumerable: false, writable: true, configurable: true });
         state.tools = defs.filter((t) => !reads.includes(t)).concat([CODE_MODE.SEARCH_DEF, CODE_MODE.CODE_DEF]);
@@ -533,7 +583,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         // Did this run read anything outside Actor (a page, a search, a file, another service)? Then an agent's own
         // memory of it is only a suggestion (stage V2-6): a page must not be able to write an active memory.
-        const TRUSTED = new Set(['recall', 'remember', 'calculate']);
+        const TRUSTED = new Set(['recall', 'remember', 'calculate', WORK_LIST.function.name]);
         for (const p of planned) {
             if (p.skipped) continue;
             const tool = typeof registry.get === 'function' ? registry.get(p.name) : null;
@@ -564,6 +614,15 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.delegate.failed'), step: state.calls, id });
                     throw err;
                 }
+            }
+            // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
+            if (p.name === WORK_LIST.function.name) {
+                const work = workOf(p.args);
+                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), sources: [], data: null };
+                state.work = work;
+                if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
+                const open = work.filter((it) => it.state === 'open').length;
+                return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
             }
             // Code mode's two tools (plan §AD.26).
             if (p.name === CODE_MODE.SEARCH_DEF.function.name) {
@@ -678,6 +737,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             turns: state.calls,
             stopped: state.stopped || 'answer',
             readOutside: state.readOutside,
+            // Plan 1.7: the run's own open work as it ended, and how often it was reminded.
+            work: Array.isArray(state.work) && state.work.length ? { items: state.work, open: state.work.filter((it) => it.state === 'open').length, nudges: (state.workHeld && state.workHeld.nudges) || 0 } : null,
             brain: state.brain ? {
                 kind: state.brain.kind,
                 understanding: state.brain.understanding ? {
@@ -760,6 +821,20 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return { ok: true };
     };
 
+    /** The reminder for an answer given while work is open, or null when the run may end (plan 1.7). */
+    function workNudge(state) {
+        const open = (state.work || []).filter((it) => it.state === 'open');
+        if (!open.length) return null;
+        const held = state.workHeld || (state.workHeld = { nudges: 0, inARow: 0, lastOpen: null });
+        if (held.lastOpen != null && open.length < held.lastOpen) held.inARow = 0;
+        held.lastOpen = open.length;
+        if (held.inARow >= WORK_NUDGES) return null;
+        held.inARow += 1; held.nudges += 1;
+        return `${open.length} ${open.length === 1 ? 'item is' : 'items are'} still open on your work list; the next: ${open[0].text}. `
+            + 'Keep going in this run: start it now. Only an empty list, the person\'s turn or the budget ends the run. '
+            + 'If an item needs the person, mark it waiting and ask them; if it cannot be done, mark it dropped and say why.';
+    }
+
     async function drive(state, ctx, { reflections = 0, maxModelCalls = Infinity } = {}) {
         const signal = state.signal;
         // Every break in this loop is a final answer: mark it before the checkpoint so a restart delivers it without
@@ -807,6 +882,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     // The draft is not shown: the reviewed answer is the one delivered, once (11-21: the owner saw a
                     // draft and two rewrites of one reply; 11-17: the same answer twice).
                     state.messages.push({ role: 'user', content: `Reflect before this is delivered. Check the draft claim by claim: which claims have no evidence? A live fact (a price, score, weather reading, count, current status, release, date) must cite an [E#] from this run. If one has no evidence and a tool can fetch it, call that tool now. If it cannot be verified, remove it or say plainly that it is unverified. Do this check in your head: your next reply goes to the person exactly as written, so it is only the final answer, keeping the citations, with no notes about the check or the draft and no heading such as "Final answer".` });
+                    await saveCheckpoint(state, ctx);
+                    continue;
+                }
+                // Open work left (plan 1.7): not the end yet, unless it was reminded twice with nothing closed.
+                const nudge = state.depth === 0 && !state.parked && (!ctx.budgetLeft || ctx.budgetLeft() > 0) ? workNudge(state) : null;
+                if (nudge) {
+                    state.messages.push({ role: 'user', content: nudge });
                     await saveCheckpoint(state, ctx);
                     continue;
                 }
@@ -1147,6 +1229,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.tools = names.map((name) => byName.get(name));
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
+        if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
         if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx))));
@@ -1363,6 +1446,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.tools = state.tools.filter((t) => turnAllowed.has(t.function.name));
                 state.allow = new Set(state.tools.map((t) => t.function.name));
                 if (unknown.length) await emit({ step: 'plan', text: `The caller allowed ${unknown.length === 1 ? 'a tool' : 'tools'} this run does not offer (${unknown.slice(0, 8).join(', ')}): it runs without ${unknown.length === 1 ? 'it' : 'them'}.` });
+            }
+            // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only.
+            if (!(config.loop && config.loop.workList === false)) {
+                state.tools = state.tools.concat([WORK_LIST]);
+                state.allow = new Set(state.tools.map((t) => t.function.name));
             }
             const coded = codeMode ? applyCodeMode(state, ctx, state.tools) : false;
             state.messages.push({
