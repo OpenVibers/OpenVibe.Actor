@@ -69,6 +69,9 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         selfReflections: Number(state.selfReflections) || 0,
         fixedTier: state.fixedTier === true,
         readOutside: state.readOutside === true,
+        // The run's own open work and how often it was reminded (plan 1.7): a resume keeps both.
+        work: clone(Array.isArray(state.work) ? state.work : []),
+        workHeld: clone(state.workHeld || null),
         context: clone(Array.isArray(state.context) ? state.context : []),
         plan: clone(state.plan || { assumptions: [], steps: [] }),
         messages: (() => {
@@ -134,6 +137,8 @@ function restore(snap) {
         selfReflections: Number(snap.selfReflections) || 0,
         fixedTier: snap.fixedTier === true,
         readOutside: snap.readOutside === true,
+        work: clone(Array.isArray(snap.work) ? snap.work : []),
+        workHeld: clone(snap.workHeld || null),
         ctx: null,
         context: clone(Array.isArray(snap.context) ? snap.context : []),
         depth: 0,
@@ -145,6 +150,7 @@ function restore(snap) {
             kind: b.kind || 'answer',
             personAnswer: b.personAnswer || null,
             ledger: clone(b.ledger || null),
+            work: clone(Array.isArray(snap.work) ? snap.work : []),
             progressLedger: createProgress({ nextGoal: b.progressState && b.progressState.nextGoal ? b.progressState.nextGoal : null }),
             progress: clone(b.progress || null),
             prior: new Map(Array.isArray(b.prior) ? b.prior.map(([k, v]) => [String(k), clone(v)]) : []),

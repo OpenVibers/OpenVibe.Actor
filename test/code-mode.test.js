@@ -130,7 +130,7 @@ const names = DEFS.map((d) => d.function.name);
         const events = [];
         const out = await loop.run({ task: 'Compare a GPU and a CPU price', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ', mode: 'balanced', emit: async (e) => events.push(e), meter: async () => {}, budgetLeft: () => 1, codeMode: true });
         const work = chats.filter((c) => c.tier !== 'fast');
-        assert.deepStrictEqual(work[0].tools.map((t) => t.function.name).sort(), ['send_email', 'tools_code', 'tools_search'], 'the acting tool direct, the reads behind the two');
+        assert.deepStrictEqual(work[0].tools.map((t) => t.function.name).sort(), ['send_email', 'tools_code', 'tools_search', 'work_list'], 'the acting tool direct, the reads behind the two, the work list direct');
         assert.match(work[0].messages.find((m) => m.role === 'system').content, /This run works in code mode/);
         const searched = JSON.parse(work[1].messages.filter((m) => m.role === 'tool').pop().content);
         assert.match(String(searched.result), /lookup\(input: \{ q: string \}\)/, 'the search answers the signature');
