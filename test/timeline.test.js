@@ -51,6 +51,21 @@ const WATCH_STEP = require('./fixtures/watch-agent-step.json');
             assert.ok(raw.includes('Fixing the bug'), 'the title is kept');
         });
 
+        await check('an ended step stays ended when its started event arrives late (12-11: a Codes task shown running for 17 hours)', async () => {
+            const id = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNLATE';
+            const ended = new Date().toISOString();
+            await timeline.upsert(t.ctx.s, adaSubject, step({ step_id: id, ref: id, status: 'done', ended_at: ended, title: 'Coding task on ada/late' }));
+            const late = await timeline.upsert(t.ctx.s, adaSubject, step({ step_id: id, ref: id, status: 'running', title: 'Coding task on ada/late' }));
+            assert.strictEqual(late.status, 'done', 'the late start changes nothing');
+            assert.ok(late.ended_at, 'and the end time is kept');
+            const res = await t.get('/api/v1/agent/timeline', { as: ada });
+            const entry = res.json().entries.find((e) => e.ref === id);
+            assert.strictEqual(entry.status, 'done');
+            // A step may still end differently (a retry that failed after all): ended replaces ended.
+            const again = await timeline.upsert(t.ctx.s, adaSubject, step({ step_id: id, ref: id, status: 'failed', ended_at: new Date().toISOString(), title: 'Coding task on ada/late' }));
+            assert.strictEqual(again.status, 'failed');
+        });
+
         await check('another person sees nothing of it: the list is empty and one entry is a 404', async () => {
             const theirs = await t.get('/api/v1/agent/timeline', { as: bo });
             assert.strictEqual(theirs.status, 200);

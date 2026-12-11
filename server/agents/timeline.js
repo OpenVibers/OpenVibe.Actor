@@ -13,6 +13,7 @@
  */
 const MODES = new Set(['talk', 'act', 'run', 'code', 'browse', 'watch', 'stream']);
 const STATUSES = new Set(['running', 'waiting', 'needs_you', 'done', 'failed', 'stopped']);
+const ENDED = ['done', 'failed', 'stopped'];
 const OPEN = new Set(['running', 'waiting', 'needs_you']);
 const PAGE = 50;
 const MAX = 200;
@@ -58,12 +59,17 @@ function entryOf(row) {
     };
 }
 
-/** Write a step into the timeline (started, updated or ended: the same row, brought forward). */
+/**
+ * Write a step into the timeline (started, updated or ended: the same row, brought forward).
+ * An ended step stays ended (12-11, the owner on a Codes task shown "RUNNING" for 17 hours that had succeeded in seven
+ * seconds): events can arrive out of order, and its agent.step.started came in after agent.step.ended and set it
+ * running again for good. A step that is not ended never replaces one that is; the row as kept is what is published.
+ */
 async function upsert(s, subject, payload) {
     const step = payload || {};
     if (!subject || !MODES.has(step.mode) || !STATUSES.has(step.status) || !text(step.step_id, 80)) return null;
     const now = s.iso();
-    const row = await s.db.one(`INSERT INTO agent_timeline (id, subject, step_id, product, mode, ref, title, status, placement_where, placement_why,
+    const row = await s.db.maybe(`INSERT INTO agent_timeline (id, subject, step_id, product, mode, ref, title, status, placement_where, placement_why,
                 cost_usd, link, reason, transition, approval_product, approval_id, approval_kind, audience, shared, started_at, ended_at, created_at, updated_at, computer)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'private',false,$18,$19,$20,$20,$21)
         ON CONFLICT (subject, product, step_id) DO UPDATE SET
@@ -72,13 +78,18 @@ async function upsert(s, subject, payload) {
             link = EXCLUDED.link, reason = EXCLUDED.reason, transition = EXCLUDED.transition,
             approval_product = EXCLUDED.approval_product, approval_id = EXCLUDED.approval_id, approval_kind = EXCLUDED.approval_kind,
             ended_at = EXCLUDED.ended_at, updated_at = EXCLUDED.updated_at, computer = EXCLUDED.computer
+        WHERE NOT (agent_timeline.status = ANY($22::text[]) AND NOT (EXCLUDED.status = ANY($22::text[])))
         RETURNING *`,
     [s.newId('tl'), subject, text(step.step_id, 80), text(step.product, 40) || 'agent', step.mode, text(step.ref, 120),
         text(step.title, 160) || 'A step of the agent', step.status,
         text(step.placement && step.placement.where, 160), text(step.placement && step.placement.why, 240),
         num(step.cost_usd), text(step.link, 2048), text(step.reason, 240), text(step.transition, 240),
         text(step.approval && step.approval.product, 40), text(step.approval && step.approval.id, 80), text(step.approval && step.approval.kind, 40),
-        iso(step.started_at) || now, iso(step.ended_at), now, computer(step.computer) ? JSON.stringify(computer(step.computer)) : null]);
+        iso(step.started_at) || now, iso(step.ended_at), now, computer(step.computer) ? JSON.stringify(computer(step.computer)) : null, ENDED])
+        // An update refused above returns no row: the step as it stands, unchanged.
+        || await s.db.maybe('SELECT * FROM agent_timeline WHERE subject = $1 AND product = $2 AND step_id = $3',
+            [subject, text(step.product, 40) || 'agent', text(step.step_id, 80)]);
+    if (!row) return null;
     publish(subject, entryOf(row));
     return row;
 }
