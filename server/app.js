@@ -271,7 +271,7 @@ async function createApp(opts = {}) {
                 // The navbar's Messages count asks Chat (openvibe-shared 4.130.0).
                 connectSrc: ["'self'", 'https://openvibe.chat', 'https://openvibe.network', 'https://cloudflareinsights.com', 'https://openvibe.events'],
                 // Bot's watch links: a chat turn frames the desk the agent works on, live (plan L55 C1b).
-                frameSrc: ["'self'", 'https://openvibe.network', ...(() => { try { return [new URL(config.services.botPublicUrl).origin]; } catch { return []; } })(), ...(() => { try { return [new URL(config.services.livePublicUrl).origin]; } catch { return []; } })()],
+                frameSrc: ["'self'", 'https://openvibe.network', 'https://openvibe.chat', ...(() => { try { return [new URL(config.services.botPublicUrl).origin]; } catch { return []; } })(), ...(() => { try { return [new URL(config.services.livePublicUrl).origin]; } catch { return []; } })()],
                 frameAncestors: ["'none'"],
                 objectSrc: ["'none'"],
                 baseUri: ["'self'"],
