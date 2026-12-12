@@ -50,6 +50,24 @@ const { agentsNav, SECTIONS } = require('../server/render/agents-nav');
             assert.ok(!agentsNav('agents', { waiting: 'x' }).includes('ovk-tab-n'));
         });
 
+        await check('the codex notes of 12-12: approvals first, a way to teach a skill, settings said once', async () => {
+            // #626: one sentence, then the queue; the rules folded under it.
+            const ap = await t.get('/me/approvals', { as: a });
+            const lede = /<p class="pa-lede">([^<]+)<\/p>/.exec(ap.text);
+            assert.strictEqual(lede && lede[1], 'What your agents asked to do while you were away. Nothing runs until you say yes.');
+            const queue = Math.max(ap.text.indexOf('class="pa-cards"'), ap.text.indexOf('Nothing to approve'));
+            assert.ok(queue > 0 && queue < ap.text.indexOf('How approvals work'), 'the queue before the rules');
+            // #627: signed in with no skill of their own, the way to teach one.
+            const sk = await t.get('/skills', { as: a });
+            assert.match(sk.text, /Teach your agents a skill[\s\S]*href="\/me\/agents"[^>]*>[\s\S]*?Choose an agent to teach/);
+            // #629: Settings is said once, with no stray New chat plus.
+            const st = await t.get('/chat/settings', { as: a });
+            if (st.status === 200) {
+                assert.ok(!/<h1>Settings<\/h1>/.test(st.text), 'no second Settings heading');
+                assert.strictEqual((st.text.match(/>Settings</g) || []).length <= 3, true, 'the head, the sidebar row, the title: no more');
+            }
+        });
+
         await check('Skills signed out is the public catalogue, without the bar', async () => {
             const page = await t.get('/skills');
             assert.strictEqual(page.status, 200);

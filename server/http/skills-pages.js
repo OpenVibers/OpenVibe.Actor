@@ -107,7 +107,9 @@ function createSkillPages(ctx) {
 </header>
 ${raw(nav)}
 ${text ? notice(text, 'warn') : ''}
-${yourSkills.length ? html`<section class="sk-panel"><h2>Your skills</h2>${raw(kit.list(yourSkills.map(card)))}</section>` : ''}
+${yourSkills.length ? html`<section class="sk-panel"><h2>Your skills</h2>${raw(kit.list(yourSkills.map(card)))}</section>`
+        // 12-12 (ui-note #627: "no direct next action to teach a skill"): signed in with none, the way to make one.
+        : nav ? raw(kit.empty({ icon: 'spark', title: 'Teach your agents a skill', text: 'Show one of your agents a task once, or tell it in words: it writes the skill and practices it.', action: { href: '/me/agents', label: 'Choose an agent to teach', icon: 'robot' } })) : ''}
 ${raw(kit.list(listings.map(card), { empty: 'No skills are offered right now.' }))}
 <p class="sk-foot">${nav ? '' : html`<a href="/me/agents">Your agents</a> · `}<a href="/docs">The API</a></p>`);
     });

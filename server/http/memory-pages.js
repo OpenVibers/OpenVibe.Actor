@@ -166,9 +166,9 @@ ${change.undoable ? html`<form method="post" action="/memory/changes/${change.id
         const nameOf = (agentId) => (agents.get(agentId) || {}).name || 'your agent';
         const waiting = await approvals.pendingCount(s, owner(req));
         page(req, res, html`<header class="mem-head-page">
-<h1>Memory</h1>
-<p class="mem-lede">What Actor remembers about you. Only your own words become active; anything else waits here for you.</p>
-${memory.usesPersonStore() ? notice(raw('What you tell any of your agents to remember is on <a href="https://openvibe.my/memory">your Memory page</a> now, in one place with your other assistants. Your agents\' own working notes stay here.')) : ''}
+<h1>Your agents' memory</h1>
+<p class="mem-lede">What your agents keep about you and their work. Only your own words become active; anything else waits here for you.</p>
+${memory.usesPersonStore() ? notice(raw('What you ask any assistant to remember about you is on <a href="https://openvibe.my/memory">your personal memory on OpenVibe.My</a>, in one place for every assistant. Your agents\' own working notes stay here.')) : ''}
 <details class="mem-how"><summary>How memory works</summary>
 <p>Only your own words make an active memory. Anything an agent works out from a page, a file or a tool result waits here as a suggestion until you accept it. Memory is never shown to anyone else and never leaves Actor except in your export.</p>
 <p>An instruction can narrow what the agent does ("ask before spending"); it never gives it a new permission or a bigger budget.</p>

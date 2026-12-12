@@ -193,11 +193,14 @@ ${ui.roster(rows.map((row) => ({ row, agent: contacts.wire(row) })), { when, tea
         if (!signed(req)) return login(req, res);
         const rows = await approvals.list(s, owner(req));
         const waiting = rows.filter((a) => a.state === 'pending').length;
+        // 12-12 (ui-note #626: "one dense policy paragraph takes roughly 20 lines before the first queue status"): one
+        // sentence, the queue, and the rules folded under it.
         page(req, res, 'Approvals', html`<header class="pa-head"><h1>Approvals</h1>
-<p class="pa-lede">When one of your agents runs while you are away and its work would act for you outside Actor (a coding task on your own machine, a send, a purchase, a deletion, a password field, a Space publish), it asks here first. Nothing runs until you approve. An action's run had already stopped when it asked, so approving it is consent for you to run the task again. A tip your agent asks to send is different: approving it pays it at once, from your own Vibes, with your own session. You may also say "always allow this for this agent": that covers this one kind of step, on this one target, until you revoke it. Spending money, a password, a deletion and a new recipient always ask. A request you leave expires after ${String(approvals.EXPIRES_DAYS)} days.</p></header>
+<p class="pa-lede">What your agents asked to do while you were away. Nothing runs until you say yes.</p></header>
 ${raw(agentsNav('approvals', { waiting }))}
 ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-card"><a href="/me/approvals/${a.id}"><strong>${a.summary}</strong></a> ${approvalPill(a)}<span class="pa-when">${kinds.label(a.kind)} · Asked ${time(a.created_at)}</span></li>`)}</ul>`
-        : html`<p class="pa-empty">Nothing to approve. Your agents have not asked for anything yet.</p>`}`);
+        : raw(kit.empty({ icon: 'shield', title: 'Nothing to approve', text: 'Your agents have not asked for anything yet.' }))}
+<details class="pa-panel pa-fold pa-how"><summary><h2>How approvals work</h2></summary><p class="pa-hint">When one of your agents runs while you are away and its work would act for you outside Actor (a coding task on your own machine, a send, a purchase, a deletion, a password field, a Space publish), it asks here first. Nothing runs until you approve. An action's run had already stopped when it asked, so approving it is consent for you to run the task again. A tip your agent asks to send is different: approving it pays it at once, from your own Vibes, with your own session. You may also say "always allow this for this agent": that covers this one kind of step, on this one target, until you revoke it. Spending money, a password, a deletion and a new recipient always ask. A request you leave expires after ${String(approvals.EXPIRES_DAYS)} days.</p></details>`);
     });
     /**
      * The approval card. A payment (plan HO7) says more than the other kinds: how much, who receives it, why, and

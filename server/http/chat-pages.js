@@ -947,8 +947,9 @@ ${site.rules.length ? html`<h3 class="rp-head">Rules for everyone <span>set by t
         const ownerLink = siteOwner.isOwner({ viewer: req.viewer, config })
             ? html`<a href="/owner/connectors">Connectors for everyone</a> — you are the owner of this Actor.`
             : null;
+        // 12-12 (ui-note #629: "Settings appears twice near the top and a standalone plus sits beside the first title"):
+        // the head says Settings once; the body starts with what the page is for.
         const body = html`<div class="ct-settings">
-<h1>Settings</h1>
 <p class="ct-settings-lede">How your runs start and what they run on. Every run's own Share button still changes just that run.</p>
 ${saved ? html`<p class="cm-ok" role="status">Saved. Your next run starts as ${AUDIENCE_TEXT[current] || 'Only me'}.</p>` : ''}
 <section class="ct-settings-card" aria-labelledby="ct-set-runs"><h2 id="ct-set-runs">Your runs</h2>
@@ -976,7 +977,7 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
             css: ['css/chat.css', 'css/connectors.css'], scripts: [], styles: ['kit.css', 'thread.css'], sharedScripts: ['kit-web.js', 'ov-thread.js'],
             body: raw(thread.page({
                 sidebar: String(sidebar(chats, null, { settings: true })),
-                head: thread.head({ title: 'Settings', newHref: '/chat' }),
+                head: thread.head({ title: 'Settings' }),
                 main: String(body),
                 label: 'Settings',
             })),
