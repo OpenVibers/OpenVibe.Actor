@@ -32,13 +32,18 @@ function mailState(row, names) {
 
 function panel(agent, accounts, agents, moved = false) {
     const names = new Map(agents.map(a => [a.id, a.name]));
-    const own = accounts.filter(row => row.agent_id === agent.id);
+    // 12-12 (ui-note #625: "Where it listens and Its mail address repeat the generated address and the answering state in
+    // two neighboring cards"): the agent's own mail address is its own card, just above; here only the others.
+    const ownMail = (row) => row.kind === 'mail' && row.mail && row.mail.agent_id === agent.id;
+    const hasOwnMail = accounts.some((row) => row.agent_id === agent.id && ownMail(row));
+    const own = accounts.filter(row => row.agent_id === agent.id && !ownMail(row));
     const available = accounts.filter(row => row.agent_id !== agent.id);
     return html`<section class="pa-panel" id="channels" aria-labelledby="pa-channels-h"><h2 id="pa-channels-h">Where it listens</h2>
 <p class="pa-hint">Each address or chat account goes to one agent. Its messages use this agent's instructions and memory. A mail address also needs its answering switch turned on where that address was created.</p>
 ${moved ? html`<p class="notice" role="status">This account now goes to ${agent.name}.</p>` : ''}
 ${own.length ? html`<ul class="pa-notes">${own.map(row => html`<li><p class="pa-note-text">${title(row)}</p>${mailState(row, names)}
 <form method="post" action="${action(agent.id, row, 'unbind')}" class="pa-actions"><button type="submit" class="pa-danger-link">Unbind</button></form></li>`)}</ul>`
+    : hasOwnMail ? html`<p class="pa-hint">Besides its own mail address above, it listens nowhere else yet: bind an address or a chat account below.</p>`
     : raw(kit.empty({ icon: 'mail', title: 'No channel accounts yet', text: 'Bind an address or a chat account below and this agent listens there.' }))}
 ${available.length ? html`<h3 class="pa-sub">Other accounts you can bind here</h3><ul class="pa-notes">${available.map(row => html`<li><p class="pa-note-text">${title(row)}</p>
 <p class="pa-note-meta">${row.agent_id ? `Currently on ${names.get(row.agent_id) || 'another agent'}. Moving it stops that agent listening here.` : 'Unbound.'}</p>${mailState(row, names)}

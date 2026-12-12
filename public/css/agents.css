@@ -268,3 +268,15 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 .pa-tabpanel[hidden] { display: none; }
 .pa-run-btn { display: inline-flex; align-items: center; gap: 8px; }
 .pa-run-btn [data-ov-icon], .pa-run-btn svg { width: 18px; height: 18px; }
+
+/* 12-12 (ui-note #622: "the weekly allowance input stretches almost the full content width for a single number, while
+   its Save button and explanation stay at the far left"): a short number, its unit and Save on one line. */
+.pa-panel form.pa-inline-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.pa-panel form.pa-inline-form > label { width: auto; font-weight: 600; font-size: 14px; }
+.pa-inline-field { display: inline-flex; align-items: center; gap: .4rem; }
+.pa-inline-field input { width: 7.5rem; min-height: 44px; box-sizing: border-box; }
+.pa-unit { color: var(--text-secondary, #96a7c2); font-size: 13.5px; }
+
+/* 12-12 (ui-note #625: "The address wraps mid-domain"): the address keeps one line and scrolls inside its box; Copy beside. */
+.pa-mail-address { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.pa-mail-address code { min-width: 0; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: thin; }
