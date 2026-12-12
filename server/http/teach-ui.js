@@ -26,7 +26,7 @@ const LESSON_STATE = {
 };
 // After the skill is kept: how its practice went.
 const PRACTICE_STATE = {
-    running: 'practising',
+    running: 'practicing',
     passed: 'did it on its own',
     failed: 'still needs you: try it with it',
     not_started: 'practice could not start',
@@ -46,7 +46,7 @@ function panel(agent, lessons = [], { ready = false } = {}) {
     const recent = lessons.slice(0, 3);
     return html`<section class="pa-panel tc-panel" id="teach" aria-labelledby="tc-h">
 <div class="tc-head"><span class="tc-mark" aria-hidden="true"><span></span></span><h2 id="tc-h">Teach it a task</h2></div>
-<p class="pa-hint tc-lede">Show ${agent.name} once on its own desk, or tell it in words. It turns that into a skill, practises it until it can do it alone, and rewrites the skill itself whenever it needs your help with it.</p>
+<p class="pa-hint tc-lede">Show ${agent.name} once on its own desk, or tell it in words. It turns that into a skill, practices it until it can do it alone, and rewrites the skill itself whenever it needs your help with it.</p>
 <form method="post" action="/me/agents/${agent.id}/teach" class="tc-form">
 <label class="tc-what">What will you teach it? <input name="what" maxlength="300" required placeholder="Post a clip to my X account" autocomplete="off"${ready ? raw(' autofocus') : ''}></label>
 <label class="tc-url"><span class="tc-label">Start at <span class="tc-opt">optional</span></span><input name="url" type="url" inputmode="url" maxlength="2048" placeholder="https://x.com" autocomplete="off"></label>
@@ -56,10 +56,10 @@ function panel(agent, lessons = [], { ready = false } = {}) {
 </fieldset>
 <details class="tc-words"><summary>Tell it in words instead</summary>
 <label class="tc-words-l"><span class="tc-label">How you do it <span class="tc-opt">a few lines, the way you would tell a person</span></span><textarea name="words" rows="5" maxlength="6000" placeholder="Open x.com and press Post. Attach the clip from Downloads, write the title, then press Post again."></textarea></label>
-<p class="pa-hint">With words, there is no desk to show it on: it writes the skill from what you wrote, then practises it.</p>
+<p class="pa-hint">With words, there is no desk to show it on: it writes the skill from what you wrote, then practices it.</p>
 </details>
-<div class="tc-practice-row"><span class="tc-label" aria-hidden="true">Afterwards it practises</span>
-<fieldset class="tc-kind tc-practice"><legend>Afterwards it practises</legend>
+<div class="tc-practice-row"><span class="tc-label" aria-hidden="true">Afterwards it practices</span>
+<fieldset class="tc-kind tc-practice"><legend>Afterwards it practices</legend>
 <label><input type="radio" name="practice" value="until" checked><span>Until it works</span></label>
 <label><input type="radio" name="practice" value="once"><span>Once</span></label>
 <label><input type="radio" name="practice" value="off"><span>Not at all</span></label>

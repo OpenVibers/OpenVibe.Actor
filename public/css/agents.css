@@ -229,3 +229,10 @@ html[data-ov-motion="off"] .tc-mark span { animation: none; }
 @media (hover: hover) { .ac-teach:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); } }
 .ac-teach:active { transform: scale(calc(1 - .04 * var(--ov-move, 1))); }
 .ac-teach:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
+
+/* 12-12 (the owner's phone: "page way too long, hide in tabs"): the kit's tabs over the agent's parts, a little air under them;
+   the run button carries its icon ("add icon"). */
+.pa-tabpanel { margin-top: 12px; }
+.pa-tabpanel[hidden] { display: none; }
+.pa-run-btn { display: inline-flex; align-items: center; gap: 8px; }
+.pa-run-btn [data-ov-icon], .pa-run-btn svg { width: 18px; height: 18px; }

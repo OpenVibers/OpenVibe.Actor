@@ -22,6 +22,12 @@ const skillDraftCard = require('./skill-draft-card');
 const teachUi = require('./teach-ui');
 const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
+// An agent's page, in parts (12-12): what each holds is in its panel below.
+const AGENT_TABS = [
+    { key: 'run', label: 'Runs', icon: 'play' }, { key: 'teach', label: 'Teach', icon: 'spark' },
+    { key: 'trust', label: 'Trust', icon: 'shield' }, { key: 'memory', label: 'Memory', icon: 'memory' },
+    { key: 'connect', label: 'Connect', icon: 'plug' }, { key: 'settings', label: 'Settings', icon: 'gear' },
+];
 
 /** "22 minutes ago", "in 6 days": a person reads this, the exact UTC instant stays in the <time> element's title. */
 /** The Money section shows unless spending is paused (connectors.js; a connector may be paused from the manifest). */
@@ -69,7 +75,7 @@ function createAgentPages(ctx) {
     r.use(express.urlencoded({ extended: false, limit: '64kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const owner = (req) => `user:${req.viewer.subject}`;
-    const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], ...extra });
+    const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra });
     const login = (req, res) => res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
     const write = (req, res) => {
         if (!signed(req)) { login(req, res); return false; }
@@ -496,27 +502,41 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         const channels = await channelSection.load({ s, agent: a, agentMail: ctx.agentMail });
         const mailBinding = channels.accounts.find(row => row.kind === 'mail' && row.account_id === mail.inboxId);
         const mailInbox = { address: mail.address, enabled: mail.enabled, boundTo: mailBinding?.agent_id || null };
+                // 12-12 (the owner's phone: "page way too long, hide in tabs"): one part at a time, under the shared kit tabs.
+        // ?tab= opens one on the server (no script needed); agents.js switches at once and follows a #section link
+        // (a form's redirect, a glance tile) to the tab that holds it.
+        const tab = kit.tabOf(req.query, AGENT_TABS.map((t) => t.key));
+        const tabHidden = (name) => (name === tab ? '' : raw(' hidden'));
         page(req, res, a.name, html`<p class="crumbs"><a href="/me/agents">Your agents</a></p>
 <header class="pa-head ac-sheet-head">${ui.face(contact, 64)}<div><h1>${a.name}</h1><p class="ac-sheet-uses">${ui.usesLine(contact)}</p>
 <p class="pa-lede">${ui.levelChip(contact.level)} <span class="pill ${a.status === 'paused' ? 'pill-failed' : 'pill-succeeded'}">${a.status === 'paused' ? 'Paused' : 'Active'}</span> ${when(a)}${a.next_run_at && a.status !== 'paused' && a.schedule !== 'off' ? html` · next ${time(a.next_run_at)}` : ''}</p></div></header>
 ${a.last_skip_reason ? html`<p class="notice" role="status">The last scheduled run was skipped: ${a.last_skip_reason}</p>` : ''}
-<form method="post" action="/me/agents/${a.id}/run" class="pa-runbar"><label class="pa-runbar-in"><span class="sr-only">Anything this run should also consider (optional)</span><textarea name="input" maxlength="8000" rows="1" placeholder="Anything to add? (optional)"></textarea></label><button type="submit" class="pa-btn pa-primary">Run now</button></form>
-${teachUi.panel(a, lessons, { ready: req.query.teach === '1' })}
+<form method="post" action="/me/agents/${a.id}/run" class="pa-runbar"><label class="pa-runbar-in"><span class="sr-only">Anything this run should also consider (optional)</span><textarea name="input" maxlength="8000" rows="1" placeholder="Anything to add? (optional)"></textarea></label><button type="submit" class="pa-btn pa-primary pa-run-btn">${raw(kit.icon('play'))}<span>Run now</span></button></form>
 <ul class="pa-glance" aria-label="At a glance">
-<li><a href="#runs"><b>${runs.length}${runs.length === 20 ? '+' : ''}</b><span>${runs.length === 1 ? 'run' : 'runs'}</span></a></li>
-<li><a href="#always"><b>${allowRules.length}</b><span>always allowed</span></a></li>
-<li><a href="#decisions"><b>${decisions.filter((d) => d.state === 'pending').length}</b><span>waiting for you</span></a></li>
-${spendingOn() ? html`<li><a href="#spend"><b>${allowance.left}/${allowance.weekly}</b><span>Vibes left</span></a></li>` : ''}
-<li><a href="#skills"><b>${installed.length}</b><span>${installed.length === 1 ? 'skill' : 'skills'}</span></a></li>
-<li><a href="#memory"><b>${notes.length}</b><span>${notes.length === 1 ? 'note' : 'notes'}</span></a></li>
+<li><a href="?tab=run#runs"><b>${runs.length}${runs.length === 20 ? '+' : ''}</b><span>${runs.length === 1 ? 'run' : 'runs'}</span></a></li>
+<li><a href="?tab=trust#always"><b>${allowRules.length}</b><span>always allowed</span></a></li>
+<li><a href="?tab=trust#decisions"><b>${decisions.filter((d) => d.state === 'pending').length}</b><span>waiting for you</span></a></li>
+${spendingOn() ? html`<li><a href="?tab=trust#spend"><b>${allowance.left}/${allowance.weekly}</b><span>Vibes left</span></a></li>` : ''}
+<li><a href="?tab=teach#skills"><b>${installed.length}</b><span>${installed.length === 1 ? 'skill' : 'skills'}</span></a></li>
+<li><a href="?tab=memory#memory"><b>${notes.length}</b><span>${notes.length === 1 ? 'note' : 'notes'}</span></a></li>
 </ul>
-<nav class="pa-jump" aria-label="On this page"><a href="#teach">Teach</a><a href="#level">Trust</a><a href="#wake">Wake</a><a href="#runs">Runs</a><a href="#always">Allowed</a>${spendingOn() ? html`<a href="#spend">Money</a>` : ''}<a href="#channels">Where it listens</a><a href="#mail">Mail</a><a href="#voice">Voice</a><a href="#skills">Skills</a><a href="#memory">Memory</a><a href="#settings">Settings</a></nav>
-<section class="pa-panel" id="level" aria-labelledby="ac-level-h"><h2 id="ac-level-h">How much it may do on its own</h2>${ui.levelPicker(contact)}</section>
-<div class="pa-grid">
-<section class="pa-panel" id="wake" aria-labelledby="pa-wake-h"><h2 id="pa-wake-h">Wake it when something happens</h2><p class="pa-hint">Beside its schedule, it can run the moment a channel goes live, a post appears, a page or a price changes, or a webhook arrives. <a href="https://openvibe.watch">OpenVibe.Watch</a> does the watching.</p>
-<p class="pa-actions"><a class="pa-btn" href="https://openvibe.watch/watches/new?template=event&amp;agent_id=${a.id}">When something happens on OpenVibe</a> <a class="pa-btn" href="https://openvibe.watch/watches/new?template=page&amp;agent_id=${a.id}">When a page changes</a></p></section>
-<section class="pa-panel" id="runs" aria-labelledby="pa-runs-h"><h2 id="pa-runs-h">Recent runs</h2>${vibeChat && /^https:\/\/openvibe\.chat\/vibe\/v-[0-9a-f]{12}$/.test(vibeChat.chat_url) ? html`<p class="pa-hint">Each run also lands in <a href="${vibeChat.chat_url}">its Vibe chat</a>, where you can ask Vibe about it.</p>` : ''}${runs.length ? html`<ul class="pa-runs">${runs.map((t) => html`<li><a href="/tasks/${t.id}">${time(t.created_at)}</a> <span class="pill ${pill(t.state)}">${t.state}</span>${usd(t.cost_usd)}${gist(t) ? html`<span class="pa-run-gist">${gist(t)}</span>` : ''}</li>`)}</ul>` : html`<p class="muted">No run yet.</p>`}</section>
+${raw(kit.tabs({ items: AGENT_TABS.map((t) => ({ ...t, count: t.key === 'trust' ? (decisions.filter((d) => d.state === 'pending').length || '') : '' })), active: tab, label: `${a.name}: sections` }))}
+<div class="pa-tabpanel" id="pa-tab-run" role="tabpanel" data-pa-tab="run"${tabHidden('run')}><section class="pa-panel" id="runs" aria-labelledby="pa-runs-h"><h2 id="pa-runs-h">Recent runs</h2>${vibeChat && /^https:\/\/openvibe\.chat\/vibe\/v-[0-9a-f]{12}$/.test(vibeChat.chat_url) ? html`<p class="pa-hint">Each run also lands in <a href="${vibeChat.chat_url}">its Vibe chat</a>, where you can ask Vibe about it.</p>` : ''}${runs.length ? html`<ul class="pa-runs">${runs.map((t) => html`<li><a href="/tasks/${t.id}">${time(t.created_at)}</a> <span class="pill ${pill(t.state)}">${t.state}</span>${usd(t.cost_usd)}${gist(t) ? html`<span class="pa-run-gist">${gist(t)}</span>` : ''}</li>`)}</ul>` : html`<p class="muted">No run yet.</p>`}</section>
+${pendingSuggestions.length || applied.length ? html`<section class="pa-panel" aria-labelledby="pa-sugg-h"><h2 id="pa-sugg-h">Suggestions from your agent</h2>
+<p class="pa-hint">After a run that passed its check, the agent may suggest a line for its instructions. Nothing changes until you add it, and you can undo it.</p>
+${pendingSuggestions.length ? html`<ul class="pa-notes">${pendingSuggestions.map((p) => html`<li><p class="pa-note-text">${p.text}</p><p class="pa-note-meta">Suggested ${time(p.created_at)}${p.from_task ? html` after <a href="/tasks/${p.from_task}">this run</a>` : ''}</p>
+<form method="post" action="/me/agents/${a.id}/suggestions/${p.id}" class="pa-actions"><button type="submit" name="decision" value="apply" class="pa-btn pa-primary">Add to its instructions</button> <button type="submit" name="decision" value="dismiss" class="pa-btn">Dismiss</button></form></li>`)}</ul>` : ''}
+${applied.length ? html`<details><summary>Added lately</summary><ul class="pa-notes">${applied.map((p) => html`<li><p class="pa-note-text">${p.text}</p><p class="pa-note-meta">Added ${time(p.decided_at)}</p>
+<form method="post" action="/me/agents/${a.id}/suggestions/${p.id}"><button type="submit" name="decision" value="undo" class="pa-danger-link">Undo</button></form></li>`)}</ul></details>` : ''}</section>` : ''}
 </div>
+<div class="pa-tabpanel" id="pa-tab-teach" role="tabpanel" data-pa-tab="teach"${tabHidden('teach')}>${teachUi.panel(a, lessons, { ready: req.query.teach === '1' })}
+${skillDrafts.map((p) => skillDraftCard.card(a.id, p))}
+<section class="pa-panel" id="skills" aria-labelledby="pa-skills-h"><h2 id="pa-skills-h">Its skills</h2>
+<p class="pa-hint">Small how-to documents it reads for one kind of job: ones you taught it, ones it learned, and ones from the registry. It grants nothing: every step still goes through its level and your approvals.</p>
+${installed.some((k) => k.own) ? teachUi.improveSwitch(a) : ''}
+${installed.length ? html`<ul class="pa-notes">${installed.map((k) => teachUi.skillItem(a, k, skillChanges))}</ul>` : raw(kit.empty({ icon: 'grid', title: 'No skills yet', text: 'Teach it a task above, or add a how-to from the skills registry.', action: { href: '#teach', label: 'Teach it a task', icon: 'grid' } }))}
+<p class="pa-hint"><a href="/skills">The skills registry</a></p></section></div>
+<div class="pa-tabpanel" id="pa-tab-trust" role="tabpanel" data-pa-tab="trust"${tabHidden('trust')}><section class="pa-panel" id="level" aria-labelledby="ac-level-h"><h2 id="ac-level-h">How much it may do on its own</h2>${ui.levelPicker(contact)}</section>
 <div class="pa-grid">
 <section class="pa-panel" id="always" aria-labelledby="pa-always-h"><h2 id="pa-always-h">What it may always do</h2>
 <p class="pa-hint">Each "always allow" you gave: one kind of step on one target. Revoke one and it asks again. Money, passwords, deletions and new recipients always ask.</p>
@@ -535,18 +555,8 @@ ${payments.length ? html`<ul class="pa-notes">${payments.map((p2) => html`<li><p
 <p class="pa-note-meta">${p2.reason ? html`${p2.reason} · ` : ''}${p2.state === 'paid' ? 'Paid' : html`Refused: ${p2.error || 'Tips did not pay it'}`} · ${time(p2.created_at)}</p></li>`)}</ul>` : raw(kit.empty({ icon: 'coin', title: 'Nothing spent yet', text: 'What it pays for appears here.' }))}
 </section>` : ''}
 
-${skillDrafts.map((p) => skillDraftCard.card(a.id, p))}
-${pendingSuggestions.length || applied.length ? html`<section class="pa-panel" aria-labelledby="pa-sugg-h"><h2 id="pa-sugg-h">Suggestions from your agent</h2>
-<p class="pa-hint">After a run that passed its check, the agent may suggest a line for its instructions. Nothing changes until you add it, and you can undo it.</p>
-${pendingSuggestions.length ? html`<ul class="pa-notes">${pendingSuggestions.map((p) => html`<li><p class="pa-note-text">${p.text}</p><p class="pa-note-meta">Suggested ${time(p.created_at)}${p.from_task ? html` after <a href="/tasks/${p.from_task}">this run</a>` : ''}</p>
-<form method="post" action="/me/agents/${a.id}/suggestions/${p.id}" class="pa-actions"><button type="submit" name="decision" value="apply" class="pa-btn pa-primary">Add to its instructions</button> <button type="submit" name="decision" value="dismiss" class="pa-btn">Dismiss</button></form></li>`)}</ul>` : ''}
-${applied.length ? html`<details><summary>Added lately</summary><ul class="pa-notes">${applied.map((p) => html`<li><p class="pa-note-text">${p.text}</p><p class="pa-note-meta">Added ${time(p.decided_at)}</p>
-<form method="post" action="/me/agents/${a.id}/suggestions/${p.id}"><button type="submit" name="decision" value="undo" class="pa-danger-link">Undo</button></form></li>`)}</ul></details>` : ''}</section>` : ''}
-${channelSection.panel(a, channels.accounts, channels.agents, req.query.channel === 'moved')}${mailPanel(a, mailInbox, mailAnswered)}${voicePanel(a, doc, shared)}<section class="pa-panel" id="skills" aria-labelledby="pa-skills-h"><h2 id="pa-skills-h">Its skills</h2>
-<p class="pa-hint">Small how-to documents it reads for one kind of job: ones you taught it, ones it learned, and ones from the registry. It grants nothing: every step still goes through its level and your approvals.</p>
-${installed.some((k) => k.own) ? teachUi.improveSwitch(a) : ''}
-${installed.length ? html`<ul class="pa-notes">${installed.map((k) => teachUi.skillItem(a, k, skillChanges))}</ul>` : raw(kit.empty({ icon: 'grid', title: 'No skills yet', text: 'Teach it a task above, or add a how-to from the skills registry.', action: { href: '#teach', label: 'Teach it a task', icon: 'grid' } }))}
-<p class="pa-hint"><a href="/skills">The skills registry</a></p></section><section class="pa-panel" id="memory" aria-labelledby="pa-mem-h"><h2 id="pa-mem-h">Memory</h2><p class="pa-hint">Newest first; only active notes go into a run. It adds at most one note per good run, as a suggestion you accept on <a href="/memory">Memory</a>. Your own notes are never dropped (50 notes at most).</p>
+</div>
+<div class="pa-tabpanel" id="pa-tab-memory" role="tabpanel" data-pa-tab="memory"${tabHidden('memory')}><section class="pa-panel" id="memory" aria-labelledby="pa-mem-h"><h2 id="pa-mem-h">Memory</h2><p class="pa-hint">Newest first; only active notes go into a run. It adds at most one note per good run, as a suggestion you accept on <a href="/memory">Memory</a>. Your own notes are never dropped (50 notes at most).</p>
 ${notes.length ? html`<ul class="pa-notes">${notes.map((n) => html`<li><p class="pa-note-text">${n.text}</p><p class="pa-note-meta"><span class="pill ${n.status === 'suggested' ? 'pill-running' : n.status === 'archived' ? 'pill-failed' : 'pill-succeeded'}">${n.status === 'suggested' ? 'Suggested' : n.status === 'archived' ? 'Archived' : 'Active'}</span> ${n.source === 'agent' ? 'Written by the agent' : 'Written by you'} · ${n.kind} · ${time(n.created_at)}${n.last_used_at ? html` · last used ${time(n.last_used_at)}` : ''}${n.pinned ? ' · pinned' : ''}${n.merged_into ? ' · merged away' : ''}${n.retired_at ? ' · retired' : ''}</p>${n.status === 'suggested' ? html`<form method="post" action="/memory/${n.id}/accept" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Accept</button> <button type="submit" class="pa-btn" formaction="/memory/${n.id}/decline">Decline</button></form>` : ''}
 <form method="post" action="/me/agents/${a.id}/memory/${n.id}/${n.pinned ? 'unpin' : 'pin'}" class="pa-actions"><button type="submit" class="pa-btn">${n.pinned ? 'Unpin' : 'Pin'}</button></form>
 <details><summary>Edit or delete</summary><form method="post" action="/me/agents/${a.id}/memory/${n.id}/edit"><label>Note <input name="text" maxlength="${require('../memory').MAX_TEXT}" value="${n.text}"></label><button type="submit" class="pa-btn">Save</button></form>
@@ -561,8 +571,13 @@ ${diaries.length ? html`<ul class="pa-notes">${diaries.map((d) => html`<li><p cl
 ${tidyChanges.length ? html`<h3 class="pa-sub">What its nights changed</h3><ul class="pa-notes">${tidyChanges.map((c) => html`<li><p class="pa-note-text">${CHANGE_LABEL[c.kind] || 'Changed a note'}</p><p class="pa-note-meta">${time(c.created_at)}${c.undone_at ? ' · undone' : ''}</p>
 ${c.undoable ? html`<form method="post" action="/me/agents/${a.id}/changes/${c.id}/undo"><button type="submit" class="pa-danger-link">Undo</button></form>` : ''}</li>`)}</ul>` : ''}
 </section>` : ''}
-<section class="pa-panel" id="settings" aria-labelledby="pa-set-h"><h2 id="pa-set-h">Settings</h2><form method="post" action="/me/agents/${a.id}/edit">${form(a)}<button type="submit" class="pa-btn pa-primary">Save settings</button></form>
-<form method="post" action="/me/agents/${a.id}/delete" class="pa-delete"><button type="submit" class="pa-danger-link">Delete this agent</button> <span class="pa-hint">Its memory goes with it; its past runs stay on your task list.</span></form></section>`);
+</div>
+<div class="pa-tabpanel" id="pa-tab-connect" role="tabpanel" data-pa-tab="connect"${tabHidden('connect')}><section class="pa-panel" id="wake" aria-labelledby="pa-wake-h"><h2 id="pa-wake-h">Wake it when something happens</h2><p class="pa-hint">Beside its schedule, it can run the moment a channel goes live, a post appears, a page or a price changes, or a webhook arrives. <a href="https://openvibe.watch">OpenVibe.Watch</a> does the watching.</p>
+<p class="pa-actions"><a class="pa-btn" href="https://openvibe.watch/watches/new?template=event&amp;agent_id=${a.id}">When something happens on OpenVibe</a> <a class="pa-btn" href="https://openvibe.watch/watches/new?template=page&amp;agent_id=${a.id}">When a page changes</a></p></section>
+${channelSection.panel(a, channels.accounts, channels.agents, req.query.channel === 'moved')}${mailPanel(a, mailInbox, mailAnswered)}${voicePanel(a, doc, shared)}</div>
+<div class="pa-tabpanel" id="pa-tab-settings" role="tabpanel" data-pa-tab="settings"${tabHidden('settings')}><section class="pa-panel" id="settings" aria-labelledby="pa-set-h"><h2 id="pa-set-h">Settings</h2><form method="post" action="/me/agents/${a.id}/edit">${form(a)}<button type="submit" class="pa-btn pa-primary">Save settings</button></form>
+<form method="post" action="/me/agents/${a.id}/delete" class="pa-delete"><button type="submit" class="pa-danger-link">Delete this agent</button> <span class="pa-hint">Its memory goes with it; its past runs stay on your task list.</span></form></section></div>
+`);
     });
     r.post('/me/agents/:id/edit', async (req, res) => { if (!write(req, res)) return; const out = await personal.update(s, config, owner(req), req.params.id, fields(req.body)); if (!out) return page(req, res, 'Agent not found', html`<h1>Agent not found</h1>`, 404); if (!out.row) return page(req, res, 'Invalid agent', html`<h1>Invalid agent</h1><p>${out.error}</p>`, 422); res.redirect(303, `/me/agents/${req.params.id}`); });
     // The weekly allowance (plan HO7): the person's own setting, on their agent's page. 0 turns the spending
