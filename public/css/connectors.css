@@ -37,3 +37,16 @@
   .rp-rule { flex-wrap: nowrap; align-items: flex-start; }
   .rp-rule .cn-conn-switch { width: auto; margin-left: auto; }
 }
+
+/* 12-12 (ui-note #630: "each Connectors switch sits on its own row, with the On or Off text on the opposite edge … below
+   the 44 px touch-height target"): the switch stays beside its name, and the whole On/Off and switch is one 44 px tap. */
+.cn-conn-hit { min-height: 44px; padding: 0 2px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+@media (max-width: 560px) {
+  .cn-conn-row:not(:has(.cn-conn-cap)) { flex-wrap: nowrap; }
+  .cn-conn-row:not(:has(.cn-conn-cap)) .cn-conn-switch { margin-left: auto; width: auto; justify-content: flex-end; }
+  .cn-conn-row .cn-conn-text { min-width: 0; }
+}
+/* ui-note #631 ("unclear whether a preset currently applies"): what is in use, said; the chosen one marked. */
+.rp-now { margin: 0 0 8px; font-size: 14px; color: var(--text-secondary, #a8b3c7); }
+.rp-now b { color: var(--text-primary, #e6edf7); }
+.rp-preset.is-current b::after { content: " · In use"; color: var(--accent, #6aa0ff); font-size: 12.5px; font-weight: 700; }

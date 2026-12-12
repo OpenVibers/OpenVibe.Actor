@@ -6,6 +6,7 @@
  * agent changed in it after its runs, with an undo.
  */
 const { html, raw } = require('../render/html');
+const kit = require('openvibe-shared/kit');
 
 /** "3 minutes ago", "2 days ago": the page's own way of saying when, with the exact time on hover. */
 function when(iso, now = Date.now()) {
@@ -26,7 +27,7 @@ const LESSON_STATE = {
 };
 // After the skill is kept: how its practice went.
 const PRACTICE_STATE = {
-    running: 'practising',
+    running: 'practicing',
     passed: 'did it on its own',
     failed: 'still needs you: try it with it',
     not_started: 'practice could not start',
@@ -41,33 +42,51 @@ function lessonMeta(l) {
     return bits.join(' · ');
 }
 
-/** The Teach panel: one sentence, an optional start page, the kind of desk, and the button. */
+/**
+ * The Teach panel (12-12, the owner's phone: "improve this system"): how it works in three steps, then one form. The way
+ * to teach is one choice of three (a browser, a whole desktop, or words), and only what that way needs shows: the start
+ * page for a browser, the steps for words (CSS :has; without it every field shows and the server still decides).
+ */
+const TEACH_WAYS = [
+    ['browser', 'globe', 'Show it in a browser', 'You drive, it watches'],
+    ['desktop', 'computer', 'Show it on a desktop', 'For apps outside a browser'],
+    ['words', 'pencil', 'Tell it in words', 'Write the steps down'],
+];
+const TEACH_STEPS = [
+    ['hand', 'You show it once, or tell it'],
+    ['file-code', 'It writes that down as a skill'],
+    ['retry', 'It practices until it can do it alone'],
+];
 function panel(agent, lessons = [], { ready = false } = {}) {
     const recent = lessons.slice(0, 3);
     return html`<section class="pa-panel tc-panel" id="teach" aria-labelledby="tc-h">
 <div class="tc-head"><span class="tc-mark" aria-hidden="true"><span></span></span><h2 id="tc-h">Teach it a task</h2></div>
-<p class="pa-hint tc-lede">Show ${agent.name} once on its own desk, or tell it in words. It turns that into a skill, practises it until it can do it alone, and rewrites the skill itself whenever it needs your help with it.</p>
+<ol class="tc-steps" aria-label="How teaching works">${TEACH_STEPS.map(([icon, words]) => html`<li><span class="tc-step-i">${raw(kit.icon(icon))}</span><span>${words}</span></li>`)}</ol>
+<p class="pa-hint tc-lede">When a run with the skill needs your help later, ${agent.name} improves the skill from what you did.</p>
 <form method="post" action="/me/agents/${agent.id}/teach" class="tc-form">
 <label class="tc-what">What will you teach it? <input name="what" maxlength="300" required placeholder="Post a clip to my X account" autocomplete="off"${ready ? raw(' autofocus') : ''}></label>
-<label class="tc-url"><span class="tc-label">Start at <span class="tc-opt">optional</span></span><input name="url" type="url" inputmode="url" maxlength="2048" placeholder="https://x.com" autocomplete="off"></label>
-<fieldset class="tc-kind"><legend>Its desk</legend>
-<label><input type="radio" name="kind" value="browser" checked><span>A browser</span></label>
-<label><input type="radio" name="kind" value="desktop"><span>A whole desktop</span></label>
+<fieldset class="tc-ways"><legend>How will you teach it?</legend>
+${TEACH_WAYS.map(([value, icon, title, line], i) => html`<label class="tc-way"><input type="radio" name="show" value="${value}"${i === 0 ? raw(' checked') : ''}><span class="tc-way-i">${raw(kit.icon(icon))}</span><span class="tc-way-t"><b>${title}</b><small>${line}</small></span></label>`)}
 </fieldset>
-<details class="tc-words"><summary>Tell it in words instead</summary>
-<label class="tc-words-l"><span class="tc-label">How you do it <span class="tc-opt">a few lines, the way you would tell a person</span></span><textarea name="words" rows="5" maxlength="6000" placeholder="Open x.com and press Post. Attach the clip from Downloads, write the title, then press Post again."></textarea></label>
-<p class="pa-hint">With words, there is no desk to show it on: it writes the skill from what you wrote, then practises it.</p>
-</details>
-<div class="tc-practice-row"><span class="tc-label" aria-hidden="true">Afterwards it practises</span>
-<fieldset class="tc-kind tc-practice"><legend>Afterwards it practises</legend>
+<label class="tc-url"><span class="tc-label">Start at <span class="tc-opt">optional</span></span><input name="url" type="url" inputmode="url" maxlength="2048" placeholder="https://x.com" autocomplete="off"></label>
+<label class="tc-words"><span class="tc-label">How you do it <span class="tc-opt">a few lines, the way you would tell a person</span></span><textarea name="words" rows="5" maxlength="6000" placeholder="Open x.com and press Post. Attach the clip from Downloads, write the title, then press Post again."></textarea></label>
+<fieldset class="tc-kind tc-practice"><legend>Afterwards it practices</legend>
 <label><input type="radio" name="practice" value="until" checked><span>Until it works</span></label>
 <label><input type="radio" name="practice" value="once"><span>Once</span></label>
 <label><input type="radio" name="practice" value="off"><span>Not at all</span></label>
-</fieldset></div>
-<button type="submit" class="pa-btn pa-primary tc-go">Start the lesson</button>
+</fieldset>
+<button type="submit" class="pa-btn pa-primary tc-go">${raw(kit.icon('play'))}<span>Start the lesson</span></button>
 </form>
 ${recent.length ? html`<ul class="tc-lessons" aria-label="Recent lessons">${recent.map((l) => html`<li><a href="/tasks/${l.task_id}">${l.what}</a><span class="pa-note-meta">${lessonMeta(l)} · ${when(l.created_at)}</span>${l.practice_task ? html` <a class="pa-note-meta" href="/tasks/${l.practice_task}">Its last try</a>` : ''}</li>`)}</ul>` : ''}
 </section>`;
+}
+
+/** The form's one choice of way, as the lesson's desk and how it is shown (older forms send kind and how). */
+function wayOf(body = {}) {
+    const show = String(body.show || '');
+    if (show === 'words') return { kind: 'browser', how: 'words' };
+    if (show === 'browser' || show === 'desktop') return { kind: show, how: 'desk' };
+    return { kind: body.kind, how: body.how };
 }
 
 /** How the agent treats its own skills after a run that needed the person: improve them itself, or ask first. */
@@ -96,4 +115,4 @@ function tryInput(skill) {
     return `Use your skill "${skill.name}" now: load it (load_skill ${skill.slug}) and follow it on your own desk (computer_desk, machine "any"). Where it needs a detail you do not have, ask me. If a step does not work, take the desk to me (hand_to_person) rather than guessing: what I do then will improve the skill.`;
 }
 
-module.exports = { panel, improveSwitch, skillItem, tryInput, when, lessonMeta, LESSON_STATE, PRACTICE_STATE, raw };
+module.exports = { panel, wayOf, improveSwitch, skillItem, tryInput, when, lessonMeta, LESSON_STATE, PRACTICE_STATE, raw };

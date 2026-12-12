@@ -891,9 +891,9 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
 <span class="cn-conn-meta">Off for everyone — the owner of this Actor turned it off</span></div></div>`
         : html`<div class="cn-conn-row"><div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
 <span class="cn-conn-meta">${connectors.RISK_WORDS[row.risk] || row.risk}${row.cap != null ? ` · ${row.calls} of ${row.cap} calls used today` : ''}</span></div>
-<div class="cn-conn-switch"><input type="hidden" name="c_${row.id}" value="0">
-<input class="ovk-switch" type="checkbox" role="switch" name="c_${row.id}" value="1"${row.enabled ? raw(' checked') : ''} aria-label="${row.name}">
-<span class="cn-conn-state">${row.enabled ? 'On' : 'Off'}</span></div></div>`;
+<label class="cn-conn-switch cn-conn-hit"><input type="hidden" name="c_${row.id}" value="0">
+<span class="cn-conn-state">${row.enabled ? 'On' : 'Off'}</span>
+<input class="ovk-switch" type="checkbox" role="switch" name="c_${row.id}" value="1"${row.enabled ? raw(' checked') : ''} aria-label="${row.name}"></label></div>`;
 
     /** How your agent asks (plan 11c): the three starter buttons, the files and network defaults, and the rules. */
     const PRESET_TEXT = {
@@ -918,6 +918,7 @@ ${removable ? html`<div class="cn-conn-switch"><button class="sc-btn rp-remove" 
 <p>Pick a starting point, then change what your runs may touch. Money, passwords, deleting and a new recipient always ask, whatever you pick.</p>
 ${saved ? html`<p class="cm-ok" role="status">Saved. Your next run uses these settings.</p>` : ''}
 <form method="post" action="/chat/run-policy" class="rp-form">
+<p class="rp-now" role="status">In use: <b>${current ? PRESET_TEXT[current][0] : 'your own rules'}</b>${current ? '' : html` <span>(none of the starting points below)</span>`}</p>
 <div class="rp-presets" role="group" aria-label="Starting points">
 ${Object.keys(runPolicy.PRESETS).map((id) => html`<button class="rp-preset${current === id ? ' is-current' : ''}" type="submit" name="preset" value="${id}"${current === id ? raw(' aria-pressed="true"') : raw(' aria-pressed="false"')}><b>${PRESET_TEXT[id][0]}</b><span>${PRESET_TEXT[id][1]}</span></button>`)}
 </div>
@@ -947,8 +948,9 @@ ${site.rules.length ? html`<h3 class="rp-head">Rules for everyone <span>set by t
         const ownerLink = siteOwner.isOwner({ viewer: req.viewer, config })
             ? html`<a href="/owner/connectors">Connectors for everyone</a> — you are the owner of this Actor.`
             : null;
+        // 12-12 (ui-note #629: "Settings appears twice near the top and a standalone plus sits beside the first title"):
+        // the head says Settings once; the body starts with what the page is for.
         const body = html`<div class="ct-settings">
-<h1>Settings</h1>
 <p class="ct-settings-lede">How your runs start and what they run on. Every run's own Share button still changes just that run.</p>
 ${saved ? html`<p class="cm-ok" role="status">Saved. Your next run starts as ${AUDIENCE_TEXT[current] || 'Only me'}.</p>` : ''}
 <section class="ct-settings-card" aria-labelledby="ct-set-runs"><h2 id="ct-set-runs">Your runs</h2>
@@ -976,7 +978,7 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
             css: ['css/chat.css', 'css/connectors.css'], scripts: [], styles: ['kit.css', 'thread.css'], sharedScripts: ['kit-web.js', 'ov-thread.js'],
             body: raw(thread.page({
                 sidebar: String(sidebar(chats, null, { settings: true })),
-                head: thread.head({ title: 'Settings', newHref: '/chat' }),
+                head: thread.head({ title: 'Settings' }),
                 main: String(body),
                 label: 'Settings',
             })),

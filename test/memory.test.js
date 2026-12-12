@@ -201,7 +201,8 @@ const ownerA = `user:${A}`;
             assert.strictEqual(page.status, 200);
             assert.match(page.text, /<form method="post" action="\/memory" class="mem-add">/);
             assert.match(page.text, /<details class="mem-how"><summary>How memory works<\/summary>/);
-            assert.match(page.text, /What Actor remembers about you\. Only your own words become active; anything else waits here for you\./);
+            // 12-12 (ui-note #628): which memory this is, beside the person's own on OpenVibe.My.
+            assert.match(page.text, /<h1>Your agents' memory<\/h1>\n<p class="mem-lede">What your agents keep about you and their work\. Only your own words become active; anything else waits here for you\./);
             assert.match(page.text, /Up to 500 characters\. Never a password, key or card number\./);
             // The default tab is Suggested when there is one; only that list is in the page.
             assert.match(page.text, /aria-current="page"/);

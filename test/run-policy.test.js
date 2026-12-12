@@ -239,6 +239,8 @@ function standIns() {
         assert.strictEqual(runPolicy.presetOf((await runPolicy.read(t.ctx.s, `user:${kim.subject}`)).rules), 'hands-off');
         const again = await t.get('/chat/settings', { as: kim });
         assert.match(again.text, /rp-preset is-current" type="submit" name="preset" value="hands-off"/);
+        // 12-12 (ui-note #631): what is in use is said above the starting points.
+        assert.match(again.text, /<p class="rp-now" role="status">In use: <b>Hands-off<\/b><\/p>/);
         assert.match(again.text, /Goes ahead/);
         const removed = await t.get('/chat/run-policy', { as: kim, method: 'POST', form: { remove: '0' }, headers: SAME });
         assert.strictEqual(removed.status, 303);
