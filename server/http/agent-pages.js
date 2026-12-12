@@ -604,7 +604,8 @@ ${channelSection.panel(a, channels.accounts, channels.agents, req.query.channel 
         if (!write(req, res)) return;
         const a = await find(req, res); if (!a) return;
         const body = req.body || {};
-        const out = await teach.start(ctx, a, { what: body.what, url: body.url, kind: body.kind, how: body.how, words: body.words, practice: body.practice });
+        const way = teachUi.wayOf(body);
+        const out = await teach.start(ctx, a, { what: body.what, url: way.how === 'words' ? '' : body.url, kind: way.kind, how: way.how, words: way.how === 'desk' ? '' : body.words, practice: body.practice });
         if (out.code) return page(req, res, 'Not started', html`<h1>The lesson did not start</h1><p role="alert">${out.detail}</p><p><a href="/me/agents/${a.id}#teach">Back to ${a.name}</a></p>`, out.status || 422);
         res.redirect(303, `/tasks/${out.task.id}`);
     });

@@ -6,6 +6,7 @@
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const approvals = require('../server/agents/approvals');
+const { agentsNav, SECTIONS } = require('../server/render/agents-nav');
 
 (async () => {
     const t = await boot();
@@ -40,6 +41,13 @@ const approvals = require('../server/agents/approvals');
                 const page = await t.get(path, { as: a });
                 assert.ok(bar(page.text).some((x) => /^\*?Approvals\(2\)@/.test(x)), `${path}: ${bar(page.text)}`);
             }
+        });
+
+        await check('agentsNav: four links, one current, the count only above zero', () => {
+            assert.deepStrictEqual(SECTIONS.map((x) => x.href), ['/me/agents', '/me/approvals', '/memory', '/skills']);
+            assert.deepStrictEqual(bar(agentsNav('memory', { waiting: 3 })), ['Agents@/me/agents', 'Approvals(3)@/me/approvals', '*Memory@/memory', 'Skills@/skills']);
+            assert.ok(!agentsNav('agents', { waiting: 0 }).includes('ovk-tab-n'));
+            assert.ok(!agentsNav('agents', { waiting: 'x' }).includes('ovk-tab-n'));
         });
 
         await check('Skills signed out is the public catalogue, without the bar', async () => {

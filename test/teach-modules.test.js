@@ -96,7 +96,7 @@ const step = (seq, args, extra = {}) => ({ seq, text: args.action, args, picture
         let lessonId = null;
         await check('the Teach panel offers words and practice; a lesson in words is a task with only learn_from_words', async () => {
             const page = await t.get(`/me/agents/${agent.id}`, { as: kim });
-            assert.match(page.text, /Tell it in words instead/);
+            assert.match(page.text, /<input type="radio" name="show" value="words"><span class="tc-way-i">[\s\S]*?<b>Tell it in words<\/b>/);
             assert.match(page.text, /name="practice" value="until" checked/);
             const r = await t.get(`/me/agents/${agent.id}/teach`, { as: kim, method: 'POST', headers: SAME, redirect: 'manual', form: { what: 'Search the shop', words: 'Open shop.example, click the search box, type what I want and press Enter.', practice: 'until' } });
             assert.strictEqual(r.status, 303, r.text);

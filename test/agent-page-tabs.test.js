@@ -5,6 +5,7 @@
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const SAME = { 'sec-fetch-site': 'same-origin' };
+const TABS_JS = require('fs').readFileSync(require('path').join(__dirname, '../public/js/agent-tabs.js'), 'utf8');
 
 (async () => {
     const t = await boot();
@@ -25,6 +26,11 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.deepStrictEqual(panels(page.text), ['run*', 'teach', 'trust', 'memory', 'connect', 'settings']);
             assert.ok(!page.text.includes('class="pa-jump"'), 'no strip of jump links over the page');
             assert.match(page.text, /<script src="\/js\/agent-tabs\.js\?v=[^"]+" defer><\/script>/);
+        });
+
+        await check('agent-tabs.js stays out of the way on pages without parts (Your agents, Approvals wear plain link tabs)', () => {
+            assert.match(TABS_JS, /if \(!panels\.length \|\| !nav\) return;/);
+            assert.match(TABS_JS, /\.pa-tabpanel\[data-pa-tab\]/);
         });
 
         await check('?tab= opens a part on the server; every part stays on the page for its #links', async () => {
