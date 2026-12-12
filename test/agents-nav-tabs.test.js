@@ -16,7 +16,7 @@ const { agentsNav, SECTIONS } = require('../server/render/agents-nav');
         const bar = (text) => {
             const m = /<nav class="ovk-tabs" aria-label="Your agents">([\s\S]*?)<\/nav>/.exec(text);
             if (!m) return null;
-            return [...m[1].matchAll(/<a href="([^"]+)"( aria-current="page")?>[\s\S]*?<span>([^<]+)<\/span>(?:<span class="ovk-tab-n">(\d+)<\/span>)?<\/a>/g)]
+            return [...m[1].matchAll(/<a href="([^"]+)"( aria-current="page")?>[\s\S]*?<span>([^<]+)<\/span>(?:<span class="ovk-tab-n">(\d+) waiting<\/span>)?<\/a>/g)]
                 .map((x) => `${x[2] ? '*' : ''}${x[3]}${x[4] ? `(${x[4]})` : ''}@${x[1]}`);
         };
 
@@ -46,6 +46,7 @@ const { agentsNav, SECTIONS } = require('../server/render/agents-nav');
         await check('agentsNav: four links, one current, the count only above zero', () => {
             assert.deepStrictEqual(SECTIONS.map((x) => x.href), ['/me/agents', '/me/approvals', '/memory', '/skills']);
             assert.deepStrictEqual(bar(agentsNav('memory', { waiting: 3 })), ['Agents@/me/agents', 'Approvals(3)@/me/approvals', '*Memory@/memory', 'Skills@/skills']);
+            assert.ok(agentsNav('memory', { waiting: 3 }).includes('>3 waiting<'), 'the count says what it counts');
             assert.ok(!agentsNav('agents', { waiting: 0 }).includes('ovk-tab-n'));
             assert.ok(!agentsNav('agents', { waiting: 'x' }).includes('ovk-tab-n'));
         });
