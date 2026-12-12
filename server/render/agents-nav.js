@@ -17,7 +17,7 @@ const SECTIONS = Object.freeze([
 function agentsNav(active, { waiting = 0 } = {}) {
     const n = Number(waiting) || 0;
     return kit.tabs({
-        items: SECTIONS.map((t) => ({ ...t, count: t.key === 'approvals' && n > 0 ? String(n) : '' })),
+        items: SECTIONS.map((t) => ({ ...t, count: t.key === 'approvals' && n > 0 ? `${n} waiting` : '' })),
         active,
         label: 'Your agents',
     });

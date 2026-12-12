@@ -47,7 +47,9 @@ const store = require('../server/tasks/store');
         await check('the run settings live in Settings, with the same route and behaviour', async () => {
             const page = await t.get('/chat/settings', { as: kim });
             assert.strictEqual(page.status, 200);
-            assert.match(page.text, /<h1>Settings<\/h1>/);
+            // 12-12 (#629): the title is the thread head's, one heading, no second one in the body.
+            assert.match(page.text, /<h1 class="ovt-title">Settings<\/h1>/);
+            assert.strictEqual((page.text.match(/<h1[\s>]/g) || []).length, 1, 'one heading');
             assert.match(page.text, /<form class="ct-share-defaults" method="post" action="\/chat\/defaults">/);
             assert.match(page.text, /name="from" value="settings"/);
             assert.match(page.text, /Apply to all my existing runs/);
