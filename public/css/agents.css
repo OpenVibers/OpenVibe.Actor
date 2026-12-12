@@ -39,14 +39,23 @@
 .pa-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
 
 /* Templates: a first agent in one click (the chosen one stays lit while its form is open below). */
-.pa-templates { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr)); gap: .6rem; }
-.pa-template { display: flex; flex-direction: column; gap: .25rem; height: 100%; box-sizing: border-box; padding: .85rem 1rem; border-radius: 12px; border: 1px solid var(--border-color, rgba(255,255,255,.12)); background: var(--bg-card, #131c2e); color: var(--text-primary, #e6edf7); text-decoration: none; }
-.pa-template strong { font-size: 1rem; }
-.pa-template span { color: var(--text-secondary, #96a7c2); font-size: .9rem; }
-.pa-template small { color: var(--text-muted, #7386a3); font-size: .78rem; }
+.pa-templates { list-style: none; padding: 0; margin: .75rem 0 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr)); gap: .6rem; }
+/* 12-12 (the owner's phone: "icons! improve design"): each standing job has its glyph in a tinted tile, the name and its
+   line beside it, and when it runs under them with a clock; the same card shape as Add an agent above. */
+.pa-template { display: grid; grid-template-columns: 40px minmax(0, 1fr); grid-template-rows: auto auto auto; column-gap: .75rem; row-gap: .15rem; align-content: start; height: 100%; min-height: 64px; box-sizing: border-box; padding: .75rem .85rem; border-radius: 12px; border: 1px solid var(--border-color, rgba(255,255,255,.12)); background: var(--bg-card, #131c2e); color: var(--text-primary, #e6edf7); text-decoration: none; transition: border-color .15s ease, transform .15s ease, background-color .15s ease; }
+.pa-template-i { grid-row: 1 / span 3; width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; color: var(--accent, #3b82f6); background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); }
+.pa-template-i .ovk-i { width: 22px; height: 22px; }
+.pa-template strong { font-size: .98rem; line-height: 1.25; min-width: 0; }
+.pa-template-line { color: var(--text-secondary, #96a7c2); font-size: .88rem; line-height: 1.35; min-width: 0; }
+.pa-template-when { display: inline-flex; align-items: center; gap: .3rem; margin-top: .2rem; color: var(--text-muted, #7386a3); font-size: .78rem; min-width: 0; }
+.pa-template-when .ovk-i { width: 14px; height: 14px; flex: none; }
 .pa-template.is-chosen { border-color: var(--accent, #3b82f6); background: color-mix(in srgb, var(--accent, #3b82f6) 10%, var(--bg-card, #131c2e)); }
+.pa-template.is-chosen .pa-template-i { color: var(--bg-card, #131c2e); background: var(--accent, #3b82f6); }
 .pa-template:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
+.pa-template:active { transform: scale(calc(1 - .02 * var(--ov-move, 1))); }
 @media (hover: hover) { .pa-template:hover { border-color: var(--accent, #3b82f6); } }
+html[data-ov-motion="off"] .pa-template { transition: none; }
+html[data-ov-motion="off"] .pa-template:active { transform: none; }
 
 /* Agents as contacts (plan §12 A-1): the roster, the faces, the level ladder and its floor. */
 .ac-links { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin: .6rem 0 0; font-size: 14px; }
@@ -141,8 +150,9 @@ img.ac-face { background: var(--bg-card, #131c2e); }
 /* 11-18 redesign of the create form (the owner's phone: "one long plain form of native selects"): folds, chips, switches. */
 .pa-fold > summary { list-style: none; cursor: pointer; display: grid; gap: .2rem; min-height: 44px; align-content: center; }
 .pa-fold > summary::-webkit-details-marker { display: none; }
-.pa-fold > summary h2 { margin: 0; display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-.pa-fold > summary h2::after { content: ""; width: .55rem; height: .55rem; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg); opacity: .6; transition: transform .2s ease; flex: none; margin-right: .25rem; }
+.pa-fold > summary h2 { margin: 0; display: flex; align-items: center; gap: .5rem; }
+.pa-fold > summary h2 > .ovk-i { width: 20px; height: 20px; flex: none; color: var(--accent, #3b82f6); }
+.pa-fold > summary h2::after { content: ""; width: .55rem; height: .55rem; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg); opacity: .6; transition: transform .2s ease; flex: none; margin-right: .25rem; margin-left: auto; }
 .pa-fold[open] > summary h2::after { transform: rotate(225deg); }
 .pa-fold[open] > summary { margin-bottom: .6rem; }
 .pa-set { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: .55rem; }

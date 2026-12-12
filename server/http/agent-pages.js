@@ -22,6 +22,7 @@ const skillDraftCard = require('./skill-draft-card');
 const teachUi = require('./teach-ui');
 const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
+const { agentsNav } = require('../render/agents-nav');
 // An agent's page, in parts (12-12): what each holds is in its panel below.
 const AGENT_TABS = [
     { key: 'run', label: 'Runs', icon: 'play' }, { key: 'teach', label: 'Teach', icon: 'spark' },
@@ -94,15 +95,15 @@ function createAgentPages(ctx) {
     // for what Actor's runtime can do (OpenVibe's services as tools, the web in the fuller modes, Codes on your machine).
     // The parts in <angle brackets> are the person's to fill in; an agent is not created while one is left.
     const TEMPLATES = [
-        { id: 'job-search', name: 'Job search', schedule: 'daily', schedule_at: '08:00', mode: 'balanced', line: 'New jobs that fit you, every morning',
+        { id: 'job-search', icon: 'briefcase', name: 'Job search', schedule: 'daily', schedule_at: '08:00', mode: 'balanced', line: 'New jobs that fit you, every morning',
           instructions: 'Find job listings posted in the last day for <the role you want, your main skills, and where: a city or "remote">. Look on OpenVibe Jobs (openvibe.work) first, then the wider web. List up to 10, each with its title, company, place, the pay when it is given, and the link to apply. Leave out any listing your memory says you were already shown, and note the new ones in your memory.' },
-        { id: 'research-brief', name: 'Research brief', schedule: 'weekly', schedule_at: '09:00', schedule_dow: 1, mode: 'best', line: 'A one-page brief on a subject, every week',
+        { id: 'research-brief', icon: 'book-open', name: 'Research brief', schedule: 'weekly', schedule_at: '09:00', schedule_dow: 1, mode: 'best', line: 'A one-page brief on a subject, every week',
           instructions: 'Research <a subject you follow> and write a one-page brief: what is new this week, the main points of view, and what to watch next. Give the link of every source you rely on, and say plainly when something could not be confirmed.' },
-        { id: 'price-watch', name: 'Price watch', schedule: 'daily', schedule_at: '12:00', mode: 'cheapest', line: 'Tell me when a price drops',
+        { id: 'price-watch', icon: 'tag', name: 'Price watch', schedule: 'daily', schedule_at: '12:00', mode: 'cheapest', line: 'Tell me when a price drops',
           instructions: 'Check today\'s price of <the product, and the link to its page in a shop>. Say the price, whether it is lower than the last price in your memory, and the cheapest place you found with its link. Then keep today\'s price in your memory. (For a page that changes often, OpenVibe Alerts can watch it every few minutes and wake this agent.)' },
-        { id: 'morning-briefing', name: 'Morning briefing', schedule: 'daily', schedule_at: '07:00', mode: 'balanced', line: 'Five bullets on what happened overnight',
+        { id: 'morning-briefing', icon: 'news', name: 'Morning briefing', schedule: 'daily', schedule_at: '07:00', mode: 'balanced', line: 'Five bullets on what happened overnight',
           instructions: 'Summarise what happened in <the subjects you care about> in the last 24 hours in five bullets, each with its link. Then add one line on anything new on OpenVibe from its changelog (openvibe.blog/changelog).' },
-        { id: 'make-something', name: 'Make something', schedule: 'off', mode: 'best', line: 'Build it on your computer, as a pull request',
+        { id: 'make-something', icon: 'code', name: 'Make something', schedule: 'off', mode: 'best', line: 'Build it on your computer, as a pull request',
           instructions: 'Build <what you want: a small web page, a script, a tool> in <the repository, for example your-name/your-project> with OpenVibe Code on my own computer, run its tests, and open a pull request for me to review. Never push to the main branch.' },
     ];
     const UNFILLED = /<[^<>]{3,80}>/;
@@ -155,13 +156,13 @@ function createAgentPages(ctx) {
         const waiting = await approvals.pendingCount(s, owner(req));
         const chosen = TEMPLATES.find((x) => x.id === req.query.template) || null;
         page(req, res, 'Your agents', html`<header class="pa-head"><h1>Your agents</h1>
-<p class="pa-lede">Each agent is a contact: a face, a model, a computer to work on, the apps it may use, its memory, and how much it may do without asking. Every run is an ordinary Actor task, with the same checks, costs and limits.</p>
-<p class="ac-links"><a href="/me/approvals">Approvals${waiting ? html` <span class="pill pill-running">${String(waiting)} waiting</span>` : ''}</a> <a href="/memory">Memory</a> <a href="/skills">Skills</a></p></header>
+<p class="pa-lede">Each agent is a contact: a face, a model, a computer to work on, the apps it may use, its memory, and how much it may do without asking. Every run is an ordinary Actor task, with the same checks, costs and limits.</p></header>
+${raw(agentsNav('agents', { waiting }))}
 ${ui.roster(rows.map((row) => ({ row, agent: contacts.wire(row) })), { when, teach: true })}
 <section class="pa-panel" aria-labelledby="ac-add-h"><h2 id="ac-add-h">Add an agent</h2><p class="pa-hint">Each comes ready with its instructions; change anything after.</p>${ui.presetCards(contacts.presets().presets)}</section>
 <section class="pa-panel" aria-labelledby="pa-templates-h"><h2 id="pa-templates-h">Or set up a standing job</h2><p class="pa-hint">An agent with a schedule: it runs on its own and keeps notes between runs.</p>
-<ul class="pa-templates">${TEMPLATES.map((x) => html`<li><a class="pa-template${chosen && chosen.id === x.id ? ' is-chosen' : ''}" href="/me/agents?template=${x.id}#create"><strong>${x.name}</strong><span>${x.line}</span><small>${when({ schedule: x.schedule, schedule_at: x.schedule_at, schedule_dow: x.schedule_dow })}</small></a></li>`)}</ul></section>
-<details class="pa-panel pa-fold" id="create"${chosen ? raw(' open') : ''}><summary><h2>${chosen ? `Create: ${chosen.name}` : 'Create your own'}</h2><span class="pa-hint">Name it, say what it does and when it runs.</span></summary>${chosen ? html`<p class="pa-hint">Fill in the parts in &lt;angle brackets&gt;, then create it. You can change anything later.</p>` : ''}<form method="post" action="/me/agents">${form(chosen ? { ...chosen, id: undefined } : {})}<button type="submit" class="pa-btn pa-primary">Create agent</button></form></details>${importPanel()}`);
+<ul class="pa-templates">${TEMPLATES.map((x) => html`<li><a class="pa-template${chosen && chosen.id === x.id ? ' is-chosen' : ''}" href="/me/agents?template=${x.id}#create"${chosen && chosen.id === x.id ? raw(' aria-current="true"') : ''}><span class="pa-template-i">${raw(kit.icon(x.icon))}</span><strong>${x.name}</strong><span class="pa-template-line">${x.line}</span><small class="pa-template-when">${raw(kit.icon(x.schedule === 'off' ? 'hand' : 'clock'))}${when({ schedule: x.schedule, schedule_at: x.schedule_at, schedule_dow: x.schedule_dow })}</small></a></li>`)}</ul></section>
+<details class="pa-panel pa-fold" id="create"${chosen ? raw(' open') : ''}><summary><h2>${raw(kit.icon(chosen ? chosen.icon : 'plus'))}${chosen ? `Create: ${chosen.name}` : 'Create your own'}</h2><span class="pa-hint">Name it, say what it does and when it runs.</span></summary>${chosen ? html`<p class="pa-hint">Fill in the parts in &lt;angle brackets&gt;, then create it. You can change anything later.</p>` : ''}<form method="post" action="/me/agents">${form(chosen ? { ...chosen, id: undefined } : {})}<button type="submit" class="pa-btn pa-primary">Create agent</button></form></details>${importPanel()}`);
     });
     r.post('/me/agents', async (req, res) => {
         if (!write(req, res)) return;
@@ -191,11 +192,12 @@ ${ui.roster(rows.map((row) => ({ row, agent: contacts.wire(row) })), { when, tea
     r.get('/me/approvals', async (req, res) => {
         if (!signed(req)) return login(req, res);
         const rows = await approvals.list(s, owner(req));
+        const waiting = rows.filter((a) => a.state === 'pending').length;
         page(req, res, 'Approvals', html`<header class="pa-head"><h1>Approvals</h1>
 <p class="pa-lede">When one of your agents runs while you are away and its work would act for you outside Actor (a coding task on your own machine, a send, a purchase, a deletion, a password field, a Space publish), it asks here first. Nothing runs until you approve. An action's run had already stopped when it asked, so approving it is consent for you to run the task again. A tip your agent asks to send is different: approving it pays it at once, from your own Vibes, with your own session. You may also say "always allow this for this agent": that covers this one kind of step, on this one target, until you revoke it. Spending money, a password, a deletion and a new recipient always ask. A request you leave expires after ${String(approvals.EXPIRES_DAYS)} days.</p></header>
+${raw(agentsNav('approvals', { waiting }))}
 ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-card"><a href="/me/approvals/${a.id}"><strong>${a.summary}</strong></a> ${approvalPill(a)}<span class="pa-when">${kinds.label(a.kind)} · Asked ${time(a.created_at)}</span></li>`)}</ul>`
-        : html`<p class="pa-empty">Nothing to approve. Your agents have not asked for anything yet.</p>`}
-<p><a href="/me/agents">Your agents</a></p>`);
+        : html`<p class="pa-empty">Nothing to approve. Your agents have not asked for anything yet.</p>`}`);
     });
     /**
      * The approval card. A payment (plan HO7) says more than the other kinds: how much, who receives it, why, and

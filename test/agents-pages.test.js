@@ -37,7 +37,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             const listing = await t.get('/me/agents', { as: a });
             ['job-search', 'research-brief', 'price-watch', 'morning-briefing', 'make-something'].forEach((id) => assert.ok(listing.text.includes(`href="/me/agents?template=${id}#create"`), id));
             const chosen = await t.get('/me/agents?template=job-search', { as: a });
-            assert.match(chosen.text, /<h2>Create: Job search<\/h2>/);
+            assert.match(chosen.text, /<h2>(?:<svg[^>]*>[\s\S]*?<\/svg>)?Create: Job search<\/h2>/);
             assert.match(chosen.text, /value="Job search"/);
             assert.match(chosen.text, /Find job listings posted in the last day for &lt;the role you want/);
             // 11-18: choices are chips: the template's schedule is the checked one, and the form opens by itself.

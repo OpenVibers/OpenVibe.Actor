@@ -15,6 +15,8 @@
  */
 const express = require('express');
 const kit = require('openvibe-shared/kit');
+const { agentsNav } = require('../render/agents-nav');
+const approvals = require('../agents/approvals');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { html, raw, notice, time } = require('../render/html');
@@ -96,15 +98,18 @@ function createSkillPages(ctx) {
         const ownIds = new Set(yourSkills.map((listing) => listing.id));
         const listings = (await skills.catalogue(s)).filter((listing) => !ownIds.has(listing.id));
         const text = typeof req.query.problem === 'string' ? req.query.problem.slice(0, 300) : null;
+        // Signed in, Skills is one of the four agent pages and wears their tabs; signed out it is the public catalogue.
+        const nav = signed(req) ? agentsNav('skills', { waiting: await approvals.pendingCount(s, owner(req)) }) : '';
         page(req, res, html`<header class="sk-head">
 <h1>Skills</h1>
 <p class="sk-lede">Small documents your agents read to do one kind of job well. A skill grants nothing: every step still asks you, the way it does without one.</p>
 <p class="sk-hint">Each one was scanned before it was listed; the findings are on its page.</p>
 </header>
+${raw(nav)}
 ${text ? notice(text, 'warn') : ''}
 ${yourSkills.length ? html`<section class="sk-panel"><h2>Your skills</h2>${raw(kit.list(yourSkills.map(card)))}</section>` : ''}
 ${raw(kit.list(listings.map(card), { empty: 'No skills are offered right now.' }))}
-<p class="sk-foot"><a href="/me/agents">Your agents</a> · <a href="/docs">The API</a></p>`);
+<p class="sk-foot">${nav ? '' : html`<a href="/me/agents">Your agents</a> · `}<a href="/docs">The API</a></p>`);
     });
 
     r.get('/skills/:slug.json', async (req, res) => {

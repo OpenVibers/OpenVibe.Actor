@@ -14,6 +14,8 @@
  */
 const express = require('express');
 const kit = require('openvibe-shared/kit');
+const { agentsNav } = require('../render/agents-nav');
+const approvals = require('../agents/approvals');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { html, raw, notice } = require('../render/html');
@@ -162,6 +164,7 @@ ${change.undoable ? html`<form method="post" action="/memory/changes/${change.id
         const diaries = await tidy.diary(s, owner(req), { limit: 5 });
         const changes = await tidy.changes(s, owner(req), { limit: 10 });
         const nameOf = (agentId) => (agents.get(agentId) || {}).name || 'your agent';
+        const waiting = await approvals.pendingCount(s, owner(req));
         page(req, res, html`<header class="mem-head-page">
 <h1>Memory</h1>
 <p class="mem-lede">What Actor remembers about you. Only your own words become active; anything else waits here for you.</p>
@@ -171,6 +174,7 @@ ${memory.usesPersonStore() ? notice(raw('What you tell any of your agents to rem
 <p>An instruction can narrow what the agent does ("ask before spending"); it never gives it a new permission or a bigger budget.</p>
 </details>
 </header>
+${raw(agentsNav('memory', { waiting }))}
 ${problemText ? notice(problemText, 'warn') : ''}
 <section class="mem-add-wrap" id="add" aria-labelledby="h-add"><h2 id="h-add">Add a memory</h2>
 <form method="post" action="/memory" class="mem-add">
