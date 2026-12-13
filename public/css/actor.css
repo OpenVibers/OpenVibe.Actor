@@ -326,3 +326,8 @@ a.aw-row:hover .aw-go { transform: translateX(calc(3px * var(--ov-move, 1))); co
 .aw-foot code { font-size: 12px; }
 @keyframes aw-in { from { opacity: 0; transform: translateY(calc(8px * var(--ov-move, 1))); } to { opacity: 1; transform: none; } }
 html[data-ov-motion=off] .aw-way, html[data-ov-motion=off] .aw-row, html[data-ov-motion=off] .aw-go, html[data-ov-motion=off] .aw-btn { animation: none; transition: none; }
+
+/* A finger's 44 px (12-13, Codex's notes #725/#726 at 390 px, coarse pointer): the task filters and the new task's
+   strategy choices were 40 px tall. */
+@media (pointer: coarse) { .tk-chip, .mode span { min-height: 44px; } }
+
