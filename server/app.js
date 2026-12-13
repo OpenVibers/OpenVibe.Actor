@@ -269,7 +269,7 @@ async function createApp(opts = {}) {
                 // The feed's preview videos (ov-home.js watchPreview, the menu's Feed): without media-src, default-src 'self' refused them (2026-11-20).
                 mediaSrc: ["'self'", 'blob:', 'https:'],
                 // The navbar's Messages count asks Chat (openvibe-shared 4.130.0).
-                connectSrc: ["'self'", 'https://openvibe.chat', 'https://openvibe.network', 'https://cloudflareinsights.com', 'https://openvibe.events'],
+                connectSrc: ["'self'", 'https://openvibe.chat', 'https://openvibe.network', 'https://openvibe.media', 'https://cloudflareinsights.com', 'https://openvibe.events'],
                 // Bot's watch links: a chat turn frames the desk the agent works on, live (plan L55 C1b).
                 frameSrc: ["'self'", 'https://openvibe.network', 'https://openvibe.chat', ...(() => { try { return [new URL(config.services.botPublicUrl).origin]; } catch { return []; } })(), ...(() => { try { return [new URL(config.services.livePublicUrl).origin]; } catch { return []; } })()],
                 frameAncestors: ["'none'"],
