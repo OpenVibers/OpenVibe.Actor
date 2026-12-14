@@ -22,23 +22,23 @@ const styled = (text) => assert.match(text, /kit[^"]*\.css/, 'the card is styled
             card(res.text); styled(res.text);
             assert.match(res.text, /class="ovk-gone-title">Task not found</);
             assert.match(res.text, /Sign in to see your task/);
-            assert.match(res.text, /href="\/auth\/login\?next=%2Ftasks%2F00000000-0000-4000-8000-000000000000"[^>]*><span>Sign in</);
-            assert.match(res.text, /href="\/"[^>]*><span>Actor home</);
+            assert.match(res.text, /href="\/auth\/login\?next=%2Ftasks%2F00000000-0000-4000-8000-000000000000"[^>]*>(?:(?!<\/a>)[\s\S])*?<span>Sign in</);
+            assert.match(res.text, /href="\/"[^>]*>(?:(?!<\/a>)[\s\S])*?<span>Actor home</);
         });
         await check('a signed-in person gets the card with Your tasks and Give Actor a task, never a dead end', async () => {
             const res = await t.get(NONE, { as: ada, headers: { accept: 'text/html' } });
             assert.strictEqual(res.status, 404);
             card(res.text); styled(res.text);
             assert.match(res.text, /There is no task here that belongs to you/);
-            assert.match(res.text, /href="\/tasks"[^>]*><span>Your tasks</);
-            assert.match(res.text, /href="\/"[^>]*><span>Give Actor a task</);
+            assert.match(res.text, /href="\/tasks"[^>]*>(?:(?!<\/a>)[\s\S])*?<span>Your tasks</);
+            assert.match(res.text, /href="\/"[^>]*>(?:(?!<\/a>)[\s\S])*?<span>Give Actor a task</);
         });
         await check('an unknown address gets the card with the ways on', async () => {
             const res = await t.get('/this-page-does-not-exist-1209', { headers: { accept: 'text/html' } });
             assert.strictEqual(res.status, 404);
             card(res.text); styled(res.text);
             assert.match(res.text, /class="ovk-gone-title">Page not found</);
-            assert.match(res.text, /href="\/agents"[^>]*><span>The agents</);
+            assert.match(res.text, /href="\/agents"[^>]*>(?:(?!<\/a>)[\s\S])*?<span>The agents</);
             assert.match(res.text, /<title>Page not found/);
         });
     } finally { await t.close(); }
