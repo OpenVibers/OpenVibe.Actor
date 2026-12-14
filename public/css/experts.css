@@ -5,7 +5,7 @@
 .ex-tags { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 16px 0 4px; scrollbar-width: none; }
 .ex-tags::-webkit-scrollbar { display: none; }
 .ex-tag { flex: none; display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--border, #1f2937); color: var(--text-secondary, #9aa4b2); text-decoration: none; font-size: 14px; text-transform: capitalize; transition: background .16s ease, color .16s ease, transform .12s ease; }
-.ex-tag:hover { color: var(--text, #e8ecf3); }
+.ex-tag:hover { color: var(--text-primary, #e8ecf3); }
 .ex-tag:active { transform: scale(.96); }
 .ex-tag.is-on { background: var(--accent, #5b8cff); border-color: transparent; color: var(--on-accent, var(--accent-contrast, #fff)); }
 
@@ -18,9 +18,9 @@
 .ex-card-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .ex-card-name b { font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ex-by { font-size: 12px; color: var(--accent, #5b8cff); letter-spacing: .02em; }
-.ex-who { font-style: italic; color: var(--text, #e8ecf3); line-height: 1.4; }
+.ex-who { font-style: italic; color: var(--text-primary, #e8ecf3); line-height: 1.4; }
 .ex-sum { color: var(--text-secondary, #9aa4b2); line-height: 1.45; font-size: 14px; }
-.ex-try { display: inline-flex; align-items: center; gap: 6px; justify-self: start; margin-top: 4px; padding: 4px 10px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #5b8cff) 12%, transparent); color: var(--text, #e8ecf3); font-size: 13px; }
+.ex-try { display: inline-flex; align-items: center; gap: 6px; justify-self: start; margin-top: 4px; padding: 4px 10px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #5b8cff) 12%, transparent); color: var(--text-primary, #e8ecf3); font-size: 13px; }
 .ex-try svg { width: 18px; height: 18px; flex: none; }
 .ex-foot { color: var(--text-secondary, #9aa4b2); margin: 24px 0 8px; }
 
@@ -80,7 +80,7 @@ html[data-ov-motion="off"] .ex-switch, html[data-ov-motion="off"] .ex-switch::af
 .ex-cta button.ex-btn { font: inherit; cursor: pointer; }
 .ex-starts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .ex-start { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--border, #1f2937);
-    background: var(--surface, transparent); color: var(--text, #e8ecf3); font: inherit; font-size: 14px; cursor: pointer;
+    background: var(--bg-card, transparent); color: var(--text-primary, #e8ecf3); font: inherit; font-size: 14px; cursor: pointer;
     transition: transform .12s ease, border-color .12s ease; }
 .ex-start:hover { border-color: var(--accent, #5b8cff); }
 .ex-start:active { transform: scale(.96); }
@@ -92,13 +92,13 @@ html[data-ov-motion="off"] .ex-start:active { transform: none; }
 .ex-top h1 { margin: 0; }
 .ex-mine { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-width: 760px; }
 .ex-mine-row { display: grid; gap: 2px; min-height: 56px; padding: 10px 14px; border-radius: 14px; border: 1px solid var(--border, #1f2937);
-    background: var(--surface, transparent); color: inherit; text-decoration: none; transition: border-color .12s ease, transform .12s ease; }
+    background: var(--bg-card, transparent); color: inherit; text-decoration: none; transition: border-color .12s ease, transform .12s ease; }
 .ex-mine-row b { font-size: 16px; }
 .ex-mine-row span { color: var(--text-secondary, #9aa4b2); font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ex-mine-row:hover { border-color: var(--accent, #5b8cff); }
 .ex-mine-row:active { transform: scale(.99); }
 .ex-empty { color: var(--text-secondary, #9aa4b2); max-width: 60ch; }
-.ex-said { padding: 10px 14px; border-radius: 12px; background: var(--accent-soft, rgba(91, 140, 255, .12)); color: var(--text, #e8ecf3); max-width: 640px; }
+.ex-said { padding: 10px 14px; border-radius: 12px; background: var(--accent-soft, rgba(91, 140, 255, .12)); color: var(--text-primary, #e8ecf3); max-width: 640px; }
 .ex-field textarea, .ex-field select { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border, #1f2937); background: var(--bg-input, #0f1626);
     color: inherit; font: inherit; font-weight: 400; min-height: 44px; }
 .ex-field textarea { resize: vertical; line-height: 1.5; }
@@ -126,5 +126,5 @@ html[data-ov-motion="off"] .ex-vis-opt span { transition: none; }
 /* Delete, folded under the form: one more press to confirm, no script needed (12-09). */
 .ex-delete { margin: 22px 0 0; padding: 12px 14px; border: 1px solid var(--line, rgba(148, 163, 184, .22)); border-radius: 12px; }
 .ex-delete summary { cursor: pointer; color: var(--danger, #fca5a5); font-weight: 650; min-height: 32px; display: flex; align-items: center; }
-.ex-delete p { margin: 8px 0 10px; color: var(--muted, #9fb0c8); }
+.ex-delete p { margin: 8px 0 10px; color: var(--text-secondary, #9fb0c8); }
 .ex-btn--danger { border-color: var(--danger, #b91c1c); color: var(--danger, #fca5a5); }
