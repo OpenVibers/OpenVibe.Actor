@@ -54,7 +54,7 @@
 .ex-field { display: grid; gap: 6px; margin: 12px 0 0; font-weight: 600; }
 .ex-field input { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--border, #1f2937); background: var(--bg-input, #0f1626); color: inherit; font: inherit; font-weight: 400; }
 .ex-field input:focus-visible { outline: 2px solid var(--accent, #5b8cff); outline-offset: 1px; }
-.ex-error { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--danger, #b91c1c); color: var(--danger, #fca5a5); }
+.ex-error { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--danger, #b91c1c); color: var(--danger-text, var(--danger, #fca5a5)); }
 /* One yes for everything it may do: a switch over the form's own checkbox (still the checkbox for the form and a
    screen reader). */
 .ex-agree { position: relative; display: flex; align-items: center; gap: 12px; min-height: 44px; margin: 4px 0 12px; cursor: pointer; font-weight: 600; }
@@ -125,6 +125,6 @@ html[data-ov-motion="off"] .ex-vis-opt span { transition: none; }
 .ex-graded p { margin: 4px 0 0; white-space: pre-wrap; color: var(--text-secondary, #9aa4b2); font-size: 14px; line-height: 1.5; max-height: 18em; overflow: auto; }
 /* Delete, folded under the form: one more press to confirm, no script needed (12-09). */
 .ex-delete { margin: 22px 0 0; padding: 12px 14px; border: 1px solid var(--line, rgba(148, 163, 184, .22)); border-radius: 12px; }
-.ex-delete summary { cursor: pointer; color: var(--danger, #fca5a5); font-weight: 650; min-height: 32px; display: flex; align-items: center; }
+.ex-delete summary { cursor: pointer; color: var(--danger-text, var(--danger, #fca5a5)); font-weight: 650; min-height: 32px; display: flex; align-items: center; }
 .ex-delete p { margin: 8px 0 10px; color: var(--text-secondary, #9fb0c8); }
-.ex-btn--danger { border-color: var(--danger, #b91c1c); color: var(--danger, #fca5a5); }
+.ex-btn--danger { border-color: var(--danger, #b91c1c); color: var(--danger-text, var(--danger, #fca5a5)); }

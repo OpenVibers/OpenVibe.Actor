@@ -120,18 +120,18 @@ button.sc-btn.sc-primary { border: 0; }
 .tk-remove { position: absolute; right: 6px; top: 6px; margin: 0; }
 .tk-remove button, .ct-remove button { cursor: pointer; }
 .tk-remove button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 12px; background: none; color: var(--text-muted, #7386a3); transition: color .15s, background .15s; }
-.tk-remove button:hover, .tk-remove button:focus-visible { color: var(--danger, #ef4444); background: color-mix(in srgb, var(--danger, #ef4444) 12%, transparent); }
+.tk-remove button:hover, .tk-remove button:focus-visible { color: var(--danger-text, var(--danger, #ef4444)); background: color-mix(in srgb, var(--danger, #ef4444) 12%, transparent); }
 .tk-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 10px 14px; border-radius: 14px; border: 1px solid var(--border, #1f2d47); background: var(--bg-secondary, #101828); }
 .tk-notice form { margin: 0; }
 .tk-row a:hover { border-color: var(--border-light, #2c3d5c); background: color-mix(in srgb, var(--accent, #3b82f6) 5%, var(--bg-secondary, #101828)); }
 .tk-row a:active { transform: scale(.99); }
 .tk-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; color: var(--text-muted, #7386a3); }
 .tk-state i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-.tk-ok { color: var(--success, #22c55e); }
-.tk-bad { color: var(--danger, #ef4444); }
+.tk-ok { color: var(--success-text, var(--success, #22c55e)); }
+.tk-bad { color: var(--danger-text, var(--danger, #ef4444)); }
 .tk-live, .tk-you { color: var(--accent, #3b82f6); }
 .tk-live i { animation: tk-pulse 1.4s ease-in-out infinite; }
-.tk-you { color: var(--warning, #f59e0b); }
+.tk-you { color: var(--warning-text, var(--warning, #f59e0b)); }
 .tk-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 15px; line-height: 1.4; color: var(--text-primary, #e6edf7); }
 .tk-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12.5px; color: var(--text-muted, #7386a3); }
 .tk-empty { padding: 22px 16px; border-radius: 14px; border: 1px dashed var(--border, #1f2d47); text-align: center; color: var(--text-secondary, #96a7c2); }
