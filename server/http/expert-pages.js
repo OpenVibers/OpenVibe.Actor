@@ -154,6 +154,7 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         const got = await load(req.params.id);
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const { row, doc } = got;
+        const signedIn = Boolean(req.viewer && req.viewer.kind === 'user');
         const soul = doc.soul || {};
         const asks = bp.asks(doc);
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
@@ -167,7 +168,7 @@ ${soul.who ? html`<p class="ex-who">${soul.who}</p>` : ''}
 <p class="ex-meta">${authorLine(row, doc)}</p></div>
 <div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0"><button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
 <a class="ex-btn" href="/experts/${row.id}/install">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
-${doc.licence ? html`<form method="post" action="/experts/${row.id}/remix"><button type="submit" class="ex-btn">${raw(glyphs.svg('copy', { size: 18 }))}<span>Remix</span></button></form>` : ''}</div>
+${doc.licence ? html`<form method="post" action="/experts/${row.id}/remix"><button type="submit" class="ex-btn">${raw(glyphs.svg('copy', { size: 18 }))}<span>Remix</span></button></form>` : ''}${signedIn ? '' : html`<p class="ex-cta-note">Try it uses sample data and installs nothing. Install and Remix need an OpenVibe account; you sign in when you choose either, and Install shows every permission before it runs.</p>`}</div>
 </header>
 ${(doc.starters || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('spark', { size: 18 }))}<span>Try it now</span></h2>
 <p class="ex-note">A chat with ${doc.name} that uses sample details instead of yours. It may not use your apps, computer or memory, and nothing is installed.</p>
