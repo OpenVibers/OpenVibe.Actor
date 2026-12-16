@@ -361,3 +361,8 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 .ct-viewer-bar .ct-viewer-private[aria-pressed="true"]::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--accent, #f97316); vertical-align: middle; }
 /* Remove this chat, in the head beside Share (POST /tasks/:id/remove) */
 .ct-remove { display: grid; margin: 0; }
+
+@media (pointer: coarse) {
+  .ac-messenger .ovc-v2[data-preset="agent"] .ovc-body > textarea,
+  .ct-composer-wrap .ovc-v2[data-preset="agent"] .ovc-body > textarea { min-height: 44px; }
+}
