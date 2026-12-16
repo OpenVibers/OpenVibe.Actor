@@ -41,7 +41,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await check('the level picker saves, and the floor is always in view', async () => {
             const sheet = await t.get(`/me/agents/${inbox}`, { as: a });
             assert.ok(sheet.text.includes('value="ask" checked'), 'asks first by default');
-            assert.match(sheet.text, /Always asks, at every level:<\/b> spending money · a password or key · deleting something · messaging someone new\./);
+            assert.match(sheet.text, /Always asks, at every level:<\/b> spending money · using a password or key · deleting something · messaging someone new\./);
             const saved = await t.get(`/me/agents/${inbox}/level`, { as: a, form: { level: 'approve-for-me' }, headers: SAME });
             assert.strictEqual(saved.status, 303);
             assert.strictEqual(saved.headers.get('location'), `/me/agents/${inbox}#level`);

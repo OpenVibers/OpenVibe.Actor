@@ -22,7 +22,8 @@ const LEVEL_WORDS = {
     'approve-for-me': ['A second model checks', 'A model from another family reviews each step. When it says no or is not sure, you decide.'],
     full: ['Full trust', 'It acts without asking.'],
 };
-const FLOOR_WORDS = { money: 'spending money', password: 'a password or key', delete: 'deleting something', new_recipient: 'messaging someone new' };
+// Each one a thing done, so "asks you before …" reads (12-16, UI note #1304: "before spending money, a password or key").
+const FLOOR_WORDS = { money: 'spending money', password: 'using a password or key', delete: 'deleting something', new_recipient: 'messaging someone new' };
 
 // Each preset's mark (24-unit paths) and hue. An unknown preset or a bare "preset:agent" gets its initial.
 const MARKS = {
