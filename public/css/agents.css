@@ -280,3 +280,6 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 /* 12-12 (ui-note #625: "The address wraps mid-domain"): the address keeps one line and scrolls inside its box; Copy beside. */
 .pa-mail-address { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .pa-mail-address code { min-width: 0; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: thin; }
+/* Copy keeps its size beside a long address (12-16, UI note #1465: squeezed to 56 x 64 px, its label on two lines). */
+.pa-mail-address .pa-copy { flex: none; white-space: nowrap; }
+@media (pointer: coarse) { .pa-mail-address .pa-copy { min-height: 44px; } }
