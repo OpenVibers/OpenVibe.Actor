@@ -32,6 +32,7 @@
 .ex-head .ex-sum { margin: 0; font-size: 15px; max-width: 62ch; }
 .ex-meta { margin: 0; font-size: 13px; color: var(--text-secondary, #9aa4b2); }
 .ex-cta { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+.ex-cta-note { flex-basis: 100%; margin: 0; color: var(--text-secondary, #9aa4b2); font-size: 13px; line-height: 1.45; }
 .ex-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 12px; border: 1px solid var(--border, #1f2937); background: transparent; color: inherit; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; transition: transform .12s ease, filter .16s ease; }
 .ex-btn svg { width: 18px; height: 18px; flex: none; }
 .ex-btn:active { transform: scale(.97); }
