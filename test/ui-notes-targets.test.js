@@ -1,0 +1,10 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
+const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'pages.js'), 'utf8');
+assert.match(css, /@media \(pointer: coarse\) \{\s*\.ac-messenger \.ovc-v2\[data-preset="agent"\] \.ovc-body > textarea,[\s\S]*?min-height: 44px;/);
+assert.match(pages, /async function agentsPage\(signedIn = false\)/);
+assert.match(pages, /signedIn \? "Open the chat" : "Sign in to chat"/);
+console.log('ui-notes-targets: the composer box is 44 px on touch and the guest Agents CTA says Sign in to chat');

@@ -1482,7 +1482,7 @@ ${table(['Agent', 'Could take it', 'Estimated cost', 'Why not'], (p.candidates |
     const icon = (name, size = 22) => raw(glyphs.svg(name, { size }));
     // The agent systems (the home's rows, /api/v1/agent-systems) each open the way they are.
     const ANCHORS = { agent: ['openvibe-runtime'], 'openai-agent': ['openai-agent'], 'open-model': ['open-model'], harness: ['codes'] };
-    async function agentsPage() {
+    async function agentsPage(signedIn = false) {
         const byId = new Map(catalog.list(config).map((a) => [a.id, a]));
         const up = (kind) => (kind === 'openai-agent' ? byId.get('openai-agent') : kind === 'open-model' ? byId.get('open-model') : kind === 'harness' ? byId.get('codes') : null);
         const models = await exchangeModels.summary().catch(() => null);
@@ -1503,7 +1503,7 @@ ${table(['Agent', 'Could take it', 'Estimated cost', 'Why not'], (p.candidates |
             crumbs: [{ label: 'Agents' }],
             body: html`<header class="aw-hero"><h1>Who does the work</h1>
 <p class="aw-lede">Pick how Actor works on a task, and with which model. Any model on OpenVibe.Exchange, any coding harness.</p>
-<div class="aw-cta"><a class="aw-btn is-primary" href="/chat">${icon('chat', 20)}<span>Open the chat</span></a><a class="aw-btn" href="/compare">${icon('scale', 20)}<span>Compare them</span></a></div></header>
+<div class="aw-cta"><a class="aw-btn is-primary" href="/chat">${icon('chat', 20)}<span>${signedIn ? "Open the chat" : "Sign in to chat"}</span></a><a class="aw-btn" href="/compare">${icon('scale', 20)}<span>Compare them</span></a></div></header>
 <section class="aw-sec" aria-labelledby="aw-ways"><h2 id="aw-ways">Ways to work</h2>
 <ul class="aw-ways">${ways}</ul>
 <p class="aw-note">${icon('link', 18)}<span>Outside agents that speak A2A join too: <a href="/connections">connect one</a>.</span></p></section>
@@ -1520,7 +1520,7 @@ ${table(['Agent', 'Could take it', 'Estimated cost', 'Why not'], (p.candidates |
 <p class="aw-foot">For apps: <a href="/docs">the API</a> · <a href="/api/v1/agent-systems"><code>GET /api/v1/agent-systems</code></a></p>`,
         };
     }
-    r.get('/agents', async (req, res) => page(req, res, await agentsPage()));
+    r.get('/agents', async (req, res) => page(req, res, await agentsPage(signedIn(req))));
 
     // ── The API reference ────────────────────────────────────
     function docsPage() {
