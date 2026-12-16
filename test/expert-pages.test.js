@@ -42,6 +42,8 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             assert.ok(r.text.includes('A dry, fast producer who keeps your stream on time.'));
             assert.ok(r.text.includes('Posts in your chat without your yes.'), 'what it never does');
             assert.ok(r.text.includes('Posts in your chat (asks you first each time)'), 'what it may use, in words');
+            // Every thing it asks about is a thing done (UI note #1304: "before spending money, a password or key, …").
+            assert.match(r.text, /asks you before spending money, using a password or key, deleting something, messaging someone new, or posting as you\./);
             assert.ok(r.text.includes('Starts when you go live'));
             assert.ok(r.text.includes('href="/experts/bp_stream_producer/install"'));
             assert.strictEqual((await t.get('/experts/bp_nope_nope')).status, 404);
