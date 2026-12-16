@@ -76,7 +76,9 @@ function createAgentPages(ctx) {
     r.use(express.urlencoded({ extended: false, limit: '64kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const owner = (req) => `user:${req.viewer.subject}`;
-    const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra });
+    const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra,
+        // The kit's behaviour (12-16, UI note #1465: the mail address's Copy had no handler): its copy buttons, menus, sheets.
+        sharedScripts: ['kit-web.js', ...(extra.sharedScripts || [])] });
     const login = (req, res) => res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
     const write = (req, res) => {
         if (!signed(req)) { login(req, res); return false; }
@@ -329,7 +331,7 @@ ${provenance(a)}${suggestedApps(a)}</section>`;
         const on = Boolean(inbox && inbox.enabled);
         const bound = Boolean(inbox && inbox.boundTo);
         return html`<section class="pa-panel" id="mail" aria-labelledby="ac-mail-h"><h2 id="ac-mail-h">Its mail address</h2>
-${address ? html`<p class="pa-mail-address"><code>${address}</code> <button type="button" class="pa-btn pa-copy" data-copy="${address}" aria-label="Copy the address">Copy</button></p>`
+${address ? html`<p class="pa-mail-address"><code id="pa-mail-addr">${address}</code> <button type="button" class="pa-btn pa-copy" data-ovk-copy="#pa-mail-addr" aria-label="Copy the address">Copy</button></p>`
         : html`<p class="muted">OpenVibe.Email is not answering right now, so its address cannot be shown or turned on.</p>`}
 <p class="pa-hint">Mail sent to this address lands in your own mailbox, and this agent may answer it. Answering is <strong>${on ? 'on' : 'off'}</strong>: ${on ? (bound ? 'the bound agent reads the letters and replies.' : 'no agent is bound to answer these letters.') : 'no agent reads or answers them until you turn this on.'}</p>
 ${address ? html`<form method="post" action="/me/agents/${a.id}/mail"><label class="pa-check"><input type="checkbox" name="enabled" value="on" ${on ? 'checked' : ''}> Answer mail sent to this address</label><button type="submit" class="pa-btn pa-primary">${on ? 'Save' : 'Turn answering on'}</button></form>` : ''}
