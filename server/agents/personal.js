@@ -468,13 +468,17 @@ async function run(ctx, agent, input = '', { origin = 'person', level = null, tr
 
 async function tick(ctx) {
     const { s, config } = ctx;
-    const due = await s.db.many("SELECT id, owner FROM actor_agents WHERE status = 'active' AND schedule != 'off' AND next_run_at <= $1 ORDER BY next_run_at, id LIMIT $2", [s.iso(), config.agents.tickMax]);
+    const now = s.iso();
+    const nowMs = Date.parse(now);
+    const due = await s.db.many("SELECT id, owner FROM actor_agents WHERE status = 'active' AND schedule != 'off' AND next_run_at <= $1 ORDER BY next_run_at, id LIMIT $2", [now, config.agents.tickMax]);
     for (const candidate of due) {
         const agent = await get(s, candidate.owner, candidate.id);
         if (!agent) continue;
+        // Another tick may have spent this slot while this one was waiting; the agent's current slot is no longer due.
+        if (new Date(agent.next_run_at).getTime() > nowMs) continue;
         let next = nextRun(agent, agent.next_run_at);
-        while (next && next <= s.iso()) next = nextRun(agent, next);
-        const claimed = await s.db.maybe('UPDATE actor_agents SET next_run_at = $1, updated_at = $2 WHERE id = $3 AND status = $4 AND next_run_at = $5 RETURNING *', [next, s.iso(), agent.id, 'active', agent.next_run_at]);
+        while (next && Date.parse(next) <= nowMs) next = nextRun(agent, next);
+        const claimed = await s.db.maybe('UPDATE actor_agents SET next_run_at = $1, updated_at = $2 WHERE id = $3 AND status = $4 AND next_run_at = $5 AND next_run_at <= $6 RETURNING *', [next, now, agent.id, 'active', agent.next_run_at, now]);
         if (!claimed) continue;
         const out = await run(ctx, claimed, '', { origin: 'routine' });
         if (out.code) await s.db.query('UPDATE actor_agents SET last_skip_reason = $1 WHERE id = $2', [`${out.code}: ${out.detail}`.slice(0, 500), agent.id]);
