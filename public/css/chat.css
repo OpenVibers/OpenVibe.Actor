@@ -362,11 +362,6 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 /* Remove this chat, in the head beside Share (POST /tasks/:id/remove) */
 .ct-remove { display: grid; margin: 0; }
 
-@media (pointer: coarse) {
-  .ac-messenger .ovc-v2[data-preset="agent"] .ovc-body > textarea,
-  .ct-composer-wrap .ovc-v2[data-preset="agent"] .ovc-body > textarea { min-height: 44px; }
-}
-
 /* Task 65 (12-16): the prompt and the sidebar's session search show where the keyboard is (#1210, #1211). */
 .ovt-composer:focus-within { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; border-radius: 14px; }
 .ovse-find:focus-within { outline: 2px solid var(--ovse-acc, var(--accent, #3b82f6)); outline-offset: 2px; }
