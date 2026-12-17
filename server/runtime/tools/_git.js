@@ -9,9 +9,9 @@
  * Actor calls Git with its own service token (audience openvibe.git, git.repo.read and git.repo.write; Network grants
  * them to actor) and names the person in X-OV-Subject: Git then acts as that person (their repositories, their
  * namespace; another person's private repository is the same 404 as none). A repository is made in the person's own
- * namespace, their username, read from Network (identity.subject.resolve, the grant Actor already uses to notify).
+ * namespace; Git resolves that namespace from the subject at write time. No username cache in Actor.
  *
- *   gitFor(ctx) → { enabled, call(method, path, person, body), username(person) }
+ *   gitFor(ctx) → { enabled, call(method, path, person, body), owned(repo, person) }
  */
 
 const { serviceAuth } = require('openvibe-contracts');
@@ -35,8 +35,7 @@ function gitFor(ctx) {
         tokenUrl: `${config.networkInternalUrl}/oauth/token`, clientId: (config.oauth && config.oauth.clientId) || 'actor', clientSecret, audience, scope, fetchImpl,
     });
     const tokens = enabled ? client('openvibe.git', SCOPE) : null;
-    const resolveTokens = enabled ? client('openvibe.network', 'identity.subject.resolve') : null;
-    const names = new Map();
+    const site = String((config.services && config.services.gitPublicUrl) || 'https://git.openvibe.codes').replace(/\/+$/, '');
     const git = {
         enabled,
         /** One call to Git for one person. Never throws for a refusal: the model reads the answer. */
@@ -57,20 +56,10 @@ function gitFor(ctx) {
             if (!res.ok) return { ok: false, status: res.status, error: String((data && (data.detail || data.error || data.title)) || text || `OpenVibe.Git answered ${res.status}`).slice(0, 300), data };
             return { ok: true, status: res.status, data };
         },
-        /** The person's username (their namespace on Git), from Network; null when it cannot be read. */
-        async username(person) {
-            if (!enabled || !person) return null;
-            if (names.has(person)) return names.get(person);
-            try {
-                const res = await fetchImpl(`${config.networkInternalUrl}/internal/identity/resolve?subject_id=${encodeURIComponent(person)}`, {
-                    headers: { Accept: 'application/json', ...(await resolveTokens.authHeaders()) }, signal: AbortSignal.timeout(10_000),
-                });
-                if (!res.ok) return null;
-                const who = await res.json();
-                const name = who && !who.deleted && typeof who.username === 'string' ? who.username.toLowerCase() : null;
-                if (name) names.set(person, name);
-                return name;
-            } catch { return null; }
+        /** The Git namespace can outlive the account's name. Check ownership and use the returned URL. */
+        owned(row, person) {
+            return Boolean(row && person && row.owner && row.owner.subject === person && typeof row.full_name === 'string' && REPO.test(row.full_name)
+                && row.html_url === `${site}/${row.full_name}` && row.clone_url === `${row.html_url}.git`);
         },
     };
     byFetch.set(fetchImpl, git);

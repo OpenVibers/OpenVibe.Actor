@@ -33,13 +33,15 @@ module.exports = {
         const git = gitFor(ctx);
         const name = String((input && input.name) || '').trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
         if (!name) return { text: JSON.stringify({ error: 'name the repository (letters, numbers and dashes)' }), isError: true };
-        const username = await git.username(person);
-        if (!username) return { text: JSON.stringify({ error: 'your OpenVibe username could not be read, so the repository has no namespace yet; try again in a moment' }), isError: true };
         const out = await git.call('POST', '/repos', person, {
-            name, owner_username: username, description: String((input && input.description) || '').slice(0, 300),
+            name, description: String((input && input.description) || '').slice(0, 300),
             visibility: input && input.private ? 'private' : 'public', starter: ['empty', 'static', 'app'].includes(input && input.starter) ? input.starter : 'empty',
         });
         if (!out.ok) return { text: JSON.stringify({ error: out.error }), isError: true };
+        if (!git.owned(out.data, person) || out.data.visibility !== (input && input.private ? 'private' : 'public')
+            || out.data.full_name.split('/')[1] !== name) {
+            return { text: JSON.stringify({ error: 'Git did not confirm the requested repository and owner' }), isError: true };
+        }
         return { text: JSON.stringify({ created: repoLine(out.data) }) };
     },
 };

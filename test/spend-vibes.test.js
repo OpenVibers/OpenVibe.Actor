@@ -112,6 +112,16 @@ const doneTurn = { content: 'The tip was sent.' };
         const ada = t.network.addUser('ada');
         const owner = `user:${ada.subject}`;
         const creator = 'usr_01JZ7QK9F3M8N2P4R6T8V0X2YB';
+        await check('tip approval keeps its subject, rejects alias or mismatched identity, and ignores arbitrary labels', async () => {
+            const fetchImpl = async () => Response.json({ profile: { creator: { type: 'user', id: creator }, handle: 'bo', display_name: 'OtherUser' } });
+            const found = await spend.resolve(t.config, '@Bo', { fetchImpl });
+            assert.equal(found.target.id, creator);
+            assert.equal(found.label, 'bo (@bo)');
+            assert.ok((await spend.resolve(t.config, '@OldName', { fetchImpl })).error);
+            assert.ok((await spend.resolve(t.config, '@Bo\u200B', { fetchImpl })).error);
+            assert.ok((await spend.resolve(t.config, ' @Bo', { fetchImpl })).error);
+            assert.ok((await spend.resolve(t.config, ada.subject, { fetchImpl })).error);
+        });
         // The spending connector is off until the person turns it on (plan §Z.6): these tests are about what
         // happens once they have.
         await t.get('/api/v1/me/connectors', { as: ada, method: 'PUT', json: { connectors: [{ id: 'money', enabled: true }] }, headers: SAME });

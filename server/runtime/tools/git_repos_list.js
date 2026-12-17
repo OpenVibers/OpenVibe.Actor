@@ -18,9 +18,10 @@ module.exports = {
     async run(input, ctx) {
         const person = personOf(ctx.requester);
         const q = String((input && input.q) || '').slice(0, 100);
-        const out = await gitFor(ctx).call('GET', `/repos?mine=1&sort=updated&limit=50${q ? `&q=${encodeURIComponent(q)}` : ''}`, person);
+        const git = gitFor(ctx);
+        const out = await git.call('GET', `/repos?mine=1&sort=pushed&limit=50${q ? `&q=${encodeURIComponent(q)}` : ''}`, person);
         if (!out.ok) return { text: JSON.stringify({ error: out.error }), isError: true };
         const items = (out.data && (out.data.repos || out.data.items || out.data.repositories)) || [];
-        return { text: JSON.stringify({ repos: items.slice(0, 50).map(repoLine) }) };
+        return { text: JSON.stringify({ repos: items.slice(0, 50).filter((row) => git.owned(row, person)).map(repoLine) }) };
     },
 };
