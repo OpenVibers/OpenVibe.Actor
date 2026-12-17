@@ -785,7 +785,7 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
 ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<textarea name="task" rows="2" maxlength="20000" required placeholder="${placeholder}" aria-label="Message Actor">${text}</textarea>
 <div class="ct-composer-fallback-row"><label class="ct-composer-mode">Mode <select name="mode">${MODE_CHOICES.map(([v, label]) => html`<option value="${v}"${v === mode ? raw(' selected') : ''}>${label}</option>`)}</select></label><button type="submit">Send</button></div>
 </form>`;
-        return raw(`<div class="ct-composer-wrap">${problem ? String(html`<p class="cc-problem" role="alert">${problem}</p>`) : ''}<div class="cc-composer" id="cc-composer" data-cc-composer data-action="${working ? `/chat/${working}/steer` : '/chat'}" data-parent="${parent || ''}" data-mode="${mode}" data-working="${working || ''}" data-max-files="4" data-max-mb="6" data-accept="${ATTACH_ACCEPT}"${text ? ` data-text="${esc(text)}"` : ''}${busy ? ' data-busy="1"' : ''}>${String(fallback)}</div>
+        return raw(`<div class="ct-composer-wrap">${problem ? String(html`<p class="cc-problem" role="alert">${problem}</p>`) : ''}<div class="cc-composer" id="cc-composer" data-cc-composer data-action="${working ? `/chat/${working}/steer` : '/chat'}" tabindex="-1" data-parent="${parent || ''}" data-mode="${mode}" data-working="${working || ''}" data-max-files="4" data-max-mb="6" data-accept="${ATTACH_ACCEPT}"${text ? ` data-text="${esc(text)}"` : ''}${busy ? ' data-busy="1"' : ''}>${String(fallback)}</div>
 <p class="cc-allowance">Actor checks each answer with a second model.${allowance ? ` ${allowance}` : ''}</p></div>`);
     }
 
@@ -844,7 +844,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
-<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
+${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
                 head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live))),
                 turns: turnHtmls.map(String),
