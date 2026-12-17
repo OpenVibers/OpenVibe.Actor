@@ -370,3 +370,6 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 .ct-skip-composer { position: absolute; left: -9999px; }
 .ct-skip-composer:focus { left: 16px; top: 8px; z-index: 20; padding: 8px 12px; border-radius: 8px; background: var(--bg-card, #131c2e); color: inherit; }
 #cc-composer:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; border-radius: 14px; }
+
+/* Task 168 (12-17): a failed turn's Try again and Details must not sit under the sticky composer at 360x844 (#1919/#732). */
+.ovt-main:has(.ovt-turn:last-child .ovt-card.is-bad) > .ovt-dock, .ovt-main:has(.ovt-turn:last-child .ct-ways) > .ovt-dock { position: static; }

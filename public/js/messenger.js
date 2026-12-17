@@ -49,6 +49,24 @@
       })();
     });
   }
+  // Task 168 (12-17): Actor uses the shared session's run picker, not Chat Vibe's site picker.
+  // Label the tile so the choice reads as Actor's run-only model (#1559/#1923).
+  function labelRunModel(root) {
+    if (!root) return;
+    var fix = function () {
+      root.querySelectorAll('.ovse-how-c').forEach(function (b) {
+        var sm = b.querySelector('.ovse-how-t small');
+        if (sm && /^Thinks with\b/.test(sm.textContent.trim())) {
+          sm.textContent = 'Run model';
+          b.title = "Model for your Actor's runs on the next message";
+          var a = b.getAttribute('aria-label');
+          if (a) b.setAttribute('aria-label', a.replace(/^Thinks with:/, "Run model (Actor's runs):"));
+        }
+      });
+    };
+    try { new MutationObserver(fix).observe(root, { childList: true, subtree: true, characterData: true }); } catch (e) { /* old browser */ }
+    fix();
+  }
   var q = null; try { q = new URLSearchParams(location.search); } catch (e) { q = null; }
   var prompt = q ? String(q.get('ask') || q.get('prompt') || '').slice(0, 4000) : '';
   var open = q ? String(q.get('run') || '') : '';
@@ -72,6 +90,7 @@
         title: 'Actor', open: opened,
         onEvent: function (type, d) { if (type === 'session.opened' && d && d.ref) place({ ref: d.ref }); else if (type === 'session.blank') place({ blank: true }); },
       });
+      labelRunModel(host);
       if (prompt && s && typeof s.prefill === 'function') s.prefill(prompt);
       return null;
     });
