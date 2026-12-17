@@ -67,6 +67,15 @@
     try { new MutationObserver(fix).observe(root, { childList: true, subtree: true, characterData: true }); } catch (e) { /* old browser */ }
     fix();
   }
+  function makeSkipTarget(host) {
+    var fix = function () {
+      if (document.getElementById('cc-composer')) return;
+      var box = host.querySelector('textarea, input[type="text"], [contenteditable="true"]');
+      if (box) { box.id = 'cc-composer'; box.setAttribute('tabindex', '-1'); }
+    };
+    try { new MutationObserver(fix).observe(host, { childList: true, subtree: true }); } catch (e) { /* old browser */ }
+    fix();
+  }
   var q = null; try { q = new URLSearchParams(location.search); } catch (e) { q = null; }
   var prompt = q ? String(q.get('ask') || q.get('prompt') || '').slice(0, 4000) : '';
   var open = q ? String(q.get('run') || '') : '';
@@ -91,6 +100,7 @@
         onEvent: function (type, d) { if (type === 'session.opened' && d && d.ref) place({ ref: d.ref }); else if (type === 'session.blank') place({ blank: true }); },
       });
       labelRunModel(host);
+      makeSkipTarget(host);
       if (prompt && s && typeof s.prefill === 'function') s.prefill(prompt);
       return null;
     });
@@ -110,6 +120,7 @@
       open: opened,
       onPlace: place,
     });
+    makeSkipTarget(host);
     if (prompt && page.main && page.main.prefill) page.main.prefill(prompt);
     }, function () { /* ov-run.js did not load: the server-rendered page stays */ });
   }
