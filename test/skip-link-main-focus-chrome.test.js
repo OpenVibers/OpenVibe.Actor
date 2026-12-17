@@ -1,0 +1,39 @@
+'use strict';
+// UI note #2495: in signed-in Chat, Skip to content set #main but left focus on BODY.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const h = require('openvibe-shared/browser-harness');
+const { boot } = require('./helpers/boot');
+if (!h.findChrome()) throw new Error('Chrome is required for skip-link-main-focus-chrome');
+const key = async (p, key, code, vk) => {
+    await p.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+    await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+    await new Promise((r) => setTimeout(r, 30));
+};
+(async () => {
+    const t = await boot();
+    const lea = t.network.addUser('lea');
+    const [name, ...rest] = t.signIn(lea).split('=');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-skip-'));
+    const browser = await h.launch({ tmpDir: tmp });
+    try {
+        const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+        await p.send('Network.setCookie', { name, value: rest.join('='), url: t.base });
+        await p.goto(t.base + '/chat');
+        await p.evaluate('document.activeElement && document.activeElement.blur()');
+        let reached = false;
+        for (let i = 0; i < 12 && !reached; i++) {
+            await key(p, 'Tab', 'Tab', 9);
+            reached = await p.evaluate("String((document.activeElement && document.activeElement.className) || '').split(/\\s+/).includes('skip')");
+        }
+        assert.ok(reached, 'keyboard Tab reaches Skip to content');
+        await key(p, 'Enter', 'Enter', 13);
+        const got = JSON.parse(await p.evaluate(`JSON.stringify({ hash: location.hash, active: document.activeElement && document.activeElement.id, cls: document.activeElement && document.activeElement.className })`));
+        assert.strictEqual(got.hash, '#main');
+        assert.strictEqual(got.active, 'main', `focus moved to main (${got.active || got.cls})`);
+        await p.close();
+        console.log('skip-link-main-focus-chrome: ok focus=' + got.active);
+    } finally { await browser.close(); await t.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+})().catch((e) => { console.error(e); process.exit(1); });
