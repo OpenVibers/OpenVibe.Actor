@@ -21,6 +21,7 @@
  * /auth/me).
  */
 const crypto = require('crypto');
+const { accountLabel } = require('../identity');
 const express = require('express');
 const cache = require('openvibe-shared/cache-policy');
 const { createSsoClient, COOKIES, parseCookies } = require('openvibe-sdk/sso');
@@ -106,7 +107,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             kind: 'user',
             subject,
             username,
-            displayName: typeof claims.display_name === 'string' ? claims.display_name.slice(0, 80) : (username || 'you'),
+            displayName: accountLabel(username, claims.display_name) || 'you',
             role,
             // OpenVibe's owner account says so in the session (Network's own is_owner claim): the owner of this
             // site may change its own settings.

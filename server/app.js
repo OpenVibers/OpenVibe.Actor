@@ -162,7 +162,7 @@ async function createApp(opts = {}) {
     // Waits (plan A2): a wait is a record, not a running loop. The module owns the rows, the matcher, the loop
     // guard and the deadline; the engine parks a run and resumes it when the wait ends.
     const waits = opts.waits || require('./waits').createWaits({
-        s, config, log, now: s.now, engine,
+        s, config, log, now: s.now, engine, fetchImpl,
         events: opts.eventsClient || require('./waits/events').createEventClient({ config, port: config.port, secret: (config.events.secrets || [])[0] || '', log }),
     });
     engine.setWaits(waits);

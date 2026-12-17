@@ -22,8 +22,8 @@ const eventId = () => `evt_01JZ00000000000000000S${String(++n).padStart(4, '0')}
 
 const watchEvent = (recipient, watchId = 'wch_lisbon_flights') => ({ event_id: eventId(), event_type: 'watch.watch.triggered', source: 'watch', at: at(), subject: { type: 'watch', id: watchId },
     payload: { watch_id: watchId, recipient, project_id: null, name: 'Flights to Lisbon', condition: { below: 120 }, observation: { id: 'obs_1', observed_at: at(), value: 99, previous_value: 140 }, fired_at: at() } });
-const liveEvent = (username) => ({ event_id: eventId(), event_type: 'live.stream.started', source: 'live', at: at(), subject: { type: 'stream', id: '2722' },
-    payload: { stream_id: 2722, channel: { username, display_name: username, url: `https://openvibe.live/${username}`, subject: null }, title: 'Building', category: null, protocol: 'webrtc', is_nsfw: false, started_at: at() } });
+const liveEvent = (username, subject = B) => ({ event_id: eventId(), event_type: 'live.stream.started', source: 'live', at: at(), subject: { type: 'stream', id: '2722' },
+    payload: { stream_id: 2722, channel: { username, display_name: username, url: `https://openvibe.live/${username}`, subject: subject && { type: 'user', id: subject } }, title: 'Building', category: null, protocol: 'webrtc', is_nsfw: false, started_at: at() } });
 const releaseEvent = (service) => ({ event_id: eventId(), event_type: 'host.release.published', source: 'host', at: at(), subject: { type: 'release', id: `${service}-r1` },
     payload: { service, release: 'rel_20261102T160000Z_abc123', commit: 'abc123', origin: `https://openvibe.${service}`, deployed_at: at() } });
 
@@ -35,8 +35,14 @@ const releaseEvent = (service) => ({ event_id: eventId(), event_type: 'host.rele
         resumeWithEvent: async (taskId, payload) => { resumed.push({ taskId, payload }); return { id: taskId }; },
         resumeWithNotice: async () => null, failTask: async () => null, notifyWaitTimeout: async () => null,
     };
-    const config = { waits: { perPerson: 20, perTask: 1, perTaskLifetime: 5, deadlineMs: 6 * 60 * 60_000, filterClauses: 4 } };
-    const waits = createWaits({ s, config, log: { warn() {}, log() {}, error() {} }, now: () => clock, engine, events: null });
+    const config = { networkInternalUrl: 'http://network.test', waits: { perPerson: 20, perTask: 1, perTaskLifetime: 5, deadlineMs: 6 * 60 * 60_000, filterClauses: 4 } };
+    const fetchImpl = async (url) => {
+        const name = new URL(url).pathname.split('/').pop();
+        if (name === 'unknown') return Response.json({}, { status: 404 });
+        if (name === 'offline') throw new Error('unavailable');
+        return Response.json({ current: name === 'alias' ? 'maticus' : name, subject_id: B, renamed: name === 'alias' });
+    };
+    const waits = createWaits({ s, config, fetchImpl, log: { warn() {}, log() {}, error() {} }, now: () => clock, engine, events: null });
     let t = 0;
     const mkTask = async (requester = `user:${A}`) => {
         const id = `tsk_01JZ000000000000000000S${String(++t).padStart(3, '0')}`;
@@ -66,14 +72,22 @@ const releaseEvent = (service) => ({ event_id: eventId(), event_type: 'host.rele
             await assert.rejects(wait('watch', 'no spaces allowed'), (e) => e.code === 'actor.wait.target');
         });
 
-        await ok('live: the channel by its username, either spelling; another channel does not wake it', async () => {
+        await ok('live: follow the immutable channel subject, never an alias or a reused name', async () => {
             const w = await wait('live', '@Maticus');
             assert.strictEqual(w.until.topic, 'live.stream.started');
-            assert.deepStrictEqual(w.filter['payload.channel.username'], ['Maticus', 'maticus']);
+            assert.strictEqual(w.filter['payload.channel.subject.id'], B);
+            assert.strictEqual(w.filter['payload.channel.username'], undefined);
             assert.strictEqual(w.line, 'waiting for Maticus to go live');
-            assert.strictEqual(await waits.onEvent(liveEvent('somebody')), 'ignored:no-match');
-            assert.strictEqual(await waits.onEvent(liveEvent('maticus')), 'woken:1');
-            await assert.rejects(wait('live', ''), (e) => e.code === 'actor.wait.target', 'a channel is required');
+            assert.strictEqual(await waits.onEvent(liveEvent('maticus', A)), 'ignored:no-match');
+            assert.strictEqual(await waits.onEvent(liveEvent('maticus', null)), 'ignored:no-match');
+            assert.strictEqual(await waits.onEvent({ ...liveEvent('maticus'), source: 'other' }), 'ignored:no-match');
+            assert.strictEqual(await waits.onEvent(liveEvent('afterrename')), 'woken:1');
+            const legacy = { ...w, filter: { 'payload.channel.username': ['maticus'] } };
+            assert.strictEqual(require('../server/waits/match').matches(legacy, liveEvent('maticus', A)).ok, false);
+            for (const name of ['', 'alias', 'unknown', ' .', '..', 'Kelvin']) {
+                await assert.rejects(wait('live', name), (e) => e.code === 'actor.wait.target');
+            }
+            await assert.rejects(wait('live', 'offline'), (e) => e.code === 'actor.wait.identity_unavailable');
         });
 
         await ok('release: a new release of the named service; another service does not wake it', async () => {
@@ -89,7 +103,8 @@ const releaseEvent = (service) => ({ event_id: eventId(), event_type: 'host.rele
         await ok('an event from before the wait never wakes it', async () => {
             await wait('live', 'latecomer');
             const old = liveEvent('latecomer');
-            old.at = new Date(clock - 60_000).toISOString();
+            old.timestamp = new Date(clock - 60_000).toISOString();
+            delete old.at;
             assert.strictEqual(await waits.onEvent(old), 'ignored:no-match');
         });
 
