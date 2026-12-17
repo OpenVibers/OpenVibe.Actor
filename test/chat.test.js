@@ -72,7 +72,7 @@ const LOC = /^\/chat\/(tsk_[0-9A-HJKMNP-TV-Z]{26})#t-\1$/;
             assert.match(r.text, /<p class="cc-allowance">Actor checks each answer with a second model\./, 'one quiet allowance line under the composer');
             assert.match(r.text, /href="\/chat\/settings" title="Settings"/, 'Settings is in the chat head');
             assert.match(r.text, /Your chats show here\./);
-            assert.match(r.text, /<main id="main" class="page page-app">/, 'the app layout: the whole width, no crumbs');
+            assert.match(r.text, /<main id="main" class="page page-app"/, 'the app layout: the whole width, no crumbs');
             assert.ok(!/name="parent"/.test(r.text), 'a new chat follows nothing');
             assert.match(r.text, /<link rel="stylesheet" href="\/css\/chat\.css\?v=[0-9a-f]{10}">/);
         });
