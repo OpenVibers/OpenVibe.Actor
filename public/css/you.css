@@ -96,3 +96,5 @@
 .ay-bar.is-tucked{transform:translateY(calc(-100% - 12px - 40px * var(--ov-move,1)));opacity:0;pointer-events:none}
 html[data-ov-motion=off] .ay-bar{transition:none}
 .ay-page [id]{scroll-margin-top:calc(var(--ovnav-h,56px) + 84px)}
+/* Task 65 (12-16): at a phone width the four section links wrap, so Computer is not a 22 px slice (#512). */
+@media (max-width: 680px) { .ay-tabs { flex-wrap: wrap; overflow-x: visible; } }
