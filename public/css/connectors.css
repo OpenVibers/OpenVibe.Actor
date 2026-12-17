@@ -53,3 +53,6 @@
 /* Task 65 (12-16): in Abyss the enabled track was white with a white knob; the accent keeps the knob visible (#891). */
 .cn-conn-row .ovk-switch:checked { background: var(--accent, #6aa0ff); }
 .cn-conn-row .ovk-switch::after { background: #fff; }
+
+/* Task 92 (12-16): the enabled connector switch keeps its accent track without a glow on dark settings (#1924). */
+.cn-conn-row .ovk-switch:checked { box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .3); animation: none; }
