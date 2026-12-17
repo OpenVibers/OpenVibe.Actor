@@ -25,14 +25,16 @@ const key = async (p, key, code, vk) => {
         const chat = JSON.parse(await p.evaluate(`new Promise((resolve, reject) => {
             const started = Date.now();
             const wait = () => {
-                const composer = document.querySelector('#cc-composer');
-                if (composer && document.readyState === 'complete') return resolve(JSON.stringify({ composer: Boolean(composer), chat: Boolean(document.querySelector('.chat')) }));
-                if (Date.now() - started > 15000) return reject(new Error('the signed-in Chat composer did not render'));
+                const messenger = document.querySelector('.ac-messenger');
+                const serverComposer = document.querySelector('#cc-composer[data-cc-composer]');
+                const composer = serverComposer || document.querySelector('.ac-messenger textarea, .ac-messenger [contenteditable="true"]');
+                if (composer && (messenger || serverComposer) && document.readyState === 'complete') return resolve(JSON.stringify({ composer: true, messenger: Boolean(messenger), server: Boolean(serverComposer) }));
+                if (Date.now() - started > 15000) return reject(new Error('the signed-in Chat composer did not render (messenger=' + Boolean(messenger) + ', server=' + Boolean(serverComposer) + ')'));
                 setTimeout(wait, 25);
             };
             wait();
         })`));
-        assert.ok(chat.composer && chat.chat, 'signed-in Chat composer rendered before tabbing');
+        assert.ok(chat.composer, 'signed-in Chat composer rendered before tabbing');
         await p.evaluate('document.activeElement && document.activeElement.blur()');
         let reached = false;
         for (let i = 0; i < 12 && !reached; i++) {
@@ -47,4 +49,4 @@ const key = async (p, key, code, vk) => {
         await p.close();
         console.log('skip-link-main-focus-chrome: ok focus=' + got.active);
     } finally { await browser.close(); await t.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
-})().catch((e) => { console.error(e); process.exit(1); });
+})().catch((e) => { process.stderr.write(String((e && e.stack) || e) + '\n'); process.exit(1); });
