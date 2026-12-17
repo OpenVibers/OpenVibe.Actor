@@ -36,7 +36,10 @@ const releaseEvent = (service) => ({ event_id: eventId(), event_type: 'host.rele
         resumeWithNotice: async () => null, failTask: async () => null, notifyWaitTimeout: async () => null,
     };
     const config = { networkInternalUrl: 'http://network.test', waits: { perPerson: 20, perTask: 1, perTaskLifetime: 5, deadlineMs: 6 * 60 * 60_000, filterClauses: 4 } };
-    const fetchImpl = async (url) => {
+    const fetchImpl = async (url, init) => {
+        assert.match(url, /^http:\/\/network\.test\/api\/v1\/users\/names\/[a-z0-9_.-]+$/);
+        assert.equal(init.redirect, 'error');
+        assert.deepStrictEqual(init.headers, { Accept: 'application/json' });
         const name = new URL(url).pathname.split('/').pop();
         if (name === 'unknown') return Response.json({}, { status: 404 });
         if (name === 'offline') throw new Error('unavailable');
