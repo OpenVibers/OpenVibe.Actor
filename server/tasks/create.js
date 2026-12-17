@@ -82,7 +82,14 @@ function turnFields(turnTools, turnConversation, turnModel, turnTier) {
     return { tools, conversation, model, tier };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false }) {
+async function replayTask(s, requester, key, hash) {
+    const prior = await store.byIdempotency(s, requester, key);
+    if (!prior) return null;
+    if (prior.idem_hash !== hash) return { status: 409, code: 'actor.idempotency.conflict', detail: 'This idempotency_key was used for a different task.' };
+    return { status: 200, task: prior };
+}
+
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
@@ -159,13 +166,10 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     }
     const ownSecret = webhooks.some((h) => !h.secret_ref);
 
-    const hash = crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(chosenEngine ? { engine: chosenEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
-    if (body.idempotency_key) {
-        const prior = await store.byIdempotency(s, principal.requester, body.idempotency_key);
-        if (prior) {
-            if (prior.idem_hash !== hash) return { status: 409, code: 'actor.idempotency.conflict', detail: 'This idempotency_key was used for a different task.' };
-            return { status: 200, task: prior };
-        }
+    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(chosenEngine ? { engine: chosenEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
+    if (body.idempotency_key && !watchDelivery) {
+        const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
+        if (prior) return prior;
     }
     const retryAfter = untilMidnight(s.now());
     // A follow-up that says the answer was wrong teaches the router a failure and leaves the person a suggested
@@ -175,6 +179,22 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     // concurrent creations cannot all pass on the same reading and overrun the person's or the operator's cap.
     const out = await s.tx(async () => {
         const { mine, all } = await store.lockSpendToday(s, principal.requester);
+        // Another delivery may have committed between the first lookup and this lock. Its
+        // receipt wins even when that run used up the last slot in the person's allowance.
+        if (body.idempotency_key) {
+            const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
+            if (prior) return prior;
+        }
+        if (watchDelivery && trigger) {
+            // A person may have stopped the routine while the prompt was being prepared.
+            // Hold the card through insertion so that dispatch and removal have a clear order.
+            const current = await triggerStore.get(s, trigger.owner, trigger.id, { lock: true });
+            if (!current || current.agent_id !== trigger.agent_id || current.watch_id !== trigger.watch_id) {
+                return { status: 404, code: 'actor.trigger.not_found', detail: 'No matching trigger for this Watch delivery.' };
+            }
+            if (current.state === 'paused') return { status: 409, code: 'actor.trigger.paused', detail: 'This trigger is paused, so nothing ran.' };
+            if (current.state === 'done') return { status: 409, code: 'actor.trigger.done', detail: 'This goal is done, so nothing ran.' };
+        }
         // Work the person approved for their own machine (agents/approvals.js, a codes.task): OpenVibe.Codes and the
         // person's own keys do it, nothing Actor meters (its rate card is 0), so neither the free allowance nor the
         // operator's cap refuses it (11-18: "Approve and start" answered "You have used today's free allowance" in red).
@@ -250,4 +270,4 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     return out;
 }
 
-module.exports = { createTask, untilMidnight, setSharing };
+module.exports = { createTask, replayTask, untilMidnight, setSharing };

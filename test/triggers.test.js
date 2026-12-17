@@ -284,6 +284,82 @@ async function watchStub() {
             assert.match(history.json().runs[0].why, /^Schedule:/);
         });
 
+        const deliver = async (agent, body) => {
+            const now = Math.floor(Date.now() / 1000);
+            const bearer = serviceAuth.signServiceToken({
+                iss: t.network.url, sub: 'svc:watch', actor_type: 'service', aud: ['openvibe.actor'],
+                cap: ['actor.agent.run'], ns: [], iat: now, exp: now + 300, jti: `tok_${crypto.randomBytes(6).toString('hex')}`,
+            }, t.network.privatePem);
+            return t.get(`/api/v1/me/agents/${agent.id}/run`, { bearer, headers: { 'X-OV-Subject': ada.subject }, json: body });
+        };
+        const scheduled = async () => {
+            const made = await json('POST', '/api/v1/triggers', { agent_id: vibe.id, task: 'check the report', kind: 'schedule', cron: '0 9 * * *', timezone: 'UTC' });
+            assert.strictEqual(made.status, 201, made.text);
+            const trigger_id = made.json().trigger.id;
+            const { watch_id } = await triggerStore.get(s, ada.subject, trigger_id);
+            return { trigger_id, watch_id, input: 'the report changed', idempotency_key: 'watch.' + watch_id + '.0' };
+        };
+
+        await check('concurrent Watch retries create one task and one run; replay survives a changed agent and paused trigger', async () => {
+            const body = await scheduled();
+            const responses = await Promise.all([deliver(vibe, body), deliver(vibe, body)]);
+            assert.deepStrictEqual(responses.map((r) => r.status).sort(), [200, 201]);
+            const id = responses[0].json().id;
+            assert.strictEqual(responses[1].json().id, id);
+            await t.waitFor(id);
+            assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM actor_trigger_runs WHERE trigger_id = $1', [body.trigger_id])), 1);
+            await s.db.query('UPDATE actor_agents SET budget_per_run_usd = 0.04 WHERE id = $1', [vibe.id]);
+            const changed = await deliver(vibe, body);
+            assert.deepStrictEqual([changed.status, changed.json().id], [200, id]);
+            const clash = await deliver(vibe, { ...body, input: 'not the same delivery' });
+            assert.deepStrictEqual([clash.status, clash.json().code], [409, 'actor.idempotency.conflict']);
+            await call('POST', `/api/v1/triggers/${body.trigger_id}/pause`);
+            const replay = await deliver(vibe, body);
+            assert.deepStrictEqual([replay.status, replay.json().id], [200, id]);
+            const fresh = await deliver(vibe, { ...body, idempotency_key: body.idempotency_key + '.next' });
+            assert.deepStrictEqual([fresh.status, fresh.json().code], [409, 'actor.trigger.paused']);
+        });
+
+        await check('Watch rechecks the trigger inside the insertion transaction, including for old senders without keys', async () => {
+            const body = await scheduled();
+            delete body.idempotency_key;
+            const tasks = require('../server/tasks/store');
+            const lock = tasks.lockSpendToday;
+            try {
+                // Put the pause after the initial lookup, just as the delivery enters the admission gate.
+                tasks.lockSpendToday = async (...args) => {
+                    const result = await lock(...args);
+                    await triggerStore.update(s, ada.subject, body.trigger_id, { state: 'paused' });
+                    return result;
+                };
+                const blocked = await deliver(vibe, body);
+                assert.deepStrictEqual([blocked.status, blocked.json().code], [409, 'actor.trigger.paused']);
+                assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM actor_trigger_runs WHERE trigger_id = $1', [body.trigger_id])), 0);
+            } finally {
+                tasks.lockSpendToday = lock;
+            }
+        });
+
+        await check('Watch must not turn a deleted, mismatched or undone trigger into an unbound agent run', async () => {
+            const first = await scheduled();
+            const other = await scheduled();
+            const before = await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1', [owner]);
+            assert.strictEqual((await call('DELETE', `/api/v1/triggers/${first.trigger_id}?undo=1`)).status, 200);
+            assert.strictEqual(await triggerStore.get(s, ada.subject, first.trigger_id), null);
+            for (const [agent, body] of [[vibe, first], [vibe, { ...first, watch_id: other.watch_id }],
+                [vibe, { ...other, watch_id: first.watch_id }], [full, other]]) {
+                const blocked = await deliver(agent, body);
+                assert.deepStrictEqual([blocked.status, blocked.json().code], [404, 'actor.trigger.not_found']);
+            }
+            assert.strictEqual(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1', [owner]), before);
+            const standalone = { watch_id: ids.newId('watch'), input: 'watch without a trigger', idempotency_key: 'watch.standalone.0' };
+            const one = await deliver(vibe, standalone);
+            const next = await deliver(vibe, { ...standalone, idempotency_key: 'watch.standalone.1' });
+            assert.deepStrictEqual([one.status, next.status], [201, 201]);
+            assert.notStrictEqual(one.json().id, next.json().id);
+            await Promise.all([t.waitFor(one.json().id), t.waitFor(next.json().id)]);
+        });
+
     } finally {
         await t.close();
         await watch.close();
