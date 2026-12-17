@@ -20,6 +20,7 @@ const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9A
             close: async () => {},
             run: async () => {
                 if (state.loop === 'spent') throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
+                if (state.loop === 'budget') throw Object.assign(new Error('Run budget reached.'), { status: 402, code: 'actor.provider.error' });
                 if (state.loop === 'broken') throw Object.assign(new Error('upstream broke'), { status: 500, code: 'actor.provider.error' });
                 return { text: 'Done.', sources: [], evidence: [], model: 'fake' };
             },
@@ -72,6 +73,37 @@ const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9A
             assert.strictEqual(row.state, 'succeeded', row.error_detail);
             assert.deepStrictEqual(resultOf(row).route, { road: 'own-computer', where: 'Studio PC', because: 'the free AI was used up' });
             assert.deepStrictEqual(state.codesAsked, ['Say hello in French']);
+        });
+
+        await check('a chosen model is not replaced by Codes on a spent allowance, before or after the turn', async () => {
+            state.machines = [{ id: 'dev_1', name: 'Studio PC', online: true }]; state.codes = 'ok'; state.codesAsked = [];
+            state.loop = 'spent';
+            const { allowanceFor, chat, ownKeyFor } = t.ctx.models;
+            let keyLookups = 0;
+            t.ctx.models.chat = async () => { throw Object.assign(new Error(SPENT), { code: 'ai.allowance_spent' }); };
+            t.ctx.models.ownKeyFor = async () => { keyLookups++; return null; };
+            try {
+                for (const [kind, left] of [['model', null], ['agent', null], ['agent', 0]]) {
+                    t.ctx.models.allowanceFor = async () => left == null ? null : { left, unlimited: false };
+                    const r = await t.get('/api/v1/tasks', { as: ada, json: { task: 'Say hello in French', engine: { kind, model: 'example/brain' } }, headers: SAME });
+                    assert.ok(r.status < 300, r.text);
+                    const row = await t.waitFor(r.json().id);
+                    assert.strictEqual(row.state, 'failed', kind + ': no alternate engine');
+                    assert.match(row.error_detail, /free AI allowance/);
+                    assert.deepStrictEqual(state.codesAsked, []);
+                    assert.strictEqual(keyLookups, 0);
+                }
+            } finally {
+                Object.assign(t.ctx.models, { allowanceFor, chat, ownKeyFor });
+            }
+        });
+
+        await check('a run budget refusal is not a spent allowance', async () => {
+            state.loop = 'budget'; state.codesAsked = [];
+            const row = await t.waitFor(await create('Budgeted turn'));
+            assert.strictEqual(row.state, 'failed');
+            assert.match(row.error_detail, /Run budget reached/);
+            assert.deepStrictEqual(state.codesAsked, []);
         });
 
         await check('another failure is never rerouted', async () => {

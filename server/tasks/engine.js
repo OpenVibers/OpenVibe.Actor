@@ -25,6 +25,7 @@ const store = require('./store');
 const stills = require('./stills');
 const looks = require('../agents/looks');
 const modelPrefs = require('../runtime/model-prefs');
+const { allowanceSpent, autoModel, autoChoice, autoTier } = require('../runtime/allowance');
 // The one order a turn is routed by (plan §AD.17): Actor walks it; the Frame answers it for the composer's chip.
 const roads = require('openvibe-sdk/agents/roads');
 // The person's own model choice rides with the models layer (plan L55 C3). A stand-in models object (a test's)
@@ -71,10 +72,6 @@ function parseTurnTools(value) {
         return v.filter((n) => typeof n === 'string');
     } catch { return null; }
 }
-
-// OpenVibe.AI's spent free allowance, however it reached the loop (Exchange's 402, the router's ai.allowance_spent).
-const allowanceSpent = (err) => Boolean(err) && (err.status === 402 || err.code === 'ai.allowance_spent'
-    || /\bai\.allowance_spent\b|free AI allowance[^.]{0,80}\bspent\b/i.test(String(err.message || '')));
 
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
@@ -639,6 +636,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // The engine the person chose (server/engines; the owner, 11-16: "use an agent or harness or model system or a
             // decisions API or swap between and benchmark"). A harness is a coding run whatever the class says.
             const chosenEngine = engineOf(row);
+            // Apply the same route constraint before a turn and after a refusal. A refused pin is
+            // not permission to replace the requested model with a key or a Codes harness.
+            const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
+            const automatic = row.mode !== 'private' && row.agent !== 'open-model' && autoModel(row.model)
+                && autoModel(chosenEngine?.model) && autoTier(tier, config.ai?.models?.[tier]);
             if (chosenEngine && chosenEngine.kind === 'harness') cls = 'code';
             if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', text: `This is a "${cls}" task.` });
             // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
@@ -668,7 +670,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // One model (Chat mode) is one small call and is not held; a coding run is Codes', not the allowance's.
             let freeShortKey = null;
             const loopTurn = !(chosenEngine && ['model', 'decisions', 'harness'].includes(chosenEngine.kind)) && cls !== 'code';
-            if (!resume && !fork && loopTurn && runsOn !== 'computer' && !fromChat && row.mode !== 'private' && String(row.requester || '').startsWith('user:')
+            if (!resume && !fork && loopTurn && runsOn !== 'computer' && !fromChat && automatic && String(row.requester || '').startsWith('user:')
                 && models && typeof models.allowanceFor === 'function') {
                 const need = Math.max(1000, Number(config.freeTurnTokens) || 12000);
                 let leftWords = '';
@@ -726,7 +728,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (signal.aborted) throw err;
                     // Chat mode finds a way too (plan §AD.17): the free AI spent and no key of theirs answered (models.js
                     // tried them), the same words go to their own computer, as the loop's do.
-                    if (allowanceSpent(err)) {
+                    if (automatic && allowanceSpent(err)) {
                         const taken = await ownComputerRoad(err, { cls, fromChat });
                         if (taken) return taken;
                     }
@@ -911,7 +913,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // The route always finds a way (plan §AD.17; the owner, 11-17: "it can use different harnesses …
                     // smart"): OpenVibe's free AI is spent and no key of the person's answered (runtime/models.js tried
                     // them), so the same task goes to their own computer through Codes, on the sign-ins there.
-                    if (allowanceSpent(err)) {
+                    if (automatic && autoChoice(choice) && allowanceSpent(err)) {
                         controls.delete(id);
                         const taken = await ownComputerRoad(err, { cls, fromChat });
                         if (taken) return taken;
