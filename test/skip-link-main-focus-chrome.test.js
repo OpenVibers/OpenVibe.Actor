@@ -22,6 +22,17 @@ const key = async (p, key, code, vk) => {
         const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
         await p.send('Network.setCookie', { name, value: rest.join('='), url: t.base });
         await p.goto(t.base + '/chat');
+        const chat = JSON.parse(await p.evaluate(`new Promise((resolve, reject) => {
+            const started = Date.now();
+            const wait = () => {
+                const composer = document.querySelector('#cc-composer');
+                if (composer && document.readyState === 'complete') return resolve(JSON.stringify({ composer: Boolean(composer), chat: Boolean(document.querySelector('.chat')) }));
+                if (Date.now() - started > 15000) return reject(new Error('the signed-in Chat composer did not render'));
+                setTimeout(wait, 25);
+            };
+            wait();
+        })`));
+        assert.ok(chat.composer && chat.chat, 'signed-in Chat composer rendered before tabbing');
         await p.evaluate('document.activeElement && document.activeElement.blur()');
         let reached = false;
         for (let i = 0; i < 12 && !reached; i++) {
