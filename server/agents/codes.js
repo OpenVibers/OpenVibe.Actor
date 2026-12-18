@@ -130,25 +130,24 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
 
     /**
      * A private repository on OpenVibe Git for work that names none: in the person's namespace, named from the words and
-     * this task's id (so a retry finds the same one instead of making another), begun with a README. → its https address,
+     * this task's id and begun with a README. → its https address,
      * or null when Git cannot (not connected, no username, refused).
      */
     async function scratchRepo(task, person, taskId, emit) {
         let git;
         try { git = require('../runtime/tools/_git').gitFor({ config, fetch: fetchImpl }); } catch { return null; }
         if (!git || !git.enabled) return null;
-        const username = await git.username(person).catch(() => null);
-        if (!username) return null;
         const STOP = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'into', 'make', 'build', 'write', 'create', 'please', 'some', 'code', 'test', 'small', 'simple']);
         const words = String(task).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter((w) => w.length > 2 && !STOP.has(w)).slice(0, 4).join('-') || 'work';
         const tail = String(taskId || Date.now().toString(36)).toLowerCase().replace(/[^a-z0-9]/g, '').slice(-6);
         const name = `${words}-${tail}`.slice(0, 80);
-        const site = String((config.services && config.services.gitPublicUrl) || 'https://git.openvibe.codes').replace(/\/+$/, '');
-        const out = await git.call('POST', '/repos', person, { name, owner_username: username, description: `Made by Actor for: ${String(task).replace(/\s+/g, ' ').slice(0, 200)}`, visibility: 'private', starter: 'empty' }).catch((err) => ({ ok: false, error: String(err && err.message) }));
-        const exists = !out.ok && /exist|taken|already/i.test(String(out.error || ''));
-        if (!out.ok && !exists) return null;
-        const url = (out.ok && out.data && out.data.html_url) || `${site}/${username}/${name}`;
-        try { await emit({ step: 'text', text: `${exists ? 'Working in' : 'Made a private repository for this work:'} ${url}` }); } catch { /* the step is a courtesy */ }
+        const out = await git.call('POST', '/repos', person, { name, description: `Made by Actor for: ${String(task).replace(/\s+/g, ' ').slice(0, 200)}`, visibility: 'private', starter: 'empty' }).catch((err) => ({ ok: false, error: String(err && err.message) }));
+        // A collision is not a receipt: a namespace may belong to a different person after a rename.
+        // Never manufacture an address, or continue work in an unconfirmed repository.
+        if (!out.ok || !git.owned(out.data, person) || out.data.visibility !== 'private'
+            || out.data.full_name.split('/')[1] !== name) return null;
+        const url = out.data.html_url;
+        try { await emit({ step: 'text', text: `Made a private repository for this work: ${url}` }); } catch { /* courtesy */ }
         return url;
     }
 

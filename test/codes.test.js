@@ -105,8 +105,11 @@ const run = (codes, extra = {}) => {
             const made = [];
             const fetchImpl = async (url, init = {}) => {
                 const u = new URL(url);
-                if (u.hostname === 'git.test') { made.push({ path: u.pathname, body: init.body ? JSON.parse(init.body) : null }); return new Response(JSON.stringify({ full_name: 'ada/unittest-example-r9r9r9', html_url: 'https://git.openvibe.codes/ada/unittest-example-r9r9r9', visibility: 'private' }), { status: 201, headers: { 'content-type': 'application/json' } }); }
-                if (u.pathname.startsWith('/api/v1/identity') || u.pathname.startsWith('/api/v1/subjects') || /resolve/.test(u.pathname)) return new Response(JSON.stringify({ subject: ME, username: 'ada', user: { username: 'ada' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+                if (u.hostname === 'git.test') {
+                    const body = JSON.parse(init.body);
+                    made.push({ path: u.pathname, body });
+                    return Response.json({ owner: { subject: ME }, full_name: `adadev/${body.name}`, html_url: `https://git.openvibe.codes/adadev/${body.name}`, clone_url: `https://git.openvibe.codes/adadev/${body.name}.git`, visibility: 'private' }, { status: 201 });
+                }
                 return f.fetchImpl(url, init);
             };
             const withGit = { ...config, services: { ...config.services, gitUrl: 'http://git.test' } };
@@ -116,11 +119,20 @@ const run = (codes, extra = {}) => {
             assert.ok(out && out.text, 'Codes ran');
             const repoMade = made.find((x) => x.path.endsWith('/repos'));
             assert.ok(repoMade, JSON.stringify(made));
-            assert.deepStrictEqual([repoMade.body.visibility, repoMade.body.starter, repoMade.body.owner_username], ['private', 'empty', 'ada']);
+            assert.deepStrictEqual([repoMade.body.visibility, repoMade.body.starter, repoMade.body.owner_username], ['private', 'empty', undefined]);
             assert.match(repoMade.body.name, /^unittest-example-python-[a-z0-9]{6}$/);
             const started = f.calls.find((x) => x.path === '/api/v1/tasks' && x.method === 'POST');
-            assert.strictEqual(started.body.repo, 'https://git.openvibe.codes/ada/unittest-example-r9r9r9');
-            assert.ok(said.some((e) => /Made a private repository for this work: https:\/\/git\.openvibe\.codes\/ada\//.test(e.text || '')), JSON.stringify(said));
+            assert.strictEqual(started.body.repo, `https://git.openvibe.codes/adadev/${repoMade.body.name}`);
+            assert.ok(said.some((e) => /Made a private repository for this work: https:\/\/git\.openvibe\.codes\/adadev\//.test(e.text || '')), JSON.stringify(said));
+        }
+        for (const status of [409, 201]) {
+            const f = fakeCodes();
+            const fetchImpl = async (url, init) => new URL(url).hostname === 'git.test'
+                ? Response.json({ detail: 'Already exists', owner: { subject: 'usr_01M4W5JBFEG3QG9ER8W1A2K0RZ' }, visibility: 'private' }, { status })
+                : f.fetchImpl(url, init);
+            const other = createCodes({ config: { ...config, services: { ...config.services, gitUrl: 'http://git.test' } }, fetchImpl, tokens });
+            await assert.rejects(run(other, { task: 'fix my code' }), (e) => e.code === 'actor.task.no_repo');
+            assert.ok(!f.calls.some((call) => call.path === '/api/v1/tasks'));
         }
         const none = fakeCodes({ start: 409, startBody: { code: 'codes.no_project', detail: 'no /run task yet' } });
         await assert.rejects(run(createCodes({ config, fetchImpl: none.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })), /openvibe\.link\/machines.*openvibe\.codes\/run/);

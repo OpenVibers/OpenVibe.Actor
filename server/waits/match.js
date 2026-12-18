@@ -82,8 +82,14 @@ function matches(wait, event) {
     const filter = (wait && wait.filter) || {};
     const type = String((event && event.event_type) || '');
     if (!topicMatches(until.topic, type)) return { ok: false, why: 'topic' };
+    if (until.topic === 'live.stream.started') {
+        // Pre-upgrade username-only waits cannot be attributed safely; let their bounded deadline handle them.
+        const channel = event.payload && event.payload.channel;
+        if (event.source !== 'live' || !channel || !channel.subject || channel.subject.type !== 'user'
+            || !filter['payload.channel.subject.id']) return { ok: false, why: 'identity' };
+    }
     if (until.from) {
-        const at = Date.parse(String((event && event.at) || ''));
+        const at = Date.parse(String((event && (event.timestamp || event.at)) || ''));
         const from = Date.parse(String(until.from));
         if (Number.isFinite(at) && Number.isFinite(from) && at < from) return { ok: false, why: 'from' };
     }

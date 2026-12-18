@@ -25,6 +25,7 @@
  * A task is visible to its requester only (or to tokens of the project it belongs to); anyone else gets 404, the same
  * as a task that does not exist. Creating one goes through tasks/create.js (money limits before any work).
  */
+const crypto = require('crypto');
 const express = require('express');
 const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
@@ -34,7 +35,7 @@ const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
 const { heuristic } = require('../agents/classify');
 const { route, MODES } = require('../agents/router');
-const { createTask } = require('../tasks/create');
+const { createTask, replayTask } = require('../tasks/create');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
 const personal = require('../agents/personal');
@@ -624,20 +625,54 @@ function createApi(ctx) {
         if (out.error) return problem(req, res, out.status || 404, 'actor.skill.not_found', out.error);
         res.status(204).end();
     });
-    r.post('/me/agents/:id/run', principal.requireCapability('actor.agent.run'), owner, limits.budget('actor.agent.run'), async (req, res) => {
-        const row = await loadAgent(req, res); if (!row) return;
+    const isWatchRun = (req) => Boolean(req.principal && req.principal.kind === 'app' && req.principal.via === 'service:watch');
+    const validWatchKey = (key) => typeof key === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(key);
+    // Authenticated read-only replay is not a new run. The app's per-address limit still covers this route.
+    const replayWatchRun = async (req, res, next) => {
         const body = req.body || {};
-        // Watch wakes an agent when a trigger fires. That run is origin routine and inherits the trigger's own level,
-        // never more: the trigger was made in a person's thread at that thread's level. A person pressing Run now on
-        // the agent page is still origin person.
-        const viaWatch = Boolean(req.principal && req.principal.kind === 'app' && req.principal.via === 'service:watch');
+        if (!isWatchRun(req) || !validWatchKey(body.idempotency_key)) return next();
+        const row = await loadAgent(req, res); if (!row) return;
+        // A delivery's identity is its frozen request, not today's agent notes, skills or budget.
+        const digest = (parts) => crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+        const key = 'watch-agent:' + digest([row.id, body.idempotency_key]);
+        const hash = digest(['watch-agent', row.id, body.watch_id, body.trigger_id, body.input || '']);
+        const prior = await replayTask(s, row.owner, key, hash);
+        if (prior && prior.code) return problem(req, res, prior.status, prior.code, prior.detail);
+        if (prior) {
+            res.set('Location', `/api/v1/tasks/${prior.task.id}`);
+            return res.status(200).json(await wireTask(prior.task));
+        }
+        res.locals.watchRun = { row, key, hash };
+        next();
+    };
+    r.post('/me/agents/:id/run', principal.requireCapability('actor.agent.run'), owner, replayWatchRun, limits.budget('actor.agent.run'), async (req, res) => {
+        const priorLookup = res.locals.watchRun;
+        const row = priorLookup ? priorLookup.row : await loadAgent(req, res); if (!row) return;
+        const body = req.body || {};
+        // Watch wakes an agent at its trigger's level. A person pressing Run now is still origin person.
+        const viaWatch = isWatchRun(req);
+        if (viaWatch && body.idempotency_key != null && !validWatchKey(body.idempotency_key)) {
+            return problem(req, res, 422, 'actor.task.invalid', 'Invalid Watch idempotency key.');
+        }
         const trigger = viaWatch && triggers
             ? await triggers.forDelivery(row.owner, { triggerId: body.trigger_id, watchId: body.watch_id })
             : null;
+        // An explicit trigger must still match this agent and subscription. A standalone Watch
+        // action has no trigger_id and continues to work without a card.
+        if (viaWatch && ((body.trigger_id != null && (!trigger || trigger.id !== body.trigger_id)) ||
+            (trigger && (!trigger.watch_id || trigger.agent_id !== row.id || (body.watch_id != null && trigger.watch_id !== body.watch_id))))) {
+            return problem(req, res, 404, 'actor.trigger.not_found', 'No matching trigger for this Watch delivery.');
+        }
         if (trigger && trigger.state === 'paused') return problem(req, res, 409, 'actor.trigger.paused', 'This trigger is paused, so nothing ran. Resume it on its card.');
         if (trigger && trigger.state === 'done') return problem(req, res, 409, 'actor.trigger.done', 'This goal is done, so nothing ran.');
+        // Carry the exact authorized binding, not a later unlocked read of this trigger.
+        const watchDelivery = viaWatch ? {
+            key: priorLookup?.key, hash: priorLookup?.hash,
+            binding: trigger && { id: trigger.id, agentId: row.id, watchId: trigger.watch_id },
+        } : null;
         const out = await personal.run(ctx, row, body.input || '', {
             origin: viaWatch ? 'routine' : 'person',
+            watchDelivery, idempotencyKey: watchDelivery && watchDelivery.key,
             level: trigger ? trigger.level : null,
             triggerId: trigger ? trigger.id : null,
             goal: trigger ? trigger.goal : null,
@@ -646,7 +681,7 @@ function createApi(ctx) {
         });
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         res.set('Location', `/api/v1/tasks/${out.task.id}`);
-        res.status(201).json(await wireTask(out.task));
+        res.status(out.status).json(await wireTask(out.task));
     });
     r.get('/me/agents/:id/runs', principal.requireCapability('actor.agent.run'), owner, limits.reads('actor.agent.run'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;

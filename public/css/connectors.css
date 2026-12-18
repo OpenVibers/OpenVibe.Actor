@@ -50,3 +50,9 @@
 .rp-now { margin: 0 0 8px; font-size: 14px; color: var(--text-secondary, #a8b3c7); }
 .rp-now b { color: var(--text-primary, #e6edf7); }
 .rp-preset.is-current b::after { content: " · In use"; color: var(--accent, #6aa0ff); font-size: 12.5px; font-weight: 700; }
+/* Task 168 (12-17): the enabled connector switch keeps a clear track and white knob with no outer halo or broad knob glow
+   on dark themes (Abyss' light accent mixed into the page surface; #891/#1924). */
+.cn-conn-row .ovk-switch:checked { background: color-mix(in srgb, var(--accent, #6aa0ff) 60%, var(--bg-primary, #0a0f1c)); }
+.cn-conn-row .ovk-switch::after { background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
+.cn-conn-row .ovk-switch:checked { box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .35), inset 0 -1px 0 rgba(255, 255, 255, .12); animation: none; }
+.cn-conn-row .ovk-switch:checked::after { box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }

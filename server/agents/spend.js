@@ -19,6 +19,7 @@
  * Vibes are whole (Billing's bits, one bit to the cent): an allowance and a tip are integers, never fractions.
  */
 
+const { accountLabel } = require('../identity');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 // A week's allowance in Vibes: 100,000 Vibes is 1,000 USD of creator value at Billing's rate (100 bits to the dollar).
 const MAX_ALLOWANCE = 100_000;
@@ -100,14 +101,15 @@ async function check(s, { owner, agentId, amount }) {
  * says the page's minimum tip: paying less would be refused there, so it is refused here before the person sees a
  * card. Nothing is guessed: a name that names nobody is refused, because money must never go to the wrong person.
  *
- * The label always carries the handle (a display name is not unique: anyone can call themselves "Josh"), and the
+ * The label carries the confirmed current handle (not an unrelated legacy display name), and the
  * usr_ id too when the tip named an id. The subject is what the checkout names: a handle can be renamed, a subject
  * cannot.
  */
 async function resolve(config, to, { fetchImpl = globalThis.fetch, signal = null } = {}) {
-    const value = text(to, 120);
+    const value = typeof to === 'string' ? to : '';
     const namedId = SUBJECT.test(value);
-    const handle = value.replace(/^@/, '').trim().toLowerCase();
+    const raw = value.replace(/^@/, '');
+    const handle = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,39}$/.test(raw) ? raw.toLowerCase() : '';
     if (!namedId && !handle) return { error: 'Who receives the tip? Give the creator\'s OpenVibe account id (usr_…) or their OpenVibe page name.' };
     const base = config && config.services ? config.services.tipsUrl : '';
     if (!base) return { error: 'This server cannot reach OpenVibe.Tips, so no tip can be paid.' };
@@ -115,6 +117,7 @@ async function resolve(config, to, { fetchImpl = globalThis.fetch, signal = null
     let res;
     try {
         res = await fetchImpl(`${base}/api/v1/profiles/${encodeURIComponent(ref)}`, {
+            redirect: 'error',
             headers: { Accept: 'application/json' },
             signal: signal || AbortSignal.timeout(8_000),
         });
@@ -129,13 +132,13 @@ async function resolve(config, to, { fetchImpl = globalThis.fetch, signal = null
     const profile = data && data.profile ? data.profile : null;
     const creator = profile && profile.creator ? profile.creator : null;
     const subject = creator && typeof creator.id === 'string' ? creator.id : null;
-    const foundHandle = text(profile && profile.handle, 40);
-    if (!subject || !SUBJECT.test(subject) || !foundHandle) {
+    const foundHandle = profile && typeof profile.handle === 'string' && /^[a-z0-9][a-z0-9_.-]{0,39}$/.test(profile.handle) ? profile.handle : null;
+    if (!subject || !SUBJECT.test(subject) || creator.type !== 'user' || !foundHandle || (namedId ? value !== subject : handle !== foundHandle)) {
         return { error: `No OpenVibe page or person is called "${ref}". A tip needs the creator's account id (usr_…) or their OpenVibe page name.` };
     }
-    const name = text(profile.display_name, 80) || foundHandle;
+    const name = accountLabel(foundHandle, profile.display_name);
     const label = `${name} (@${foundHandle})${namedId ? ` · ${subject}` : ''}`;
-    const target = { service: 'tips', type: 'creator', id: foundHandle, label: text(label, 200) };
+    const target = { service: 'tips', type: 'creator', id: subject, label: text(label, 200) };
     const tipMin = Number(profile.minimums && profile.minimums.tip);
     return {
         subject, label: text(label, 200), target, named_id: namedId,

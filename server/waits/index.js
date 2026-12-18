@@ -41,10 +41,11 @@ const SOURCES = {
 const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
 const JOB_RE = /^job_[0-9A-HJKMNP-TV-Z]{26}$/;
 const WATCH_RE = /^[A-Za-z0-9_-]{4,64}$/;
-const CHANNEL_RE = /^[A-Za-z0-9_-]{2,40}$/;
+const CHANNEL_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SERVICE_RE = /^[a-z][a-z0-9-]{1,40}$/;
 
-function createWaits({ s, config, log = console, now = () => Date.now(), events = null, engine = null }) {
+function createWaits({ s, config, log = console, now = () => Date.now(), events = null, engine = null, fetchImpl = globalThis.fetch }) {
     const L = limits(config);
     const iso = (ms) => new Date(ms).toISOString();
     const personOf = (requester) => {
@@ -52,6 +53,26 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
         const i = r.indexOf(':');
         return i < 0 ? r : r.slice(i + 1);
     };
+
+    // Resolve once before parking the task. Subscription filters never follow a mutable label.
+    async function liveSubject(name) {
+        const base = String(config.networkInternalUrl || '').replace(/\/+$/, '');
+        const key = name.toLowerCase();
+        const missing = () => Object.assign(new Error('name a current OpenVibe channel, not an old or unknown handle'), { code: 'actor.wait.target' });
+        let res, identity;
+        try {
+            res = await fetchImpl(`${base}/api/v1/users/names/${encodeURIComponent(key)}`, {
+                headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(3000),
+            });
+            if (res.status === 200) identity = await res.json();
+        } catch { /* no unverified fallback */ }
+        if (res && res.status === 404) throw missing();
+        if (!identity || typeof identity.subject_id !== 'string' || !USER_SUBJECT.test(identity.subject_id)) {
+            throw Object.assign(new Error('the channel identity could not be confirmed; try again later'), { code: 'actor.wait.identity_unavailable' });
+        }
+        if (identity.renamed !== false || identity.current !== key) throw missing();
+        return identity.subject_id;
+    }
 
     /** The distinct topic patterns the open waits want: one subscription and one cursor each. */
     async function topics() {
@@ -114,10 +135,9 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
                 filter['payload.watch_id'] = id;
             }
         } else if (source === 'live') {
-            const name = String(target || '').trim().replace(/^@/, '');
-            if (!CHANNEL_RE.test(name)) throw Object.assign(new Error('a Live wait names the channel by its username'), { code: 'actor.wait.target' });
-            // Live's usernames are matched as Live writes them; the two common spellings are both accepted.
-            filter['payload.channel.username'] = [...new Set([name, name.toLowerCase()])];
+            const name = String(target || '').replace(/^@/, '');
+            if (!CHANNEL_RE.test(name) || name === '.' || name === '..') throw Object.assign(new Error('a Live wait names the channel by its username'), { code: 'actor.wait.target' });
+            filter['payload.channel.subject.id'] = await liveSubject(name);
         } else if (source === 'release') {
             const service = String(target || '').trim().toLowerCase();
             if (!SERVICE_RE.test(service)) throw Object.assign(new Error('a release wait names the service, for example live or chat'), { code: 'actor.wait.target' });
