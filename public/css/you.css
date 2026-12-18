@@ -45,7 +45,7 @@
 /* What needs the person comes first and says so. */
 .ay-page[data-state=waiting] #ay-asks{border-color:color-mix(in srgb,var(--warning,#fbbf24) 50%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--warning,#fbbf24) 12%,transparent)}
 /* The chips that jump to the page's sections. */
-.ay-tabs{grid-column:1/-1;display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;margin:0 -2px;padding:2px}
+.ay-tabs{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;overflow-x:visible;min-width:0;max-width:100%;margin:0 -2px;padding:2px}
 .ay-tabs::-webkit-scrollbar{display:none}
 .ay-tab{display:inline-flex;align-items:center;gap:7px;flex:none;min-height:44px;padding:0 14px;border-radius:999px;border:1px solid var(--border,rgba(255,255,255,.1));background:color-mix(in srgb,var(--text-primary,#e6edf7) 4%,transparent);color:var(--text-secondary,#96a7c2);font-size:.88rem;font-weight:700;text-decoration:none;transition:color .15s ease,border-color .15s ease}
 .ay-tab .ovk-i{width:16px;height:16px;color:var(--accent,#3b82f6)}
@@ -96,3 +96,4 @@
 .ay-bar.is-tucked{transform:translateY(calc(-100% - 12px - 40px * var(--ov-move,1)));opacity:0;pointer-events:none}
 html[data-ov-motion=off] .ay-bar{transition:none}
 .ay-page [id]{scroll-margin-top:calc(var(--ovnav-h,56px) + 84px)}
+/* Task 168 (12-17): the section rail wraps at every width, so Computer is never clipped in a scroll rail (#1920/#512). */

@@ -67,6 +67,9 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'chat.js'), 'utf8');
             assert.ok(!/data-cc-model|modelChip/.test(js), 'no model chip in the chat script');
             assert.match(js, /data-cc-composer/, 'the chat script mounts composer v2');
+            const messenger = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'messenger.js'), 'utf8');
+            assert.match(messenger, /Run model/, 'the shared session tile labels Actor\'s run-only model choice clearly');
+            assert.match((await t.get('/chat/model', { as: kim })).text, /Actor's run-only model choice/, 'the model page says the choice is run-only');
             assert.strictEqual((await t.get('/api/v1/me/model', { as: kim })).status, 200, 'the model API is still there');
         });
     } finally {

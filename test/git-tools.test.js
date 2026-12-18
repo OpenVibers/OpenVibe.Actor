@@ -5,7 +5,7 @@
  * git_repo_create, git_files_write, git_change_open.
  *
  * Actor calls Git with its own service token (audience openvibe.git) and names the person in X-OV-Subject; a repository
- * is made in the person's namespace (their username, read from Network). Writes are acting calls.
+ * is made in the person's namespace (selected by Git given the subject). Writes are acting calls.
  */
 const assert = require('assert');
 const { createRegistry } = require('../server/runtime/tools');
@@ -48,14 +48,15 @@ const registry = () => createRegistry({ strict: true, log: { warn() {}, log() {}
     });
 
     await check('a repository is made in the person\'s namespace, as them, with Actor\'s own Git token', async () => {
-        const git = fakeGit((c, reply) => (c.method === 'POST' && c.path === '/api/v1/repos' ? reply(201, { full_name: `ada/${c.body.name}`, html_url: `https://git.openvibe.codes/ada/${c.body.name}`, clone_url: 'x', visibility: c.body.visibility, default_branch: 'main' }) : reply(404, {})));
+        const git = fakeGit((c, reply) => (c.method === 'POST' && c.path === '/api/v1/repos' ? reply(201, { owner: { subject: ME }, full_name: `ada/${c.body.name}`, html_url: `https://git.openvibe.codes/ada/${c.body.name}`, clone_url: `https://git.openvibe.codes/ada/${c.body.name}.git`, visibility: c.body.visibility, default_branch: 'main' }) : reply(404, {})));
         const out = JSON.parse((await registry().run('git_repo_create', { name: 'My Portfolio!', private: true, starter: 'static' }, ctxFor(git.fetchImpl))).text);
         const c = git.calls[0];
-        assert.deepStrictEqual([c.body.name, c.body.owner_username, c.body.visibility, c.body.starter], ['my-portfolio', 'ada', 'private', 'static'], 'a clean name, the person\'s username, private, the starter');
+        assert.deepStrictEqual([c.body.name, c.body.owner_username, c.body.visibility, c.body.starter], ['my-portfolio', undefined, 'private', 'static'], 'a clean name, no namespace claim, private, the starter');
         assert.strictEqual(c.subject, ME, 'Git is told whom it is for');
         assert.strictEqual(c.auth, 'Bearer svc-openvibe.git', 'Actor\'s own token for openvibe.git');
         assert.ok(git.tokens.some(([aud, scope]) => aud === 'openvibe.git' && /git\.repo\.write/.test(scope)), 'the token asks for git.repo.write');
         assert.strictEqual(out.created.repo, 'ada/my-portfolio');
+        assert.ok(!git.tokens.some(([aud]) => aud === 'openvibe.network'), 'no per-name authority or stale cache in Actor');
     });
 
     await check('files are one commit on a branch, and a change is opened from it', async () => {
@@ -75,9 +76,9 @@ const registry = () => createRegistry({ strict: true, log: { warn() {}, log() {}
     });
 
     await check('listing reads the person\'s own repositories', async () => {
-        const git = fakeGit((c, reply) => reply(200, { repos: [{ full_name: 'ada/site', html_url: 'https://git.openvibe.codes/ada/site', visibility: 'public', default_branch: 'main' }] }));
+        const git = fakeGit((c, reply) => reply(200, { repositories: [{ owner: { subject: ME }, full_name: 'ada/site', html_url: 'https://git.openvibe.codes/ada/site', clone_url: 'https://git.openvibe.codes/ada/site.git', visibility: 'public', default_branch: 'main' }] }));
         const out = JSON.parse((await registry().run('git_repos_list', { q: 'site' }, ctxFor(git.fetchImpl))).text);
-        assert.ok(/^\/api\/v1\/repos\?mine=1/.test(git.calls[0].path) && /q=site/.test(git.calls[0].path));
+        assert.ok(/^\/api\/v1\/repos\?mine=1/.test(git.calls[0].path) && /q=site/.test(git.calls[0].path) && /sort=pushed/.test(git.calls[0].path));
         assert.deepStrictEqual(out.repos.map((r) => r.repo), ['ada/site']);
     });
     await done();
