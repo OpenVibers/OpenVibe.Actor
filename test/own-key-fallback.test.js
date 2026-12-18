@@ -15,7 +15,7 @@ const SPENT = { error: { code: 'ai.allowance_spent', message: `The free AI allow
 const OK = { model: 'anthropic/claude', choices: [{ message: { role: 'assistant', content: 'on your key' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3 } };
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-function stand({ keys, exchange = () => json(402, SPENT) }) {
+function stand({ keys, exchange = () => json(402, SPENT), config = {} }) {
     const calls = [];
     const fetchImpl = async (url, opts = {}) => {
         const u = String(url);
@@ -25,7 +25,7 @@ function stand({ keys, exchange = () => json(402, SPENT) }) {
         if (opts.headers && opts.headers['x-openvibe-credential']) return json(200, OK);
         return exchange();
     };
-    return { calls, models: createModels({ config: load(env), fetchImpl, log: { warn() {} } }) };
+    return { calls, models: createModels({ config: load({ ...env, ...config }), fetchImpl, log: { warn() {} } }) };
 }
 
 (async () => {
@@ -52,6 +52,48 @@ function stand({ keys, exchange = () => json(402, SPENT) }) {
         const { calls, models } = stand({ keys: ['anthropic'], exchange: () => json(500, { error: { message: 'upstream broke' } }) });
         await assert.rejects(models.chat({ tier: 'smart', subject, messages: [{ role: 'user', content: 'hi' }] }));
         assert.ok(!calls.some((c) => c.url.includes('/allowed-keys/')), 'another failure never reaches for the person\'s key');
+    }
+    // A private tier, a route pinned by the person or the operator, and a target are not Auto.
+    for (const [tier, choice, config, expected] of [
+        ['private', null, {}, 'openvibe/private'],
+        ['smart', { model: 'openvibe/private' }, {}, 'openvibe/private'],
+        ['smart', { model: 'example/brain@v1' }, {}, 'example/brain@v1'],
+        ['smart', null, { ACTOR_AI_MODEL_SMART: 'example/brain@v1' }, 'example/brain@v1'],
+        ['smart', { target: 'example' }, {}, 'openvibe/balanced'],
+    ]) {
+        const { calls, models } = stand({ keys: ['link', 'anthropic'], config });
+        await assert.rejects(models.withChoice(choice, () => models.chat({ tier, subject, messages: [{ role: 'user', content: 'hi' }] })));
+        assert.strictEqual(calls.length, 1, expected + ': no key lookup or second attempt');
+        assert.strictEqual((calls[0].body.input || calls[0].body).model, expected);
+    }
+    for (const code of ['ai.run_budget_reached', 'ai.free_unavailable', 'billing.insufficient_funds', 'billing.payer_required', null]) {
+        const { calls, models } = stand({ keys: ['anthropic'], exchange: () => json(402, { error: { code, message: code ? SPENT.error.message : 'Payment required' } }) });
+        await assert.rejects(models.chat({ subject, messages: [] }), (err) => err.status === 402);
+        assert.strictEqual(calls.length, 1, 'a different 402 never uses a key: ' + code);
+    }
+    {
+        const { calls, models } = stand({ keys: ['anthropic'], config: { ACTOR_AI_MODEL_SMART: 'example/operator-pin' },
+            exchange: () => json(402, { error: { code: 'ai.allowance_spent', message: 'Try tomorrow.' } }) });
+        const r = await models.withChoice({ model: 'openvibe/auto' }, () => models.chat({ subject, messages: [] }));
+        assert.strictEqual(calls[0].body.model, 'openvibe/auto', 'the explicit Auto overrides the operator pin');
+        assert.strictEqual(r.own_key, 'anthropic', 'that same Auto may fall back on the structured code alone');
+        assert.strictEqual(calls.filter((c) => c.headers['x-openvibe-credential']).length, 1);
+    }
+    {
+        const { calls, models } = stand({ keys: ['anthropic'] });
+        const privateCall = () => models.chat({ tier: 'private', subject, messages: [] });
+        await assert.rejects(models.withChoice({ provider: 'anthropic', subject }, privateCall), /private mode/);
+        assert.strictEqual(calls.length, 0, 'an ambient key cannot replace a private route');
+    }
+    for (const code of ['ai.allowance_spent', 'ai.run_budget_reached']) {
+        const exchange = () => new Response('data: ' + JSON.stringify({ error: { code, message: 'No capacity' } }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } });
+        const { calls, models } = stand({ keys: ['anthropic'], exchange });
+        const reply = models.chat({ subject, messages: [], onDelta() {} });
+        if (code === 'ai.allowance_spent') assert.strictEqual((await reply).own_key, 'anthropic');
+        else {
+            await assert.rejects(reply, /No capacity/);
+            assert.strictEqual(calls.length, 1, 'streamed budget refusals never switch routes');
+        }
     }
     console.log('own-key-fallback: all passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

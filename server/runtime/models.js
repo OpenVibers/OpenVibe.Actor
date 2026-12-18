@@ -42,6 +42,7 @@ const { chatClient, priceUsage, readStream, ProviderError } = require('../agents
 let meterLib = null;
 const meterLibOf = () => (meterLib || (meterLib = require('openvibe-sdk/ai-meter')));
 const aiCatalogLib = require('./ai-catalog');
+const { allowanceSpent, autoRoute } = require('./allowance');
 
 class ModelError extends Error {
     constructor(message, { code = 'actor.model.unavailable' } = {}) { super(message); this.code = code; }
@@ -444,11 +445,6 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         return aiTokens;
     }
 
-    /** OpenVibe.AI's spent free allowance, however it reached Actor (Exchange's 402, or the router's ai.allowance_spent). */
-    function isAllowanceSpent(err) {
-        if (!err) return false;
-        return err.status === 402 || err.code === 'ai.allowance_spent' || /\bai\.allowance_spent\b|free AI allowance[^.]{0,80}\bspent\b/i.test(String(err.message || ''));
-    }
     /** The person's own key Actor may use when their allowance is spent: { provider, subject }, or null. */
     async function ownKeyFor(subject) {
         const bare = String(subject || '').replace(/^user:/, '');
@@ -620,7 +616,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             if ((res.status === 404 && code === 'ai.model_not_found') || (res.status === 400 && code === 'ai.model_unavailable')) {
                 throw new ModelError(clip(msg, 300), { code });
             }
-            throw new ProviderError('HTTP ' + res.status + ': ' + clip(msg, 300), { status: res.status, code: res.status === 429 ? 'actor.provider.rate_limited' : 'actor.provider.error' });
+            throw new ProviderError('HTTP ' + res.status + ': ' + clip(msg, 300), { status: res.status, upstreamCode: code, code: res.status === 429 ? 'actor.provider.rate_limited' : 'actor.provider.error' });
         }
         if (onDelta) answer = await readStream(res, onDelta, { signal, who: 'OpenVibe.AI' });
         if (!answer) throw new ProviderError('OpenVibe.AI answered with something that is not JSON');
@@ -751,7 +747,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             if (err instanceof ProviderError || err instanceof ModelError) throw err;
             const code = String((err && err.code) || '');
             if (/timeout|deadline|aborted/.test(code)) throw new ProviderError('OpenVibe.AI did not answer in time', { code: 'actor.provider.unreachable' });
-            throw new ProviderError(`OpenVibe.AI: ${String((err && (err.message || err.code)) || 'request failed').slice(0, 300)}`, { status: err && err.status, code: 'actor.provider.error' });
+            throw new ProviderError(`OpenVibe.AI: ${String((err && (err.message || err.code)) || 'request failed').slice(0, 300)}`, { status: err && err.status, upstreamCode: code, code: 'actor.provider.error' });
         }
         if (run.status === 'failed' || run.status === 'cancelled') {
             const e = (run.error && (run.error.detail || run.error.code)) || run.status;
@@ -807,7 +803,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         if (!res.ok) {
             const answer = await res.json().catch(() => null);
             const err = (answer && answer.error) || {};
-            throw new ProviderError(`OpenVibe.Exchange HTTP ${res.status}: ${clip(err.message || err.code || 'request failed', 300)}`, { status: res.status, code: res.status === 429 ? 'actor.provider.rate_limited' : 'actor.provider.error' });
+            throw new ProviderError(`OpenVibe.Exchange HTTP ${res.status}: ${clip(err.message || err.code || 'request failed', 300)}`, { status: res.status, upstreamCode: err.code, code: res.status === 429 ? 'actor.provider.rate_limited' : 'actor.provider.error' });
         }
         const answer = onDelta ? await readStream(res, onDelta, { signal, who: 'OpenVibe.Exchange' }) : await res.json().catch(() => null);
         if (!answer || !Array.isArray(answer.choices)) throw new ProviderError('OpenVibe.Exchange answered without a completion');
@@ -868,6 +864,11 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         // The person's own key (plan L55 C3): every model call of this run goes to OpenVibe.AI with it. That path has
         // no latency class: the classes live on AI's router.
         const choice = currentChoice();
+        // A saved provider or target must not take precedence over the private policy.
+        if ((tier === 'private' || choice?.model === 'openvibe/private') && (choice?.provider || choice?.target
+            || (tier === 'private' && choice?.model && choice.model !== 'openvibe/private'))) {
+            throw new ModelError('The chosen route is incompatible with private mode.', { code: 'actor.model.unavailable' });
+        }
         // The content tier of the run (one-engine slice): it rides on the choice, so every call of the run answers on
         // that tier. A caller may also name it directly.
         const policyOf = policy || (choice && choice.policy) || null;
@@ -903,7 +904,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 // The free allowance is spent (OpenVibe.AI's ai.allowance_spent, said as a 402). The owner, 11-17: "all the
                 // different methods work interconnected": a key of the person's own that they allowed Actor answers
                 // instead, once, before the run fails. A provider key first; their own computer (link) after.
-                const own = isAllowanceSpent(err) && !(signal && signal.aborted) ? await ownKeyFor(args.subject) : null;
+                const automatic = autoRoute(tier, choice, routerModel(tier));
+                const own = automatic && allowanceSpent(err) && !(signal && signal.aborted) ? await ownKeyFor(args.subject) : null;
                 if (own) {
                     try {
                         r = await chatViaAi({ choice: { provider: own.provider, subject: own.subject, model: null }, messages, tools, json, maxTokens, signal, onDelta: args.onDelta, policy: policyOf });

@@ -16,7 +16,12 @@
  */
 
 class ProviderError extends Error {
-    constructor(message, { status = 0, code = 'actor.provider.error' } = {}) { super(message); this.status = status; this.code = code; }
+    constructor(message, { status = 0, code = 'actor.provider.error', upstreamCode = null } = {}) {
+        super(message);
+        this.status = status;
+        this.code = code;
+        if (upstreamCode) this.upstreamCode = upstreamCode;
+    }
 }
 
 const clip = (s, n) => (String(s || '').length > n ? `${String(s).slice(0, n - 1)}…` : String(s || ''));
@@ -118,7 +123,7 @@ async function readStream(res, onDelta, { signal, who = 'the model provider' } =
     if (failure) {
         const msg = typeof failure === 'string' ? failure : (failure.message || failure.code || 'error');
         const code = typeof failure === 'object' ? String(failure.code || '') : '';
-        throw new ProviderError(clip(msg, 300), { code: /quota|rate|allowance/.test(code) ? 'actor.provider.rate_limited' : 'actor.provider.error' });
+        throw new ProviderError(clip(msg, 300), { upstreamCode: code, code: /quota|rate|allowance/.test(code) ? 'actor.provider.rate_limited' : 'actor.provider.error' });
     }
     const calls = tools.filter(Boolean);
     const message = { role: 'assistant', content: content || (calls.length ? null : ''), ...(calls.length ? { tool_calls: calls } : {}), ...(reasoning ? { reasoning_content: reasoning } : {}) };
