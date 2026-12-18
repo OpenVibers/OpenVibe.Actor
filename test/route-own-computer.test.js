@@ -8,17 +8,21 @@
  *   node test/route-own-computer.test.js
  */
 const assert = require('assert');
+const crypto = require('node:crypto');
 const { boot, check, done } = require('./helpers/boot');
+const a2a = require('../server/connections/a2a');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
 const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9AC60KM7CRTB3WN1Z8P56 is spent, and the calling service has no budget to cover this run.';
 
 (async () => {
-    const state = { loop: 'spent', machines: [{ id: 'dev_1', name: 'Studio PC', online: true }], codes: 'ok', codesAsked: [] };
+    const state = { loop: 'spent', machines: [{ id: 'dev_1', name: 'Studio PC', online: true }], codes: 'ok', codesAsked: [], loopChoices: [] };
     const t = await boot({
+        env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') },
         loop: {
             close: async () => {},
-            run: async () => {
+            run: async ({ day, taskId }) => {
+                if (day) state.loopChoices.push(await day.modelChoice(taskId));
                 if (state.loop === 'spent') throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
                 if (state.loop === 'budget') throw Object.assign(new Error('Run budget reached.'), { status: 402, code: 'actor.provider.error' });
                 if (state.loop === 'broken') throw Object.assign(new Error('upstream broke'), { status: 500, code: 'actor.provider.error' });
@@ -95,6 +99,114 @@ const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9A
                 }
             } finally {
                 Object.assign(t.ctx.models, { allowanceFor, chat, ownKeyFor });
+            }
+        });
+
+        await check('a scheduled goal keeps an explicit brain, and an Auto goal can use its allowed key', async () => {
+            const { allowanceFor, ownKeyFor, withChoice } = t.ctx.models;
+            const choices = [];
+            let allowanceReads = 0, keyReads = 0;
+            state.codes = 'ok'; state.codesAsked = []; state.loop = 'ok';
+            t.ctx.models.allowanceFor = async () => { allowanceReads++; return { left: 0 }; };
+            t.ctx.models.ownKeyFor = async (requester) => {
+                keyReads++;
+                return { subject: requester.slice(5), provider: 'link' };
+            };
+            t.ctx.models.withChoice = (choice, fn) => { choices.push(choice); return withChoice(choice, fn); };
+            try {
+                for (const [name, brain, expected] of [
+                    ['brain-pin', 'example/goal-brain@v1', { model: 'example/goal-brain@v1' }],
+                    ['brain-key', 'own:anthropic', { provider: 'anthropic', model: null }],
+                    ['brain-auto', 'auto', { provider: 'link', model: null }],
+                ]) {
+                    const person = t.network.addUser(name);
+                    const api = (suffix, json) => t.get('/api/v1/me/actor' + suffix, { as: person, json, headers: SAME });
+                    const goal = await api('/goals', { text: 'Research a useful topic', lane: 'brief_me' });
+                    assert.strictEqual(goal.status, 201, goal.text);
+                    // An already saved goal choice, independent of the catalog's current availability.
+                    await t.ctx.s.db.query('UPDATE actor_day_goals SET brain_override=$2 WHERE id=$1', [goal.json().id, brain]);
+                    const resumed = await api('/resume', {});
+                    assert.strictEqual(resumed.status, 200, resumed.text);
+                    const ids = await t.ctx.day.tick();
+                    assert.strictEqual(ids.length, 1, 'the goal starts once');
+                    const row = await t.waitFor(ids[0]);
+                    assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                    const forPerson = choices.filter((choice) => choice?.subject === person.subject);
+                    assert.ok(forPerson.length > 0, 'the loop actually gets that choice');
+                    assert.deepStrictEqual(forPerson.map(({ subject, ...chosen }) => chosen), forPerson.map(() => expected));
+                    assert.deepStrictEqual(state.loopChoices.find((choice) => choice?.subject === person.subject),
+                        { subject: person.subject, ...expected }, 'the choice at a Day model call agrees with preflight');
+                    assert.deepStrictEqual([allowanceReads, keyReads], brain === 'auto' ? [1, 1] : [0, 0]);
+                    await api('/pause', {});
+                }
+                assert.deepStrictEqual(state.codesAsked, []);
+            } finally {
+                Object.assign(t.ctx.models, { allowanceFor, ownKeyFor, withChoice });
+            }
+        });
+
+        await check('an explicit Auto can use Codes before or after the loop despite a pinned operator default', async () => {
+            const savedModel = t.config.ai.models.smart;
+            const { allowanceFor, ownKeyFor, withChoice, chat } = t.ctx.models;
+            t.config.ai.models.smart = 'example/operator-pin';
+            state.codes = 'ok'; state.codesAsked = []; state.loop = 'spent';
+            t.ctx.models.ownKeyFor = async () => null;
+            const request = async (engine) => {
+                const r = await t.get('/api/v1/tasks', { as: ada, json: { task: 'Say hello in French', engine }, headers: SAME });
+                assert.ok(r.status < 300, r.text);
+                return t.waitFor(r.json().id);
+            };
+            let allowanceReads = 0;
+            try {
+                t.ctx.models.allowanceFor = async () => { allowanceReads++; return { left: 0 }; };
+                const pinned = await request({ kind: 'agent' });
+                assert.strictEqual(pinned.state, 'failed', 'without an override the operator pin is kept');
+                assert.deepStrictEqual([allowanceReads, state.codesAsked.length], [0, 0]);
+                for (const left of [0, 50000]) {
+                    t.ctx.models.allowanceFor = async () => { allowanceReads++; return { left }; };
+                    const automatic = await request({ kind: 'agent', model: 'openvibe/auto' });
+                    assert.strictEqual(automatic.state, 'succeeded', automatic.error_detail);
+                    assert.strictEqual(resultOf(automatic).route.road, 'own-computer');
+                }
+                let model;
+                t.ctx.models.withChoice = (choice, fn) => { model = choice?.model; return withChoice(choice, fn); };
+                t.ctx.models.chat = async () => { throw Object.assign(new Error(SPENT), { code: 'ai.allowance_spent' }); };
+                const standalone = await request({ kind: 'model', model: 'openvibe/auto' });
+                assert.strictEqual(model, 'openvibe/auto', 'the standalone one-model engine sent Auto too');
+                assert.strictEqual(standalone.state, 'succeeded', standalone.error_detail);
+                assert.strictEqual(resultOf(standalone).route.road, 'own-computer');
+                assert.deepStrictEqual([allowanceReads, state.codesAsked.length], [2, 3]);
+            } finally {
+                t.config.ai.models.smart = savedModel;
+                Object.assign(t.ctx.models, { allowanceFor, ownKeyFor, withChoice, chat });
+            }
+        });
+
+        await check('an outside agent with no OpenVibe allowance stays on its selected A2A route', async () => {
+            const { allowanceFor, ownKeyFor } = t.ctx.models;
+            const sendTask = a2a.sendTask, asked = [];
+            const modelRequests = t.providers.requests.length;
+            let allowanceReads = 0, keyReads = 0;
+            state.codes = 'ok'; state.codesAsked = [];
+            t.ctx.models.allowanceFor = async () => { allowanceReads++; return { left: 0 }; };
+            t.ctx.models.ownKeyFor = async () => { keyReads++; return null; };
+            a2a.sendTask = async (url, opts) => {
+                asked.push([url, opts.text]);
+                return { state: 'completed', text: 'Answer from the outside agent', card: { name: 'Outside' } };
+            };
+            try {
+                const url = 'https://fixture.invalid/outside';
+                const r = await t.get('/api/v1/tasks', { as: ada, json: { task: 'Say hello in French', engine: { kind: 'a2a', url } }, headers: SAME });
+                assert.ok(r.status < 300, r.text);
+                const row = await t.waitFor(r.json().id);
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                assert.deepStrictEqual([resultOf(row).agent, resultOf(row).answer], ['a2a', 'Answer from the outside agent']);
+                assert.deepStrictEqual(asked, [[url, 'Say hello in French']]);
+                assert.deepStrictEqual([allowanceReads, keyReads, state.codesAsked.length], [0, 0, 0]);
+                assert.strictEqual(t.providers.requests.length, modelRequests, 'no model call even to classify this outside agent task');
+            } finally {
+                Object.assign(t.ctx.models, { allowanceFor, ownKeyFor });
+                a2a.sendTask = sendTask;
             }
         });
 

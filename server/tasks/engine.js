@@ -25,7 +25,7 @@ const store = require('./store');
 const stills = require('./stills');
 const looks = require('../agents/looks');
 const modelPrefs = require('../runtime/model-prefs');
-const { allowanceSpent, autoModel, autoChoice, autoTier } = require('../runtime/allowance');
+const { allowanceSpent, autoModel, autoRoute } = require('../runtime/allowance');
 // The one order a turn is routed by (plan §AD.17): Actor walks it; the Frame answers it for the composer's chip.
 const roads = require('openvibe-sdk/agents/roads');
 // The person's own model choice rides with the models layer (plan L55 C3). A stand-in models object (a test's)
@@ -616,6 +616,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
             // chose its route, so it does not pay to classify again.
+            const chosenEngine = engineOf(row);
             let cls;
             if (resume || fork) {
                 cls = 'answer';
@@ -623,7 +624,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             } else if (ownWork) {
                 // Pinned to Codes: a coding task, without paying a model to say so.
                 cls = 'code';
-            } else if (row.mode === 'private' || (!adapters.checkers.deepseek && !decisionsHere())) {
+            } else if (chosenEngine?.kind === 'a2a' || row.mode === 'private' || (!adapters.checkers.deepseek && !decisionsHere())) {
+                // An outside agent answers on its own; no model call just to classify its text.
                 cls = heuristic(row.task);
             } else {
                 // The Decisions API first (plan §AD.27 item 6), then the cheap model, then the heuristic. With OpenVibe.AI on,
@@ -635,12 +637,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             // The engine the person chose (server/engines; the owner, 11-16: "use an agent or harness or model system or a
             // decisions API or swap between and benchmark"). A harness is a coding run whatever the class says.
-            const chosenEngine = engineOf(row);
             // Apply the same route constraint before a turn and after a refusal. A refused pin is
             // not permission to replace the requested model with a key or a Codes harness.
             const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
-            const automatic = row.mode !== 'private' && row.agent !== 'open-model' && autoModel(row.model)
-                && autoModel(chosenEngine?.model) && autoTier(tier, config.ai?.models?.[tier]);
+            const canFallback = (choice) => row.mode !== 'private' && row.agent !== 'open-model'
+                && autoRoute(tier, choice, config.ai?.models?.[tier]);
             if (chosenEngine && chosenEngine.kind === 'harness') cls = 'code';
             if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', text: `This is a "${cls}" task.` });
             // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
@@ -662,41 +663,69 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // creation. A turn always runs in the loop below, the path that honors the list — a code-classified
             // turn must not escape to the Codes agent.
             const turnAllowed = parseTurnTools(row.tools);
+            const standaloneRun = !resume && !fork && ['model', 'decisions', 'a2a'].includes(chosenEngine?.kind);
+            const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || chosenEngine?.kind === 'harness'));
+            // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
+            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
+                && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
+                && !(ownWork && budget <= 1e-9);
+            const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
+                && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode);
+            // Resolve the model the loop will actually use before considering the allowance road. A goal's brain or
+            // override can be pinned even when the task row has no model. Keep the existing choice precedence.
+            let preflightKey = null;
+            const resolveChoice = async () => {
+                let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
+                // Day uses its own brain selector. A chat-level machine preference must not override it.
+                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') chosen = modelPrefs.computerChoice(row.requester);
+                const subject = subjectOf(row.requester);
+                if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
+                if (typeof row.model === 'string' && row.model.trim()) chosen = { ...(chosen || {}), model: row.model.trim().slice(0, 256) };
+                if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
+                return chosen;
+            };
+            let choice = useLoop ? await resolveChoice() : null;
+            const usePreflightKey = (chosen) => preflightKey && canFallback(chosen)
+                ? { ...chosen, provider: preflightKey.provider, subject: preflightKey.subject, model: null } : chosen;
+            const stillAuto = async () => {
+                if (dayRun) choice = await resolveChoice();
+                return canFallback(choice);
+            };
             // A turn that cannot finish never starts on the free AI (plan §AD.17; 11-17: two probe turns spent 22k free
             // tokens and answered nothing, each refused halfway). The road is the one order every surface shares
             // (openvibe-sdk/agents/roads, which the Frame answers for the composer's chip too): the person's own pick,
             // the free AI when the turn fits what is left today, their key, their computer (taking the road there
             // dispatches the turn), else it says so at once and spends nothing. Each rung is asked only when reached.
             // One model (Chat mode) is one small call and is not held; a coding run is Codes', not the allowance's.
-            let freeShortKey = null;
-            const loopTurn = !(chosenEngine && ['model', 'decisions', 'harness'].includes(chosenEngine.kind)) && cls !== 'code';
-            if (!resume && !fork && loopTurn && runsOn !== 'computer' && !fromChat && automatic && String(row.requester || '').startsWith('user:')
-                && models && typeof models.allowanceFor === 'function') {
+            if (!resume && !fork && useLoop && cls !== 'code' && runsOn !== 'computer' && !fromChat
+                && subjectOf(row.requester) && canFallback(choice) && typeof models.allowanceFor === 'function') {
                 const need = Math.max(1000, Number(config.freeTurnTokens) || 12000);
                 let leftWords = '';
                 let taken = null;
                 const road = await roads.walk({
                     mode: 'agent', need,
-                    choice: () => modelPrefs.choiceFor(s, row.requester).catch(() => null),
                     allowance: async () => {
                         const a = await models.allowanceFor(row.requester);
                         if (a && a.left != null) leftWords = `${Number(a.left).toLocaleString('en-US')} tokens`;
-                        return a;
+                        return await stillAuto() ? a : null;
                     },
-                    key: () => (typeof models.ownKeyFor === 'function' ? models.ownKeyFor(row.requester).catch(() => null) : null),
+                    key: async () => await stillAuto() && typeof models.ownKeyFor === 'function'
+                        ? models.ownKeyFor(row.requester).catch(() => null) : null,
                     computer: async () => {
+                        if (!await stillAuto()) return null;
                         const short = Object.assign(new Error(`The free AI allowance is spent for a task this size: ${leftWords} left today.`), { code: 'ai.allowance_spent' });
                         taken = await ownComputerRoad(short, { cls, fromChat });
                         return taken || null;
                     },
                 });
-                if (road.road === 'key') {
-                    const own = road.value;
-                    freeShortKey = own;
-                    await emit(id, { kind: 'output', step: 'plan', text: `OpenVibe's free AI has ${leftWords} left today, not enough for this, so your own ${own.provider === 'link' ? 'computer\'s model' : `${own.provider} key`} takes it.` });
-                } else if (road.road === 'computer') {
+                if (road.road === 'computer') {
                     return taken;
-                } else if (road.road === 'none') {
+                } else if (road.road === 'key' && await stillAuto()) {
+                    const own = road.value;
+                    preflightKey = own;
+                    choice = usePreflightKey(choice);
+                    await emit(id, { kind: 'output', step: 'plan', text: `OpenVibe's free AI has ${leftWords} left today, not enough for this, so your own ${own.provider === 'link' ? 'computer\'s model' : `${own.provider} key`} takes it.` });
+                } else if (road.road === 'none' && await stillAuto()) {
                     const detail = `OpenVibe's free AI has ${leftWords} left today, and a task like this takes about ${need.toLocaleString('en-US')}: the free AI allowance is spent for anything this size until midnight UTC. Add your own AI key or your computer to keep going.`;
                     await emit(id, { kind: 'output', step: 'text', text: detail, is_error: true });
                     return await setState(id, 'failed', { error_code: 'ai.allowance_spent', error_detail: detail, finished_at: iso() });
@@ -704,7 +733,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             // One model, or the Decisions API: the engine answers on its own, without the loop or the router. Its answer
             // is that engine's own (a comparison grades it), so the loop's check does not rewrite or refuse it.
-            if (chosenEngine && (chosenEngine.kind === 'model' || chosenEngine.kind === 'decisions' || chosenEngine.kind === 'a2a') && !resume && !fork) {
+            if (standaloneRun) {
                 const engineId = chosenEngine.kind === 'model' ? 'one-model' : chosenEngine.kind === 'a2a' ? 'a2a' : 'decisions';
                 // An outside agent's next turn continues its own conversation: the contextId its last answer gave.
                 let contextId = null;
@@ -728,7 +757,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (signal.aborted) throw err;
                     // Chat mode finds a way too (plan §AD.17): the free AI spent and no key of theirs answered (models.js
                     // tried them), the same words go to their own computer, as the loop's do.
-                    if (automatic && allowanceSpent(err)) {
+                    if (chosenEngine.kind !== 'a2a' && autoModel(row.model)
+                        && canFallback({ model: chosenEngine.model }) && allowanceSpent(err)) {
                         const taken = await ownComputerRoad(err, { cls, fromChat });
                         if (taken) return taken;
                     }
@@ -739,18 +769,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const result = { answer: out.text, sources: out.sources || [], agent: engineId, model: out.model || null, offer: out.offer || null, class: cls, engine: chosenEngine, ...(out.a2a ? { a2a: out.a2a } : {}), ...(out.decision ? { decision: out.decision } : {}) };
                 return await setState(id, 'succeeded', { result, finished_at: iso() });
             }
-            // A chosen agent system other than the loop (OpenAI's agent, the open model, a Codes harness) runs as chosen:
-            // the loop below never takes a task pinned elsewhere.
-            const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || (chosenEngine && chosenEngine.kind === 'harness')));
-            // A person's direct coding task uses the loop that already runs scheduled agents. The machine work goes
-            // through codes_task, on the same task, budget and timeline. An approved or explicitly chosen Codes
-            // task follows that path too; service and personal agent runs keep their own tool policy.
-            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
-                && !row.via && (!row.agent || row.agent === 'codes') && String(row.requester || '').startsWith('user:')
-                // An approved coding task on the free AI's spent day ($0, ownWork): the loop would need a model to call
-                // codes_task, so it goes straight to the Codes adapter, which needs none.
-                && !(ownWork && budget <= 1e-9);
-            if (loop && models && row.mode !== 'private' && !pinnedAway && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode)) {
+            if (useLoop) {
                 const agentId = LOOP_AGENT;
                 if (unifiedCode) {
                     const paused = await askBeforeCodesTask('codes', cls);
@@ -804,31 +823,6 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const metered = (fn) => (typeof models.withMetering === 'function' ? models.withMetering(aiMetering, fn) : fn());
                 // The files attached to this message in the chat (plan L55 C2): text as data; images described first.
                 const attachments = await metered(() => inputs.forRun(s, id, { models, meter, signal, log }).catch((err) => { log.warn('[Actor] attachments:', (err && err.message) || err); return []; }));
-                // The person's own model choice for this run (plan L55 C3): their own key, through OpenVibe.AI.
-                // Every model call of the run — the loop's, the plan's, the check's — reads it, and no other run's does.
-                let choice = await modelPrefs.choiceFor(s, row.requester).catch(() => null);
-                // Not enough free AI left for this turn (above): the person's own key takes every call of it.
-                if (freeShortKey && !(choice && choice.provider)) choice = { provider: freeShortKey.provider, subject: freeShortKey.subject, model: null };
-                if (dayRun) choice = await day.modelChoice(id);
-                // "Runs on: my computer": the model on the person's computer, whatever else they chose above it (a
-                // model id they gave for their computer is kept).
-                if (runsOn === 'computer' && !(choice && choice.provider === 'link') && !(dayRun && dayRun.model_override)) choice = modelPrefs.computerChoice(row.requester);
-                // The person the task belongs to rides on every router call (on_behalf_of): their allowance pays,
-                // even when they chose no key. A task with no person (a watch, a webhook) names nobody, and AI
-                // serves it from free or untolled capacity only.
-                if (!choice || !choice.subject) {
-                    const subject = String(row.requester || '').startsWith('user:') ? row.requester.slice(5) : null;
-                    if (subject) choice = { ...(choice || {}), subject };
-                }
-                // A product conversation turn may name its model (one-engine slice): it rides as the run's model
-                // choice, resolved by OpenVibe.AI like an exact id the person picked themselves. A run the model
-                // cannot serve fails with AI's own error, in words.
-                if (typeof row.model === 'string' && row.model.trim()) choice = { ...(choice || {}), model: row.model.trim().slice(0, 256) };
-                // The content tier of the turn (one-engine slice): it rides as the run's policy, so every model call
-                // in the run answers on that tier. A turn that names nobody cannot ask for the uncensored tier
-                // (create.js refuses it), and OpenVibe.AI checks the named person's 18+ confirmation before it
-                // answers on the adult tier.
-                if (row.tier === 'uncensored') choice = { ...(choice || {}), policy: 'uncensored' };
                 try {
                     // The conversation so far, and any canvas tick the person made since the last turn (HO9): a
                     // tick starts no turn by itself, so the next run is told which item changed.
@@ -850,7 +844,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         // The answer as it is written (plan L55 C2): to the readers that asked, never stored.
                         // The loop streams a model call only while such a reader is there (wanted).
                         delta: typeof stream.delta === 'function' ? Object.assign((d) => stream.delta(id, d), { wanted: () => stream.wants(id) }) : null,
-                        meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, day: dayRun ? day : null,
+                        meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment,
+                        // Day refreshes its brain between calls, including a person's live model switch. Only
+                        // carry the preflight key while that call still resolves to Auto.
+                        day: dayRun ? { ...day, modelChoice: async () => {
+                            choice = usePreflightKey(await resolveChoice());
+                            return choice;
+                        } } : null,
                         chatPolicy, approveChatTool: chatPolicy ? (tool, input) => require('../chat-apps/policy').approve(s, { taskId: id, owner: row.requester, tool, input, signal }) : null,
                         personText, agentId: ownAgent, notifyTask,
                         askPerson, control, resume, fork, spent: () => spent,
@@ -913,7 +913,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // The route always finds a way (plan §AD.17; the owner, 11-17: "it can use different harnesses …
                     // smart"): OpenVibe's free AI is spent and no key of the person's answered (runtime/models.js tried
                     // them), so the same task goes to their own computer through Codes, on the sign-ins there.
-                    if (automatic && autoChoice(choice) && allowanceSpent(err)) {
+                    if (canFallback(choice) && allowanceSpent(err)) {
                         controls.delete(id);
                         const taken = await ownComputerRoad(err, { cls, fromChat });
                         if (taken) return taken;

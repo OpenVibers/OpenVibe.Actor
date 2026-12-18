@@ -72,9 +72,11 @@ function stand({ keys, exchange = () => json(402, SPENT), config = {} }) {
         assert.strictEqual(calls.length, 1, 'a different 402 never uses a key: ' + code);
     }
     {
-        const { calls, models } = stand({ keys: ['anthropic'], exchange: () => json(402, { error: { code: 'ai.allowance_spent', message: 'Try tomorrow.' } }) });
+        const { calls, models } = stand({ keys: ['anthropic'], config: { ACTOR_AI_MODEL_SMART: 'example/operator-pin' },
+            exchange: () => json(402, { error: { code: 'ai.allowance_spent', message: 'Try tomorrow.' } }) });
         const r = await models.withChoice({ model: 'openvibe/auto' }, () => models.chat({ subject, messages: [] }));
-        assert.strictEqual(r.own_key, 'anthropic', 'Auto works on the structured code alone');
+        assert.strictEqual(calls[0].body.model, 'openvibe/auto', 'the explicit Auto overrides the operator pin');
+        assert.strictEqual(r.own_key, 'anthropic', 'that same Auto may fall back on the structured code alone');
         assert.strictEqual(calls.filter((c) => c.headers['x-openvibe-credential']).length, 1);
     }
     {

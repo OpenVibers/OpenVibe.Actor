@@ -42,7 +42,7 @@ const { chatClient, priceUsage, readStream, ProviderError } = require('../agents
 let meterLib = null;
 const meterLibOf = () => (meterLib || (meterLib = require('openvibe-sdk/ai-meter')));
 const aiCatalogLib = require('./ai-catalog');
-const { allowanceSpent, autoChoice, autoTier } = require('./allowance');
+const { allowanceSpent, autoRoute } = require('./allowance');
 
 class ModelError extends Error {
     constructor(message, { code = 'actor.model.unavailable' } = {}) { super(message); this.code = code; }
@@ -904,7 +904,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 // The free allowance is spent (OpenVibe.AI's ai.allowance_spent, said as a 402). The owner, 11-17: "all the
                 // different methods work interconnected": a key of the person's own that they allowed Actor answers
                 // instead, once, before the run fails. A provider key first; their own computer (link) after.
-                const automatic = autoChoice(choice) && autoTier(tier, routerModel(tier));
+                const automatic = autoRoute(tier, choice, routerModel(tier));
                 const own = automatic && allowanceSpent(err) && !(signal && signal.aborted) ? await ownKeyFor(args.subject) : null;
                 if (own) {
                     try {
