@@ -101,11 +101,11 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     const turn = turnFields(turnTools, turnConversation, turnModel, turnTier);
     if (turn.error) return turn.error;
     const tier = config.allowance;
-    // A trigger's run is linked to its card. The trigger must belong to the same person the task is for; the
-    // caller (Watch's delivery or the Run now route) already checked, and this check makes it true for every path.
+    // A trigger's run is linked to its card. A Watch path validates the original binding under lock below.
+    const triggerOwner = String(principal.requester).replace(/^user:/, '');
     let trigger = null;
-    if (triggerId != null) {
-        trigger = await triggerStore.get(s, String(principal.requester).replace(/^user:/, ''), triggerId);
+    if (triggerId != null && !watchDelivery) {
+        trigger = await triggerStore.get(s, triggerOwner, triggerId);
         if (!trigger) return { status: 404, code: 'actor.trigger.not_found', detail: 'No such trigger.' };
     }
     // The contact this thread runs as (A-1). A person's task defaults to their Vibe, created on first read; a personal
@@ -185,15 +185,21 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
             const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
             if (prior) return prior;
         }
-        if (watchDelivery && trigger) {
-            // A person may have stopped the routine while the prompt was being prepared.
-            // Hold the card through insertion so that dispatch and removal have a clear order.
-            const current = await triggerStore.get(s, trigger.owner, trigger.id, { lock: true });
-            if (!current || current.agent_id !== trigger.agent_id || current.watch_id !== trigger.watch_id) {
+        if (watchDelivery && (triggerId != null || watchDelivery.binding)) {
+            // Prompt preparation can outlast a trigger edit. Compare to the API's original authorization
+            // and hold the live row through insertion; a replaced Watch or agent cannot inherit the delivery.
+            const binding = watchDelivery.binding;
+            const current = binding && binding.watchId && binding.id === triggerId && binding.agentId === agentId
+                ? await triggerStore.get(s, triggerOwner, binding.id, { lock: true }) : null;
+            if (!current || current.agent_id !== binding.agentId || current.watch_id !== binding.watchId) {
                 return { status: 404, code: 'actor.trigger.not_found', detail: 'No matching trigger for this Watch delivery.' };
             }
             if (current.state === 'paused') return { status: 409, code: 'actor.trigger.paused', detail: 'This trigger is paused, so nothing ran.' };
             if (current.state === 'done') return { status: 409, code: 'actor.trigger.done', detail: 'This goal is done, so nothing ran.' };
+            if (current.state !== 'active' || current.level !== assignmentLevel) {
+                return { status: 404, code: 'actor.trigger.not_found', detail: 'No matching trigger for this Watch delivery.' };
+            }
+            trigger = current;
         }
         // Work the person approved for their own machine (agents/approvals.js, a codes.task): OpenVibe.Codes and the
         // person's own keys do it, nothing Actor meters (its rate card is 0), so neither the free allowance nor the

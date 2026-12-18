@@ -340,6 +340,42 @@ async function watchStub() {
             }
         });
 
+        await check('Admission compares the original Watch binding after prompt preparation', async () => {
+            const memory = require('../server/memory');
+            const original = memory.forRun;
+            const changes = [
+                async (body) => {
+                    const edit = await json('PATCH', `/api/v1/triggers/${body.trigger_id}`, { agent_id: full.id });
+                    assert.strictEqual(edit.status, 200, edit.text);
+                },
+                async (body) => {
+                    await triggerStore.update(s, ada.subject, body.trigger_id, { watch_id: ids.newId('watch') });
+                },
+            ];
+            try {
+                for (const change of changes) {
+                    const body = await scheduled();
+                    const before = await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1', [owner]);
+                    let changed = false;
+                    memory.forRun = async (...args) => {
+                        if (!changed) {
+                            changed = true;
+                            // The route already checked the binding; admission has not started yet.
+                            await change(body);
+                        }
+                        return original(...args);
+                    };
+                    const blocked = await deliver(vibe, body);
+                    assert.ok(changed);
+                    assert.deepStrictEqual([blocked.status, blocked.json().code], [404, 'actor.trigger.not_found']);
+                    assert.strictEqual(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1', [owner]), before);
+                    assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM actor_trigger_runs WHERE trigger_id = $1', [body.trigger_id])), 0);
+                }
+            } finally {
+                memory.forRun = original;
+            }
+        });
+
         await check('Watch must not turn a deleted, mismatched or undone trigger into an unbound agent run', async () => {
             const first = await scheduled();
             const other = await scheduled();
