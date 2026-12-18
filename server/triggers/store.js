@@ -40,8 +40,8 @@ function wire(row) {
     };
 }
 
-const get = async (s, owner, id) => /^trg_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(id || ''))
-    ? wire(await s.db.maybe('SELECT * FROM actor_triggers WHERE id = $1 AND owner = $2 AND deleted_at IS NULL', [id, owner]))
+const get = async (s, owner, id, { lock = false } = {}) => /^trg_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(id || ''))
+    ? wire(await s.db.maybe('SELECT * FROM actor_triggers WHERE id = $1 AND owner = $2 AND deleted_at IS NULL' + (lock ? ' FOR SHARE' : ''), [id, owner]))
     : null;
 const byWatch = async (s, owner, watchId) => /^wch_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(watchId || ''))
     ? wire(await s.db.maybe('SELECT * FROM actor_triggers WHERE watch_id = $1 AND owner = $2 AND deleted_at IS NULL', [watchId, owner]))
