@@ -120,27 +120,28 @@ async function makeSkillInstall(t, subject, agentId) {
 }
 
 (async () => {
+    // One database for the file's guards, one for the export, one for the deletion: the export and the deletion
+    // count rows, so they each start from an empty database of their own.
+    let guardDb = null;
+    let exportDb = null;
+    let deletionDb = null;
     await check('every table that names a person is covered or exempted with a reason', async () => {
-        const d = await testDb();
-        try {
-            const missing = await uncovered(d.db, { tables: TABLES, exempt: EXEMPT_ALL });
-            assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
-        } finally { await d.close(); }
+        guardDb = await testDb();
+        const missing = await uncovered(guardDb.db, { tables: TABLES, exempt: EXEMPT_ALL });
+        assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
     });
 
     await check('the brain outcomes table is counts only: the account-data guard has nothing of a person to find', async () => {
-        const d = await testDb();
-        try {
-            const cols = await d.db.many("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'actor_brain_outcomes'");
-            assert.deepStrictEqual(cols.map((c) => c.column_name).sort(), ['failures', 'id', 'step_kind', 'successes', 'task_kind', 'tier', 'tool', 'updated_at']);
-            assert.deepStrictEqual(await uncovered(d.db, { tables: TABLES, exempt: EXEMPT_ALL }), [], 'no table with a person column is uncovered');
-        } finally { await d.close(); }
+        const cols = await guardDb.db.many("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'actor_brain_outcomes'");
+        assert.deepStrictEqual(cols.map((c) => c.column_name).sort(), ['failures', 'id', 'step_kind', 'successes', 'task_kind', 'tier', 'tool', 'updated_at']);
+        assert.deepStrictEqual(await uncovered(guardDb.db, { tables: TABLES, exempt: EXEMPT_ALL }), [], 'no table with a person column is uncovered');
     });
 
     await check('an export part carries only the person\'s tasks and daily spend, and no secret', async () => {
         const stub = await startNetworkStub();
         const sender = createNetworkSender({ networkInternalUrl: stub.url, clientId: 'actor', clientSecret: 'actor-secret' });
-        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender });
+        exportDb = await testDb();
+        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender, db: exportDb.db });
         try {
             const aTask = await makeTask(t, A, 'person-a');
             const bTask = await makeTask(t, B, 'person-b');
@@ -224,7 +225,8 @@ async function makeSkillInstall(t, subject, agentId) {
     await check('a deletion erases the person\'s tasks, their events (cascade) and spend once, keeps someone else and the `*` row, and confirms with counts', async () => {
         const stub = await startNetworkStub();
         const sender = createNetworkSender({ networkInternalUrl: stub.url, clientId: 'actor', clientSecret: 'actor-secret' });
-        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender });
+        deletionDb = await testDb();
+        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender, db: deletionDb.db });
         try {
             const aTask = await makeTask(t, A, 'person-a');
             const bTask = await makeTask(t, B, 'person-b');
@@ -286,7 +288,7 @@ async function makeSkillInstall(t, subject, agentId) {
     await check('the internal route refuses a bad signature (401) and a forwarded request (403)', async () => {
         const stub = await startNetworkStub();
         const sender = createNetworkSender({ networkInternalUrl: stub.url, clientId: 'actor', clientSecret: 'actor-secret' });
-        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender });
+        const t = await boot({ env: { ACTOR_EVENTS_SECRET: SECRET }, accountSend: sender, db: deletionDb.db });
         try {
             const bad = await t.get('/internal/events', { method: 'POST', body: bodyOf(exportEvent), headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(bodyOf(exportEvent), WRONG) } });
             assert.strictEqual(bad.status, 401);
@@ -296,5 +298,6 @@ async function makeSkillInstall(t, subject, agentId) {
         } finally { await t.close(); await stub.close(); }
     });
 
+    await Promise.all([guardDb, exportDb, deletionDb].filter(Boolean).map((x) => x.close()));
     done();
 })();
