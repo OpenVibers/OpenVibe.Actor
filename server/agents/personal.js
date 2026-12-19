@@ -123,12 +123,17 @@ async function update(s, config, owner, id, patch) {
     if (!row) return null;
     const invalid = validate(patch, config, row);
     if (invalid) return { error: invalid };
-    const a = { ...row, ...patch };
-    const at = ['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(patch, k)) ? nextRun(a, s.iso()) : row.next_run_at;
-    const cols = Object.keys(patch);
-    const args = cols.map((k) => (k === 'soul' ? (parseSoul(patch[k]) == null ? null : JSON.stringify(parseSoul(patch[k]))) : patch[k]));
-    args.push(at, s.iso(), id, owner);
-    const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
+    const now = s.iso();
+    const values = { ...patch };
+    // A tick may have claimed the slot since get(). Never write the old slot back on a profile edit.
+    if (['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(patch, k))) {
+        values.next_run_at = nextRun({ ...row, ...patch }, now);
+    }
+    values.updated_at = now;
+    const cols = Object.keys(values);
+    const args = cols.map((k) => (k === 'soul' ? (parseSoul(values[k]) == null ? null : JSON.stringify(parseSoul(values[k]))) : values[k]));
+    args.push(id, owner);
+    const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${cols.length + 1} AND owner = $${cols.length + 2} RETURNING *`, args);
     return { row: updated };
 }
 
