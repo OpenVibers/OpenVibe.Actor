@@ -50,6 +50,7 @@ const ROUTE_EXTENSIONS = new Map([
     ['POST /api/v1/tasks/:id/desks/:desk/take-over', 'actor.task.create'],
     ['POST /api/v1/tasks/:id/desks/:desk/hand-back', 'actor.task.create'],
     ['GET /api/v1/tasks/:id/replay', 'actor.task.read'],
+    ['GET /api/v1/tasks/:id/replay/trajectory.json', 'actor.task.read'],
     ['GET /api/v1/tasks/:id/replay/:seq/still', 'actor.task.read'],
     // Triggers made in a conversation (plan §12 A-4). The routes exist before Contracts lists actor.trigger.*; a
     // trigger is the person's own work record, so the task capabilities the person already holds guard it.

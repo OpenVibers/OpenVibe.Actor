@@ -14,6 +14,6 @@ The companion Contracts PR adds `actor.task-view-ticket@1` and the person-only `
 
 ## Download a redacted action history
 
-The signed-in task owner can GET `/api/v1/tasks/:id/replay/trajectory.json` (normal read scope and limits) to download the last 200 recorded computer actions in [ATIF v1.7](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md). Steps are numbered oldest first and distinguish the person from the agent. An empty history returns 204; another person's task is not found.
+The signed-in task owner can GET `/api/v1/tasks/:id/replay/trajectory.json` (the existing `actor.task.read` capability and read limit) to download the last 200 recorded computer actions in [ATIF v1.7](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md). Steps are numbered oldest first and distinguish the person from the agent. An empty history returns 204; another person's task is not found. The download is private and not cached; an embed view ticket cannot authorize it.
 
 Only fixed action labels are exported. Task and session identifiers, names, prompts, inputs, selectors, URLs, screenshots, tool results and precise times are omitted. The file describes requests, not proof of their success; it cannot execute a procedure.
