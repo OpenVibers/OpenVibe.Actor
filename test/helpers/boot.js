@@ -46,7 +46,10 @@ async function boot(opts = {}) {
 
     const config = configLib.load(env);
     const { createStore } = require('../../server/db');
-    const testdb = await require('./db').testDb();
+    // One database per boot (PGlite, or ACTOR_TEST_STORE=pg: the containers), dropped when the boot closes.
+    // A file that boots more than once can hand the same database to every boot (boot({ db })): the database is
+    // then paid for once, and the boots that share it see each other's rows (as two boots on one machine would).
+    const testdb = opts.db ? { db: opts.db, close: async () => {} } : await require('./db').testDb();
     const store = createStore(testdb.db, { now: opts.now });
     const built = await createApp({ config, env, store, log, telemetrySink: opts.telemetrySink, limitsNow: opts.limitsNow, callerLimits: opts.callerLimits === true, adapters: opts.adapters, accountSend: opts.accountSend, webhookPost: opts.webhookPost, chatClient: opts.chatClient, secretSigner: opts.secretSigner, bot: opts.bot, live: opts.live, projects: opts.projects, mailFetch: opts.mailFetch, mailTokens: opts.mailTokens, notifier: opts.notifier, models: opts.models, registry: opts.registry, loop: opts.loop, connectors: opts.connectors, guard: opts.guard });
     await built.ctx.keys.ensure();

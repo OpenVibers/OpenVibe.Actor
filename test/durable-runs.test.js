@@ -52,8 +52,11 @@ function minimalState(task, calls = 0) {
 }
 
 (async () => {
+    // One database for the four checks that only read and write their own rows, and one for the two runs on the
+    // real engine: the resume check looks for the tasks left running, and the checks above leave one behind.
+    const d = await testDb();
+    let runs = null;
     await check('the seal round-trips and is bound to the task and the step (AAD)', async () => {
-        const d = await testDb();
         try {
             const s = createStore(d.db, { now: () => Date.now() });
             const cp = createCheckpoints({ store: s, config: { checkpoints: { key: KEY } }, log: quiet });
@@ -63,11 +66,10 @@ function minimalState(task, calls = 0) {
             assert.strictEqual(cp.open(sealed, cp.aad('tsk_one', 3)), '{"messages":[]}');
             assert.throws(() => cp.open(sealed, cp.aad('tsk_two', 3)), /authenticate|state/i, 'another task does not open it');
             assert.throws(() => cp.open(sealed, cp.aad('tsk_one', 4)), /authenticate|state/i, 'another step does not open it');
-        } finally { await d.close(); }
+        } finally { /* the database is shared across the file: it is closed at the end of it */ }
     });
 
     await check('without the key checkpoints are off, and nothing is written', async () => {
-        const d = await testDb();
         try {
             const s = createStore(d.db, { now: () => Date.now() });
             const cp = createCheckpoints({ store: s, config: { checkpoints: { key: '' } }, log: quiet });
@@ -77,11 +79,10 @@ function minimalState(task, calls = 0) {
             assert.deepStrictEqual(await cp.list('tsk_none'), []);
             const n = Number(await s.db.value("SELECT count(*) FROM information_schema.tables WHERE table_name = 'actor_checkpoints'"));
             assert.strictEqual(n, 1, 'the expand migration ran even with checkpoints off');
-        } finally { await d.close(); }
+        } finally { /* the database is shared across the file: it is closed at the end of it */ }
     });
 
     await check('save, read and prune: the last 50 per task, the state restored item by item', async () => {
-        const d = await testDb();
         try {
             const s = createStore(d.db, { now: () => Date.now() });
             const cp = createCheckpoints({ store: s, config: { checkpoints: { key: KEY, keep: 3 } }, log: quiet });
@@ -116,11 +117,10 @@ function minimalState(task, calls = 0) {
             const opened = await cp.at(id, 6);
             assert.ok(!JSON.stringify(opened.state).includes(FAKE), 'and not after opening it');
             assert.strictEqual(opened.state.ledger[0].secret, true);
-        } finally { await d.close(); }
+        } finally { /* the database is shared across the file: it is closed at the end of it */ }
     });
 
     await check('checkpoints go with their task and are exported with the person, and the account guard passes', async () => {
-        const d = await testDb();
         try {
             const s = createStore(d.db, { now: () => Date.now() });
             const cp = createCheckpoints({ store: s, config: { checkpoints: { key: KEY } }, log: quiet });
@@ -137,7 +137,7 @@ function minimalState(task, calls = 0) {
             assert.deepStrictEqual(await uncovered(d.db, { tables: accountData.TABLES, exempt: { account_data_events: 'the ledger of requests itself', actor_brain_outcomes: 'counts only', config_snapshots: 'D11 configuration revisions: created_by names the owner who changed a setting, not a person\'s account data', ...accountData.EXEMPT } }), [], 'the guard passes');
             await s.db.query('DELETE FROM tasks WHERE id = $1', [id]);
             assert.strictEqual(await cp.count(id), 0, 'erased with the task');
-        } finally { await d.close(); }
+        } finally { /* the database is shared across the file: it is closed at the end of it */ }
     });
 
     await check('the compare function lists claims only one run has, and the same claim graded differently', async () => {
@@ -154,7 +154,8 @@ function minimalState(task, calls = 0) {
 
     // ── A crash and a resume, on the real engine ──────────────
     await check('a checkpoint after every step; a killed worker resumes from it, the tool is not run again, and a span and an event say so', async () => {
-        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY } });
+        runs = await testDb();
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY }, db: runs.db });
         let second = null;
         try {
             t.config.loop.selfReflections = 0;
@@ -225,7 +226,7 @@ function minimalState(task, calls = 0) {
 
     // ── Fork and compare, on the real pages ──────────────
     await check('a fork with a stronger tier, one with an edited step, one with a tool removed: owner-only, same-origin, allow-list at most', async () => {
-        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY } });
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY }, db: runs.db });
         try {
             t.config.loop.selfReflections = 0;
             const zoe = t.network.addUser('zoe');
@@ -319,5 +320,6 @@ function minimalState(task, calls = 0) {
         } finally { await t.close(); }
     });
 
+    await Promise.all([d, runs].filter(Boolean).map((x) => x.close()));
     done();
 })().catch((e) => { console.error(e); process.exit(1); });
