@@ -469,7 +469,13 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         const r = await command(subject, machine, 'browser', value, { signal, windowMs: acting ? ACT_WINDOW_MS : READ_WINDOW_MS });
         if (r.error) return r;
         const d = r.data || {};
-        if (a.action === 'fill') return { done: !!d.done, chars: d.chars };
+        if (a.action === 'fill') {
+            // Keep the acknowledgement separate from page observations: fill can touch a sensitive field.
+            const done = d.done === true;
+            const chars = Number.isSafeInteger(d.chars) && d.chars >= 0 && d.chars <= a.text.length ? d.chars : undefined;
+            return { done, ...(chars !== undefined ? { chars } : {}),
+                ...(done && d.receipt?.outcome === 'input_sent' ? { receipt: { outcome: 'input_sent' } } : {}) };
+        }
         if (a.action === 'close') return { done: true };
         // Sized to fit one tool result whole (tools.js clips results at 6000 characters): what the action changed (its
         // receipt), the page's elements as refs to act on (Link v0.21.0), then its text; links when there are no refs.
