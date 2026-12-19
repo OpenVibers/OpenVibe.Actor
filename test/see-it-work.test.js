@@ -157,6 +157,44 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
             assert.match(page.text, /Clicked at 64, 32/);
             assert.ok(!page.text.includes('hunter2'), 'the page does not carry the typed text either');
         });
+        await check('only the task owner can download an ATIF projection with fixed action labels, never task contents', async () => {
+            const task = await make('succeeded');
+            const url = `/api/v1/tasks/${task}/replay/trajectory.json`;
+            assert.strictEqual((await t.get(url, { as: kim })).status, 204);
+            const before = calls.length;
+            await event(task, { step: 'tool_call', tool: 'computer_browser', call_id: 'a', args: { action: 'open', url: 'https://private.invalid?q=private' } });
+            await event(task, { step: 'tool_result', tool: 'computer_browser', call_id: 'a', text: 'a private page title and raw result' });
+            await event(task, { step: 'tool_call', tool: 'computer_input', call_id: 'b', args: { action: 'type', text: 'private test input' } });
+            await event(task, { step: 'person', text: 'private caption', args: { action: 'private arbitrary field' } });
+            await event(task, { step: 'tool_call', tool: 'private_tool', args: { action: 'click' } });
+            const download = await t.get(url, { as: kim });
+            assert.strictEqual(download.status, 200, download.text);
+            assert.strictEqual(download.headers.get('cache-control'), 'private, no-store');
+            assert.strictEqual(download.headers.get('content-disposition'), 'attachment; filename="trajectory.json"');
+            assert.match(download.headers.get('content-type'), /^application\/json/);
+            const { notes, ...trajectory } = download.json();
+            assert.match(notes, /^Action categories only/);
+            assert.deepStrictEqual(trajectory, {
+                schema_version: 'ATIF-v1.7', agent: { name: 'OpenVibe.Actor', version: require('../package.json').version },
+                steps: [{ step_id: 1, source: 'agent', message: 'Open page' }, { step_id: 2, source: 'agent', message: 'Text input' },
+                    { step_id: 3, source: 'user', message: 'Computer action' }],
+            });
+            assert(!download.text.includes('private'));
+            assert.strictEqual((await t.get(url, { as: bo })).status, 404);
+            assert.ok([401, 404].includes((await t.get(url)).status));
+            assert.strictEqual((await t.get(url, { bearer: t.network.dockToken(kim, 'actor.task.read') })).status, 404,
+                'a companion claiming the same owner is not a person-only export');
+            assert.strictEqual(calls.length, before, 'downloading never contacts or controls a desk');
+        });
+        await check('a long trajectory keeps the newest 200 real actions, oldest first with contiguous IDs', async () => {
+            const task = await make();
+            for (let i = 0; i < 201; i++) await event(task, { step: 'person', args: { action: i === 0 ? 'move' : i === 200 ? 'key' : 'click' } });
+            const url = `/api/v1/tasks/${task}/replay/trajectory.json`;
+            const steps = (await t.get(url, { as: kim })).json().steps;
+            assert.deepStrictEqual(steps.map(s => s.step_id), Array.from({ length: 200 }, (_, i) => i + 1));
+            assert(steps.slice(0, -1).every(s => s.source === 'user' && s.message === 'Click'));
+            assert.deepStrictEqual(steps.at(-1), { step_id: 200, source: 'user', message: 'Key input' });
+        });
         await check('the Live client only mints a person\'s view ticket for an ags_ stream', async () => {
             const { createLive } = require('../server/agents/live');
             const asked = [];
