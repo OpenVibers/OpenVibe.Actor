@@ -10,6 +10,7 @@ const { createRobots } = require('../server/agents/robots');
 const { check, done } = require('./helpers/boot');
 
 const ME = 'usr_01M4W5JBFEG3QG9ER8W1A2K0RX';
+const SESSION = 'ses_01M4W5JBFDG2TJ8C4FRDMCWBZ9';
 const PC = 'dev_01M4W5JBFDG2TJ8C4FRDMCWBZ9';
 const MAC = 'dev_01M4W5JBFDG2TJ8C4FRDMCWBZA';
 const OLD = 'dev_01M4W5JBFDG2TJ8C4FRDMCWBZB';
@@ -19,14 +20,20 @@ const config = {
 };
 
 /** A fake OpenVibe.Bot machine API: one computer open to the agent at level "ask"; records every call. */
-function fakeBot({ machines = null } = {}) {
+function fakeBot({ machines = null, fillData = null } = {}) {
     const calls = [];
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
     const fetchImpl = async (url, init = {}) => {
         const u = new URL(url);
+        if (u.host === 'network.test' && u.pathname === '/oauth/token') {
+            return reply(200, { access_token: 'fixture-jwt', token_type: 'Bearer', expires_in: 3600 });
+        }
         const headers = init.headers || {};
         const body = init.body ? JSON.parse(init.body) : null;
         calls.push({ method: init.method || 'GET', path: u.pathname + u.search, subject: headers['X-OV-Subject'], auth: headers.Authorization, body });
+        if (u.host === 'run.test' && u.pathname === `/api/v1/sessions/${SESSION}/commands` && body.kind === 'browser' && body.value.action === 'fill') {
+            return reply(200, { result: 'ack', data: fillData(body.value) });
+        }
         if (u.host === 'tools.test') return reply(200, { tools: [] });
         if (u.pathname === '/api/v1/machines') {
             return reply(200, { machines: machines || [{ id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/home/me'] }, screen: null, waiting: 0 } }] });
@@ -42,7 +49,7 @@ function fakeBot({ machines = null } = {}) {
             if (body.kind === 'input') return reply(200, { result: 'ack', data: { done: true, action: v.action, ...(v.x != null ? { x: v.x * 2, y: v.y * 2 } : {}) } });
             if (body.kind === 'desk') return reply(200, { result: 'ack', data: { running: v.action !== 'stop', display: ':91', width: v.width || 1280, height: v.height || 800, window_manager: 'openbox' } });
             if (body.kind === 'browser') {
-                if (v.action === 'fill') return reply(200, { result: 'ack', data: { done: true, selector: v.selector, chars: v.text.length } });
+                if (v.action === 'fill') return reply(200, { result: 'ack', data: fillData ? fillData(v) : { done: true, selector: v.selector, chars: v.text.length } });
                 if (v.action === 'close') return reply(200, { result: 'ack', data: { done: true } });
                 return reply(200, { result: 'ack', data: { url: v.url || 'https://example.org/next', title: 'Example', text: 'x'.repeat(9000), truncated: false, links: Array.from({ length: 50 }, (_, i) => ({ text: `l${i}`, href: `https://example.org/${i}` })) } });
             }
@@ -211,6 +218,27 @@ const as = { requester: `user:${ME}` };
             assert.ok(JSON.parse(await t.call('computer_browser', { machine: PC, ...bad }, as)).error, JSON.stringify(bad));
         }
         assert.strictEqual(bot.calls.length, before, 'nothing went to Bot');
+    });
+
+    await check('browser fill exposes only allowlisted acknowledgement metadata', async () => {
+        const text = 'local fixture text';
+        const fill = (bot) => tools(bot).call('computer_browser', { machine: PC, action: 'fill', selector: '#q', text }, as).then(JSON.parse);
+        const bot = fakeBot({ fillData: (v) => ({
+            done: true, chars: v.text.length, selector: v.selector, title: v.text,
+            text: v.text, screenshot: v.text, receipt: { outcome: 'input_sent', appeared: [v.text] },
+        }) });
+        const receipt = { done: true, chars: text.length, receipt: { outcome: 'input_sent' } };
+        assert.deepStrictEqual(await fill(bot), receipt);
+        const browser = require('../server/runtime/tools/computer_browser');
+        const ctx = { ...as, config: { ...config, services: { ...config.services, runUrl: 'http://run.test' } }, fetch: bot.fetchImpl };
+        for (const machine of [PC, 'run:' + SESSION]) {
+            const got = await browser.run({ machine, action: 'fill', selector: '#q', text }, ctx);
+            assert.deepStrictEqual(JSON.parse(got.text), receipt);
+            assert.deepStrictEqual(got.data, receipt);
+            assert.deepStrictEqual(got.sources, []);
+        }
+        assert.deepStrictEqual(await fill(fakeBot({ fillData: () => ({ done: true, chars: text, receipt: { outcome: text } }) })), { done: true });
+        assert.deepStrictEqual(await fill(fakeBot({ fillData: () => ({ done: false, receipt: { outcome: 'input_sent' } }) })), { done: false });
     });
 
     await check('computer_desk and desk "private": the agent works on a desk of its own, never the person\'s screen; bad sizes never leave Actor', async () => {
