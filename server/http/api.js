@@ -51,6 +51,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const driving = require('../agents/driving');
 const stills = require('../tasks/stills');
 const replay = require('../tasks/replay');
+const { actionTrajectory } = require('../tasks/trajectory');
 const teach = require('../teach');
 const recorder = require('../teach/recorder');
 const canvases = require('../canvases');
@@ -1081,6 +1082,16 @@ function createApi(ctx) {
         const row = await load(req, res);
         if (!row) return;
         res.json({ task_id: row.id, steps: await replay.steps(s, row, { baseUrl: config.baseUrl }) });
+    });
+    r.get('/tasks/:id/replay/trajectory.json', stillPerson, principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
+        const row = await load(req, res);
+        if (!row) return;
+        if (row.requester !== req.principal.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        res.set('Cache-Control', 'private, no-store');
+        res.set('X-Content-Type-Options', 'nosniff');
+        const trajectory = await actionTrajectory(s, row.id);
+        if (!trajectory) return res.status(204).end();
+        return res.attachment('trajectory.json').json(trajectory);
     });
     r.get('/tasks/:id/replay/:seq/still', stillPerson, principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
         const row = await load(req, res);

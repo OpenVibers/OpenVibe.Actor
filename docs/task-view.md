@@ -11,3 +11,9 @@ Only `/embed/task/*` relaxes frame ancestors. Network's `/api/frame?host=openvib
 Deployment must install `deploy/nginx/openvibe.actor.conf` along with the app: access logs omit query strings and referrers, embed error logging is suppressed, and streaming responses are unbuffered. Do not log the returned URL in a caller or edge proxy. Application warnings identify only the task id.
 
 The companion Contracts PR adds `actor.task-view-ticket@1` and the person-only `actor.task.view_ticket` operation. Until its release is pinned, `server/task-view/openapi.json` adds the same operation/schema to Actor's served OpenAPI document. No Contracts release or deployment is part of this PR.
+
+## Download a redacted action history
+
+The signed-in task owner can GET `/api/v1/tasks/:id/replay/trajectory.json` (normal read scope and limits) to download the last 200 recorded computer actions in [ATIF v1.7](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md). Steps are numbered oldest first and distinguish the person from the agent. An empty history returns 204; another person's task is not found.
+
+Only fixed action labels are exported. Task and session identifiers, names, prompts, inputs, selectors, URLs, screenshots, tool results and precise times are omitted. The file describes requests, not proof of their success; it cannot execute a procedure.
