@@ -36,6 +36,9 @@ function appWithWrites(writes) {
     return { _router: { stack } };
 }
 
+/** The app's own origin: the write half sends it, or the crawl refuses to run. */
+const ORIGIN = 'https://openvibe.actor';
+
 (async () => {
     await check('the GET crawl asks exactly the requests it claims at a time', async () => {
         const { t, state } = countingClient();
@@ -49,7 +52,7 @@ function appWithWrites(writes) {
     await check('the write half asks exactly the requests it claims at a time', async () => {
         const { t, state } = countingClient();
         const app = appWithWrites(WRITE_CONCURRENCY * 2);
-        const r = await crawlWrites(t, app, () => ['x'], { anonymous: null }, {});
+        const r = await crawlWrites(t, app, () => ['x'], { anonymous: null }, {}, { origin: ORIGIN });
         assert.equal(state.most, WRITE_CONCURRENCY, 'the most requests in flight at once was ' + state.most + ', the code claims ' + WRITE_CONCURRENCY);
         assert.equal(r.asked, r.expected, 'every write route and path was asked');
         assert.equal(r.answered, r.expected, 'every write request got an answer');

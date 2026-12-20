@@ -100,7 +100,7 @@ const WRITE_CONCURRENCY = 24;
  * in with the session cookie, a string is a bearer token). `needlesFor(who)` names what that person
  * must never see. Resolves { found, answered, statuses }.
  */
-async function crawl(t, paths, people, needlesFor, { concurrency = GET_CONCURRENCY } = {}) {
+async function crawl(t, paths, people, needlesFor, { concurrency = GET_CONCURRENCY, headers = {} } = {}) {
     const found = [];
     const statuses = {};
     let answered = 0;
@@ -114,7 +114,7 @@ async function crawl(t, paths, people, needlesFor, { concurrency = GET_CONCURREN
                 const p = queue.shift();
                 asked++;
                 let r;
-                try { r = await t.get(p, { ...(as ? { as } : {}), headers: { 'x-forwarded-for': nextAddress() } }); } catch (e) { r = { status: 0, text: '', headers: {} }; missed.push(who + ' GET ' + p); }
+                try { r = await t.get(p, { ...(as ? { as } : {}), headers: { ...headers, 'x-forwarded-for': nextAddress() } }); } catch (e) { r = { status: 0, text: '', headers: {} }; missed.push(who + ' GET ' + p); }
                 if (r.status) answered++;
                 const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
                 statuses[cls] = (statuses[cls] || 0) + 1;
@@ -126,13 +126,14 @@ async function crawl(t, paths, people, needlesFor, { concurrency = GET_CONCURREN
 }
 
 /** Every write route of the app with its parameters filled: [{ method, path }], one per route and path. */
-function writePaths(app, values) {
+function writePaths(app, values, { extra = [] } = {}) {
     const out = [];
     for (const route of listRoutes(app)) {
         for (const method of route.methods.filter((m) => ["post", "put", "patch", "delete"].includes(m))) {
             for (const p of expand(route.path, values)) out.push({ method, path: p });
         }
     }
+    for (const e of extra) out.push(typeof e === 'string' ? { method: 'post', path: e } : e);
     return out;
 }
 
@@ -143,9 +144,10 @@ function writePaths(app, values) {
  * answered, and the test says every one of them must have been answered.
  */
 const BROKEN = '{"broken": ';
-async function crawlWrites(t, app, values, people, needles, { concurrency = WRITE_CONCURRENCY, body = BROKEN } = {}) {
+async function crawlWrites(t, app, values, people, needles, { concurrency = WRITE_CONCURRENCY, body = BROKEN, origin = null, extra = [] } = {}) {
+    if (!origin) throw new Error('crawlWrites needs the app origin (config.baseUrl): a write without it is not the request a browser makes');
     const tasks = [];
-    for (const { method, path: p } of writePaths(app, values)) {
+    for (const { method, path: p } of writePaths(app, values, { extra })) {
         for (const [who, as] of Object.entries(people)) tasks.push({ who, as, method, path: p });
     }
     const found = [];
@@ -159,7 +161,7 @@ async function crawlWrites(t, app, values, people, needles, { concurrency = WRIT
             const task = queue.shift();
             asked++;
             let r;
-            try { r = await t.get(task.path, { method: task.method.toUpperCase(), ...(task.as ? { as: task.as } : {}), body, headers: { "content-type": "application/json", "x-forwarded-for": nextAddress() } }); } catch (e) { r = { status: 0, text: "", headers: {} }; missed.push(task.who + " " + task.method + " " + task.path); }
+            try { r = await t.get(task.path, { method: task.method.toUpperCase(), ...(task.as ? { as: task.as } : {}), body, headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin", "x-forwarded-for": nextAddress() } }); } catch (e) { r = { status: 0, text: "", headers: {} }; missed.push(task.who + " " + task.method + " " + task.path); }
             if (r.status) answered++;
             const cls = r.status ? String(r.status)[0] + "xx" : "none";
             statuses[cls] = (statuses[cls] || 0) + 1;
@@ -168,4 +170,4 @@ async function crawlWrites(t, app, values, people, needles, { concurrency = WRIT
     }));
     return { found, answered, asked, missed, expected: tasks.length, statuses };
 }
-module.exports = { GET_CONCURRENCY, WRITE_CONCURRENCY, writePaths, crawlWrites, listRoutes, expand, getPaths, leaks, crawl, nextAddress };
+module.exports = { GET_CONCURRENCY, WRITE_CONCURRENCY, writePaths, crawlWrites, listRoutes, expand, getPaths, leaks, crawl, nextAddress, BROKEN};
