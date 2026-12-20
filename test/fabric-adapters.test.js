@@ -98,16 +98,16 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
     });
 
-    await test('reply: a definitive Chat refusal is permanent; no answer at all stays transient', async () => {
+    await test('reply: definitive 4xx refusals are permanent; network, 408, 429 and 5xx stay transient', async () => {
         const state = fabricState({ ticket: ticket() });
-        const refused = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, chat: { post: async () => ({ ok: false, error: 'room gone' }) } });
-        await assert.rejects(
-            () => refused.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:2', text: 'Done' }),
-            (err) => err.permanent === true, 'a refusal Chat actually answered drops instead of retrying');
-        const silent = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, chat: { post: async () => null } });
-        await assert.rejects(
-            () => silent.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:3', text: 'Done' }),
-            (err) => !err.permanent, 'no answer at all stays on the retry schedule');
+        const reply = (out) => createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, chat: { post: async () => out } })
+            .handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:2', text: 'Done' });
+        for (const out of [{ ok: false, status: 403, error: 'room gone' }, { ok: false, status: 404, error: 'no such room' }]) {
+            await assert.rejects(() => reply(out), (err) => err.permanent === true, `${out.status} refusal drops instead of retrying`);
+        }
+        for (const out of [{ ok: false, status: 429, error: 'slow down' }, { ok: false, status: 503, error: 'chat down' }, { ok: false, status: 408, error: 'timed out' }, { ok: false, status: 0, error: 'socket closed' }, null]) {
+            await assert.rejects(() => reply(out), (err) => !err.permanent, `${out ? out.status : 'no answer'} stays on the retry schedule`);
+        }
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {

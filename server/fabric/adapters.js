@@ -231,9 +231,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                         : null;
                 if (!room) return;
                 const out = await chat.post({ key: payload.key, room, text: payload.text });
-                if (!out || !out.ok) throw out
-                    ? Object.assign(new Error(out.error || 'Chat did not accept the reply'), { permanent: true })
-                    : new Error('Chat did not accept the reply');
+                if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply');
                 return;
             }
             if (source.kind === 'mail' && mail) {
@@ -243,12 +241,22 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
                 const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
-                if (!out || !out.ok) throw out
-                    ? Object.assign(new Error(out.error || out.code || 'Mail did not accept the reply'), { permanent: true })
-                    : new Error('Mail did not accept the reply');
+                if (!out || !out.ok) throw refusal(out, 'Mail did not accept the reply');
             }
         },
     });
+
+    // A delivery refusal Chat/Mail actually answered with a 4xx (not 408/429) will never be taken:
+    // permanent. No answer, 408, 429 and 5xx are transient and ride the retry schedule on the
+    // work's stable key (Chat dedups on it; Mail has no server dedup, so the attempt cap bounds it).
+    function refusal(out, fallback) {
+        if (!out) return new Error(fallback);
+        const err = new Error(out.error || out.code || fallback);
+        const st = Number(out.status) || 0;
+        if (st === 0 || st === 408 || st === 429 || st >= 500) return err;
+        err.permanent = true;
+        return err;
+    }
 
     /** One pump: claim and perform work for one agent until its queue is empty or the budget is used. */
     async function pump(owner, agentId, limit = 10) {

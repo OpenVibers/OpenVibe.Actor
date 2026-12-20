@@ -190,6 +190,18 @@ test('003 Stored work: delivery retries stop at the cap and drop honestly', () =
     }
     assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply never claims again');
 });
+test('003 Stored work: the attempt cap retains launch work for recovery instead of dropping its Ticket', () => {
+    const e = engine(); accept(e);
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS + 2; i++) {
+        const w = e.claim({ kinds: ['launch'] });
+        assert.ok(w, `launch attempt ${i} claims`);
+        e.settle({ id: w.id, claim: w.claim, ok: false });
+        const row = e.s.work.find(x => x.id === w.id);
+        assert.equal(row.state, 'pending', 'launch work is retained past the reply cap');
+        assert.equal(row.attempts, i);
+        e.now = row.due;
+    }
+});
 test('001 Source plugins: Chat mention/DM and Mail bind scope and owner; cursor shares intake', () => {
     const e = engine(); e.s.sources.chat.scopes = ['global', 'dm:2']; e.s.sources.chat.mentions = ['actor']; e.s.sources.chat.owner_subject = 'alice';
     const event = { id: 'ev1', event_type: 'chat.message.created', payload: { message_id: 1, room: { type: 'global' }, user_subject: 'alice', text: '@actor fix test' } };

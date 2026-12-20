@@ -452,15 +452,21 @@ class Engine {
         } else if (permanent_reason) {
             assert(w.kind === 'reply' && ['source_no_longer_listens', 'destination_cannot_receive'].includes(permanent_reason), 'Invalid permanent drop');
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
-        } else if (++w.attempts >= MAX_DELIVERY_ATTEMPTS) {
-            w.state = 'dropped'; w.reason = 'delivery_failed'; delete w.last_error; w.finished_at = this.now;
         } else {
-            w.state = 'pending'; w.last_error = 'delivery_failed';
-            if (w.kind === 'input') {
-                const k = this.s.tickets[w.payload.ticket_id];
-                if (k?.state === 'open') k.stage = 'person/delivery';
+            w.attempts++;
+            // The cap bounds deliveries to outside destinations (replies). Launch/input work is
+            // retained for recovery instead: dropping it would strand its Ticket open forever,
+            // and permanent launch failures already end the Ticket via a failed report.
+            if (w.kind === 'reply' && w.attempts >= MAX_DELIVERY_ATTEMPTS) {
+                w.state = 'dropped'; w.reason = 'delivery_failed'; delete w.last_error; w.finished_at = this.now;
+            } else {
+                w.state = 'pending'; w.last_error = 'delivery_failed';
+                if (w.kind === 'input') {
+                    const k = this.s.tickets[w.payload.ticket_id];
+                    if (k?.state === 'open') k.stage = 'person/delivery';
+                }
+                w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
             }
-            w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
         }
         return w;
     }
