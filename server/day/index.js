@@ -407,8 +407,11 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             const won = await s.db.maybe('UPDATE actor_day_asks SET used_at=$2 WHERE id=$1 AND used_at IS NULL RETURNING id', [prior.id, s.iso()]);
             return won ? { approved: true } : { text: 'This approval has already been used. Check the result; do not repeat the action.', isError: true };
         }
-        const step = require('../agents/actions').stepFor(name, input);
-        return ask(taskId, { kind: 'approve_action', text: step ? step.summary : `Allow this step: ${tool.description.split('.')[0]}?`, options: ['Approve', 'Decline'], evidence: { text: plain(JSON.stringify(input), 2000) } }, hash);
+        const act = require('../agents/actions');
+        const step = act.stepFor(name, input);
+        // Evidence is the step's redacted payload, never the raw input: typed or filled secrets must not reach the approvals table.
+        const evidence = step ? step.payload : act.safeInput(input, { removeText: true });
+        return ask(taskId, { kind: 'approve_action', text: step ? step.summary : `Allow this step: ${tool.description.split('.')[0]}?`, options: ['Approve', 'Decline'], evidence: { text: plain(JSON.stringify(evidence), 2000) } }, hash);
     }
     async function tick() {
         if (config.drill || !checkpoints || !checkpoints.enabled) return [];
