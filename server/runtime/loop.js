@@ -1102,7 +1102,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const clean = redactText(clip(text, 300));
             const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: clean, is_error: true });
             note(name, false);
         };
 
@@ -1116,7 +1116,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
-            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args, input: summarize(eventArgs(name, args)) });
+            const journaledArgs = eventArgs(name, args);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: journaledArgs, input: summarize(journaledArgs) });
             const choice = choices.get(id);
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
@@ -1124,7 +1125,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = 'The person said it happened; Actor did not run it again.';
                 const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
-                await ctx.emit({ step: 'tool_result', tool: name, text });
+                await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text });
                 note(name, true);
             } else if (choice === 'again' && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
@@ -1588,4 +1589,4 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     return { run, revise, escalate, close, planText, SYSTEM };
 }
 
-module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure, eventArgs };

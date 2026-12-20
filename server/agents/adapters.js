@@ -17,8 +17,19 @@ const { chatClient, responsesAgent, ProviderError } = require('./providers');
 const { createOpenVibeTools } = require('./tools');
 const { createCodes } = require('./codes');
 const { routerOn } = require('./catalog');
+const { stripSecrets, redactText } = require('../runtime/checkpoints');
 
 const MAX_TURNS = 10;
+
+/** Args as they may be journaled: credentials stripped, typed/filled desk text never stored verbatim (mirrors runtime/loop eventArgs). */
+function journalArgs(name, args) {
+    const safe = stripSecrets(args);
+    if (safe && typeof safe === 'object' && !Array.isArray(safe)) {
+        if (name === 'computer_input' && safe.action === 'type') safe.text = '[redacted: typed on the desk]';
+        if (name === 'computer_browser' && safe.action === 'fill') safe.text = '[redacted: typed on the desk]';
+    }
+    return safe;
+}
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -123,11 +134,12 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
                     const name = call.function && call.function.name;
                     let args = {};
                     try { args = JSON.parse((call.function && call.function.arguments) || '{}'); } catch { args = {}; }
-                    await emit({ step: 'tool_call', tool: name, call_id: call.id, args, input: summarize(args) });
+                    const journaled = journalArgs(name, args);
+                    await emit({ step: 'tool_call', tool: name, call_id: call.id, args: journaled, input: summarize(journaled) });
                     const out = await ovTools.call(name, args, { signal, requester, taskId, meter, budgetLeft, desks, emit, waitForPerson, requestApproval });
                     evidence.push({ tool: name, result: out.slice(0, 2000) });
                     const isError = /^\{"error"/.test(out);
-                    await emit({ step: 'tool_result', tool: name, call_id: call.id, text: out.slice(0, 600), is_error: isError });
+                    await emit({ step: 'tool_result', tool: name, call_id: call.id, text: redactText(out.slice(0, 600)), is_error: isError });
                     messages.push({ role: 'tool', tool_call_id: call.id, content: out });
                 }
             }
@@ -188,4 +200,4 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
     return { run, checkers, tools: ovTools };
 }
 
-module.exports = { createAdapters, MAX_TURNS };
+module.exports = { createAdapters, MAX_TURNS, journalArgs };

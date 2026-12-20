@@ -7,17 +7,19 @@
  * (task_events, seq-ordered) is the source; no model/system fields the format does not define.
  *
  * Mapping rules, honestly bounded by what the journal holds:
- *   - the task text is the opening user step; 'person' steps (teach recorder) and the loop's `You: …` steer
- *     echoes are user steps, never agent output;
- *   - 'text' steps are agent messages, except a superseded draft: after the last tool step, only the
- *     accepted final answer (task.result.answer) closes the trajectory — earlier trailing drafts drop, and
- *     the final answer is appended when the journal never emitted it as its own step;
+ *   - the task text is the opening user step; 'person' steps (teach recorder), the engine's 'answer' steps
+ *     (a human answer to an ask) and the loop's `You: …` steer echoes are user steps, never agent output;
+ *   - 'text' steps are agent messages, drafts included: a superseded or refused draft stays preserved as
+ *     its own step; exactly one accepted final answer (task.result.answer) closes the trajectory — kept
+ *     once when the journal emitted it (later duplicates drop), appended when it never did;
  *   - 'tool_call' steps carry one call: tool_call_id is the recorded call_id when the emitter kept one
  *     (the runtime loop and adapters now do), else a synthesized seq id; arguments are the recorded args
- *     object when present, else the stored summarized input wrapped as {_input} (or parsed when it is JSON);
- *   - a 'tool_result' joins the observation of the step whose call it answers (matched by call_id, including
- *     out-of-order parallel calls); a result with no recorded call is left unmatched — kept visible as a
- *     plain agent message, never guessed onto a call;
+ *     object when present (redacted at emit time), else the stored summarized input wrapped as {_input}
+ *     (or parsed when it is JSON);
+ *   - a 'tool_result' joins the observation of the step whose call it answers (matched by call_id,
+ *     including out-of-order parallel calls and resumed/error turns whose emitters recorded the id); a
+ *     result with no recorded call (legacy journal, hosted web search) is unidentifiable — it is left out
+ *     of the trajectory entirely, never guessed onto a call and never dressed up as agent speech;
  *   - control steps without text are not trajectory steps; timestamps ride from each event's `at`.
  */
 
@@ -43,14 +45,15 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
     for (const e of events || []) {
         const at = e && e.at ? { timestamp: e.at } : {};
         if (e.step === 'tool_result') {
-            const content = String(e.text || '');
+            // The full output when the emitter kept one (already '[redacted]' for secret results), else the shown text.
+            const content = String(typeof e.full_output === 'string' && e.full_output ? e.full_output : e.text || '');
             const target = e.call_id ? byCall.get(String(e.call_id)) : null;
             if (target) {
                 (target.observation = target.observation || { results: [] }).results.push({ source_call_id: String(e.call_id), content });
                 byCall.delete(String(e.call_id));
-            } else {
-                push({ ...at, source: 'agent', message: content, _unmatched: true });
             }
+            // No recorded call: unidentifiable (legacy journal, hosted web search). Left out entirely —
+            // never guessed onto a call and never presented as something the agent said.
         } else if (e.step === 'tool_call') {
             const id = e.call_id ? String(e.call_id) : `seq_${e.seq}`;
             const step = {
@@ -61,7 +64,8 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
             };
             const stored = push(step);
             if (!byCall.has(id)) byCall.set(id, stored);
-        } else if (e.step === 'person') {
+        } else if (e.step === 'person' || e.step === 'answer') {
+            // The teach recorder's person steps and the engine's human answers to an ask: the person's words.
             if (e.text) push({ ...at, source: 'user', message: String(e.text) });
         } else if (typeof e.text === 'string' && e.text) {
             if (e.text.startsWith('You: ')) push({ ...at, source: 'user', message: e.text.slice(5) });
@@ -71,30 +75,31 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
 
     const finalText = task.result && task.result.answer ? String(task.result.answer).trim() : '';
     if (finalText) {
-        let lastTool = -1;
-        steps.forEach((s, i) => { if (s.tool_calls) lastTool = i; });
-        for (let i = steps.length - 1; i > lastTool; i--) {
+        // Exactly one accepted final: keep the first step carrying it, drop later duplicates of it, and
+        // append it when the journal never emitted it as its own step. Rejected/superseded drafts (agent
+        // texts that are not the final) stay preserved as their own steps.
+        let seenFinal = false;
+        for (let i = 0; i < steps.length; i++) {
             const s = steps[i];
-            if (s.source === 'agent' && !s.tool_calls && !s._unmatched && stripCit(s.message) !== stripCit(finalText)) steps.splice(i, 1);
+            if (s.source === 'agent' && !s.tool_calls && stripCit(s.message) === stripCit(finalText)) {
+                if (seenFinal) { steps.splice(i, 1); i--; }
+                else seenFinal = true;
+            }
         }
-        if (!steps.some((s) => s.source === 'agent' && stripCit(s.message) === stripCit(finalText))) {
-            push({ source: 'agent', message: finalText });
-        }
+        if (!seenFinal) push({ source: 'agent', message: finalText });
         steps.forEach((s, i) => { s.step_id = i + 1; });
     }
-
-    for (const s of steps) delete s._unmatched;
     const finalMetrics = { total_steps: steps.length };
     if (task.cost_usd != null) finalMetrics.total_cost_usd = Number(task.cost_usd);
 
     return {
+        // ATIF-v1.0 core shape only: trajectory_id is a v1.7 field and v1.0 validators reject it.
         schema_version: 'ATIF-v1.0',
-        trajectory_id: task.id,
         session_id: task.id,
         agent: { name: task.agent || 'openvibe-actor', version: String(agentVersion || '1.0.0') },
         steps,
         final_metrics: finalMetrics,
-        notes: 'Exported from Actor task_events (actor.task-event@1). Tool-call arguments are the recorded args when the journal kept them, else the summarized input stored at emit time; results without a recorded call are unmatched agent messages; superseded drafts are omitted in favour of the accepted final answer.',
+        notes: 'Exported from Actor task_events (actor.task-event@1). Tool-call arguments are the recorded (emit-time redacted) args when the journal kept them, else the summarized input stored at emit time; results without a recorded call are left out rather than guessed; drafts are preserved and exactly one accepted final answer closes the trajectory.',
     };
 }
 
