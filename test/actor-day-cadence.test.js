@@ -61,13 +61,15 @@ const lanesOf = (segs) => segs.filter((s) => s.type === 'run').map((s) => s.lane
 
     await check('caps and defaults: disabled skipped, explicit minutes honoured, empty day is empty', async () => {
         const segs = planDay({ goals: [goal({ id: 'x', lane: 'no_such_lane', minutes: 0, everyMinutes: 5 }), goal({ id: 'off', enabled: false })], startMs: T0, budgetMinutes: 100, reflectEveryMinutes: 100000 });
-        assert.ok(segs.length >= 20 && segs.every((s) => s.goalId === 'x' && s.minutes === 1), `only the enabled goal, explicit 0 minutes planned as 1, never a lane budget (${JSON.stringify(segs.slice(0, 3))})`);
+        assert.deepStrictEqual(segs, [], 'explicit zero minutes schedules no work at all, and disabled goals are skipped');
         assert.deepStrictEqual(planDay({ goals: [], startMs: T0 }), [], 'no goals, no segments (and no reflect)');
         assert.deepStrictEqual(planDay({ goals: [goal({ enabled: false })], startMs: T0 }), []);
         const frac = planDay({ goals: [goal({ id: 'f', minutes: 20.9, everyMinutes: 10000 })], startMs: T0, budgetMinutes: 60, reflectEveryMinutes: 100000 });
-        assert.strictEqual(frac[0].minutes, 20, 'fractional minutes floor, never round up');
+        assert.strictEqual(frac[0].minutes, 20.9, 'fractional minutes are honoured to the millisecond, never rounded');
         const absent = planDay({ goals: [goal({ id: 'u', lane: 'no_such_lane', everyMinutes: 10000 })], startMs: T0, budgetMinutes: 60, reflectEveryMinutes: 100000 });
         assert.strictEqual(absent[0].minutes, 20, 'absent minutes still default (20 for an unknown lane)');
+        const fifteen = planDay({ goals: [goal({ id: 's', minutes: 0.25, everyMinutes: 0.25 })], startMs: T0, budgetMinutes: 1, reflectEveryMinutes: 100000 });
+        assert.deepStrictEqual(fifteen.map((s) => s.startMs - T0), [0, 15000, 30000, 45000], 'a valid 15-second limit stays 15 seconds, not one minute');
     });
 
     await check('review round: spacing runs from the run, so overdue and window-delayed goals do not repeat too soon', async () => {
@@ -98,8 +100,26 @@ const lanesOf = (segs) => segs.filter((s) => s.type === 'run').map((s) => s.lane
         const reflects = segs.filter((s) => s.type === 'reflect');
         assert.ok(runs.length >= 2 && reflects.length >= 1, `idle day still reflects (${JSON.stringify(segs.map((s) => s.type))})`);
         assert.ok(reflects[0].startMs < runs[1].startMs, 'the due reflect precedes the post-idle run');
+        assert.ok(reflects[0].startMs >= T0 + 90 * M, 'the idle reflect never starts before its due instant');
         const tail = planDay({ goals: [goal({ id: 'a', everyMinutes: 600, minutes: 30 })], startMs: T0, budgetMinutes: 300, reflectEveryMinutes: 90 });
         assert.strictEqual(tail[tail.length - 1].type, 'reflect', 'a reflect falling due in the final idle still closes the day');
+        assert.strictEqual(tail.filter((s) => s.type === 'reflect').length, 1, 'exactly one closing reflect — idle periods never repeat it without new work');
+        assert.strictEqual(tail[tail.length - 1].startMs, T0 + 90 * M, 'the closing reflect sits at its due instant');
+    });
+
+    await check('review round 2: reflect timing never blocks work and the lane is re-picked after a reflect delay', async () => {
+        const segs = planDay({ goals: [
+            goal({ id: 'a', lane: 'brief_me', everyMinutes: 30, minutes: 10 }),
+            goal({ id: 'b', lane: 'watch_deals', everyMinutes: 100000, minutes: 10, nextDueAtMs: T0 + 100 * M }),
+        ], startMs: T0, budgetMinutes: 300, reflectEveryMinutes: 90 });
+        const afterReflect = segs[segs.findIndex((s) => s.type === 'reflect') + 1];
+        assert.strictEqual(afterReflect.goalId, 'b', `the newly-qualified other lane wins after the reflect, not the stale pick (${JSON.stringify(segs.map((s) => `${s.type}:${s.goalId || ''}`))})`);
+
+        const tight = planDay({ goals: [
+            goal({ id: 'a', lane: 'brief_me', everyMinutes: 100000, minutes: 80 }),
+            goal({ id: 'b', lane: 'watch_deals', everyMinutes: 100000, minutes: 5 }),
+        ], startMs: T0, budgetMinutes: 95, reflectEveryMinutes: 60 });
+        assert.deepStrictEqual(tight.map((s) => `${s.type}:${s.goalId || ''}`), ['run:a', 'run:b'], `5-minute work still runs when the 20-minute reflect cannot fit (${JSON.stringify(tight.map((s) => s.type))})`);
     });
 
     await check('pure: deterministic and the input rows are not mutated', async () => {
