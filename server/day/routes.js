@@ -52,6 +52,11 @@ function router(ctx) {
     r.get('/asks', route((owner, req) => day.asks(owner, req.query.all === 'true')));
     r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body)));
     r.post('/asks/:id/decline', route((owner, req) => day.answer(owner, req.params.id, req.body, true)));
+    r.get('/teams', route((owner) => day.teams.mine(owner).then((items) => ({ items }))));
+    r.post('/teams', route((owner, req) => day.teams.create(owner, req.body && req.body.name).then((team) => ({ team })), 201));
+    r.get('/teams/:id/members', route(async (owner, req) => ({ items: await day.teams.members(owner, req.params.id) })));
+    r.post('/teams/:id/members', route((owner, req) => day.teams.addMember(owner, req.params.id, req.body && req.body.subject).then((items) => ({ items }))));
+    r.delete('/teams/:id/members', route((owner, req) => day.teams.removeMember(owner, req.params.id, String((req.query && req.query.subject) || '')).then((items) => ({ items }))));
     r.get('/journal', route(async (owner, req) => {
         const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };

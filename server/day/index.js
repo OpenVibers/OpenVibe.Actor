@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { LANES, LOCAL, DESK } = require('./lanes');
 const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
+const { createTeams } = require('./teams');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
@@ -430,7 +431,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
-    return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
+    const teams = createTeams({ s, ensure });
+    return { ...page, ensure, teams, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };
