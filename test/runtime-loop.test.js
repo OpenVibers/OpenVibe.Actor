@@ -17,11 +17,12 @@ const reply = ({ text = '', tools = [] } = {}) => ({
     text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake',
 });
 
-function fakeModels(smart, fast = null) {
+function fakeModels(smart, fast = null, estimateCall = null) {
     const chats = [];
     let n = 0;
     return {
         chats,
+        ...(estimateCall ? { estimateCall } : {}),
         resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
         async chat(req) {
             // A snapshot: the loop keeps pushing on its own array, so the request is kept as it was sent.
@@ -47,8 +48,8 @@ function fakeRegistry(runImpl) {
     };
 }
 
-function make({ smart, fast = null, run, config = {}, budgetLeft } = {}) {
-    const models = fakeModels(smart, fast);
+function make({ smart, fast = null, run, config = {}, budgetLeft, estimateCall = null } = {}) {
+    const models = fakeModels(smart, fast, estimateCall);
     const registry = fakeRegistry(run);
     const cfg = configLib.load({ NODE_ENV: 'test', ...config });
     const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} } });
@@ -241,6 +242,34 @@ const runArgs = (m, extra = {}) => ({
         const rich = make({ smart: [{ text: 'kept tier answer' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
         await rich.loop.run(runArgs(rich, { resume: { state: snapshot() }, budgetLeft: () => 1 }));
         assert.ok(rich.models.chats.some((c) => c.tier === 'best'), 'the saved tier runs when the budget can pay');
+    });
+
+    await ok('admission prices the actual route: pin, free self-hosted, own-key fallback, and an explicit fork stops', async () => {
+        const snapshot = () => ({ v: 1, task: 'Find the facts', tier: 'best', baseTier: 'best', fixedTier: true,
+            messages: [{ role: 'user', content: 'Find the facts' }],
+            plan: { assumptions: [], steps: [{ goal: 'Find the facts', state: 'active' }] } });
+        const CFG = { ACTOR_LOOP_SELF_REFLECTIONS: '0' };
+        // An Exchange-pinned route expected to meter $0.08 with $0.005 left: not dispatched, and not downgraded.
+        const pinned = make({ smart: [{ text: 'expensive pin turn' }], config: CFG, estimateCall: async () => ({ estimate: 0.08, fallbackEstimate: null, model: 'pin-1' }) });
+        await pinned.loop.run(runArgs(pinned, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
+        assert.ok(!pinned.models.chats.some((c) => c.tier === 'best'), 'the $0.08 pinned route was not dispatched on $0.005');
+        assert.ok(!pinned.models.chats.some((c) => c.tier === 'fast' || c.tier === 'smart'), 'no silent downgrade to a cheaper tier');
+
+        // Explicitly free self-hosted route: estimate 0 always admits.
+        const free = make({ smart: [{ text: 'free answer' }], config: CFG, estimateCall: async () => ({ estimate: 0, fallbackEstimate: null, model: 'local-1' }) });
+        await free.loop.run(runArgs(free, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
+        assert.ok(free.models.chats.some((c) => c.tier === 'best'), 'a free route runs even with almost nothing left');
+
+        // Primary route unaffordable but the own-key fallback route is free: admitted.
+        const ownKey = make({ smart: [{ text: 'own key answer' }], config: CFG, estimateCall: async () => ({ estimate: 0.08, fallbackEstimate: 0, model: 'pin-1' }) });
+        await ownKey.loop.run(runArgs(ownKey, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
+        assert.ok(ownKey.models.chats.some((c) => c.tier === 'best'), 'the free own-key fallback admits the call');
+
+        // An explicit Best fork that cannot be afforded stops instead of running Economy.
+        const forked = make({ smart: [{ text: 'fork answer' }], config: CFG, estimateCall: async () => ({ estimate: 0.08, fallbackEstimate: null, model: 'pin-1' }) });
+        await forked.loop.run(runArgs(forked, { fork: { checkpoint: { state: snapshot() }, change: { kind: 'tier', tier: 'best' } }, budgetLeft: () => 0.005 }));
+        assert.ok(!forked.models.chats.some((c) => c.tier === 'best'), 'the explicit Best fork was not dispatched unaffordable');
+        assert.ok(!forked.models.chats.some((c) => c.tier === 'fast'), 'and did not silently run at the economy tier');
     });
 
     await ok('reflection before delivery: a draft is challenged, a tool is fetched, the final answer cites it', async () => {

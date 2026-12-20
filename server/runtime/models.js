@@ -952,6 +952,39 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         return priced;
     }
 
+    /**
+     * What one call would be expected to cost, priced on the route it would actually take (the same branch
+     * chat() picks): an explicit provider choice (own key/Day choice) at that provider's card, a configured
+     * tier pin at the pinned provider's card, the router at AI's card, or a direct provider at its card —
+     * free self-hosted routes estimate 0 and are never refused as if paid. `fallbackEstimate` prices the
+     * own-key route chat() falls back to when the allowance is spent. Null estimate = no local card to
+     * price from (the caller falls back to live means / tier defaults). Admission only; dispatches nothing.
+     */
+    async function estimateCall({ tier, subject = null, choice = undefined } = {}) {
+        const effChoice = choice !== undefined ? choice : currentChoice();
+        const ratesEstimate = (r) => (((Number(r && r.input_usd_per_mtok) || 0) * 2000) + ((Number(r && r.output_usd_per_mtok) || 0) * 500)) / 1e6 + (Number(r && r.per_call_usd) || 0);
+        let d = null;
+        if (effChoice && effChoice.provider) {
+            try { d = descriptor(tier, effChoice.provider, effChoice.model || 'openvibe'); } catch { d = null; }
+        } else {
+            try { d = resolve(tier); } catch { d = null; }
+        }
+        let estimate = null;
+        if (d) {
+            const hasCard = (d.provider in rates) || (p[d.provider] && (p[d.provider].inputUsdPerMtok != null || p[d.provider].outputUsdPerMtok != null));
+            estimate = (d.provider === AI_PROVIDER && !hasCard) ? null : ratesEstimate(d.rates);
+        }
+        let fallbackEstimate = null;
+        const subj = subject || (effChoice && effChoice.subject);
+        if (subj && !(effChoice && effChoice.provider)) {
+            try {
+                const own = await ownKeyFor(subj);
+                if (own) fallbackEstimate = own.provider === 'link' ? 0 : ratesEstimate(cardFor(own.provider));
+            } catch { fallbackEstimate = null; }
+        }
+        return { estimate, fallbackEstimate, model: d ? d.model : null, provider: d ? d.provider : null, available: d ? d.available !== false : false };
+    }
+
     /** GET /api/v1/agents: the model each tier resolves to, and every model the keys reach (sync after warm). */
     function tierList() {
         const all = warmed ? resolved : resolveAll();
@@ -998,7 +1031,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         warm, chat, decide, image, resolve,
         // Whether the Decisions API can be asked here at all (OpenVibe.AI configured with Actor's client secret): the
         // router asks it only then, and otherwise sorts a task as before without an extra step.
-        decideReady: () => Boolean(routerOn()), tierList, modelList, resolveAll, withChoice, currentChoice, allowedKeys, allowanceFor, ownKeyFor, aiCatalog, latencyClass,
+        decideReady: () => Boolean(routerOn()), tierList, modelList, resolveAll, withChoice, currentChoice, allowedKeys, allowanceFor, ownKeyFor, aiCatalog, latencyClass, estimateCall,
         withMetering, currentMetering,
         tierConfig: cfg, PREFERRED, PREFERRED_CHECKED, TIERS,
         get warmed() { return warmed; },

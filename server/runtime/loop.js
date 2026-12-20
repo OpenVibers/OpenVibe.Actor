@@ -504,19 +504,43 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
-     * Budget admission for one call at `tier`: the same expected-cost check chooseTier applies to its
-     * candidates. A saved fixed tier is kept when it fits; when it does not, no call is dispatched at a
-     * tier the remaining budget cannot pay for (the caller answers from existing evidence instead).
+     * Budget admission for one call at `tier`, priced on the route the call would actually take (models'
+     * estimateCall: explicit choice/pin, own key, Day override, own-key fallback — free self-hosted routes
+     * estimate 0). The live mean for that route's model, when known, replaces the card estimate. A call is
+     * admitted when its route — or the own-key fallback route — fits what is left; with no route priced at
+     * all, the tier-label estimate is the last resort, exactly as chooseTier prices its candidates.
      */
     async function affordable(state, ctx, tier) {
         if (!ctx.budgetLeft) return true;
         const left = ctx.budgetLeft();
         if (!Number.isFinite(left)) return true;
-        let descriptor = null;
-        try { descriptor = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { descriptor = null; }
-        let live = null;
-        try { live = stats ? await stats.forModel(descriptor && descriptor.model) : null; } catch { live = null; }
-        return estimateUsd(tier, { descriptor, live }) <= left + 1e-12;
+        let estimate = null;
+        let fallbackEstimate = null;
+        let model = null;
+        if (models && typeof models.estimateCall === 'function') {
+            let choice;
+            try { choice = ctx.day && typeof ctx.day.modelChoice === 'function' ? await ctx.day.modelChoice(ctx.taskId) : undefined; } catch { choice = undefined; }
+            try {
+                const r = await models.estimateCall({ tier, subject: state.subject || (choice && choice.subject) || null, choice });
+                estimate = r && r.estimate != null ? Number(r.estimate) : null;
+                fallbackEstimate = r && r.fallbackEstimate != null ? Number(r.fallbackEstimate) : null;
+                model = r && r.model;
+            } catch { estimate = null; }
+        }
+        if (estimate == null && fallbackEstimate == null) {
+            let descriptor = null;
+            try { descriptor = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { descriptor = null; }
+            model = descriptor && descriptor.model;
+            estimate = estimateUsd(tier, { descriptor, live: null });
+        }
+        if (stats && model) {
+            try {
+                const live = await stats.forModel(model);
+                if (live && live.meanCostUsd != null) estimate = Number(live.meanCostUsd);
+            } catch { /* the card estimate stands */ }
+        }
+        if (estimate != null && estimate <= left + 1e-12) return true;
+        return fallbackEstimate != null && fallbackEstimate <= left + 1e-12;
     }
 
     /** One model turn. Checks the clock and the budget first; meters its cost after. */
@@ -782,16 +806,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     /** The tier for the next turn: the bandit's pick when stats and outcomes can speak, else the run's tier. */
     async function tierFor(state, ctx) {
         // A fork that picked a tier runs at that tier: the person's one change is not a suggestion to the bandit.
-        // A tier restored from a checkpoint keeps that promise only while the budget can pay for it: when it
-        // cannot, admission falls to chooseTier (preferred = the saved tier), which picks nothing unaffordable.
+        // The saved tier is kept while its actual route fits the remaining budget; when it does not, the run
+        // stops (null) instead of silently downgrading the person's explicit choice to a cheaper tier.
         if (state.fixedTier && state.tier) {
-            if (await affordable(state, ctx, state.tier)) return state.tier;
-            const pick = await chooseTier({
-                mode: state.mode, kind: (state.brain && state.brain.kind) || 'answer', stepKind: 'work',
-                budgetLeft: ctx.budgetLeft ? ctx.budgetLeft() : Infinity,
-                models, stats, prior: (state.brain && state.brain.prior) || new Map(), preferred: state.tier,
-            });
-            return pick.tier;
+            return (await affordable(state, ctx, state.tier)) ? state.tier : null;
         }
         if (!stats || !state.brain || state.depth > 0) return state.tier;
         const pick = await chooseTier({

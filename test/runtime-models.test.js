@@ -61,6 +61,27 @@ const quiet = { log() {}, warn() {} };
         assert.deepStrictEqual([t.fast.provider, t.fast.model], ['openai', 'gpt-5-nano']);
     });
 
+    await ok('estimateCall prices the actual route: pinned card, free self-hosted, explicit choice provider', async () => {
+        const { fetchImpl } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const pinned = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat' }), rates: RATES, fetchImpl, log: quiet });
+        await pinned.warm();
+        const pinEst = await pinned.estimateCall({ tier: 'best' });
+        assert.strictEqual(pinEst.provider, 'deepseek');
+        assert.strictEqual(pinEst.model, 'deepseek-chat');
+        const expected = (RATES.deepseek.input_usd_per_mtok * 2000 + RATES.deepseek.output_usd_per_mtok * 500) / 1e6;
+        assert.ok(Math.abs(pinEst.estimate - expected) < 1e-12, `pinned route priced at its card (${pinEst.estimate} != ${expected})`);
+
+        const choiceEst = await pinned.estimateCall({ tier: 'smart', choice: { provider: 'openai', model: 'gpt-5.1' } });
+        assert.strictEqual(choiceEst.provider, 'openai', 'an explicit choice provider prices that route, not the tier label');
+        assert.ok(choiceEst.estimate > 0);
+
+        const local = createModels({ config: configLib.load({ ...baseEnv, ACTOR_OPENAI_API_KEY: '', ACTOR_DEEPSEEK_API_KEY: '', ACTOR_LOCAL_LLM_URL: 'http://localhost:11434/v1', ACTOR_LOCAL_LLM_MODEL: 'llama-3.1-8b', ACTOR_MODEL_SMART: 'local:llama-3.1-8b' }), rates: RATES, fetchImpl, log: quiet });
+        await local.warm();
+        const freeEst = await local.estimateCall({ tier: 'smart' });
+        assert.strictEqual(freeEst.provider, 'local');
+        assert.strictEqual(freeEst.estimate, 0, 'an explicitly free self-hosted route estimates zero, never a tier default');
+    });
+
     await ok('the check skips the writer\'s family even when check is pinned to it, and says when it could not', async () => {
         const { fetchImpl } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-reasoner'] });
         const both = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_CHECK: 'openai:gpt-5.1' }), rates: RATES, fetchImpl, log: quiet });
