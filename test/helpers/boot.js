@@ -35,6 +35,8 @@ async function boot(opts = {}) {
         ACTOR_LIVE_URL: '',
         ACTOR_LIVE_PUBLIC_URL: 'https://openvibe.live',
         OV_NETWORK_URL: network.url, OV_NETWORK_INTERNAL_URL: network.url,
+        // Session reports (server/report.js) POST to the stand-in Network in tests: hermetic, never a real 5080.
+        OV_REPORT_INTERNAL_URL: network.url,
         OV_OAUTH_CLIENT_ID: 'actor', OV_OAUTH_CLIENT_SECRET: 'actor-secret', COOKIE_SECURE: 'false',
         ...providers.env,
         ...(opts.env || {}),
