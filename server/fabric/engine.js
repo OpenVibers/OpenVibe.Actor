@@ -7,9 +7,6 @@ const emptyDirection = () => ({ implementation_requested: false, target_basis: '
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
-// Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
-// a destination that never takes a reply must not be retried on the doubling schedule forever.
-const MAX_DELIVERY_ATTEMPTS = 8;
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
@@ -452,10 +449,8 @@ class Engine {
         } else if (permanent_reason) {
             assert(w.kind === 'reply' && ['source_no_longer_listens', 'destination_cannot_receive'].includes(permanent_reason), 'Invalid permanent drop');
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
-        } else if (++w.attempts >= MAX_DELIVERY_ATTEMPTS) {
-            w.state = 'dropped'; w.reason = 'delivery_failed'; delete w.last_error; w.finished_at = this.now;
         } else {
-            w.state = 'pending'; w.last_error = 'delivery_failed';
+            w.attempts++; w.state = 'pending'; w.last_error = 'delivery_failed';
             if (w.kind === 'input') {
                 const k = this.s.tickets[w.payload.ticket_id];
                 if (k?.state === 'open') k.stage = 'person/delivery';
@@ -465,4 +460,4 @@ class Engine {
         return w;
     }
 }
-module.exports = { Engine, initial, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS };
+module.exports = { Engine, initial, REPORT_STAGES };

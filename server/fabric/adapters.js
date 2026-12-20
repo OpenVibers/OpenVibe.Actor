@@ -231,9 +231,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                         : null;
                 if (!room) return;
                 const out = await chat.post({ key: payload.key, room, text: payload.text });
-                if (!out || !out.ok) throw out
-                    ? Object.assign(new Error(out.error || 'Chat did not accept the reply'), { permanent: true })
-                    : new Error('Chat did not accept the reply');
+                if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
             if (source.kind === 'mail' && mail) {
@@ -243,9 +241,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
                 const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
-                if (!out || !out.ok) throw out
-                    ? Object.assign(new Error(out.error || out.code || 'Mail did not accept the reply'), { permanent: true })
-                    : new Error('Mail did not accept the reply');
+                if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },
     });

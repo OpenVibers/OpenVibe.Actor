@@ -46,20 +46,6 @@ const A = 'usr_01JZ0000000000000000000AAA', B = 'usr_01JZ0000000000000000000BBB'
             const snap = await recovered.snapshot(`user:${A}`, agent), work = snap.state.work.find(w => w.kind === 'launch');
             assert.equal(work.state, 'pending'); assert.equal(work.attempts, 1);
         });
-        await check('003 Stored work: a permanent reply refusal drops now; a transient one stays pending', async () => {
-            const ticket = Object.keys((await f.snapshot(`user:${A}`, agent)).state.tickets)[0];
-            const worker = f.worker(`user:${A}`, agent, ticket);
-            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'perm1', text: 'hi' });
-            await f.drain(`user:${A}`, agent, { reply: async () => { throw Object.assign(new Error('room gone'), { permanent: true }); } });
-            let work = (await f.snapshot(`user:${A}`, agent)).state.work.find(w => w.key.endsWith(':perm1'));
-            assert.equal(work.state, 'dropped', 'the refused reply dropped at once');
-            assert.equal(work.reason, 'destination_cannot_receive', 'with the permanent reason recorded');
-            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'tran1', text: 'hi again' });
-            await f.drain(`user:${A}`, agent, { reply: async () => { throw new Error('offline'); } });
-            work = (await f.snapshot(`user:${A}`, agent)).state.work.find(w => w.key.endsWith(':tran1'));
-            assert.equal(work.state, 'pending', 'the transient failure stays on the retry schedule');
-            assert.equal(work.attempts, 1);
-        });
         await check('002 Executor port: worker cannot withdraw authority, change policy or widen a subscription', async () => {
             const before = await f.snapshot(`user:${A}`, agent), ticket = Object.keys(before.state.tickets)[0];
             const worker = f.worker(`user:${A}`, agent, ticket);
