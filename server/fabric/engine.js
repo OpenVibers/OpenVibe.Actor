@@ -427,6 +427,12 @@ class Engine {
                 const source = this.s.sources[w.payload.source];
                 if (!source || !source.scopes.includes(w.payload.source_scope)) { w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue; }
                 if (!source.enabled) continue;
+                // Already-exhausted work (stored at or past the cap, e.g. from before it counted
+                // claims) is dropped here, never dispatched again.
+                if (w.attempts >= MAX_DELIVERY_ATTEMPTS) { w.state = 'dropped'; w.reason = 'delivery_failed'; w.finished_at = this.now; delete w.last_error; continue; }
+                // A dispatch counts when it is claimed: a lease that expires unsettled (crash after
+                // send, before settle) is a delivery attempt too, so expiry cannot loop past the cap.
+                w.attempts++;
             }
             w.state = 'running'; w.claim = this.id('claim'); w.lease_until = this.now + lease_ms;
             return copy(w);
@@ -453,7 +459,9 @@ class Engine {
             assert(w.kind === 'reply' && ['source_no_longer_listens', 'destination_cannot_receive'].includes(permanent_reason), 'Invalid permanent drop');
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
         } else {
-            w.attempts++;
+            // Reply dispatches were counted at claim (an expired lease counts too); other kinds
+            // count their failed settles here.
+            if (w.kind !== 'reply') w.attempts++;
             // The cap bounds deliveries to outside destinations (replies). Launch/input work is
             // retained for recovery instead: dropping it would strand its Ticket open forever,
             // and permanent launch failures already end the Ticket via a failed report.

@@ -89,13 +89,32 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.equal(runs.length, 1); assert.equal(runs[0].parentId, 'tsk_1');
     });
 
-    await test('reply: a Chat answer goes to the scope\'s room with the stable key', async () => {
+    await test('reply: a Chat answer goes to the scope\'s room with the drained work\'s stable key', async () => {
         const state = fabricState({ ticket: ticket() });
         const fabric = fakeFabric(state);
         const posts = [];
         const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
-        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:1', text: 'Done' });
-        assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
+        // As service.drain calls it: the payload carries no key of its own; the work's stable key arrives as idempotency_key.
+        const payload = { ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Done' };
+        await a.handlers(OWNER, AGENT).reply(payload, { idempotency_key: 'reply:ticket_1:ack' });
+        await a.handlers(OWNER, AGENT).reply(payload, { idempotency_key: 'reply:ticket_1:ack' }); // a retry after a lost settle
+        assert.deepEqual(posts[0], { key: 'reply:ticket_1:ack', room: { type: 'global' }, text: 'Done' });
+        assert.equal(posts[1].key, posts[0].key, 'both attempts post under the one stable key');
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'channel:123', text: 'In channel' }, { idempotency_key: 'reply:ticket_1:chan' });
+        assert.deepEqual(posts[2].room, { type: 'channel', channel_user_id: 123 });
+        assert.equal(typeof posts[2].room.channel_user_id, 'number', 'the channel id goes out as a number, as Chat\'s API takes it');
+    });
+
+    await test('reply: a Mail answer goes to the inbox slug the source is configured with', async () => {
+        const state = fabricState({ ticket: ticket() });
+        state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', owner_subject: 'user:usr_person', scopes: ['inbox:1'] };
+        const sent = [];
+        const a = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'By mail' }, { idempotency_key: 'reply:ticket_1:mail' });
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].agentId, 'helper', 'Mail\'s path segment is the configured mail_agent slug, not the fabric agent id');
+        assert.equal(sent[0].messageId, '1');
+        assert.equal(sent[0].body, 'By mail');
     });
 
     await test('reply: definitive 4xx refusals are permanent; network, 408, 429 and 5xx stay transient', async () => {
@@ -108,6 +127,21 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         for (const out of [{ ok: false, status: 429, error: 'slow down' }, { ok: false, status: 503, error: 'chat down' }, { ok: false, status: 408, error: 'timed out' }, { ok: false, status: 0, error: 'socket closed' }, null]) {
             await assert.rejects(() => reply(out), (err) => !err.permanent, `${out ? out.status : 'no answer'} stays on the retry schedule`);
         }
+    });
+
+    await test('reply: Mail lookup 404 and outbound-closed 409 wait; a definitive Mail refusal drops', async () => {
+        const state = fabricState({ ticket: ticket() });
+        state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', owner_subject: 'user:usr_person', scopes: ['inbox:1'] };
+        const reply = (out) => createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, mail: { reply: async () => out } })
+            .handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'Done' }, { idempotency_key: 'reply:ticket_1:mail' });
+        for (const out of [
+            { ok: false, status: 404, code: 'mail.not_found', error: 'no such inbox or letter there' },
+            { ok: false, status: 409, code: 'mail.outbound_closed', error: 'outbound is closed' },
+            { ok: false, status: 503, code: 'mail.unreachable', error: 'Mail did not answer' },
+        ]) {
+            await assert.rejects(() => reply(out), (err) => !err.permanent, `${out.code} stays on the retry schedule`);
+        }
+        await assert.rejects(() => reply({ ok: false, status: 403, code: 'mail.forbidden', error: 'not your inbox' }), (err) => err.permanent === true, 'a definitive Mail refusal drops');
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {

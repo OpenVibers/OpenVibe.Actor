@@ -202,6 +202,30 @@ test('003 Stored work: the attempt cap retains launch work for recovery instead 
         e.now = row.due;
     }
 });
+test('003 Stored work: expired reply claims count toward the cap; exhausted work never dispatches again', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS; i++) {
+        const w = e.claim({ kinds: ['reply'] });
+        assert.ok(w, `dispatch ${i} claims`);
+        assert.equal(w.attempts, i, `dispatch ${i} is counted at claim, before any settle`);
+        e.now += 30001; // let the lease expire unsettled (crash after send, before settle)
+    }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'no thirteenth dispatch: the exhausted reply drops instead');
+    const row = e.s.work.find(x => x.kind === 'reply');
+    assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.attempts, MAX_DELIVERY_ATTEMPTS);
+});
+test('003 Stored work: a reply stored already-exhausted is dropped at claim, launch work is not', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    const reply = e.s.work.find(x => x.kind === 'reply');
+    reply.attempts = MAX_DELIVERY_ATTEMPTS + 5; reply.state = 'pending'; reply.due = e.now;
+    const launch = e.s.work.find(x => x.kind === 'launch');
+    if (launch) { launch.attempts = MAX_DELIVERY_ATTEMPTS + 5; launch.state = 'pending'; launch.due = e.now; }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply is never dispatched');
+    assert.equal(reply.state, 'dropped'); assert.equal(reply.reason, 'delivery_failed');
+    if (launch) assert.ok(e.claim({ kinds: ['launch'] }), 'launch work past the reply cap still claims for recovery');
+});
 test('001 Source plugins: Chat mention/DM and Mail bind scope and owner; cursor shares intake', () => {
     const e = engine(); e.s.sources.chat.scopes = ['global', 'dm:2']; e.s.sources.chat.mentions = ['actor']; e.s.sources.chat.owner_subject = 'alice';
     const event = { id: 'ev1', event_type: 'chat.message.created', payload: { message_id: 1, room: { type: 'global' }, user_subject: 'alice', text: '@actor fix test' } };

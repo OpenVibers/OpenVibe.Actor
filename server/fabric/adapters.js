@@ -221,17 +221,21 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload) {
+        async reply(payload, { idempotency_key: workKey } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
             if (!source) return;
             if (source.kind === 'chat' && chat) {
+                // Chat's channel id is a number on its API; the scope carries it as text after 'channel:'.
+                const channelId = /^channel:/.test(payload.source_scope || '') ? Number(String(payload.source_scope).slice(8)) : null;
                 const room = payload.source_scope === 'global' ? { type: 'global' }
-                    : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
+                    : channelId != null && Number.isInteger(channelId) && channelId > 0 ? { type: 'channel', channel_user_id: channelId }
                         : null;
                 if (!room) return;
-                const out = await chat.post({ key: payload.key, room, text: payload.text });
-                if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply');
+                // The stable key is the drained work's own key (the handler's idempotency_key), so every
+                // retry of this reply posts under the same key and Chat dedups it.
+                const out = await chat.post({ key: workKey || payload.key, room, text: payload.text });
+                if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply', 'chat');
                 return;
             }
             if (source.kind === 'mail' && mail) {
@@ -240,8 +244,11 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
-                if (!out || !out.ok) throw refusal(out, 'Mail did not accept the reply');
+                // Mail's path segment is the configured inbox's agent slug (source.mail_agent, the slug
+                // its letters arrive under), not this fabric agent's id.
+                if (!source.mail_agent) return;
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId: source.mail_agent, messageId, body: payload.text });
+                if (!out || !out.ok) throw refusal(out, 'Mail did not accept the reply', 'mail');
             }
         },
     });
@@ -249,10 +256,15 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     // A delivery refusal Chat/Mail actually answered with a 4xx (not 408/429) will never be taken:
     // permanent. No answer, 408, 429 and 5xx are transient and ride the retry schedule on the
     // work's stable key (Chat dedups on it; Mail has no server dedup, so the attempt cap bounds it).
-    function refusal(out, fallback) {
+    // Two Mail answers prove nothing permanent on their own: outbound-closed (409,
+    // mail.outbound_closed) means wait, and a 404 is Mail's lookup failure — the inbox or letter
+    // was not found there this time, which a retry under the cap may yet resolve.
+    function refusal(out, fallback, kind) {
         if (!out) return new Error(fallback);
         const err = new Error(out.error || out.code || fallback);
         const st = Number(out.status) || 0;
+        if (out.code === 'mail.outbound_closed') return err;
+        if (kind === 'mail' && st === 404) return err;
         if (st === 0 || st === 408 || st === 429 || st >= 500) return err;
         err.permanent = true;
         return err;
