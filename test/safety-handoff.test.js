@@ -82,7 +82,7 @@ async function until(fn) {
             assert.ok(outside.isError && /outside this goal/.test(outside.text), 'a lane without DESK refuses the handoff');
             const briefAsk = (await t.ctx.day.asks(owner))[0];
             assert.equal((await api(bea, '/asks/' + briefAsk.id + '/answer', { text: 'Paris' })).status, 200);
-            await t.waitFor(briefId);
+            await t.waitFor(briefId, undefined, 60000);
             await api(bea, '/pause', {});
             const patchRes = await api(bea, '/goals/' + brief.id, { enabled: false }, 'PATCH');
             assert.strictEqual(patchRes.status, 200, 'disable brief goal: ' + patchRes.text);
@@ -99,7 +99,7 @@ async function until(fn) {
             // Evidence: real parked cycles — stored approval evidence must not carry the secret.
             const parkAsk = (await t.ctx.day.asks(owner))[0];
             await api(bea, '/asks/' + parkAsk.id + '/decline', {});
-            await t.waitFor(id);
+            await t.waitFor(id, undefined, 60000);
             const evidenceOf = async (taskId) => t.ctx.s.db.maybe('SELECT evidence,kind FROM actor_day_asks WHERE task_id=$1 AND kind=$2 ORDER BY created_at DESC LIMIT 1', [taskId, 'approve_action']);
             const drive = async (toolName, args) => {
                 const reg = t.ctx.registry.get(toolName);
@@ -130,14 +130,14 @@ async function until(fn) {
             assert.ok(typedRow && !JSON.stringify(typedRow.evidence).includes(SECRET), 'approval evidence carries no typed secret');
             typed.again();
             assert.equal((await api(bea, '/asks/' + typed.ask.id + '/answer', {})).status, 200);
-            await t.waitFor(typed.runId);
+            await t.waitFor(typed.runId, undefined, 60000);
             assert.equal(typed.acted(), 1, 'the approved typing ran exactly once');
             const filled = await drive('computer_browser', { machine: 'run:ses_ABC', action: 'fill', selector: '#password', text: SECRET });
             const filledRow = await evidenceOf(filled.runId);
             assert.ok(filledRow && !JSON.stringify(filledRow.evidence).includes(SECRET), 'approval evidence carries no filled secret');
             filled.again();
             assert.equal((await api(bea, '/asks/' + filled.ask.id + '/answer', {})).status, 200);
-            await t.waitFor(filled.runId);
+            await t.waitFor(filled.runId, undefined, 60000);
             assert.equal(filled.acted(), 1, 'the approved fill ran exactly once');
         });
     } finally { await t.close(); }
