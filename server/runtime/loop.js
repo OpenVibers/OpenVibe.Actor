@@ -35,7 +35,7 @@ const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
-const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
+const { allowedTiers, loadPrior, chooseTier, orderTools, estimateUsd, STEP_KINDS } = require('./brain/choose');
 const { shortlistTools } = require('./brain/shortlist');
 const { createEscalations } = require('./brain/escalate');
 const { snapshot: snapshotState, restore: restoreState } = require('./checkpoint-state');
@@ -503,10 +503,27 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return at >= 0 ? state.plan.steps[at].goal : (state.brain && state.brain.lastLine) || null;
     }
 
+    /**
+     * Budget admission for one call at `tier`: the same expected-cost check chooseTier applies to its
+     * candidates. A saved fixed tier is kept when it fits; when it does not, no call is dispatched at a
+     * tier the remaining budget cannot pay for (the caller answers from existing evidence instead).
+     */
+    async function affordable(state, ctx, tier) {
+        if (!ctx.budgetLeft) return true;
+        const left = ctx.budgetLeft();
+        if (!Number.isFinite(left)) return true;
+        let descriptor = null;
+        try { descriptor = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { descriptor = null; }
+        let live = null;
+        try { live = stats ? await stats.forModel(descriptor && descriptor.model) : null; } catch { live = null; }
+        return estimateUsd(tier, { descriptor, live }) <= left + 1e-12;
+    }
+
     /** One model turn. Checks the clock and the budget first; meters its cost after. */
     async function callModel(state, ctx, { tools, forceNoTools = false, stepKind = 'work', taskEnd = false } = {}) {
         if (state.signal && state.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
         if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
+        if (!(await affordable(state, ctx, state.tier))) return null;
         const defs = forceNoTools ? null : shortlistTools(tools, state);
         const startedAt = now();
         // The pieces of this call's text go to the page as they arrive (plan L55 C2), numbered by call so the page can
@@ -765,7 +782,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     /** The tier for the next turn: the bandit's pick when stats and outcomes can speak, else the run's tier. */
     async function tierFor(state, ctx) {
         // A fork that picked a tier runs at that tier: the person's one change is not a suggestion to the bandit.
-        if (state.fixedTier && state.tier) return state.tier;
+        // A tier restored from a checkpoint keeps that promise only while the budget can pay for it: when it
+        // cannot, admission falls to chooseTier (preferred = the saved tier), which picks nothing unaffordable.
+        if (state.fixedTier && state.tier) {
+            if (await affordable(state, ctx, state.tier)) return state.tier;
+            const pick = await chooseTier({
+                mode: state.mode, kind: (state.brain && state.brain.kind) || 'answer', stepKind: 'work',
+                budgetLeft: ctx.budgetLeft ? ctx.budgetLeft() : Infinity,
+                models, stats, prior: (state.brain && state.brain.prior) || new Map(), preferred: state.tier,
+            });
+            return pick.tier;
+        }
         if (!stats || !state.brain || state.depth > 0) return state.tier;
         const pick = await chooseTier({
             mode: state.mode, kind: state.brain.kind, stepKind: 'work',

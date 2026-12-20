@@ -229,6 +229,20 @@ const runArgs = (m, extra = {}) => ({
         await m.loop.close(out.state);
     });
 
+    await ok('a restored fixed tier is admitted only when the budget can pay for it', async () => {
+        const snapshot = () => ({ v: 1, task: 'Find the facts', tier: 'best', baseTier: 'best', fixedTier: true,
+            messages: [{ role: 'user', content: 'Find the facts' }],
+            plan: { assumptions: [], steps: [{ goal: 'Find the facts', state: 'active' }] } });
+        // $0.005 left: the saved best tier (expected $0.020) must not dispatch a turn.
+        const poor = make({ smart: [{ text: 'expensive turn' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        await poor.loop.run(runArgs(poor, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
+        assert.ok(!poor.models.chats.some((c) => c.tier === 'best'), 'no best-tier call was dispatched on $0.005');
+        // Affordable: the saved tier is kept.
+        const rich = make({ smart: [{ text: 'kept tier answer' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        await rich.loop.run(runArgs(rich, { resume: { state: snapshot() }, budgetLeft: () => 1 }));
+        assert.ok(rich.models.chats.some((c) => c.tier === 'best'), 'the saved tier runs when the budget can pay');
+    });
+
     await ok('reflection before delivery: a draft is challenged, a tool is fetched, the final answer cites it', async () => {
         const m = make({
             smart: [
