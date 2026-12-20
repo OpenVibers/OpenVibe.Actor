@@ -11,7 +11,9 @@ const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' 
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
         // S5: what each lane would have done, and every promotion/demotion with its reason (mirrored to SQL by service.js).
-        observe: [], observe_seq: 0, lane_changes: [], lane_seq: 0 };
+        observe: [], observe_seq: 0, lane_changes: [], lane_seq: 0,
+        // S6: session-level read accounting — every read() that consumed new input (mirrored to SQL by service.js).
+        reads: [], read_seq: 0 };
 }
 // All methods are synchronous. The repository loads and locks an agent's aggregate, invokes exactly one command,
 // then commits its state and outbox together. No model, timer, promise or network port is reachable here.
@@ -21,6 +23,7 @@ class Engine {
         this.estimate = typeof estimate === 'function' ? estimate : () => NO_ESTIMATE;
         // Rows written before S5 have no observe state; they gain it on their next command.
         this.s.observe ||= []; this.s.observe_seq ||= 0; this.s.lane_changes ||= []; this.s.lane_seq ||= 0;
+        this.s.reads ||= []; this.s.read_seq ||= 0;
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
     iso() { return new Date(this.now).toISOString(); }
@@ -371,7 +374,13 @@ class Engine {
         const m = own(this.s.meta, ticket_id); assert(m, 'Unknown Ticket');
         assert(Array.isArray(trigger_ids), 'Read needs trigger ids');
         // Worker calls this after a report/turn end, not merely after transport delivery.
-        for (const id of trigger_ids) { assert(m.owned.includes(id), 'Worker did not own input'); if (!m.read.includes(id)) m.read.push(id); }
+        const newly = [];
+        for (const id of trigger_ids) { assert(m.owned.includes(id), 'Worker did not own input'); if (!m.read.includes(id)) { m.read.push(id); newly.push(id); } }
+        if (newly.length) {
+            const seq = ++this.s.read_seq;
+            this.s.reads.push({ id: `read_${seq}`, seq, at: this.iso(), ticket_id, trigger_ids: newly });
+            if (this.s.reads.length > 500) this.s.reads.splice(0, this.s.reads.length - 500);
+        }
         return true;
     }
     end({ ticket_id, reason = 'completed', person = false }) {

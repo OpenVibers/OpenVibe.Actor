@@ -35,6 +35,13 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 VALUES ($1,$2,$3,$4,$5,$6::text[],$7::jsonb,$8) ON CONFLICT (id) DO NOTHING`,
             [r.id, agent, owner, Number(r.seq), r.thread || null, r.rule_ids || [], JSON.stringify(r), r.at || s.iso()]);
         }
+        const lastRead = Number(await db.value('SELECT COALESCE(MAX(seq), 0) FROM actor_fabric_reads WHERE agent_id = $1', [agent])) || 0;
+        for (const r of state.reads || []) {
+            if (Number(r.seq) <= lastRead) continue;
+            await db.query(`INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+            [r.id, agent, owner, Number(r.seq), r.ticket_id, r.trigger_ids || [], r.at || s.iso()]);
+        }
         const lastLane = Number(await db.value('SELECT COALESCE(MAX(seq), 0) FROM actor_fabric_lane_changes WHERE agent_id = $1', [agent])) || 0;
         for (const c of state.lane_changes || []) {
             if (Number(c.seq) <= lastLane) continue;
@@ -150,6 +157,26 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             const changes = await s.db.many(`SELECT DISTINCT ON (rule_id) rule_id, from_mode, to_mode, reason, actor, created_at
                 FROM actor_fabric_lane_changes WHERE agent_id = $1 AND owner = $2 ORDER BY rule_id, seq DESC`, [agent, owner]);
             return { state: row.state, observe, changes };
+        },
+        /** Session-level read accounting (S6): per-Ticket read events and messages read, from the mirrored ledger. */
+        async readAccounting(owner, agent) {
+            enabledCheck();
+            const exists = await s.db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2', [agent, owner]);
+            if (!exists) throw Object.assign(new Error('Agent not found'), { status: 404 });
+            const tickets = await s.db.many(`SELECT ticket_id, count(*)::int AS read_events,
+                COALESCE(sum(array_length(trigger_ids, 1)), 0)::int AS messages_read,
+                min(created_at) AS first_read_at, max(created_at) AS last_read_at
+                FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2
+                GROUP BY ticket_id ORDER BY ticket_id`, [agent, owner]);
+            return {
+                agent,
+                tickets,
+                totals: {
+                    read_events: tickets.reduce((n, t) => n + Number(t.read_events || 0), 0),
+                    messages_read: tickets.reduce((n, t) => n + Number(t.messages_read || 0), 0),
+                    tickets_read: tickets.length,
+                },
+            };
         },
         worker(owner, agent, ticket) {
             const allowed = new Set(['handBack', 'read', 'end', 'subscribe', 'unsubscribe', 'reply']);
