@@ -43,16 +43,21 @@ const warnings = () => {
     const token = await seen.getServiceToken();
     assert.equal(token, 'the-token', 'the bearer token is what Network answered');
 
-    // ── without a service secret there is no token, and it says so ────────
+    // ── without a service secret the collection is off, and it says so once ─
     const { log: log0, lines: lines0 } = warnings();
-    let seen0 = null;
-    createAnalyticsCollector({
+    assert.equal(createAnalyticsCollector({
         config: { baseUrl: 'https://openvibe.actor' },
         env: { ANALYTICS_INGEST_URL: 'https://openvibe.network/x', ANALYTICS_VISITOR_KEY: KEY },
         log: log0,
-        collect: (options) => { seen0 = options; return { middleware: true }; },
-    });
-    await assert.rejects(() => seen0.getServiceToken(), /service token/, 'without a secret there is no token');
+        collect: (options) => ({ middleware: true }),
+    }), null, 'without a service secret there is no collector');
+    assert.equal(lines0.length, 1, 'and it says so once');
+    assert.match(lines0[0], /service credentials/, 'the warning names what is missing');
+
+    // ── the collector is told the client's own address ────────────────────
+    assert.equal(typeof seen.clientIp, 'function', 'the collector is told the client address');
+    assert.equal(seen.clientIp({ ip: '203.0.113.5' }), '203.0.113.5', 'and it is the trusted one');
+    assert.equal(seen.clientIp({ socket: { remoteAddress: '127.0.0.1' } }), '127.0.0.1', 'and the socket when there is no other');
 
     // ── half-set: one warning, no collector, no throw ─────────────────────
     const { log, lines } = warnings();

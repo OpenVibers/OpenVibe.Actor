@@ -42,6 +42,12 @@ function createAnalyticsCollector({ config, fetchImpl = globalThis.fetch, log = 
         log.warn('[Actor] analytics collector off: ANALYTICS_VISITOR_KEY is not a 32-byte key');
         return null;
     }
+    // Without a service secret there is no bearer to send the events with: the collector would drop every
+    // batch on the floor without a word. The collection is off instead, and it says so once.
+    if (!config?.oauth?.clientSecret || !config?.networkInternalUrl) {
+        log.warn('[Actor] analytics collector off: no service credentials (OV_OAUTH_CLIENT_SECRET and the Network internal url)');
+        return null;
+    }
     const collector = collect || loadCollector();
     if (!collector) {
         log.warn('[Actor] analytics collector off: the installed openvibe-sdk has no analytics collector yet');
@@ -57,6 +63,9 @@ function createAnalyticsCollector({ config, fetchImpl = globalThis.fetch, log = 
             : null;
         return collector({
             ingestUrl, site: siteOf(config), fetch: fetchImpl, visitorKey,
+            // The client's own address, as the trusted proxy reports it (app.set('trust proxy')): behind the proxy
+            // every visitor shares one socket address, and two visitors must not become one.
+            clientIp: (req) => req?.ip || req?.socket?.remoteAddress || null,
             getServiceToken: async () => {
                 if (!tokens) throw new Error('Actor has no service token (OV_OAUTH_CLIENT_SECRET / Network internal URL), so analytics cannot be sent');
                 const headers = await tokens.authHeaders();
