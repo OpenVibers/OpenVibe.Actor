@@ -68,7 +68,7 @@ function createMailClient({ config, fetchImpl = globalThis.fetch, tokens: tokens
         ownsSender: (args) => call('GET', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/own-sender?address=${encodeURIComponent(args.address)}`, { person: args.person }),
         reply: (args) => call('POST', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/reply`, {
             person: args.person,
-            body: { message_id: args.messageId, body: args.body, ...(args.to ? { to: args.to } : {}) },
+            body: { message_id: args.messageId, body: args.body, ...(args.to ? { to: args.to } : {}), ...(args.idempotencyKey ? { idempotency_key: args.idempotencyKey } : {}) },
         }),
         /** Make the agent's inbox (idempotent) and answer { agent_inbox } — the address the page shows. */
         ensureInbox: (args) => call('POST', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/inbox`, { person: args.person }),

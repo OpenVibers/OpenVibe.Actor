@@ -221,16 +221,19 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload) {
+        async reply(payload, { idempotency_key: workKey } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
             if (!source) return;
+            // The stable work key is the transport dedupe key: engine work payloads carry no key of their own,
+            // so drain's idempotency_key (the work item's key) is what Chat/Mail dedupe a crash-retry on.
+            const key = workKey || payload.key || null;
             if (source.kind === 'chat' && chat) {
                 const room = payload.source_scope === 'global' ? { type: 'global' }
                     : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
                         : null;
                 if (!room) return;
-                const out = await chat.post({ key: payload.key, room, text: payload.text });
+                const out = await chat.post({ key, room, text: payload.text });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
@@ -240,7 +243,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text, idempotencyKey: key });
                 if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },
