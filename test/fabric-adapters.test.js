@@ -4,7 +4,7 @@
  * recorded, the model is a fixture, and the Actor runtime's task runner is a stand-in.
  */
 const assert = require('node:assert/strict');
-const { createFabricAdapters, reportFor } = require('../server/fabric/adapters');
+const { createFabricAdapters, reportFor, REPLY_MAX_WORDS, capReplyWords } = require('../server/fabric/adapters');
 const { Engine, initial } = require('../server/fabric/engine');
 const { policy } = require('../server/fabric/policy');
 
@@ -96,6 +96,25 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:1', text: 'Done' });
         assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
+    });
+
+    await test('reply discipline: a hard word cap at the transport exit, on Chat and Mail alike (item 83)', async () => {
+        const words = (n) => Array.from({ length: n }, (_, i) => `w${i}`).join(' ');
+        assert.equal(capReplyWords('short\n\nformatting  kept', 3), 'short\n\nformatting  kept', 'under-cap text is untouched');
+        assert.equal(capReplyWords(words(10), 3), 'w0 w1 w2…', 'over-cap cuts at a word boundary');
+        const state = fabricState({ ticket: ticket() });
+        const fabric = fakeFabric(state);
+        const posts = [];
+        const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:big', text: words(REPLY_MAX_WORDS + 10) });
+        assert.equal(posts[0].text.split(/\s+/).length, REPLY_MAX_WORDS, 'Chat receives exactly the cap');
+        assert.ok(posts[0].text.endsWith(`w${REPLY_MAX_WORDS - 1}…`), 'cut at the cap word with the marker attached');
+        // Config override + Mail transport take the same cap.
+        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
+        const sent = [];
+        const b = createFabricAdapters({ s: {}, config: { fabric: { replyMaxWords: 3 } }, fabric: fakeFabric(mailState), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
+        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail', text: words(10) });
+        assert.equal(sent[0].body, 'w0 w1 w2…', 'Mail receives the same capped text');
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {

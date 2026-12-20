@@ -39,6 +39,17 @@ quote that is not in the text invalidates the assessment. Return:
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
 const stripFences = (text) => String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
 
+/** Message discipline (plan W10, item 83): a hard word cap on every outgoing fabric reply, enforced at the one
+ *  transport exit (handlers.reply) so Chat and Mail inherit it alike. Over-cap text is cut at a word boundary
+ *  with an attached ellipsis; under-cap text is untouched (formatting preserved). */
+const REPLY_MAX_WORDS = 500;
+function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
+    const cap = Number.isInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const words = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+    if (words.length <= cap) return String(text == null ? '' : text);
+    return `${words.slice(0, cap).join(' ')}…`;
+}
+
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
 function inputFor(trigger, ticket, recoveryNote = null) {
     const who = trigger.actor && trigger.actor.kind === 'person' ? 'A person' : trigger.actor && trigger.actor.kind === 'bot' ? 'A bot' : 'A system';
@@ -80,6 +91,8 @@ function reportFor(row, ticket) {
 }
 
 function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, log = console, agentFor = null, runAgent = null, chat = null, mail = null }) {
+    const replyMaxWords = config && config.fabric && Number.isInteger(config.fabric.replyMaxWords) && config.fabric.replyMaxWords > 0
+        ? config.fabric.replyMaxWords : REPLY_MAX_WORDS;
     const getAgent = agentFor || ((owner, id) => contacts.get(s, owner, id));
     const ctx = taskCtx || { s, config, engine: null, webhooks: null };
     const run = runAgent || ((runCtx, agent, input, options) => personal.run(runCtx, agent, input, options));
@@ -225,12 +238,13 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
             if (!source) return;
+            const cappedText = capReplyWords(payload.text, replyMaxWords);
             if (source.kind === 'chat' && chat) {
                 const room = payload.source_scope === 'global' ? { type: 'global' }
                     : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
                         : null;
                 if (!room) return;
-                const out = await chat.post({ key: payload.key, room, text: payload.text });
+                const out = await chat.post({ key: payload.key, room, text: cappedText });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
@@ -240,7 +254,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: cappedText });
                 if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },
@@ -312,4 +326,4 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
 }
 
-module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS };
+module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS, REPLY_MAX_WORDS, capReplyWords };
