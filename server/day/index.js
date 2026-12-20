@@ -198,6 +198,30 @@ function createDay(ctx) {
     const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
         [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+    // The complete receipt ledger (A8): one row per journalled task, joining what the journal
+    // recorded step by step with the task's measured cost and state and the run's model switches.
+    // Owner-scoped like the journal; another person's tasks never appear.
+    const receipts = (owner, before = '', limit = 30) => s.db.many(`SELECT j.task_id AS id, max(j.goal_id) AS goal_id,
+        COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(*) AS journal_rows, max(j.created_at) AS last_at,
+        (SELECT t.cost_usd FROM tasks t WHERE t.id=j.task_id) AS estimated_usd,
+        (SELECT t.state FROM tasks t WHERE t.id=j.task_id) AS state,
+        (SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
+        FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.task_id<$2)
+        GROUP BY j.task_id ORDER BY j.task_id DESC LIMIT $3`,
+        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+    // Scorecard (A8): the owner's rollup over the last `days` days of journal rows.
+    async function scorecard(owner, days = 30) {
+        const span = Math.min(365, Math.max(1, Number(days) || 30));
+        const since = new Date(s.now() - span * 86400000).toISOString();
+        const row = await s.db.maybe(`SELECT count(DISTINCT j.task_id) AS tasks, count(*) AS journal_rows,
+            COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(DISTINCT j.created_at::date) AS active_days
+            FROM actor_day_journal j WHERE j.owner=$1 AND j.created_at>=$2`, [owner, since]);
+        const switches = await s.db.maybe(`SELECT COALESCE(sum(jsonb_array_length(COALESCE(r.model_switches,'[]'::jsonb))),0) AS switches
+            FROM actor_day_runs r WHERE r.owner=$1`, [owner]);
+        return { owner, days: span, tasks: Number(row.tasks || 0), journal_rows: Number(row.journal_rows || 0),
+            recorded_usd: Number(row.recorded_usd || 0), model_switches: Number((switches && switches.switches) || 0),
+            active_days: Number(row.active_days || 0) };
+    }
     async function now(owner) {
         const a = await ensure(owner);
         const recent = await journalPage(owner, '', 3);
@@ -430,7 +454,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
-    return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
+    return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

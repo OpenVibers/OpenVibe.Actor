@@ -52,6 +52,11 @@ function router(ctx) {
     r.get('/asks', route((owner, req) => day.asks(owner, req.query.all === 'true')));
     r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body)));
     r.post('/asks/:id/decline', route((owner, req) => day.answer(owner, req.params.id, req.body, true)));
+    r.get('/receipts', route(async (owner, req) => {
+        const items = await day.receipts(owner, String(req.query.before || ''), req.query.limit);
+        return { items, next_cursor: items.length ? items[items.length - 1].id : null };
+    }));
+    r.get('/scorecard', route((owner, req) => day.scorecard(owner, req.query.days)));
     r.get('/journal', route(async (owner, req) => {
         const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };
