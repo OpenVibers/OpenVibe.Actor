@@ -134,6 +134,8 @@ const TABLES = [
     // What a lane in observe would have done and every promotion/demotion with its reason (S5).
     { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-observe.json', erase: 'delete' },
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
+    // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
+    { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-reads.json', erase: 'delete' },
     { table: 'actor_agents', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agents.json' },
     // The agents they made as blueprints (agents.blueprint@1, migration 0071): their drafts and how they are shared. The
     // published versions go with the blueprint (ON DELETE CASCADE); an install of someone else's keeps its agent.
