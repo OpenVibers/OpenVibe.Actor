@@ -657,7 +657,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const skippedArgs = eventArgs(p.name, p.args);
                 await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: skippedArgs, input: summarize(skippedArgs) });
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ error: p.skipped, tool: p.name }) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: p.skipped, is_error: true });
+                await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, text: p.skipped, is_error: true });
                 errorResults += 1;
                 continue;
             }
@@ -672,7 +672,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // itself is not evidence (it is a model's words), so the parent cites the ids, never the report.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
+                await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -696,8 +696,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.acting = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize({}) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: s.why, is_error: true });
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: s.skipped.id, input: summarize({}) });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: s.skipped.id, text: s.why, is_error: true });
             state.messages.push({ role: 'tool', tool_call_id: s.skipped.id, content: JSON.stringify({ error: s.why }) });
             errorResults += 1;
         }
@@ -1116,7 +1116,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args, input: summarize(eventArgs(name, args)) });
             const choice = choices.get(id);
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();

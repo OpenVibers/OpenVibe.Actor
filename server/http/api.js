@@ -937,12 +937,12 @@ function createApi(ctx) {
         res.json(out);
     });
 
-    // The task's journal as an ATIF trajectory (item 90): owner-only, same load() gate as the task read.
+    // The task's journal as an ATIF trajectory (item 90): owner-only (load() without the delegated option, so project/delegated readers are refused too), same gate as the task read. Reads the detailed journal (call ids + args) like replay.
     r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
         res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
-        res.json(atif.buildTrajectory(row, await store.eventsAfter(s, row.id, 0)));
+        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0), { agentVersion: require('../../package.json').version }));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.
