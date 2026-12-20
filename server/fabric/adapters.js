@@ -39,15 +39,33 @@ quote that is not in the text invalidates the assessment. Return:
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
 const stripFences = (text) => String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
 
-/** Message discipline (plan W10, item 83): a hard word cap on every outgoing fabric reply, enforced at the one
- *  transport exit (handlers.reply) so Chat and Mail inherit it alike. Over-cap text is cut at a word boundary
- *  with an attached ellipsis; under-cap text is untouched (formatting preserved). */
+/** Message discipline (plan W10, item 83): a hard cap on every outgoing fabric reply, enforced at the one
+ *  transport exit (handlers.reply) so Chat and Mail inherit it alike. The word cap alone is not enough: the
+ *  receivers reject by characters (chat.send-request@1 message ≤ 2000; mail.agent-reply-request@1 body ≤ 10000),
+ *  and a whitespace word count never sees CJK text. So each transport also gets its character cap. Over-cap text
+ *  is cut with an attached ellipsis; under-cap text is untouched (formatting preserved). */
 const REPLY_MAX_WORDS = 500;
+const CHAT_REPLY_MAX_CHARS = 2000;
+const MAIL_REPLY_MAX_CHARS = 10000;
 function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
     const cap = Number.isInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
     const words = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
     if (words.length <= cap) return String(text == null ? '' : text);
     return `${words.slice(0, cap).join(' ')}…`;
+}
+function capReplyChars(text, maxChars) {
+    const cap = Number.isInteger(maxChars) && maxChars > 1 ? maxChars : CHAT_REPLY_MAX_CHARS;
+    const s = String(text == null ? '' : text);
+    if (s.length <= cap) return s;
+    let out = '', used = 0;
+    for (const ch of s) {
+        if (used + ch.length > cap - 1) break;
+        out += ch; used += ch.length;
+    }
+    return `${out}…`;
+}
+function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_CHARS } = {}) {
+    return capReplyChars(capReplyWords(text, maxWords), maxChars);
 }
 
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
@@ -234,21 +252,32 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload) {
+        async reply(payload, { idempotency_key: workKey } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
             if (!source) return;
-            const cappedText = capReplyWords(payload.text, replyMaxWords);
+            // The real queue's stable key is the work key the drain passes in (and, for work enqueued now, the
+            // payload's own key); Chat requires it on every send and a retry must reuse it. Older queued payloads
+            // have no key of their own, so the work key is the fallback that keeps them deliverable.
+            const rawKey = String(workKey || payload.key || '');
+            const key = rawKey.length > 160 ? createHash('sha256').update(rawKey).digest('hex') : rawKey;
             if (source.kind === 'chat' && chat) {
-                const room = payload.source_scope === 'global' ? { type: 'global' }
-                    : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
-                        : null;
+                // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
+                // number is restored here, and a scope that cannot name one is dropped like an unknown room.
+                let room = null;
+                if (payload.source_scope === 'global') room = { type: 'global' };
+                else if (/^channel:/.test(payload.source_scope)) {
+                    const channelUserId = Number(payload.source_scope.slice(8));
+                    if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
+                }
                 if (!room) return;
-                const out = await chat.post({ key: payload.key, room, text: cappedText });
+                const text = capReply(payload.text, { maxWords: replyMaxWords, maxChars: CHAT_REPLY_MAX_CHARS });
+                const out = await chat.post({ key, room, text });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
             if (source.kind === 'mail' && mail) {
+                const cappedText = capReply(payload.text, { maxWords: replyMaxWords, maxChars: MAIL_REPLY_MAX_CHARS });
                 const ticket = (await snapshot(owner, agentId)).tickets[payload.ticket_id];
                 const trigger = ticket && (await snapshot(owner, agentId)).triggers[ticket.trigger_id];
                 const pointer = trigger && trigger.read_pointer;
@@ -326,4 +355,4 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
 }
 
-module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS, REPLY_MAX_WORDS, capReplyWords };
+module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS, REPLY_MAX_WORDS, CHAT_REPLY_MAX_CHARS, MAIL_REPLY_MAX_CHARS, capReplyWords, capReplyChars, capReply };

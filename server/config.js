@@ -35,7 +35,9 @@ function load(env = process.env) {
         // What an agent turn on the free AI takes, about (11-17: 11,134 and 10,986 tokens): less left and it never starts there.
         freeTurnTokens: Math.max(1000, Number(env.ACTOR_FREE_TURN_TOKENS) || 12000),
         a4ModelSwitch: env.ACTOR_A4_MODEL_SWITCH == null ? !selfHosted : bool(env.ACTOR_A4_MODEL_SWITCH),
-        fabric: { enabled: bool(env.ACTOR_WORK_FABRIC) },
+        // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
+        // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
+        fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: Math.max(1, int(env.ACTOR_FABRIC_REPLY_MAX_WORDS, 500)) },
         port,
         host: env.HOST || '127.0.0.1',
         nodeEnv,

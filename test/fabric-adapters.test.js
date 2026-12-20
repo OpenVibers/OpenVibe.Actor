@@ -4,9 +4,26 @@
  * recorded, the model is a fixture, and the Actor runtime's task runner is a stand-in.
  */
 const assert = require('node:assert/strict');
-const { createFabricAdapters, reportFor, REPLY_MAX_WORDS, capReplyWords } = require('../server/fabric/adapters');
+const contracts = require('openvibe-contracts');
+const { createFabricAdapters, reportFor, REPLY_MAX_WORDS, CHAT_REPLY_MAX_CHARS, MAIL_REPLY_MAX_CHARS, capReplyWords, capReplyChars, capReply } = require('../server/fabric/adapters');
 const { Engine, initial } = require('../server/fabric/engine');
 const { policy } = require('../server/fabric/policy');
+const { createChatClient } = require('../server/chat/client');
+const { createMailClient } = require('../server/mail/client');
+const { load: loadConfig } = require('../server/config');
+
+/** The real Chat/Mail clients over a captured fetch: what they would POST is what the receivers validate. */
+function fakeHttp() {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+        calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        return { ok: true, status: 200, json: async () => ({ id: 7 }), text: async () => '{}' };
+    };
+    return { calls, fetchImpl };
+}
+const fakeTokens = { authHeaders: async () => ({ Authorization: 'Bearer test' }) };
+const realChat = (fetchImpl) => createChatClient({ config: { chat: { url: 'http://chat.test' }, oauth: { clientSecret: 'x' }, networkInternalUrl: 'http://network.test' }, fetchImpl, tokens: fakeTokens });
+const realMail = (fetchImpl) => createMailClient({ config: { services: { mailUrl: 'http://mail.test/' }, oauth: { clientSecret: 'x' }, networkInternalUrl: 'http://network.test' }, fetchImpl, tokens: fakeTokens });
 
 const OWNER = 'user:usr_01JZ0000000000000000000AAA';
 const AGENT = 'agt_01JZ0000000000000000000AAA';
@@ -98,23 +115,72 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
     });
 
-    await test('reply discipline: a hard word cap at the transport exit, on Chat and Mail alike (item 83)', async () => {
+    await test('reply discipline: hard word and character caps at the transport exit, on Chat and Mail alike (item 83)', async () => {
         const words = (n) => Array.from({ length: n }, (_, i) => `w${i}`).join(' ');
         assert.equal(capReplyWords('short\n\nformatting  kept', 3), 'short\n\nformatting  kept', 'under-cap text is untouched');
         assert.equal(capReplyWords(words(10), 3), 'w0 w1 w2…', 'over-cap cuts at a word boundary');
+        // The receivers bound characters, not words: long words and spacer-free CJK text must be cut too.
+        assert.equal(capReplyChars('x'.repeat(3000), CHAT_REPLY_MAX_CHARS).length, CHAT_REPLY_MAX_CHARS);
+        assert.ok(capReplyChars('x'.repeat(3000), CHAT_REPLY_MAX_CHARS).endsWith('…'));
+        assert.equal(capReply('話'.repeat(5000), { maxWords: REPLY_MAX_WORDS, maxChars: CHAT_REPLY_MAX_CHARS }).length, CHAT_REPLY_MAX_CHARS, 'CJK text is one whitespace word but many characters');
+        assert.equal(capReply('short', { maxWords: 3, maxChars: MAIL_REPLY_MAX_CHARS }), 'short', 'under both caps is untouched');
         const state = fabricState({ ticket: ticket() });
         const fabric = fakeFabric(state);
         const posts = [];
         const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
-        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:big', text: words(REPLY_MAX_WORDS + 10) });
-        assert.equal(posts[0].text.split(/\s+/).length, REPLY_MAX_WORDS, 'Chat receives exactly the cap');
-        assert.ok(posts[0].text.endsWith(`w${REPLY_MAX_WORDS - 1}…`), 'cut at the cap word with the marker attached');
-        // Config override + Mail transport take the same cap.
+        // Short words: the word cap bites first (999 chars, under Chat's character cap).
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:big', text: Array(REPLY_MAX_WORDS + 100).fill('a').join(' ') });
+        assert.equal(posts[0].text.split(/\s+/).length, REPLY_MAX_WORDS, 'Chat receives exactly the word cap');
+        assert.ok(posts[0].text.endsWith('a…'), 'cut at the cap word with the marker attached');
+        // Long words: 500 of them are ~5,500 characters, over Chat's 2,000 — the character cap must bite.
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:long', text: Array(600).fill('abcdefghij').join(' ') });
+        assert.ok(posts[1].text.length <= CHAT_REPLY_MAX_CHARS, `Chat text fits its validator (${posts[1].text.length} chars)`);
+        assert.ok(posts[1].text.endsWith('…'));
+        // Spacer-free CJK: one whitespace word, over the character cap many times over.
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:cjk', text: '話'.repeat(5000) });
+        assert.equal(posts[2].text.length, CHAT_REPLY_MAX_CHARS, 'CJK reply is cut to Chat characters');
+        // The deployed override loads through config.load, and Mail takes the same discipline at its own limit.
+        assert.equal(loadConfig({ NODE_ENV: 'test' }).fabric.replyMaxWords, REPLY_MAX_WORDS, 'default word cap loads');
+        assert.equal(loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '7' }).fabric.replyMaxWords, 7, 'env override loads');
         const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
         const sent = [];
-        const b = createFabricAdapters({ s: {}, config: { fabric: { replyMaxWords: 3 } }, fabric: fakeFabric(mailState), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
+        const b = createFabricAdapters({ s: {}, config: loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '3' }), fabric: fakeFabric(mailState), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
         await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail', text: words(10) });
         assert.equal(sent[0].body, 'w0 w1 w2…', 'Mail receives the same capped text');
+        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail-cjk', text: '話'.repeat(15000) });
+        assert.equal(sent[1].body.length, MAIL_REPLY_MAX_CHARS, 'CJK mail body is cut to Mail characters');
+    });
+
+    await test('reply delivery: the real queue payload reaches Chat with its stable key and a numeric channel id, contract-valid (item 83)', async () => {
+        const e = new Engine(initial(), { now: 1000 });
+        e.configure({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['global', 'channel:42'], receive_all: ['channel:42'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix defects' }], sources: { chat: { allowed: ['alice'], bots: [], admission: {} } } } });
+        e.receive({ id: 'a', source: 'chat', actor: { source: 'chat', id: 'alice', kind: 'person' }, source_scope: 'channel:42', threads: ['channel:42'], occurred_at: '2026-11-09T12:00:00.000Z', text: 'Fix it', addresses_agent: 'mention' });
+        const ev = e.start({ thread: 'channel:42' });
+        const k = e.decide({ evaluation: ev.id, decision: 'accept', scope: 'Fix it' }).ticket;
+        const work = e.reply({ ticket_id: k.id, conversation: 'channel:42', key: 'report:tsk_9', source: 'chat', text: Array(600).fill('abcdefghij').join(' ') });
+        assert.equal(work.payload.key, 'report:tsk_9', 'the queued payload carries its key');
+        const { calls, fetchImpl } = fakeHttp();
+        const a = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(e.s), models: {}, chat: realChat(fetchImpl) });
+        // Exactly what service.drain hands the handler: the claimed payload plus the work's idempotency key.
+        await a.handlers(OWNER, AGENT).reply(work.payload, { idempotency_key: work.key });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].url, 'http://chat.test/internal/chat/messages');
+        contracts.assertValid('chat.send-request@1', calls[0].body);
+        assert.equal(calls[0].body.key, work.key, 'Chat receives the stable work key');
+        assert.equal(calls[0].body.channel_user_id, 42, 'the channel id is the integer Chat requires');
+        assert.ok(calls[0].body.message.length <= CHAT_REPLY_MAX_CHARS);
+        // A payload queued before keys rode along still delivers: the drain's work key is the fallback.
+        const legacy = { ...work.payload }; delete legacy.key;
+        await a.handlers(OWNER, AGENT).reply(legacy, { idempotency_key: work.key });
+        contracts.assertValid('chat.send-request@1', calls[1].body);
+        assert.equal(calls[1].body.key, work.key, 'legacy payload falls back to the work key');
+        // And Mail, through its real client, validates against its own contract.
+        const mailHttp = fakeHttp();
+        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
+        const m = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(mailState), models: {}, mail: realMail(mailHttp.fetchImpl) });
+        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: '話'.repeat(15000) }, { idempotency_key: 'reply:ticket_1:report:tsk_9' });
+        contracts.assertValid('mail.agent-reply-request@1', mailHttp.calls[0].body);
+        assert.ok(mailHttp.calls[0].body.body.length <= MAIL_REPLY_MAX_CHARS);
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {
