@@ -42,7 +42,7 @@ Journal entries are private to the owner. Screenshots are resized to 320-pixel W
 
 ## Actor page and saved sign-ins
 
-`GET /you` uses the shared kit and thread components. It renders Now, Asks, Tell it, Today, Goals, Money, Computer and the Brain sheet. `0056_actor_page.sql` adds schedules, per-goal model choice, message attachments and confirmed earnings without changing existing rows.
+`GET /you` uses the shared kit and thread components. It renders Now, Asks, Tell it, Today, Goals, Money, Computer and the Brain sheet. `0056_actor_page.sql` adds schedules, per-goal model choice, message attachments and confirmed earnings without changing existing rows. The fresh path to the first Ask — pick a catalogue model in the Brain sheet, create a first goal, resume, answer the Ask on the page — is verified end to end by `test/onboarding-first-ask-chrome.test.js`. The page may call its own API from whatever origin served it (a loopback port, a self-hosted origin that is not the configured base URL); cross-site origins are still denied.
 
 Additional page APIs: `GET /page`, `POST /do-now` (`{goal?}`), `POST /earnings` (`{text,usd,confirmed:true}`), `GET /sites`, `DELETE /sites/:site`, `GET /computer-log`, `GET /computer/still`, and `POST /computer/:action` (`take`, `back`, `input`, `save`). Each uses the same owner/scoped-Dock guard. The screen uses Run's authenticated stills and owner control endpoints. Computer time and take-overs come from Run; settled computer charges link to the Network wallet. Catalogue token prices are displayed when an hourly price is not supplied. Existing Codes connections are linked under Your plans.
 
