@@ -21,6 +21,21 @@ jobs:
       syntax-dirs: ''
       pin-drift: false
       test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && npm run test:pg'
+  # The first-Ask browser onboarding regression, REQUIRED: Actor's package carries no Playwright, so the shared
+  # lanes above skip every chrome test silently. This job provisions Playwright + Chromium and requires the run
+  # (ACTOR_BROWSER_REQUIRED=1): a missing browser fails here instead of passing unfalsified.
+  onboarding-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.1
+      - run: npm ci --no-audit --no-fund
+      - run: npm install --no-save --no-audit --no-fund playwright@1.62.1 && npx playwright install --with-deps chromium
+      - run: node test/onboarding-first-ask-chrome.test.js
+        env:
+          ACTOR_BROWSER_REQUIRED: '1'
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda
