@@ -25,20 +25,28 @@ const MINUTE_MS = 60000;
 
 const isOpenDefault = (goal, ms) => schedule.open(goal.schedule, ms);
 const runMinutes = (goal) => {
-    const m = Number(goal.minutes) || (LANES[goal.lane] && LANES[goal.lane].budget.minutes) || 20;
-    return Math.max(1, Math.round(m));
+    // An explicit `minutes` (including 0) is the run length to plan, floored — never rounded up
+    // and never silently replaced by the lane budget. Only an absent/non-numeric value falls back
+    // (lane budget, else 20), and the result is at least one minute (review round on #866).
+    const raw = goal.minutes;
+    const explicit = raw != null && raw !== '' && Number.isFinite(Number(raw));
+    const m = explicit ? Number(raw) : ((LANES[goal.lane] && LANES[goal.lane].budget.minutes) || 20);
+    return Math.max(1, Math.floor(m));
 };
 const everyMs = (goal) => Math.max(1, Number(goal.everyMinutes) || 1440) * MINUTE_MS;
 
 /** Goals due and in-window at `ms`, most-preferred first: a different lane than the last run wins
  * (alternation), then the earliest due time, then id — so the choice is stable run to run. */
-function pickNext(goals, ms, lastLane = null, isOpen = isOpenDefault) {
+function dueGoals(goals, ms, lastLane, isOpen) {
     const due = (Array.isArray(goals) ? goals : []).filter((g) => g && g.enabled !== false
         && Number.isFinite(g.nextDueAtMs) && g.nextDueAtMs <= ms && isOpen(g, ms));
     due.sort((a, b) => ((a.lane === lastLane) - (b.lane === lastLane))
         || (a.nextDueAtMs - b.nextDueAtMs)
         || String(a.id).localeCompare(String(b.id)));
-    return due[0] || null;
+    return due;
+}
+function pickNext(goals, ms, lastLane = null, isOpen = isOpenDefault) {
+    return dueGoals(goals, ms, lastLane, isOpen)[0] || null;
 }
 
 /**
@@ -61,7 +69,7 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
     let lastLane = null;
     let lastReflectEnd = startMs;
     let runs = 0;
-    const reflectDue = () => runs > 0 && cursor - lastReflectEnd >= reflectEveryMs;
+    const reflectDueAt = (ms) => runs > 0 && ms - lastReflectEnd >= reflectEveryMs;
     const placeReflect = () => {
         if (cursor + REFLECT_MINUTES * MINUTE_MS > dayEnd) return false;
         segments.push({ type: 'reflect', startMs: cursor, endMs: cursor + REFLECT_MINUTES * MINUTE_MS, minutes: REFLECT_MINUTES });
@@ -69,34 +77,51 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
         lastReflectEnd = cursor;
         return true;
     };
+    const fits = (goal, at) => at + runMinutes(goal) * MINUTE_MS <= dayEnd;
     // Find the next runnable instant at or after the cursor: eligibility changes only at a due
-    // time or when a schedule window opens (windows start on the hour, so 15-minute steps find
-    // them; due times themselves are jumped to directly).
+    // time or when a schedule window opens. Steps land on UTC quarter hours (so a local hour
+    // opening is hit exactly, whatever the start offset — review round on #866), due times are
+    // jumped to directly, and at any instant the most-preferred goal that FITS before dayEnd
+    // wins: a goal too long for the remaining day never stops the planner while a shorter
+    // eligible goal still fits.
     const findNext = () => {
         let t = cursor;
         for (let guard = 0; guard < 100000 && t < dayEnd; guard++) {
-            const goal = pickNext(pool, t, lastLane, isOpen);
+            const goal = dueGoals(pool, t, lastLane, isOpen).find((g) => fits(g, t));
             if (goal) return { goal, at: t };
-            let next = t + 15 * MINUTE_MS;
+            const quarter = 15 * MINUTE_MS;
+            let next = (Math.floor(t / quarter) + 1) * quarter;
             for (const g of pool) if (g.nextDueAtMs > t && g.nextDueAtMs < next) next = g.nextDueAtMs;
             t = next;
         }
         return null;
     };
     for (let guard = 0; guard < 10000; guard++) {
-        if (reflectDue() && placeReflect()) continue;
         if (cursor >= dayEnd) break;
         const found = findNext();
-        if (!found) break;
-        const { goal, at } = found;
+        if (!found) {
+            // Idle to dayEnd: a reflect that fell due during the idle still closes the day
+            // (placed at the cursor, where the work actually stopped — review round on #866).
+            if (reflectDueAt(dayEnd)) placeReflect();
+            break;
+        }
+        let { goal, at } = found;
         const minutes = runMinutes(goal);
-        if (at + minutes * MINUTE_MS > dayEnd) break;
+        // A reflect due by this run's start goes BEFORE the run — after an idle stretch or a
+        // long previous job the stretch must not end with yet another run first.
+        if (reflectDueAt(at)) {
+            placeReflect();
+            at = Math.max(at, cursor);
+            if (!isOpen(goal, at) || !fits(goal, at)) continue;
+        }
         segments.push({ type: 'run', goalId: goal.id, lane: goal.lane, startMs: at, endMs: at + minutes * MINUTE_MS, minutes });
-        goal.nextDueAtMs += everyMs(goal);
+        // Spacing runs from the run itself, not the old due time: an overdue or window-delayed
+        // goal must not be immediately re-pickable (review round on #866).
+        goal.nextDueAtMs = at + everyMs(goal);
         cursor = at + minutes * MINUTE_MS;
         lastLane = goal.lane;
         runs++;
-        if (reflectDue() && !placeReflect()) break;
+        if (reflectDueAt(cursor) && !placeReflect()) break;
     }
     return segments;
 }
