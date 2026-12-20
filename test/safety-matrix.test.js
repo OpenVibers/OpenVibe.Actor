@@ -40,6 +40,9 @@ async function until(fn) {
         const gated = [...registry.entries()].filter(([, d]) => d.acts === true && laneTools.has(d.name) && !LOCAL.has(d.name) && d.name !== 'hand_to_person').map(([n]) => n).sort();
         assert.deepEqual(gated, ['codes_task', 'computer_browser', 'computer_desk', 'computer_input', 'computer_run', 'computer_write', 'muse_run'],
             'the approval-gated day-lane tools are exactly the classified set');
+        const unreachable = [...registry.entries()].filter(([, d]) => d.acts === true && !laneTools.has(d.name)).map(([n]) => n).sort();
+        assert.deepEqual(unreachable, ['ask_location', 'ask_photo', 'computer_page_check', 'files_save', 'git_change_open', 'git_files_write', 'git_repo_create', 'learn_from_person', 'my_apps_run', 'notify_phone', 'robot_steps', 'run_tool', 'schedule_trigger', 'setup_save_key', 'shared_node_check', 'space_create', 'space_files_write', 'space_publish', 'space_site_from_repo', 'spare_usage', 'spend_vibes', 'watch_web'],
+            'outward tools outside every day lane are classified by name, not silently omitted');
 
         const bea = t.network.addUser('bea');
         const owner = 'user:' + bea.subject;
@@ -81,14 +84,15 @@ async function until(fn) {
         clock += 2 * 86400000;
 
         // Every gated tool the custom lane can reach: park for approval, run only after it.
+        // Schema-valid inputs (machine is required by every desk tool; 'any' is the OpenVibe computer).
         const inputs = {
             codes_task: codesInput,
-            computer_browser: { url: 'https://example.com' },
-            computer_desk: { action: 'screenshot' },
-            computer_input: { text: 'hello' },
-            computer_run: { command: 'ls' },
-            computer_write: { path: 'note.txt', text: 'hi' },
-            muse_run: { prompt: 'Summarise this' },
+            computer_browser: { machine: 'any', action: 'open', url: 'https://example.com' },
+            computer_desk: { machine: 'any', action: 'status' },
+            computer_input: { machine: 'any', action: 'type', text: 'hello' },
+            computer_run: { machine: 'any', argv: ['git', 'status'] },
+            computer_write: { machine: 'any', path: 'note.txt', text: 'hi', mode: 'create' },
+            muse_run: { machine: 'any', prompt: 'Summarise this' },
         };
         const custom = (await api(bea, '/goals', { text: 'Keep the desk tidy', lane: 'custom' })).json();
         assert.ok(custom.id);
