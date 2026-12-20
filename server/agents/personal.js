@@ -31,8 +31,12 @@ const soulError = (v) => (v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.erro
  * instructions (a separate column, never rewritten by a soul change) ride on untouched.
  */
 const soulState = (agent) => {
+    // Legacy values, classified rather than guessed: absent, blank and the literal 'null' are no soul at all;
+    // a bare scalar (number/boolean) is stored garbage, named invalid; anything else must parse and validate.
     if (agent == null || agent.soul == null) return { state: 'none', text: '', error: null };
     if (typeof agent.soul === 'string' && !agent.soul.trim()) return { state: 'none', text: '', error: null };
+    if (typeof agent.soul === 'string' && agent.soul.trim() === 'null') return { state: 'none', text: '', error: null };
+    if (typeof agent.soul === 'number' || typeof agent.soul === 'boolean') return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
     const soul = parseSoul(agent.soul);
     if (!soul) return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
     try {
@@ -84,7 +88,9 @@ function validate(input, config, current = null) {
     const a = { ...current, ...input };
     if (typeof a.name !== 'string' || a.name.trim().length < 1 || a.name.length > 60) return 'name must be 1–60 characters.';
     if (typeof a.instructions !== 'string' || a.instructions.trim().length < 1 || a.instructions.length > 4000) return 'instructions must be 1–4000 characters.';
-    if (a.soul != null) {
+    // Only a soul being set is validated: a stranded soul inherited from the stored row never blocks an
+    // unrelated edit (instructions, schedule), and repairing one means sending a validated replacement.
+    if (Object.hasOwn(input, 'soul') && a.soul != null) {
         const soul = parseSoul(a.soul);
         const v = soulSdk.validate(soul);
         if (!v.ok) return soulError(v);
@@ -106,8 +112,14 @@ function validate(input, config, current = null) {
     return null;
 }
 
-const get = (s, owner, id) => ID.test(id) ? s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2', [id, owner]) : null;
-const list = (s, owner) => s.db.many('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of IS NULL ORDER BY id DESC', [owner]);
+/** A stranded soul is visible on the ordinary read, not only in the prompt-layers view: invalid rows carry soul_error. */
+const withSoulState = (row) => {
+    if (!row) return row;
+    const st = soulState(row);
+    return st.state === 'invalid' ? { ...row, soul_error: st.error } : row;
+};
+const get = async (s, owner, id) => withSoulState(ID.test(id) ? await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2', [id, owner]) : null);
+const list = async (s, owner) => (await s.db.many('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of IS NULL ORDER BY id DESC', [owner])).map(withSoulState);
 const memory = (s, owner, id) => memoryStore.forAgent(s, owner, id);
 
 async function create(s, config, owner, input) {
@@ -125,7 +137,7 @@ async function create(s, config, owner, input) {
         const row = await s.db.maybe(`INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, schedule_at, schedule_dow, quiet_from, quiet_to, next_run_at, status, created_at, updated_at, send_to_vibe, soul)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17) RETURNING *`,
         [s.newId('agt'), owner, body.name, body.instructions, body.mode, body.budget_per_run_usd, body.daily_runs_max, body.schedule, body.schedule_at, body.schedule_dow, body.quiet_from, body.quiet_to, nextRun(body, now), body.status, now, body.send_to_vibe, parseSoul(body.soul) ? JSON.stringify(parseSoul(body.soul)) : null]);
-        return { row };
+        return { row: withSoulState(row) };
     });
 }
 
@@ -140,7 +152,7 @@ async function update(s, config, owner, id, patch) {
     const args = cols.map((k) => (k === 'soul' ? (parseSoul(patch[k]) == null ? null : JSON.stringify(parseSoul(patch[k]))) : patch[k]));
     args.push(at, s.iso(), id, owner);
     const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
-    return { row: updated };
+    return { row: withSoulState(updated) };
 }
 
 /**

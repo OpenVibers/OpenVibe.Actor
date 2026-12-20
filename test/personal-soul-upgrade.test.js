@@ -73,6 +73,39 @@ const INSTRUCTIONS = 'Always end with the next stream date. Never volunteer pric
             const bare = await personal.get(t.ctx.s, owner, id);
             assert.ok(!personal.promptLayers(bare, [], 'run me').some((l) => l.name === 'soul'), 'no soul, no layer (unchanged)');
         });
+
+        await check('the ordinary GET names a stranded soul, unrelated edits still work, replacement must validate', async () => {
+            await t.ctx.s.db.query('UPDATE actor_agents SET soul = $1::jsonb WHERE id = $2',
+                [JSON.stringify({ who: 'A dry, fast producer', dials: { edge: 3 } }), id]);
+            const ordinary = await t.get(`/api/v1/me/agents/${id}`, { as: alice });
+            assert.strictEqual(ordinary.status, 200, ordinary.text);
+            assert.match(ordinary.json().soul_error || '', /dials\.edge/, 'the ordinary GET carries soul_error, not just the layers view');
+
+            // An instruction-only edit is not blocked by the stranded soul it inherits.
+            const edited = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { instructions: 'End with the next stream date.' }, headers: SAME });
+            assert.strictEqual(edited.status, 200, edited.text);
+            assert.strictEqual(edited.json().instructions, 'End with the next stream date.');
+            assert.match(edited.json().soul_error || '', /dials\.edge/, 'still stranded, still named');
+
+            // Replacing it requires a validated soul; a valid one repairs the agent.
+            const bad = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: { who: 'x', dials: { edge: 3 } } }, headers: SAME });
+            assert.strictEqual(bad.status, 422, bad.text);
+            const fixed = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: GOOD }, headers: SAME });
+            assert.strictEqual(fixed.status, 200, fixed.text);
+            assert.ok(!fixed.json().soul_error, 'the validated replacement clears the stranded mark');
+            const agent = await personal.get(t.ctx.s, owner, id);
+            assert.strictEqual(personal.promptLayers(agent, [], 'run me')[0].name, 'soul');
+        });
+
+        await check('blank and scalar legacy soul values are classified, not guessed', async () => {
+            const layer = (soul) => personal.promptLayers({ soul, instructions: INSTRUCTIONS, updated_at: '2026-01-01T00:00:00.000Z' }, [], 'run me').find((l) => l.name === 'soul');
+            assert.strictEqual(layer('   '), undefined, 'a blank string is no soul');
+            assert.strictEqual(layer('null'), undefined, "the literal 'null' is no soul");
+            assert.strictEqual(layer(null), undefined, 'null is no soul');
+            assert.ok(layer(42) && layer(42).error, 'a bare number is named invalid, not treated as absent');
+            assert.ok(layer(true) && layer(true).error, 'a bare boolean is named invalid');
+            assert.ok(layer('not json{') && layer('not json{').error, 'unparseable text stays invalid');
+        });
     } finally {
         await t.close();
     }
