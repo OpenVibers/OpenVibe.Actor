@@ -195,29 +195,43 @@ function createDay(ctx) {
                 plain(text), extra.looking_at || null, JSON.stringify(extra.thumbnail || null), cost, s.iso()]);
         });
     }
+    // A page limit from the wire must be a whole number: a fractional LIMIT errors in PostgreSQL
+    // only once it reaches the database, so refuse it here with the person's other 422s.
+    const pageLimit = (limit) => {
+        if (limit === undefined || limit === null || limit === '') return 30;
+        const n = Number(limit);
+        if (!Number.isInteger(n) || n < 1) fail('limit must be a whole number between 1 and 100.');
+        return Math.min(100, n);
+    };
     const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
-        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+        [owner, before, pageLimit(limit)]);
     // The complete receipt ledger (A8): one row per journalled task, joining what the journal
     // recorded step by step with the task's measured cost and state and the run's model switches.
     // Owner-scoped like the journal; another person's tasks never appear.
+    // Pruning a task SETs NULL on its journal rows (0055), folding every pruned task into one
+    // null-ID group that DESC ordering puts first and ends cursor pagination before live
+    // receipts; a pruned task's spend stays in the journal sums, its receipt does not appear.
     const receipts = (owner, before = '', limit = 30) => s.db.many(`SELECT j.task_id AS id, max(j.goal_id) AS goal_id,
         COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(*) AS journal_rows, max(j.created_at) AS last_at,
         (SELECT t.cost_usd FROM tasks t WHERE t.id=j.task_id) AS estimated_usd,
         (SELECT t.state FROM tasks t WHERE t.id=j.task_id) AS state,
         (SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
-        FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.task_id<$2)
+        FROM actor_day_journal j WHERE j.owner=$1 AND j.task_id IS NOT NULL AND ($2='' OR j.task_id<$2)
         GROUP BY j.task_id ORDER BY j.task_id DESC LIMIT $3`,
-        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+        [owner, before, pageLimit(limit)]);
     // Scorecard (A8): the owner's rollup over the last `days` days of journal rows.
     async function scorecard(owner, days = 30) {
         const span = Math.min(365, Math.max(1, Number(days) || 30));
         const since = new Date(s.now() - span * 86400000).toISOString();
+        // The UTC day is the ISO date the row was stamped with (left 10), never a ::date cast in the
+        // session timezone: a step journalled late near UTC midnight must not move to another day.
         const row = await s.db.maybe(`SELECT count(DISTINCT j.task_id) AS tasks, count(*) AS journal_rows,
-            COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(DISTINCT j.created_at::date) AS active_days
+            COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(DISTINCT left(j.created_at,10)) AS active_days
             FROM actor_day_journal j WHERE j.owner=$1 AND j.created_at>=$2`, [owner, since]);
-        const switches = await s.db.maybe(`SELECT COALESCE(sum(jsonb_array_length(COALESCE(r.model_switches,'[]'::jsonb))),0) AS switches
-            FROM actor_day_runs r WHERE r.owner=$1`, [owner]);
+        const switches = await s.db.maybe(`SELECT COALESCE(sum(n),0) AS switches
+            FROM actor_day_runs r, LATERAL (SELECT count(*) AS n FROM jsonb_array_elements(COALESCE(r.model_switches,'[]'::jsonb)) e WHERE e->>'at' >= $2) s
+            WHERE r.owner=$1`, [owner, since]);
         return { owner, days: span, tasks: Number(row.tasks || 0), journal_rows: Number(row.journal_rows || 0),
             recorded_usd: Number(row.recorded_usd || 0), model_switches: Number((switches && switches.switches) || 0),
             active_days: Number(row.active_days || 0) };
