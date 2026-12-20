@@ -106,6 +106,41 @@ const INSTRUCTIONS = 'Always end with the next stream date. Never volunteer pric
             assert.ok(layer(true) && layer(true).error, 'a bare boolean is named invalid');
             assert.ok(layer('not json{') && layer('not json{').error, 'unparseable text stays invalid');
         });
+
+        await check('the SDK contacts API classifies and preserves a stranded soul exactly like /me/agents', async () => {
+            const strand = { who: 'A dry, fast producer', dials: { edge: 3 } };
+            await t.ctx.s.db.query('UPDATE actor_agents SET soul = $1::jsonb WHERE id = $2', [JSON.stringify(strand), id]);
+            const list = await t.get('/api/v1/agents', { as: alice });
+            const wired = (list.json().agents || []).find((a) => a.id === id);
+            assert.ok(wired, 'the agent is in the contacts list');
+            assert.match(wired.soul_error || '', /dials\.edge/, 'the contacts list names the stranded soul');
+            assert.deepEqual(wired.soul, strand, 'the stored soul is preserved, not silently nulled');
+            const detail = await t.get(`/api/v1/agents/${id}`, { as: alice });
+            assert.match(detail.json().soul_error || '', /dials\.edge/, 'the contacts detail names it too');
+
+            const renamed = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { name: 'Juniper Two' }, headers: SAME });
+            assert.strictEqual(renamed.status, 200, renamed.text);
+            assert.deepEqual((await personal.get(t.ctx.s, owner, id)).soul, strand, 'an unrelated edit preserves the stored soul verbatim');
+
+            const malformed = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: 'not json{' }, headers: SAME });
+            assert.strictEqual(malformed.status, 422, malformed.text);
+            const badObject = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: { who: 'x', dials: { edge: 3 } } }, headers: SAME });
+            assert.strictEqual(badObject.status, 422, badObject.text);
+
+            const fixed = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: GOOD }, headers: SAME });
+            assert.strictEqual(fixed.status, 200, fixed.text);
+            assert.ok(!fixed.json().soul_error, 'a validated replacement clears the mark on the contacts API');
+            const cleared = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: null }, headers: SAME });
+            assert.strictEqual(cleared.status, 200, cleared.text);
+            assert.strictEqual(cleared.json().soul, null, 'explicit clear removes the soul on the contacts API');
+
+            const restored = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: GOOD }, headers: SAME });
+            assert.strictEqual(restored.status, 200, restored.text);
+            const clearedMe = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: null }, headers: SAME });
+            assert.strictEqual(clearedMe.status, 200, clearedMe.text);
+            assert.strictEqual(clearedMe.json().soul, null, 'explicit clear removes the soul on /me/agents too');
+            assert.ok(!clearedMe.json().soul_error);
+        });
     } finally {
         await t.close();
     }

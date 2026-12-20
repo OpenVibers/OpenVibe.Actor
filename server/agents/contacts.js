@@ -19,6 +19,7 @@
  */
 const levels = require('./levels');
 const soulSdk = require('openvibe-sdk/agents/soul');
+const { classifySoul } = require('./soul-state');
 
 const ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ENGINE = ['runtime', 'own-keys', 'open-gpu', 'link'];
@@ -61,12 +62,13 @@ const presets = () => ({ presets: PRESETS.map((p) => ({ ...p, model: { ...p.mode
 const parse = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
 
 function wire(row) {
-    let soul = null;
+    // Same classification as the person's own agent API (soul-state.js): a stranded soul is preserved and
+    // named with soul_error here too, never silently turned into null.
+    const classified = classifySoul(row.soul);
     let soulMd = null;
-    try {
-        soul = parse(row.soul) || null;
-        if (soul) soulMd = soulSdk.toSoulMd(soul, { name: row.name });
-    } catch { soul = null; }
+    if (classified.state === 'ok') {
+        try { soulMd = soulSdk.toSoulMd(classified.parsed, { name: row.name }); } catch { soulMd = null; }
+    }
     return {
         id: row.id,
         owner: row.owner,
@@ -78,13 +80,14 @@ function wire(row) {
         apps: parse(row.apps) || [],
         memory: row.memory_scope || null,
         level: levels.LEVELS.includes(row.level) ? row.level : 'ask',
-        soul,
+        soul: classified.state === 'none' ? null : (classified.parsed ?? row.soul),
+        ...(classified.state === 'invalid' ? { soul_error: classified.error } : {}),
         ...(soulMd ? { soul_md: soulMd } : {}),
         created_at: row.created_at,
     };
 }
 
-function validate(next) {
+function validate(next, soulExplicit = false) {
     if (typeof next.name !== 'string' || !next.name.trim() || next.name.length > 60) return 'name must be 1–60 characters.';
     if (typeof next.face !== 'string' || !next.face.trim() || next.face.length > 500) return 'face must be an avatar ref of 1–500 characters.';
     if (next.voice != null && (typeof next.voice !== 'string' || next.voice.length > 80)) return 'voice must be a TTS voice id or null.';
@@ -99,9 +102,11 @@ function validate(next) {
     if (!Array.isArray(next.apps) || next.apps.length > 50 || new Set(next.apps).size !== next.apps.length) return 'apps must be an array of at most 50 distinct app ids.';
     if (next.apps.some((a) => typeof a !== 'string' || !APP.test(a))) return 'each app id must be a connect slug.';
     if (next.memory != null && (typeof next.memory !== 'string' || next.memory.length > 100)) return 'memory must be a Memory scope id or null.';
-    if (next.soul != null) {
-        const v = soulSdk.validate(next.soul);
-        if (!v.ok) return v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.errors[0].why}` : 'soul is invalid.';
+    // Only a soul being set is validated: an inherited stranded soul never blocks an unrelated edit, and
+    // malformed text is a named 422 here, never a throw.
+    if (soulExplicit && next.soul != null) {
+        const c = classifySoul(next.soul);
+        if (c.state === 'invalid') return c.error;
     }
     if (!levels.LEVELS.includes(next.level)) return `level must be one of ${levels.LEVELS.join(', ')}.`;
     return null;
@@ -154,7 +159,7 @@ async function create(s, config, owner, input, extra = null) {
         level: body.level != null ? body.level : base.level,
         soul: body.soul !== undefined ? body.soul : null,
     };
-    const invalid = validate(next);
+    const invalid = validate(next, body.soul !== undefined);
     if (invalid) return { error: invalid };
     const instructions = body.instructions != null ? body.instructions : (base.instructions || `You are ${next.name}, one of this person's agents.`);
     // An agent made from a blueprint keeps its instructions whole (agents.blueprint@1 allows 20,000; migration 0071).
@@ -177,7 +182,7 @@ async function create(s, config, owner, input, extra = null) {
         extra && extra.voice_author_checked ? true : false,
         extra && extra.voice_source ? extra.voice_source : null,
         JSON.stringify((extra && Array.isArray(extra.suggested_apps) ? extra.suggested_apps : []).slice(0, 50)),
-        next.soul ? JSON.stringify(next.soul) : null]);
+        next.soul ? JSON.stringify(classifySoul(next.soul).parsed ?? next.soul) : null]);
     return { row };
 }
 
@@ -195,9 +200,9 @@ async function update(s, config, owner, id, patch) {
         apps: body.apps !== undefined ? body.apps : (parse(row.apps) || []),
         memory: body.memory !== undefined ? body.memory : row.memory_scope,
         level: body.level !== undefined ? body.level : row.level,
-        soul: body.soul !== undefined ? body.soul : parse(row.soul),
+        soul: body.soul !== undefined ? body.soul : (classifySoul(row.soul).parsed ?? row.soul),
     };
-    const invalid = validate(next);
+    const invalid = validate(next, body.soul !== undefined);
     if (invalid) return { error: invalid };
     let instructions = row.instructions;
     if (body.instructions !== undefined) {
@@ -212,7 +217,9 @@ async function update(s, config, owner, id, patch) {
         computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12, soul=$13::jsonb, updated_at=$14
         WHERE id=$1 AND owner=$2 RETURNING *`,
     [id, owner, next.name, next.face, next.voice, next.model.engine, next.model.model, next.computer ? JSON.stringify(next.computer) : null,
-        JSON.stringify(next.apps), next.memory, next.level, instructions, next.soul ? JSON.stringify(next.soul) : null, s.iso()]) };
+        JSON.stringify(next.apps), next.memory, next.level, instructions,
+        body.soul !== undefined ? (body.soul == null ? null : JSON.stringify(classifySoul(body.soul).parsed ?? body.soul))
+            : (classifySoul(row.soul).parsed ? JSON.stringify(classifySoul(row.soul).parsed) : row.soul), s.iso()]) };
 }
 
 async function remove(s, owner, id) {

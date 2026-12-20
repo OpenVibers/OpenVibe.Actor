@@ -16,33 +16,20 @@ const MAX_PENDING = 3;   // suggestions waiting for the person, per agent
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SOUL_MD_MAX = 20 * 1024;
 
-// A soul is jsonb, which arrives parsed from PostgreSQL and as text in a fixture or an old export.
-const parseSoul = (v) => {
-    if (v == null) return null;
-    if (typeof v !== 'string') return v;
-    try { return JSON.parse(v); } catch { return null; }
-};
-const soulError = (v) => (v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.errors[0].why}` : 'soul is invalid.');
+const { parseSoul, classifySoul, soulErrorOf: soulError } = require('./soul-state');
 /**
  * The stored soul as the prompt may use it (W8): 'ok' renders, 'none' is no soul, and anything else — the
  * stored shape no longer validates after an SDK upgrade, or it cannot even be parsed — is 'invalid' with the
- * reason. An invalid soul never reaches a prompt, but it is never dropped silently either: promptLayers
- * names it with its error so the person can see and repair what an upgrade stranded, while their say-so
- * instructions (a separate column, never rewritten by a soul change) ride on untouched.
+ * reason. Classification is shared with the SDK contacts API (server/agents/soul-state.js). An invalid soul
+ * never reaches a prompt, but it is never dropped silently either: promptLayers names it with its error so
+ * the person can see and repair what an upgrade stranded, while their say-so instructions (a separate
+ * column, never rewritten by a soul change) ride on untouched.
  */
 const soulState = (agent) => {
-    // Legacy values, classified rather than guessed: absent, blank and the literal 'null' are no soul at all;
-    // a bare scalar (number/boolean) is stored garbage, named invalid; anything else must parse and validate.
-    if (agent == null || agent.soul == null) return { state: 'none', text: '', error: null };
-    if (typeof agent.soul === 'string' && !agent.soul.trim()) return { state: 'none', text: '', error: null };
-    if (typeof agent.soul === 'string' && agent.soul.trim() === 'null') return { state: 'none', text: '', error: null };
-    if (typeof agent.soul === 'number' || typeof agent.soul === 'boolean') return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
-    const soul = parseSoul(agent.soul);
-    if (!soul) return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
+    const c = classifySoul(agent && agent.soul);
+    if (c.state !== 'ok') return { state: c.state, text: '', error: c.error };
     try {
-        const v = soulSdk.validate(soul);
-        if (!v.ok) return { state: 'invalid', text: '', error: soulError(v) };
-        return { state: 'ok', text: soulSdk.toPrompt(soul, { name: agent.name }), error: null };
+        return { state: 'ok', text: soulSdk.toPrompt(c.parsed, { name: agent.name }), error: null };
     } catch (e) { return { state: 'invalid', text: '', error: String((e && e.message) || e).slice(0, 300) }; }
 };
 const soulPrompt = (agent) => soulState(agent).text;
@@ -91,9 +78,8 @@ function validate(input, config, current = null) {
     // Only a soul being set is validated: a stranded soul inherited from the stored row never blocks an
     // unrelated edit (instructions, schedule), and repairing one means sending a validated replacement.
     if (Object.hasOwn(input, 'soul') && a.soul != null) {
-        const soul = parseSoul(a.soul);
-        const v = soulSdk.validate(soul);
-        if (!v.ok) return soulError(v);
+        const c = classifySoul(a.soul);
+        if (c.state === 'invalid') return c.error;
     }
     if (!MODES.includes(a.mode)) return 'mode is invalid.';
     if (typeof a.budget_per_run_usd !== 'number' || !Number.isFinite(a.budget_per_run_usd) || a.budget_per_run_usd <= 0 || a.budget_per_run_usd > config.allowance.perTaskUsd) return 'budget_per_run_usd exceeds the per-task allowance or is invalid.';
