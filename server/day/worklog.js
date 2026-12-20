@@ -27,6 +27,9 @@ function createWorklog(ctx) {
         return text.trim();
     }
 
+    // seq is the internal ordering column: it never leaves the module (responses and cursors carry ids).
+    const pub = (row) => { if (!row) return row; const { seq, ...rest } = row; return rest; };
+
     async function append(owner, { team_id, agent_id = null, text } = {}) {
         const teamId = teamOf(team_id);
         const body = textOf(text);
@@ -43,12 +46,13 @@ function createWorklog(ctx) {
         await s.db.query(
             'INSERT INTO actor_work_log (id, owner, team_id, agent_id, author_kind, text, state, resolution, created_at, settled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
             [row.id, row.owner, row.team_id, row.agent_id, row.author_kind, row.text, row.state, row.resolution, row.created_at, row.settled_at]);
-        return row;
+        return pub(row);
     }
 
-    // Newest first, paged by the seq cursor: without it the 101st line pushes the oldest (and its
-    // resolution) out of reach. Order is seq, not id/created_at, so lines appended in the same
-    // millisecond still read back in exact append order.
+    // Newest first, paged by an entry-id cursor (resolved to its seq inside this owner+team scope —
+    // a cursor from another team, or garbage, is a 422, never a raw seq or a BIGINT reaching SQL):
+    // without paging, the 101st line pushes the oldest (and its resolution) out of reach. Order is
+    // seq, not id/created_at, so lines appended in the same millisecond still read back in append order.
     async function list(owner, teamId, { limit = 100, before = null } = {}) {
         const team = teamOf(teamId);
         const lim = Number(limit);
@@ -56,18 +60,19 @@ function createWorklog(ctx) {
         const where = ['owner = $1', 'team_id = $2'];
         const args = [owner, team];
         if (before != null && String(before) !== '') {
-            const b = Number(before);
-            if (!Number.isInteger(b) || b < 1) fail('That page cursor is not one of ours.');
-            args.push(b); where.push(`seq < $${args.length}`);
+            if (typeof before !== 'string' || !ID.test(before)) fail('That page cursor is not one of ours.');
+            const anchor = await s.db.maybe('SELECT seq FROM actor_work_log WHERE id = $1 AND owner = $2 AND team_id = $3', [before, owner, team]);
+            if (!anchor) fail('That page cursor is not one of ours.');
+            args.push(anchor.seq); where.push(`seq < $${args.length}`);
         }
         args.push(lim + 1);
         const rows = await s.db.many(`SELECT * FROM actor_work_log WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT $${args.length}`, args);
         const items = rows.slice(0, lim);
-        return { items, next_cursor: rows.length > lim ? items[items.length - 1].seq : null };
+        return { items: items.map(pub), next_cursor: rows.length > lim ? items[items.length - 1].id : null };
     }
 
     async function detail(owner, teamId, id) {
-        return ownEntry(owner, teamId, id);
+        return pub(await ownEntry(owner, teamId, id));
     }
 
     async function ownEntry(owner, teamId, id) {
@@ -84,7 +89,7 @@ function createWorklog(ctx) {
         const row = await ownEntry(owner, teamId, id);
         if (row.state !== 'open') fail(`This entry is ${row.state}; only an open entry can be disputed.`, 409);
         const [done] = await s.db.many("UPDATE actor_work_log SET state = 'disputed' WHERE id = $1 AND state = 'open' RETURNING *", [row.id]);
-        if (done) return done;
+        if (done) return pub(done);
         const cur = await ownEntry(owner, teamId, id);
         fail(`This entry is ${cur.state}; only an open entry can be disputed.`, 409);
     }
@@ -96,7 +101,7 @@ function createWorklog(ctx) {
         const [done] = await s.db.many(
             "UPDATE actor_work_log SET state = 'settled', resolution = $2, settled_at = $3 WHERE id = $1 AND state IN ('open','disputed') RETURNING *",
             [row.id, text, s.iso()]);
-        if (done) return done;
+        if (done) return pub(done);
         const cur = await ownEntry(owner, teamId, id);
         fail(`This entry is ${cur.state}.`, 409);
     }
