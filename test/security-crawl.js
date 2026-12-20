@@ -86,11 +86,21 @@ let seq = 0;
 function nextAddress() { seq++; return `10.${(seq >> 16) & 255}.${(seq >> 8) & 255}.${seq & 255}`; }
 
 /**
+ * The number of requests this repo's crawl asks at a time. The GET crawl asks GET_CONCURRENCY
+ * requests at a time (one person at a time), and the write half asks WRITE_CONCURRENCY broken
+ * bodies at a time. Both numbers are this repo's own measurement - the PR body of the change that
+ * added this file carries the measurement behind them - and test/security-crawl-concurrency.test.js
+ * measures the requests really in flight against them, so the claim cannot drift from the code again.
+ */
+const GET_CONCURRENCY = 6;
+const WRITE_CONCURRENCY = 24;
+
+/**
  * GET every path as every person ({ who: user | token | null }) through t.get (a user object signs
  * in with the session cookie, a string is a bearer token). `needlesFor(who)` names what that person
  * must never see. Resolves { found, answered, statuses }.
  */
-async function crawl(t, paths, people, needlesFor, { concurrency = 6 } = {}) {
+async function crawl(t, paths, people, needlesFor, { concurrency = GET_CONCURRENCY } = {}) {
     const found = [];
     const statuses = {};
     let answered = 0;
@@ -133,7 +143,7 @@ function writePaths(app, values) {
  * answered, and the test says every one of them must have been answered.
  */
 const BROKEN = '{"broken": ';
-async function crawlWrites(t, app, values, people, needles, { concurrency = 24, body = BROKEN } = {}) {
+async function crawlWrites(t, app, values, people, needles, { concurrency = WRITE_CONCURRENCY, body = BROKEN } = {}) {
     const tasks = [];
     for (const { method, path: p } of writePaths(app, values)) {
         for (const [who, as] of Object.entries(people)) tasks.push({ who, as, method, path: p });
@@ -158,4 +168,4 @@ async function crawlWrites(t, app, values, people, needles, { concurrency = 24, 
     }));
     return { found, answered, asked, missed, expected: tasks.length, statuses };
 }
-module.exports = { writePaths, crawlWrites, listRoutes, expand, getPaths, leaks, crawl, nextAddress };
+module.exports = { GET_CONCURRENCY, WRITE_CONCURRENCY, writePaths, crawlWrites, listRoutes, expand, getPaths, leaks, crawl, nextAddress };
