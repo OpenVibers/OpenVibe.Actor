@@ -53,19 +53,47 @@ function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
     if (words.length <= cap) return String(text == null ? '' : text);
     return `${words.slice(0, cap).join(' ')}…`;
 }
+const GRAPHEMES = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'grapheme' }) : null;
+const WORD_SEGMENTS = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'word' }) : null;
+/** Cut after the cap-th word, where a "word" is a linguistic segment — so spaceless scripts (Japanese,
+ *  Chinese, Thai) count and cut at word boundaries too, instead of sailing past a whitespace count. */
+function capReplyWordsLinguistic(text, maxWords) {
+    const cap = Number.isInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const s = String(text == null ? '' : text);
+    if (!WORD_SEGMENTS) return capReplyWords(s, cap);
+    let seen = 0;
+    for (const seg of WORD_SEGMENTS.segment(s)) {
+        if (!seg.isWordLike) continue;
+        seen += 1;
+        if (seen > cap) return `${s.slice(0, seg.index).trimEnd()}…`;
+    }
+    return s;
+}
 function capReplyChars(text, maxChars) {
     const cap = Number.isInteger(maxChars) && maxChars > 1 ? maxChars : CHAT_REPLY_MAX_CHARS;
     const s = String(text == null ? '' : text);
     if (s.length <= cap) return s;
+    const budget = cap - 1; // leave room for the ellipsis
+    // Preserve readable text: prefer ending at the last sentence/clause/word boundary inside the budget
+    // when that keeps at least half of it; the boundary characters cover CJK and Latin punctuation alike.
+    const head = s.slice(0, budget);
+    let boundaryEnd = -1;
+    for (const m of head.matchAll(/[。！？.!?；;：:、，,\n\u3000 ]/g)) {
+        boundaryEnd = /\s/.test(m[0]) ? m.index : m.index + m[0].length;
+    }
+    if (boundaryEnd >= Math.floor(budget / 2)) return `${s.slice(0, boundaryEnd).trimEnd()}…`;
+    // Otherwise fill the budget, but only whole grapheme clusters — never a split surrogate pair, ZWJ
+    // sequence or combining sequence.
     let out = '', used = 0;
-    for (const ch of s) {
-        if (used + ch.length > cap - 1) break;
-        out += ch; used += ch.length;
+    const clusters = GRAPHEMES ? [...GRAPHEMES.segment(s)].map((x) => x.segment) : [...s];
+    for (const cluster of clusters) {
+        if (used + cluster.length > budget) break;
+        out += cluster; used += cluster.length;
     }
     return `${out}…`;
 }
 function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_CHARS } = {}) {
-    return capReplyChars(capReplyWords(text, maxWords), maxChars);
+    return capReplyChars(capReplyWordsLinguistic(text, maxWords), maxChars);
 }
 
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
@@ -258,17 +286,24 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             if (!source) return;
             // The real queue's stable key is the work key the drain passes in (and, for work enqueued now, the
             // payload's own key); Chat requires it on every send and a retry must reuse it. Older queued payloads
-            // have no key of their own, so the work key is the fallback that keeps them deliverable.
+            // have no key of their own, so the work key is the fallback that keeps them deliverable. The key is
+            // scoped per agent: Chat namespaces idempotency by the shared Actor service identity, so two agents'
+            // independent replies with the same ticket/key shape must not collide into one applied send.
             const rawKey = String(workKey || payload.key || '');
-            const key = rawKey.length > 160 ? createHash('sha256').update(rawKey).digest('hex') : rawKey;
+            const scopedKey = rawKey ? `${agentId}:${rawKey}` : '';
+            const key = scopedKey.length > 160 ? createHash('sha256').update(scopedKey).digest('hex') : scopedKey;
             if (source.kind === 'chat' && chat) {
                 // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
-                // number is restored here, and a scope that cannot name one is dropped like an unknown room.
+                // number is restored here — only from the canonical decimal form (no leading zeros, signs or
+                // exponent spellings), and a scope that cannot name one is dropped like an unknown room.
                 let room = null;
                 if (payload.source_scope === 'global') room = { type: 'global' };
-                else if (/^channel:/.test(payload.source_scope)) {
-                    const channelUserId = Number(payload.source_scope.slice(8));
-                    if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
+                else {
+                    const m = /^channel:(0|[1-9]\d*)$/.exec(String(payload.source_scope || ''));
+                    if (m) {
+                        const channelUserId = Number(m[1]);
+                        if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
+                    }
                 }
                 if (!room) return;
                 const text = capReply(payload.text, { maxWords: replyMaxWords, maxChars: CHAT_REPLY_MAX_CHARS });

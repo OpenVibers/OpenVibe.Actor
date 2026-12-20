@@ -112,7 +112,7 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const posts = [];
         const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:1', text: 'Done' });
-        assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
+        assert.deepEqual(posts[0], { key: `${AGENT}:reply:1`, room: { type: 'global' }, text: 'Done' }, 'the key is scoped per agent');
     });
 
     await test('reply discipline: hard word and character caps at the transport exit, on Chat and Mail alike (item 83)', async () => {
@@ -122,7 +122,21 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         // The receivers bound characters, not words: long words and spacer-free CJK text must be cut too.
         assert.equal(capReplyChars('x'.repeat(3000), CHAT_REPLY_MAX_CHARS).length, CHAT_REPLY_MAX_CHARS);
         assert.ok(capReplyChars('x'.repeat(3000), CHAT_REPLY_MAX_CHARS).endsWith('…'));
-        assert.equal(capReply('話'.repeat(5000), { maxWords: REPLY_MAX_WORDS, maxChars: CHAT_REPLY_MAX_CHARS }).length, CHAT_REPLY_MAX_CHARS, 'CJK text is one whitespace word but many characters');
+        assert.equal(capReply('話'.repeat(5000), { maxWords: REPLY_MAX_WORDS, maxChars: CHAT_REPLY_MAX_CHARS }).length, REPLY_MAX_WORDS + 1, 'CJK characters count as words linguistically (500 words + ellipsis), well inside the character cap');
+        // Spaceless languages count words linguistically: this Japanese text is ONE whitespace token.
+        const ja = 'これはテストです。次の文です。'.repeat(200);
+        const jaCapped = capReply(ja, { maxWords: REPLY_MAX_WORDS, maxChars: MAIL_REPLY_MAX_CHARS });
+        assert.ok(jaCapped.endsWith('です。…'), `word cap cuts at a Japanese word boundary (${jaCapped.slice(-12)})`);
+        assert.ok(jaCapped.length < ja.length, 'the spaceless word cap actually bites');
+        // Character cap prefers a sentence boundary over a mid-sentence slice (readable text survives).
+        const jaChars = capReply(ja, { maxWords: 100000, maxChars: CHAT_REPLY_MAX_CHARS });
+        assert.ok(jaChars.endsWith('。…'), `character cap ends at a sentence boundary (${jaChars.slice(-12)})`);
+        assert.ok(jaChars.length <= CHAT_REPLY_MAX_CHARS);
+        // Whole characters only: a ZWJ emoji sequence or combining sequence is never split at the cap.
+        const family = capReplyChars('👨‍👩‍👧‍👦'.repeat(1000), CHAT_REPLY_MAX_CHARS);
+        assert.ok(family.endsWith('👦…'), 'the cut lands between grapheme clusters');
+        assert.ok(family.length <= CHAT_REPLY_MAX_CHARS);
+        assert.ok(capReplyChars('e\u0301'.repeat(3000), CHAT_REPLY_MAX_CHARS).endsWith('e\u0301…'), 'combining sequences stay whole');
         assert.equal(capReply('short', { maxWords: 3, maxChars: MAIL_REPLY_MAX_CHARS }), 'short', 'under both caps is untouched');
         const state = fabricState({ ticket: ticket() });
         const fabric = fakeFabric(state);
@@ -138,17 +152,18 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.ok(posts[1].text.endsWith('…'));
         // Spacer-free CJK: one whitespace word, over the character cap many times over.
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:cjk', text: '話'.repeat(5000) });
-        assert.equal(posts[2].text.length, CHAT_REPLY_MAX_CHARS, 'CJK reply is cut to Chat characters');
+        assert.ok(posts[2].text.length <= CHAT_REPLY_MAX_CHARS && posts[2].text.endsWith('…'), 'CJK reply is cut inside Chat characters');
         // The deployed override loads through config.load, and Mail takes the same discipline at its own limit.
         assert.equal(loadConfig({ NODE_ENV: 'test' }).fabric.replyMaxWords, REPLY_MAX_WORDS, 'default word cap loads');
         assert.equal(loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '7' }).fabric.replyMaxWords, 7, 'env override loads');
+        for (const bad of ['0', '-3', '7.5', 'abc', '']) assert.equal(loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: bad }).fabric.replyMaxWords, REPLY_MAX_WORDS, `invalid cap "${bad}" falls back to the documented default`);
         const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
         const sent = [];
         const b = createFabricAdapters({ s: {}, config: loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '3' }), fabric: fakeFabric(mailState), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
         await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail', text: words(10) });
         assert.equal(sent[0].body, 'w0 w1 w2…', 'Mail receives the same capped text');
         await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail-cjk', text: '話'.repeat(15000) });
-        assert.equal(sent[1].body.length, MAIL_REPLY_MAX_CHARS, 'CJK mail body is cut to Mail characters');
+        assert.ok(sent[1].body.length <= MAIL_REPLY_MAX_CHARS && sent[1].body.endsWith('…'), 'CJK mail body is cut inside Mail characters');
     });
 
     await test('reply delivery: the real queue payload reaches Chat with its stable key and a numeric channel id, contract-valid (item 83)', async () => {
@@ -166,14 +181,26 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.equal(calls.length, 1);
         assert.equal(calls[0].url, 'http://chat.test/internal/chat/messages');
         contracts.assertValid('chat.send-request@1', calls[0].body);
-        assert.equal(calls[0].body.key, work.key, 'Chat receives the stable work key');
+        assert.equal(calls[0].body.key, `${AGENT}:${work.key}`, 'Chat receives the stable key, scoped per agent');
         assert.equal(calls[0].body.channel_user_id, 42, 'the channel id is the integer Chat requires');
         assert.ok(calls[0].body.message.length <= CHAT_REPLY_MAX_CHARS);
         // A payload queued before keys rode along still delivers: the drain's work key is the fallback.
         const legacy = { ...work.payload }; delete legacy.key;
         await a.handlers(OWNER, AGENT).reply(legacy, { idempotency_key: work.key });
         contracts.assertValid('chat.send-request@1', calls[1].body);
-        assert.equal(calls[1].body.key, work.key, 'legacy payload falls back to the work key');
+        assert.equal(calls[1].body.key, `${AGENT}:${work.key}`, 'legacy payload falls back to the work key');
+        assert.equal(calls[1].body.key, calls[0].body.key, 'a retry reuses the same key (Chat applies it once)');
+        // An independent agent replying under the same work key gets its own key space.
+        const AGENT2 = 'agt_01JZ0000000000000000000BBB';
+        await a.handlers(OWNER, AGENT2).reply(legacy, { idempotency_key: work.key });
+        assert.equal(calls[2].body.key, `${AGENT2}:${work.key}`, 'the second agent is scoped separately');
+        assert.notEqual(calls[2].body.key, calls[0].body.key, 'independent agents do not collide');
+        // Only the canonical channel id form is honoured; spellings Number() would forgive are dropped.
+        const before = calls.length;
+        for (const scope of ['channel:042', 'channel:4.2e1', 'channel:+42', 'channel:0', 'channel: 42']) {
+            await a.handlers(OWNER, AGENT).reply({ ...work.payload, source_scope: scope }, { idempotency_key: work.key });
+            assert.equal(calls.length, before, `non-canonical scope "${scope}" sends nothing`);
+        }
         // And Mail, through its real client, validates against its own contract.
         const mailHttp = fakeHttp();
         const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
