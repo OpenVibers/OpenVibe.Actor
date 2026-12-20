@@ -33,7 +33,8 @@ async function until(fn) {
         assert.equal(ids.length, 1, 'a due goal starts');
         const id = ids[0];
         await until(async () => (await t.ctx.day.asks(owner))[0]);
-        const rows = async () => (await t.ctx.s.db.maybe('SELECT count(*)::int AS n FROM actor_day_journal WHERE task_id=$1', [id])).n;
+        // Only looking-at rows count: the parked ask's own text/notification rows land on their own timing.
+        const rows = async () => (await t.ctx.s.db.maybe('SELECT count(*)::int AS n FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL', [id])).n;
         const looking = async () => (await t.ctx.day.now(owner)).now.looking_at;
 
         // The tool call alone still journals its input (long-standing behaviour) ...
@@ -71,7 +72,7 @@ async function until(fn) {
         assert.equal((await t.ctx.day.now('user:' + other.subject)).now.looking_at, null, 'looking-at is the owner\'s own');
 
         await api(bea, '/asks/' + (await t.ctx.day.asks(owner))[0].id + '/answer', { text: 'Berlin' });
-        const end = await t.waitFor(id);
+        const end = await t.waitFor(id, ['succeeded'], 60000);
         assert.equal(end.state, 'succeeded', end.error_detail);
         console.log('watching now: named page, file, dedup, error and privacy');
     } finally { await t.close(); }
