@@ -372,7 +372,7 @@ ${ask && !ask.teach ? html`<div class="ct-desk-ask" data-ct-desk-ask><p><b>Actor
 <input type="range" min="0" max="${String(Math.max(0, steps.length - 1))}" value="0" step="1" data-ct-replay-range aria-label="Scrub the replay">
 <figure class="ct-replay-shot">${first ? html`<img data-ct-replay-img src="${first.still.url}" alt="What the step saw" loading="lazy">` : html`<span class="ct-replay-none">No pictures were kept for this run.</span>`}
 <figcaption><span data-ct-replay-caption>${replay.caption(steps[0])}</span>${first ? html`<a data-ct-replay-link href="${first.still.url}" target="_blank" rel="noopener">Open the picture</a>` : ''}</figcaption></figure>
-<ol class="ct-replay-steps">${steps.map((st, i) => html`<li><button type="button" data-ct-replay-step="${String(i)}"><span>${String(i + 1)}</span>${replay.caption(st)}${st.still ? '' : ' · no picture'}</button></li>`)}</ol>
+<ol class="ct-replay-steps" data-ov-scroll="overlay">${steps.map((st, i) => html`<li><button type="button" data-ct-replay-step="${String(i)}"><span>${String(i + 1)}</span>${replay.caption(st)}${st.still ? '' : ' · no picture'}</button></li>`)}</ol>
 <script type="application/json" data-ct-replay-data>${json}</script>
 </div></details>`;
     }
@@ -665,14 +665,14 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
         const n = canvases.countOf(doc);
         return html`<aside class="ovt-panel cc-canvas cc-canvas-wide" aria-label="Canvas" data-cc-canvas data-thread="${doc.thread}">
 <div class="ovt-panel-head"><h2>Canvas</h2><span class="cc-canvas-count" data-cc-canvas-count>${canvasItems(n)}</span></div>
-<div class="cc-canvas-body"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
+<div class="cc-canvas-body" data-ov-scroll="overlay"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
 <template data-cc-canvas-doc>${canvasJson(doc)}</template></div></aside>`;
     }
     function canvasPhone(doc) {
         const n = canvases.countOf(doc);
         return html`<details class="cc-canvas cc-canvas-phone" data-cc-canvas data-thread="${doc.thread}">
 <summary><span class="cc-canvas-label">Canvas</span><span class="cc-canvas-sep" aria-hidden="true">·</span><span class="cc-canvas-count" data-cc-canvas-count>${canvasItems(n)}</span><span class="cc-canvas-updated" data-cc-canvas-updated aria-live="polite" hidden>updated</span><span class="cc-canvas-chev" aria-hidden="true">▾</span></summary>
-<div class="cc-canvas-body"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
+<div class="cc-canvas-body" data-ov-scroll="overlay"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
 <template data-cc-canvas-doc>${canvasJson(doc)}</template></div></details>`;
     }
 
@@ -842,7 +842,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
             css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css'],
-            sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js'],
+            sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
