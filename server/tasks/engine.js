@@ -247,22 +247,76 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * "succeeded" while its trigger's card still said "0 runs" would be a state that never existed;
      * PGlite, which keeps every statement in order, would never have shown it.
      */
-    // Session reports in flight (item 30): sends run off the ending path; flushReports() lets shutdown
-    // (and tests) wait for them. A duplicate is harmless — Report answers the existing report per ref.
-    const pendingReports = new Set();
-    function reportEnded(saved) {
-        if (!reportClient || !saved) return;
-        let payload = null;
-        try { payload = buildActorReport(saved, s.iso ? s.iso() : new Date().toISOString()); }
-        catch (err) { log.warn && log.warn('[Actor] session report build:', saved.id, (err && err.message) || err); return; }
-        if (!payload) return;
-        const p = Promise.resolve()
-            .then(() => reportClient.send(payload))
-            .catch((err) => log.warn && log.warn('[Actor] session report:', saved.id, (err && err.message) || err))
-            .finally(() => pendingReports.delete(p));
-        pendingReports.add(p);
+    // Session reports (item 30): the pending delivery is persisted in report_outbox with the terminal
+    // transition, carrying the task's EFFECTIVE sharing audience frozen at that moment (the shares
+    // record, else the owner's default). Sends run off the ending path from that durable queue —
+    // a restart drains what a crash left pending for success, failure and cancellation alike — and a
+    // row is acked (deleted) only when Report answers with a confirmed report id. A duplicate send is
+    // harmless: Report answers the existing report per (source, ref). flushReports() lets shutdown
+    // (and tests) wait for the drain.
+    let sharing = null;
+    const setSharing = (next) => { sharing = next || null; };
+    const isoNow = () => (s.iso ? s.iso() : new Date().toISOString());
+
+    async function effectiveAudience(saved) {
+        if (!sharing || !saved) return 'unknown';
+        const known = Array.isArray(sharing.AUDIENCES) ? sharing.AUDIENCES : null;
+        try {
+            let audience = await sharing.audienceOf(saved.id);
+            if (!audience) audience = await sharing.defaultOf(saved.requester);
+            return audience && (!known || known.includes(audience)) ? audience : 'unknown';
+        } catch { return 'unknown'; }
     }
-    async function flushReports() { await Promise.allSettled([...pendingReports]); }
+
+    async function enqueueReportDelivery(saved) {
+        if (!reportClient || !saved) return;
+        const audience = await effectiveAudience(saved);
+        if (audience === 'private' || audience === 'people') return;
+        let payload = null;
+        try { payload = buildActorReport(saved, isoNow(), audience); }
+        catch (err) { log.warn && log.warn('[Actor] session report build:', saved.id, (err && err.message) || err); return; }
+        if (!payload) {
+            // Unknown audience (or an unreportable row): persist the unknown so the drain re-resolves
+            // it later instead of silently losing the delivery; private/people never reach here.
+            if (audience === 'unknown') {
+                await store.enqueueReport(s, { taskId: saved.id, audience, lastError: 'sharing audience could not be read at the terminal transition' });
+            }
+            return;
+        }
+        await store.enqueueReport(s, { taskId: saved.id, payload, audience });
+    }
+
+    let draining = null;
+    function drainReports() {
+        if (draining) return draining;
+        draining = (async () => {
+            const rows = await store.pendingReports(s, 50).catch(() => []);
+            for (const row of rows) {
+                let payload = row.payload;
+                if (!payload) {
+                    const task = await store.getTask(s, row.task_id).catch(() => null);
+                    if (!task) { await store.ackReport(s, row.task_id).catch(() => {}); continue; }
+                    const audience = await effectiveAudience(task);
+                    if (audience === 'private' || audience === 'people') { await store.ackReport(s, row.task_id).catch(() => {}); continue; }
+                    payload = buildActorReport(task, isoNow(), audience);
+                    if (!payload) { await store.ackReport(s, row.task_id).catch(() => {}); continue; }
+                    await store.setReportPayload(s, row.task_id, payload, audience).catch(() => {});
+                }
+                try {
+                    const ack = await reportClient.send(payload);
+                    const reportId = ack && (ack.id || ack.report_id);
+                    if (!reportId) throw new Error('Report answered without a confirmed report id');
+                    await store.ackReport(s, row.task_id);
+                } catch (err) {
+                    await store.bumpReportAttempt(s, row.task_id, (err && err.message) || err).catch(() => {});
+                    log.warn && log.warn('[Actor] session report:', row.task_id, (err && err.message) || err);
+                }
+            }
+        })().finally(() => { draining = null; });
+        return draining;
+    }
+    function kickReports() { drainReports().catch(() => {}); }
+    async function flushReports() { await drainReports().catch(() => {}); }
 
     // The receipt calls of each task in flight (execute's receiptCalls): the turn's end writes its receipt with its state.
     const turnReceipts = new Map();
@@ -291,13 +345,25 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
         }
         if (day && row) await day.taskState(row);
-        const saved = await store.updateTask(s, id, { state, ...patch });
+        // The session report's pending delivery is persisted WITH the terminal transition (same
+        // transaction): the row, the frozen effective audience and the payload commit together, so a
+        // crash after the state flip can never lose the delivery. The send itself stays off this path
+        // (two remote requests must never delay cleanup, webhooks or cancellation); the drain runs
+        // after commit and, on the next boot, from resumeInterrupted.
+        let saved = null;
+        if (ended && reportClient) {
+            saved = await s.tx(async () => {
+                const updated = await store.updateTask(s, id, { state, ...patch });
+                if (updated) {
+                    await enqueueReportDelivery(updated).catch((err) => log.warn && log.warn('[Actor] session report enqueue:', id, (err && err.message) || err));
+                }
+                return updated;
+            });
+        } else {
+            saved = await store.updateTask(s, id, { state, ...patch });
+        }
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
-        // The session report (item 30): one ended task is one report to OpenVibe.Report, idempotent
-        // there per (source, task ref). Fire-and-forget on purpose: two remote requests (the token
-        // fetch, then the POST) must never delay stream/token cleanup, webhooks or cancellation
-        // behind a stalled Network/Report; the client retries transient failures itself.
-        if (ended && saved) reportEnded(saved);
+        if (ended && saved) kickReports();
         if (ended) runTokens.drop(id);
         if (ended) stream.end(id);
         // The agent improves its own skills (Teach, plan §AD.33): a run that used one of the person's skills and failed
@@ -1230,8 +1296,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (!checkpoints || !checkpoints.enabled) {
             const failed = await store.failInterrupted(s);
             for (const id of failed) await enqueueFailed(id);
-            // Boot recovery ends these tasks outside setState: their session reports go out from here.
-            for (const id of failed) reportEnded(await store.getTask(s, id).catch(() => null));
+            // Boot recovery ends these tasks outside setState: persist their report deliveries here,
+            // then drain everything pending (including what a crash left from before the restart).
+            for (const id of failed) {
+                const task = await store.getTask(s, id).catch(() => null);
+                if (task) await enqueueReportDelivery(task).catch((err) => log.warn && log.warn('[Actor] session report enqueue:', id, (err && err.message) || err));
+            }
+            kickReports();
             return { resumed: [], failed, requeued: [] };
         }
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
@@ -1266,7 +1337,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
         const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
         for (const id of [...gone, ...lost]) await enqueueFailed(id);
-        for (const id of [...gone, ...lost]) reportEnded(await store.getTask(s, id).catch(() => null));
+        for (const id of [...gone, ...lost]) {
+            const task = await store.getTask(s, id).catch(() => null);
+            if (task) await enqueueReportDelivery(task).catch((err) => log.warn && log.warn('[Actor] session report enqueue:', id, (err && err.message) || err));
+        }
+        kickReports();
         return { resumed, failed: [...gone, ...lost], requeued };
     }
 
@@ -1324,7 +1399,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setState, flushReports, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setSharing, setState, flushReports, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

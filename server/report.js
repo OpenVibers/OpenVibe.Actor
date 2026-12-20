@@ -12,12 +12,15 @@
  * server/report.js. Without a client secret the send fails and the engine logs it once per task;
  * a report can never fail the task it describes.
  *
- * Privacy is gated here, before any content is copied: a Private task (mode or visibility) produces
- * no report at all, and a task whose requester is not a `user:` person (app/agent/service) is
- * skipped — Report would otherwise read `private` as "no choice made" and widen the audience to
- * the owner's Everyone/Link default. Sends run off the task-ending path (the engine never awaits
- * the network) and retry transient failures; Report's (source, ref) idempotence makes a retry or
- * a duplicate delivery answer the existing report.
+ * Privacy is gated on the task's EFFECTIVE sharing audience (the shares record, else the owner's
+ * default — resolved by the engine and frozen into the durable outbox row with the terminal
+ * transition): private and people-only audiences produce no report at all, public/link send with
+ * that audience named, and an unknown audience sends nothing. A Private task (mode or visibility)
+ * and a non-`user:` requester (app/agent/service) are likewise skipped — Report would otherwise
+ * read an unnamed audience as "no choice made" and widen it to the owner's Report-side default.
+ * Sends run off the task-ending path (the engine never awaits the network) from the persisted
+ * outbox, retry transient failures, and ack a delivery only on Report's confirmed report id;
+ * Report's (source, ref) idempotence makes a retry or a duplicate delivery answer the same report.
  */
 const TOKEN_TTL_MS = 10 * 60_000;
 
@@ -114,12 +117,38 @@ function ownerOf(row) {
  *  when the task must not be reported: no resolvable person owner, or a Private task. Private is
  *  checked on the task's own mode/visibility — Report would otherwise read `private` as "no choice
  *  made" and apply the owner's Everyone/Link default to content the person marked private. Pure. */
-function buildActorReport(row, nowIso) {
+/** A model id as Report names one: a non-empty string, from a string or an object's id/model/name. Never String(object). */
+function modelIdOf(value) {
+    if (typeof value === 'string') return value.trim() || null;
+    if (value && typeof value === 'object') {
+        for (const key of ['id', 'model', 'name']) {
+            const id = value[key];
+            if (typeof id === 'string' && id.trim()) return id;
+        }
+    }
+    return null;
+}
+
+function providerOf(value) {
+    return value && typeof value === 'object' && typeof value.provider === 'string' && value.provider.trim()
+        ? value.provider : null;
+}
+
+/**
+ * The POST body for one ended task, or null when it must not be reported. `audience` is the task's
+ * EFFECTIVE sharing audience (the shares record, else the owner's default), resolved by the engine —
+ * never the task row's own visibility field, which Report-side defaults would widen past. Only public
+ * and link audiences are ever sent (as Report's public/unlisted); private, people-only and unknown
+ * audiences send nothing, so the choice is preserved instead of inherited away.
+ */
+function buildActorReport(row, nowIso, audience) {
     if (!row) return null;
     if (!['succeeded', 'failed', 'cancelled'].includes(row.state)) return null;
     const owner = ownerOf(row);
     if (!owner) return null;
     if (row.mode === 'private' || row.visibility === 'private') return null;
+    const visibility = audience === 'public' ? 'public' : audience === 'link' ? 'unlisted' : null;
+    if (!visibility) return null;
     const result = parseJson(row.result) || {};
     const receipt = parseJson(row.receipt) || {};
     const outcome = row.state === 'failed' ? 'failed' : row.state === 'cancelled' ? 'stopped' : 'done';
@@ -130,10 +159,15 @@ function buildActorReport(row, nowIso) {
     const ended = (row && row.finished_at) || nowIso || null;
     const worked = started && ended ? Math.max(0, Math.round((Date.parse(ended) - Date.parse(started)) / 1000)) : 0;
     const receiptModel = receipt.model && typeof receipt.model === 'object' ? receipt.model : null;
-    const rowModelId = row.model ? (typeof row.model === 'object' ? String(row.model.id || '') : String(row.model)) : '';
-    const modelEntry = receiptModel && receiptModel.id
-        ? { id: String(receiptModel.id), ...(receiptModel.provider ? { provider: String(receiptModel.provider) } : {}) }
-        : (rowModelId ? { id: rowModelId } : null);
+    const modelEntry = (() => {
+        const fromReceipt = modelIdOf(receiptModel);
+        if (fromReceipt) return { id: fromReceipt, ...(providerOf(receiptModel) ? { provider: providerOf(receiptModel) } : {}) };
+        const fromRow = modelIdOf(row.model);
+        if (fromRow) return { id: fromRow };
+        const fromResult = modelIdOf(result.model);
+        if (fromResult) return { id: fromResult, ...(providerOf(result.model) ? { provider: providerOf(result.model) } : {}) };
+        return null;
+    })();
     // The saved cost first (the task row's cost_usd is what Actor metered), then the receipt's total.
     const rawCost = parseMoney(row.cost_usd) ?? parseMoney(receipt.cost && receipt.cost.usd)
         ?? parseMoney(result.cost_usd) ?? parseMoney(result.cost && typeof result.cost === 'object' ? result.cost.usd : result.cost);
@@ -161,9 +195,9 @@ function buildActorReport(row, nowIso) {
         cost_usd: cost,
         models: modelEntry ? [modelEntry] : [],
         highlights: [],
-        // Only a task's own public/unlisted audience is named; anything else is omitted so Report
-        // applies the owner's own default (Only me unless they chose otherwise) — never our invention.
-        ...(row.visibility === 'everyone' ? { visibility: 'public' } : row.visibility === 'link' ? { visibility: 'unlisted' } : {}),
+        // The effective sharing audience, frozen by the caller: public or unlisted, always named —
+        // omitting it would let Report widen the report to the owner's Report-side default.
+        visibility,
     };
 }
 

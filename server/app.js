@@ -177,6 +177,8 @@ async function createApp(opts = {}) {
     // The one sharing system (design 2026-11-06): an agent's run is its owner's until the Share sheet says otherwise.
     const sharing = opts.sharing || createSharing({ db: s.db, config, fetchImpl, log });
     setSharing(sharing);
+    // Session reports resolve each ended task's effective sharing audience here (item 30).
+    engine.setSharing(sharing);
     // The person's computers (agents/computers.js): one adapter for the task's still proxy, made here so a test can
     // stand Bot/Run in (opts.bot.computers) exactly as the Console pages do.
     const computers = (opts.bot && opts.bot.computers) || require('./agents/computers').createComputers({ config, fetchImpl: providerFetch, log });

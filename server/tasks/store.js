@@ -410,4 +410,37 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+/**
+ * The session-report outbox (item 30): one pending delivery per ended task, written with the terminal
+ * transition. The payload (and the effective audience frozen into it) survives a restart; the row is
+ * deleted only when Report answers with a confirmed report id. Audience 'unknown' rows carry no payload
+ * yet — the drain re-resolves the sharing record, then builds or drops the delivery.
+ */
+async function enqueueReport(s, { taskId, payload = null, audience, lastError = null }) {
+    await s.db.query(
+        `INSERT INTO report_outbox (task_id, payload, audience, last_error) VALUES ($1, $2::jsonb, $3, $4)
+         ON CONFLICT (task_id) DO UPDATE SET payload = EXCLUDED.payload, audience = EXCLUDED.audience, last_error = EXCLUDED.last_error`,
+        [String(taskId), payload ? JSON.stringify(payload) : null, String(audience), lastError]);
+}
+
+async function pendingReports(s, limit = 50) {
+    const rows = await s.db.many(
+        'SELECT task_id, payload, audience, attempts, last_error FROM report_outbox ORDER BY created_at ASC, task_id ASC LIMIT $1', [limit]);
+    return rows.map((r) => ({ ...r, payload: r.payload == null ? null : parse(r.payload) }));
+}
+
+async function setReportPayload(s, taskId, payload, audience) {
+    await s.db.query('UPDATE report_outbox SET payload = $2::jsonb, audience = $3, last_error = NULL WHERE task_id = $1',
+        [String(taskId), JSON.stringify(payload), String(audience)]);
+}
+
+async function ackReport(s, taskId) {
+    await s.db.query('DELETE FROM report_outbox WHERE task_id = $1', [String(taskId)]);
+}
+
+async function bumpReportAttempt(s, taskId, error) {
+    await s.db.query('UPDATE report_outbox SET attempts = attempts + 1, last_error = $2 WHERE task_id = $1',
+        [String(taskId), String(error || '').slice(0, 300)]);
+}
+
+module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded, enqueueReport, pendingReports, setReportPayload, ackReport, bumpReportAttempt };

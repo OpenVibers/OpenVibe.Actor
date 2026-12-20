@@ -13,7 +13,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
                 created_at: '2026-12-20T00:00:00.000Z', started_at: '2026-12-20T00:00:05.000Z', finished_at: '2026-12-20T00:02:05.000Z',
                 result: { answer: 'Three letters matter.', tests: { passed: 4, failed: 0 } }, model: 'muse-x',
             };
-            const body = buildActorReport(row, '2026-12-20T00:03:00.000Z');
+            const body = buildActorReport(row, '2026-12-20T00:03:00.000Z', 'public');
             assert.equal(body.source, 'actor');
             assert.equal(body.owner, 'usr_01', 'owner is the bare subject');
             assert.equal(body.task.ref, 'tsk_01');
@@ -21,7 +21,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
             assert.equal(body.summary, 'Three letters matter.');
             assert.equal(body.worked_seconds, 120);
             assert.deepEqual(body.models, [{ id: 'muse-x' }], 'the row model is Report\'s {id} shape');
-            assert.equal('visibility' in body, false, 'an unset visibility is omitted, never sent as private');
+            assert.equal(body.visibility, 'public', 'the effective public audience is named explicitly');
             assert.equal(body.timeline[0].status, 'passed');
             assert.deepEqual(body.timeline[0].tests, { passed: 4, failed: 0 });
             assert.deepEqual(body.proof.tests, { passed: 4, failed: 0 });
@@ -32,12 +32,12 @@ const { createReportClient, buildActorReport } = require('../server/report');
                 id: 'tsk_02', requester: 'user:usr_02', task: 'Do a thing', created_at: '2026-12-20T00:00:00.000Z',
                 started_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: null, model: null,
             };
-            const failed = buildActorReport({ ...base, state: 'failed', error_detail: 'the tool timed out' }, '2026-12-20T00:02:00.000Z');
+            const failed = buildActorReport({ ...base, state: 'failed', error_detail: 'the tool timed out' }, '2026-12-20T00:02:00.000Z', 'public');
             assert.equal(failed.outcome, 'failed');
             assert.equal(failed.stopped_because, 'the tool timed out');
             assert.equal(failed.summary, 'the tool timed out');
             assert.equal(failed.timeline[0].status, 'failed');
-            const stopped = buildActorReport({ ...base, state: 'cancelled' }, '2026-12-20T00:02:00.000Z');
+            const stopped = buildActorReport({ ...base, state: 'cancelled' }, '2026-12-20T00:02:00.000Z', 'link');
             assert.equal(stopped.outcome, 'stopped');
             assert.equal(stopped.timeline[0].status, 'skipped');
             assert.equal(stopped.summary, 'Task finished.');
@@ -48,16 +48,21 @@ const { createReportClient, buildActorReport } = require('../server/report');
                 id: 'tsk_priv', requester: 'user:usr_01', task: 'Secret errand', state: 'succeeded',
                 created_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: { answer: 'done quietly' },
             };
-            assert.equal(buildActorReport({ ...base, mode: 'private' }, 't'), null, 'mode private sends nothing');
-            assert.equal(buildActorReport({ ...base, visibility: 'private' }, 't'), null, 'visibility private sends nothing');
-            assert.equal(buildActorReport({ ...base, requester: 'agent:main' }, 't'), null, 'an agent requester has no owner to report to');
-            assert.equal(buildActorReport({ ...base, requester: 'app:connector' }, 't'), null, 'an app requester sends nothing');
-            assert.equal(buildActorReport({ ...base, requester: 'svc:system' }, 't'), null, 'a service requester sends nothing');
-            assert.equal(buildActorReport({ ...base, state: 'running' }, 't'), null, 'an unfinished task sends nothing');
-            const everyone = buildActorReport({ ...base, visibility: 'everyone' }, 't');
-            assert.equal(everyone.visibility, 'public', 'an explicit everyone is public');
-            const link = buildActorReport({ ...base, visibility: 'link' }, 't');
-            assert.equal(link.visibility, 'unlisted', 'an explicit link is unlisted');
+            assert.equal(buildActorReport({ ...base, mode: 'private' }, 't', 'public'), null, 'mode private sends nothing');
+            assert.equal(buildActorReport({ ...base, visibility: 'private' }, 't', 'public'), null, 'visibility private sends nothing');
+            assert.equal(buildActorReport({ ...base, requester: 'agent:main' }, 't', 'public'), null, 'an agent requester has no owner to report to');
+            assert.equal(buildActorReport({ ...base, requester: 'app:connector' }, 't', 'public'), null, 'an app requester sends nothing');
+            assert.equal(buildActorReport({ ...base, requester: 'svc:system' }, 't', 'public'), null, 'a service requester sends nothing');
+            assert.equal(buildActorReport({ ...base, state: 'running' }, 't', 'public'), null, 'an unfinished task sends nothing');
+            // The EFFECTIVE sharing audience decides, never the task row: private/people/unknown send
+            // nothing (Report would widen an unnamed audience to the owner's Report-side default).
+            assert.equal(buildActorReport(base, 't', 'private'), null, 'effective Only-me sends nothing');
+            assert.equal(buildActorReport(base, 't', 'people'), null, 'effective Specific-people sends nothing');
+            assert.equal(buildActorReport(base, 't', 'unknown'), null, 'an unknown audience sends nothing (fail closed)');
+            assert.equal(buildActorReport(base, 't', undefined), null, 'no audience resolved sends nothing');
+            assert.equal(buildActorReport({ ...base, visibility: 'everyone' }, 't', 'private'), null, 'row visibility everyone cannot widen an effective private audience');
+            assert.equal(buildActorReport(base, 't', 'public').visibility, 'public', 'effective public is named public');
+            assert.equal(buildActorReport(base, 't', 'link').visibility, 'unlisted', 'effective link is named unlisted');
         });
 
         await check('buildActorReport: the stored string cost and the receipt cost/model both reach Report', async () => {
@@ -65,19 +70,28 @@ const { createReportClient, buildActorReport } = require('../server/report');
                 id: 'tsk_cost', requester: 'user:usr_01', task: 'Costed work', state: 'succeeded',
                 created_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: { answer: 'ok' },
             };
-            const stored = buildActorReport({ ...base, cost_usd: '$0.025' }, 't');
+            const stored = buildActorReport({ ...base, cost_usd: '$0.025' }, 't', 'public');
             assert.equal(stored.cost_usd, 0.025, 'the stored "$0.025" string parses (it used to send null)');
             const receipt = buildActorReport({
                 ...base,
                 receipt: { cost: { usd: 0.05, tokens: 1200, seconds: 3.5 }, model: { id: 'muse-y', provider: 'openvibe' } },
-            }, 't');
+            }, 't', 'public');
             assert.equal(receipt.cost_usd, 0.05, 'the receipt total cost (receiptOf shape) reaches Report');
-            const receiptString = buildActorReport({ ...base, receipt: { cost: { usd: '$0.07' }, model: null } }, 't');
+            const receiptString = buildActorReport({ ...base, receipt: { cost: { usd: '$0.07' }, model: null } }, 't', 'public');
             assert.equal(receiptString.cost_usd, 0.07, 'a string receipt cost parses too');
             assert.deepEqual(receiptString.models, [], 'no receipt model and no row model: no models named');
             assert.deepEqual(receipt.models, [{ id: 'muse-y', provider: 'openvibe' }], 'the receipt model (id + provider) wins');
-            const zero = buildActorReport({ ...base, cost_usd: '$0.000' }, 't');
+            const zero = buildActorReport({ ...base, cost_usd: '$0.000' }, 't', 'public');
             assert.equal(zero.cost_usd, null, 'a zero cost is no cost to report');
+            // Model extraction never stringifies an object, and a result-only model still reports.
+            const resultOnly = buildActorReport({ ...base, result: { answer: 'ok', model: 'muse-result' } }, 't', 'public');
+            assert.deepEqual(resultOnly.models, [{ id: 'muse-result' }], 'a model present only in the result reports');
+            const resultObject = buildActorReport({ ...base, result: { answer: 'ok', model: { id: 'muse-obj', provider: 'acme' } } }, 't', 'public');
+            assert.deepEqual(resultObject.models, [{ id: 'muse-obj', provider: 'acme' }], 'a result model object reports id + provider');
+            const objectId = buildActorReport({ ...base, model: { id: { nested: true } }, result: { answer: 'ok', model: 'muse-fallback' } }, 't', 'public');
+            assert.deepEqual(objectId.models, [{ id: 'muse-fallback' }], 'an object-valued model id never becomes [object Object]');
+            const noModel = buildActorReport({ ...base, model: { id: { nested: true } }, result: { answer: 'ok' } }, 't', 'public');
+            assert.deepEqual(noModel.models, [], 'no usable model anywhere reports none');
         });
 
         await check('client: transient failures retry with backoff; a 4xx answers at once', async () => {
@@ -162,6 +176,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
         };
         const t = await boot({ reportClient: fakeClient });
         try {
+            t.ctx.engine.setSharing({ AUDIENCES: ['public', 'link', 'people', 'private'], audienceOf: async () => 'public', defaultOf: async () => 'private' });
             const u = t.network.addUser('rep');
             const owner = `user:${u.subject}`;
             const insert = async (task) => {
@@ -191,19 +206,21 @@ const { createReportClient, buildActorReport } = require('../server/report');
             assert.equal(sent[1].stopped_because, 'boom');
 
             // A cancelled task reports stopped (the person stopped it — still reportable, not private).
+            // The earlier failed delivery is still pending and retries on this drain (durable outbox).
             failSends = false;
             const cancelId = await insert('Stop me');
             await t.ctx.engine.setState(cancelId, 'cancelled', { finished_at: t.ctx.s.iso() });
             await t.ctx.engine.flushReports();
-            assert.equal(sent.length, 3, 'a cancelled task sends its report');
-            assert.equal(sent[2].outcome, 'stopped');
+            assert.equal(sent.length, 4, 'the cancelled task sends, and the failed delivery retries');
+            assert.equal(sent[2].outcome, 'failed', 'the retried delivery is the failed task\'s');
+            assert.equal(sent[3].outcome, 'stopped', 'a cancelled task reports stopped');
 
             // A private task through the engine sends nothing at all.
             const privId = await insert('Secret errand');
             await store.updateTask(t.ctx.s, privId, { mode: 'private' });
             await t.ctx.engine.setState(privId, 'succeeded', { result: { answer: 'quiet' }, finished_at: t.ctx.s.iso() });
             await t.ctx.engine.flushReports();
-            assert.equal(sent.length, 3, 'a private task sends no report');
+            assert.equal(sent.length, 4, 'a private task sends no report');
         } finally {
             await t.close();
         }
@@ -226,6 +243,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
         };
         const t = await boot({ reportClient: stallClient });
         try {
+            t.ctx.engine.setSharing({ AUDIENCES: ['public', 'link', 'people', 'private'], audienceOf: async () => 'public', defaultOf: async () => 'private' });
             const u = t.network.addUser('stall');
             const id = t.ctx.s.newId('tsk');
             await store.insertTask(t.ctx.s, {
@@ -256,6 +274,96 @@ const { createReportClient, buildActorReport } = require('../server/report');
             assert.equal(orphanReport.outcome, 'failed');
         } finally {
             if (releaseSend) releaseSend();
+            await t.close();
+        }
+    });
+
+    await check('engine hook: effective sharing audience gates the report; pending deliveries persist, retry and ack only on a confirmed id', async () => {
+        const { boot } = require('./helpers/boot');
+        const store = require('../server/tasks/store');
+        const sent = [];
+        let mode = 'ok'; // ok | down | noid
+        const fakeClient = {
+            async send(payload) {
+                sent.push(payload);
+                if (mode === 'down') throw new Error('Report is down');
+                if (mode === 'noid') return {};
+                return { id: 'rps_confirmed' };
+            },
+        };
+        const t = await boot({ reportClient: fakeClient });
+        try {
+            const u = t.network.addUser('outbox');
+            const owner = `user:${u.subject}`;
+            let audience = 'public';
+            let audienceThrows = false;
+            t.ctx.engine.setSharing({
+                AUDIENCES: ['public', 'link', 'people', 'private'],
+                audienceOf: async () => { if (audienceThrows) throw new Error('shares table busy'); return audience; },
+                defaultOf: async () => 'private',
+            });
+            const insert = async (task) => {
+                const id = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id, requester: owner, task, mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: t.ctx.s.iso() });
+                return id;
+            };
+            const pending = async () => store.pendingReports(t.ctx.s, 50);
+
+            // Effective private / people: nothing persisted, nothing sent.
+            for (const aud of ['private', 'people']) {
+                audience = aud;
+                const id = await insert(`aud ${aud}`);
+                await t.ctx.engine.setState(id, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
+                await t.ctx.engine.flushReports();
+                assert.equal((await pending()).filter((r) => r.task_id === id).length, 0, `${aud} persists no delivery`);
+            }
+            assert.equal(sent.length, 0, 'private/people audiences sent nothing');
+
+            // Unknown at the transition: persisted pending; resolves at drain and sends with the frozen decision.
+            audienceThrows = true;
+            const unknownId = await insert('unknown aud');
+            await t.ctx.engine.setState(unknownId, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
+            const unknownRow = (await pending()).find((r) => r.task_id === unknownId);
+            assert.ok(unknownRow && unknownRow.audience === 'unknown' && !unknownRow.payload, 'the unknown audience persists pending with no payload');
+            audienceThrows = false;
+            audience = 'link';
+            await t.ctx.engine.flushReports();
+            assert.equal(sent.length, 1, 'the resolved delivery sent');
+            assert.equal(sent[0].visibility, 'unlisted', 'the resolved link audience froze as unlisted');
+            assert.equal((await pending()).filter((r) => r.task_id === unknownId).length, 0, 'acked on the confirmed id');
+
+            // Down at first drain: the row survives (the restart case) and delivers on the next drain — boot recovery drains too.
+            audience = 'public';
+            mode = 'down';
+            const downId = await insert('down first');
+            await t.ctx.engine.setState(downId, 'failed', { error_detail: 'boom', finished_at: t.ctx.s.iso() });
+            await t.ctx.engine.flushReports();
+            const downRow = (await pending()).find((r) => r.task_id === downId);
+            assert.ok(downRow && downRow.attempts >= 1, 'a failed send leaves the pending row with its attempt counted');
+            mode = 'ok';
+            await t.ctx.engine.resumeInterrupted();
+            await t.ctx.engine.flushReports();
+            assert.equal((await pending()).filter((r) => r.task_id === downId).length, 0, 'boot recovery drained and acked the survivor');
+
+            // Cancelled tasks persist and deliver too.
+            const cancelId = await insert('cancel me');
+            await t.ctx.engine.setState(cancelId, 'cancelled', { finished_at: t.ctx.s.iso() });
+            await t.ctx.engine.flushReports();
+            const cancelSent = sent.filter((p) => p.task.ref === cancelId);
+            assert.equal(cancelSent.length, 1, 'a cancelled task delivered');
+            assert.equal(cancelSent[0].outcome, 'stopped');
+
+            // An answer without a report id is not an ack: the row stays until a confirmed id arrives.
+            mode = 'noid';
+            const noidId = await insert('no id ack');
+            await t.ctx.engine.setState(noidId, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
+            await t.ctx.engine.flushReports();
+            assert.equal((await pending()).filter((r) => r.task_id === noidId).length, 1, 'no confirmed id, no ack');
+            mode = 'ok';
+            await t.ctx.engine.flushReports();
+            assert.equal((await pending()).filter((r) => r.task_id === noidId).length, 0, 'the confirmed id acks');
+            assert.equal(sent.filter((p) => p.task.ref === noidId).length, 2, 'the duplicate delivery is the same report (idempotent per ref)');
+        } finally {
             await t.close();
         }
     });
