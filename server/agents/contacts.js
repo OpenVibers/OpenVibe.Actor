@@ -213,13 +213,18 @@ async function update(s, config, owner, id, patch) {
     if (row.is_vibe && next.name !== row.name && typeof next.name === 'string' && next.name.trim()) {
         await s.db.query('UPDATE actors SET name=$2, updated_at=$3 WHERE owner=$1', [owner, next.name.trim(), s.iso()]);
     }
+    // The soul column is written only when this edit sets it: an unrelated edit (name, level, instructions…)
+    // leaves the stored value untouched — no re-serialization/coercion of a legacy value, and an interleaved
+    // repair by the person's own agent edit can never be undone by this stale read-modify-write.
+    const soulExplicit = body.soul !== undefined;
     return { row: await s.db.maybe(`UPDATE actor_agents SET name=$3, face=$4, voice=$5, model_engine=$6, model_id=$7,
-        computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12, soul=$13::jsonb, updated_at=$14
+        computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12,
+        soul = CASE WHEN $15 THEN $13::jsonb ELSE soul END, updated_at=$14
         WHERE id=$1 AND owner=$2 RETURNING *`,
     [id, owner, next.name, next.face, next.voice, next.model.engine, next.model.model, next.computer ? JSON.stringify(next.computer) : null,
         JSON.stringify(next.apps), next.memory, next.level, instructions,
-        body.soul !== undefined ? (body.soul == null ? null : JSON.stringify(classifySoul(body.soul).parsed ?? body.soul))
-            : (classifySoul(row.soul).parsed ? JSON.stringify(classifySoul(row.soul).parsed) : row.soul), s.iso()]) };
+        soulExplicit ? (body.soul == null ? null : JSON.stringify(classifySoul(body.soul).parsed ?? body.soul)) : null,
+        s.iso(), soulExplicit]) };
 }
 
 async function remove(s, owner, id) {

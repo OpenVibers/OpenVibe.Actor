@@ -141,6 +141,26 @@ const INSTRUCTIONS = 'Always end with the next stream date. Never volunteer pric
             assert.strictEqual(clearedMe.json().soul, null, 'explicit clear removes the soul on /me/agents too');
             assert.ok(!clearedMe.json().soul_error);
         });
+
+        await check('unrelated contacts edits leave the stored soul untouched, even interleaved with a repair', async () => {
+            // A legacy text-form soul: a JSON string whose content is JSON text (stranded dials).
+            const legacyText = JSON.stringify({ who: 'A dry, fast producer', dials: { edge: 3 } });
+            await t.ctx.s.db.query('UPDATE actor_agents SET soul = $1::jsonb WHERE id = $2', [JSON.stringify(legacyText), id]);
+            const before = (await personal.get(t.ctx.s, owner, id)).soul;
+            assert.strictEqual(typeof before, 'string', 'fixture: the stored soul is in legacy text form');
+
+            const renamed = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { name: 'Renamed Once' }, headers: SAME });
+            assert.strictEqual(renamed.status, 200, renamed.text);
+            const after = (await personal.get(t.ctx.s, owner, id)).soul;
+            assert.strictEqual(after, before, 'a name-only contacts edit does not rewrite/coerce the stored soul');
+
+            // Interleave: repair through the person's own API, then another unrelated contacts edit.
+            const repaired = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: GOOD }, headers: SAME });
+            assert.strictEqual(repaired.status, 200, repaired.text);
+            const instructed = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { instructions: 'Still end with the next stream date.' }, headers: SAME });
+            assert.strictEqual(instructed.status, 200, instructed.text);
+            assert.deepEqual((await personal.get(t.ctx.s, owner, id)).soul, GOOD, 'the interleaved repair was not undone by the later unrelated edit');
+        });
     } finally {
         await t.close();
     }
