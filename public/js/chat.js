@@ -513,6 +513,7 @@
                         if (note) note.textContent = '';
                         syncSend();
                         refreshNow();
+                        refreshWaiting();
                         if (text && fine) text.focus();
                     }
                     if (stay) toBottom(true);
@@ -536,9 +537,27 @@
                 .catch(function () {});
         }
         function refreshNow() { if (nowTimer) return; nowTimer = setTimeout(function () { nowTimer = 0; paintNow(); }, 350); }
+        // The "Waiting for you" strip (approvals + suggestions): refreshed like Now, and on the same tick
+        // even while idle, so a new ask lands in the count without a reload.
+        var waitingTimer = 0;
+        function paintWaiting() {
+            return fetch('/chat/waiting', { credentials: 'same-origin' })
+                .then(function (r) { return r.ok ? r.text() : null; })
+                .then(function (h) {
+                    if (h == null) return;
+                    var box = chat.querySelector('[data-ct-queue]');
+                    if (!box) return;
+                    var tmp = document.createElement('div'); tmp.innerHTML = h;
+                    var fresh = tmp.firstElementChild;
+                    if (fresh) box.replaceWith(fresh);
+                })
+                .catch(function () {});
+        }
+        function refreshWaiting() { if (waitingTimer) return; waitingTimer = setTimeout(function () { waitingTimer = 0; paintWaiting(); }, 350); }
         setInterval(function () {
             if (document.hidden) return;
             if (chat.querySelector('[data-ct-run]') || chat.querySelector('[data-ct-now]:not([hidden])')) paintNow();
+            if (chat.querySelector('[data-ct-queue]')) paintWaiting();
         }, 5000);
 
         // What Actor sees: the last picture, fetched every two seconds while the turn works (only when it changed).

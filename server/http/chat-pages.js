@@ -24,6 +24,7 @@ const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
 const approvals = require('../agents/approvals');
+const spend = require('../agents/spend');
 const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
@@ -448,7 +449,39 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             personal.pendingProposalCount(s, requester).catch(() => 0),
             personal.pendingProposals(s, requester, 4).catch(() => []),
         ]);
-        return { nApprovals, nProposals, approvalRows: asked.filter((a) => a.state === 'pending').slice(0, 4), proposalRows: props };
+        const approvalRows = asked.filter((a) => a.state === 'pending').slice(0, 4);
+        // A tip row carries what paying it takes from the agent's weekly allowance (the detail page shows the
+        // same), so the strip can say the amount, the recipient and what is left before anyone taps Pay.
+        for (const a of approvalRows) {
+            try { a._payload = typeof a.payload === 'string' ? JSON.parse(a.payload || '{}') : (a.payload || {}); } catch { a._payload = {}; }
+            if (a.kind === 'money' && a._payload.spend === 'tip' && a.agent_id) {
+                a._allowance = await spend.allowance(s, requester, a.agent_id).catch(() => null);
+            }
+        }
+        return { nApprovals, nProposals, approvalRows, proposalRows: props };
+    }
+    /**
+     * One approval's strip row, with the controls its kind can actually honour (the detail page's rules):
+     * device.camera/location are answered only with a photo or a location, never a bare Approve (422);
+     * a tip names its amount, recipient and remaining allowance and its button says Pay; any other money
+     * step approves for a retry and pays nothing here; ordinary steps keep one-tap Approve/Decline.
+     */
+    function waitingApprovalItem(a) {
+        const link = html`<a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a>`;
+        const form = (inner) => html`<form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts">${inner}</form>`;
+        const decline = html`<button type="submit" name="decision" value="decline">Decline</button>`;
+        if (a.kind === 'device.camera' || a.kind === 'device.location') {
+            const answer = a.kind === 'device.camera' ? 'Answer with a photo' : 'Share location';
+            return html`<li class="ct-waiting-item">${link}<span class="ct-waiting-meta">${answer}</span>${form(decline)}</li>`;
+        }
+        if (a.kind === 'money' && a._payload && a._payload.spend === 'tip') {
+            const amount = Number(a._payload.amount) || 0;
+            const to = clip(a._payload.to_label || a._payload.to || 'the creator', 60);
+            const left = a._allowance ? html`<span class="ct-waiting-meta">${String(a._allowance.left)} of ${String(a._allowance.weekly)} Vibes left this week</span>` : '';
+            return html`<li class="ct-waiting-item">${link}<span class="ct-waiting-meta">Pay ${String(amount)} Vibes to ${to}</span>${left}${form(html`<button type="submit" name="decision" value="approve">Pay</button>${decline}`)}</li>`;
+        }
+        const label = a.kind === 'money' ? 'Approve for a retry' : 'Approve';
+        return html`<li class="ct-waiting-item">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
     }
     function waitingStrip(w) {
         const total = w.nApprovals + w.nProposals;
@@ -457,7 +490,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
         if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
         return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h">Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
-<ul class="ct-waiting-list">${w.approvalRows.map((a) => html`<li class="ct-waiting-item"><a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a><form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="decline">Decline</button></form></li>`)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
+<ul class="ct-waiting-list">${w.approvalRows.map(waitingApprovalItem)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
 ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
 
@@ -1058,6 +1091,15 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
         }
         await runPolicy.save(s, requester, patch, requester);
         return res.redirect(303, '/chat/settings?saved=run-policy#ct-set-asks');
+    });
+
+    // The "Waiting for you" strip, refreshed in place by js/chat.js (and by the messenger after it mounts)
+    // whenever new asks may have landed. Owner only; hidden-empty when nothing waits.
+    r.get('/chat/waiting', async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (!signedIn(req)) return res.status(401).type('text/html').send('');
+        const waiting = await waitingFor(requesterOf(req)).catch(() => null);
+        return res.type('text/html').send(waiting ? String(waitingStrip(waiting)) : '');
     });
 
     // The "Now" strip, refreshed in place by js/chat.js while a turn is open. Its owner only; empty when nothing runs.

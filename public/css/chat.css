@@ -186,7 +186,9 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
    when nothing runs. One line on a phone: the last step folds away and the title truncates. */
 .ct-now { position: sticky; top: calc(var(--ovt-top, 56px) + 52px); z-index: 18; margin: 0; padding: 6px 16px; background: var(--bg-primary, #0a0f1c); }
 .ct-now[hidden] { display: none; }
-.ct-now-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+/* The list is capped and scrolls inside the sticky strip: a dozen running tasks must not bury the
+   conversation (or the Waiting queue below it) under one tall sticky block. */
+.ct-now-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 168px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .ct-now-item { display: grid; grid-template-columns: auto minmax(0, .9fr) minmax(0, 1.1fr) auto auto; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--accent, #f97316) 4%, var(--bg-card, #131c2e)); }
 .ct-now-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, #f97316); animation: ct-breathe 1.4s ease-in-out infinite; }
 .ct-now-task { display: flex; align-items: center; min-width: 0; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; }
@@ -210,6 +212,9 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-waiting-sub { font-weight: 500; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
 .ct-waiting-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .ct-waiting-item { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-card, #131c2e); }
+/* Scrolling/focusing to a waiting row must land it below the sticky Now strip, never hidden under it.
+   The margin sits on the row and on its links/buttons: focus scrolling targets the button itself. */
+.ct-waiting, .ct-waiting-item, .ct-waiting-item a, .ct-waiting-item button { scroll-margin-top: calc(var(--ovt-top, 56px) + 52px + 190px); }
 .ct-waiting-item a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; font-weight: 650; }
 .ct-waiting-meta { flex: none; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
 .ct-waiting-acts { display: flex; gap: 6px; margin: 0; flex: none; }

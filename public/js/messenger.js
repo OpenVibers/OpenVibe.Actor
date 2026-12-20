@@ -75,6 +75,34 @@
     try { if (p && p.ref) history.replaceState(null, '', '/chat?run=' + encodeURIComponent(p.ref)); else if (p && p.blank) history.replaceState(null, '', '/chat'); } catch (e) { /* the address stays */ }
   };
   var tokenOf = function (token) { return function () { var N = window.OpenVibeNavbar; return (N && N.token && N.token()) || token; }; };
+  // The server page's Now + Waiting strips are the person's live panel; mounting the messenger must not
+  // drop them (app.replaceWith would take them with the old page). Carry the nodes into the host, then
+  // keep them fresh from the same fragments the chat page paints (/chat/now, /chat/waiting).
+  var keepStrips = function (host) {
+    var strips = [];
+    app.querySelectorAll('[data-ct-now], [data-ct-queue]').forEach(function (el) { strips.push(el); });
+    strips.forEach(function (el) { host.insertBefore(el, host.firstChild); });
+    if (!strips.length) return;
+    var paint = function (url, sel) {
+      fetch(url, { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.text() : null; })
+        .then(function (h) {
+          if (h == null) return;
+          var box = host.querySelector(sel);
+          if (!box) return;
+          var tmp = document.createElement('div'); tmp.innerHTML = h;
+          var fresh = tmp.firstElementChild;
+          if (fresh) box.replaceWith(fresh);
+        })
+        .catch(function () {});
+    };
+    var timer = setInterval(function () {
+      if (!host.isConnected) { clearInterval(timer); return; }
+      if (document.hidden) return;
+      paint('/chat/now', '[data-ct-now]');
+      paint('/chat/waiting', '[data-ct-queue]');
+    }, 10000);
+  };
   tokenSoon().then(function (token) {
     if (!token) return null;
     return loadSession().then(function (S) {
@@ -91,6 +119,7 @@
         onEvent: function (type, d) { if (type === 'session.opened' && d && d.ref) place({ ref: d.ref }); else if (type === 'session.blank') place({ blank: true }); },
       });
       labelRunModel(host);
+      keepStrips(host);
       if (prompt && s && typeof s.prefill === 'function') s.prefill(prompt);
       return null;
     });
@@ -110,6 +139,7 @@
       open: opened,
       onPlace: place,
     });
+    keepStrips(host);
     if (prompt && page.main && page.main.prefill) page.main.prefill(prompt);
     }, function () { /* ov-run.js did not load: the server-rendered page stays */ });
   }
