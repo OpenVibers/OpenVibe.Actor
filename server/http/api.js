@@ -31,6 +31,7 @@ const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
 const { heuristic } = require('../agents/classify');
@@ -934,6 +935,14 @@ function createApi(ctx) {
         const computer = await store.taskComputer(s, row);
         if (computer) out.computer = { ...computer, driving: driving.is(row.id, s.now()) };
         res.json(out);
+    });
+
+    // The task's journal as an ATIF trajectory (item 90): owner-only, same load() gate as the task read.
+    r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
+        const row = await load(req, res);
+        if (!row) return;
+        res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
+        res.json(atif.buildTrajectory(row, await store.eventsAfter(s, row.id, 0)));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.
