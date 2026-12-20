@@ -345,7 +345,7 @@ function relatedRunsBlock(row, { forks = [], others = [] } = {}) {
  * screen shows all three. Every panel is server-rendered and works without JavaScript.
  */
 function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
-    const answer = (run) => html`<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
+    const answer = (run) => html`<div class="cmp-answer prose" data-ov-scroll="overlay">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
 ${run.claims.length ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
@@ -804,6 +804,7 @@ ${raw(foldBlock({
             styles: [showcase.STYLESHEET],
             css: ['css/task.css'],
             noReferrer: true,
+            sharedScripts: ['ov-scroll.js'],
             body: comparePage(rowA, rowB, cmp, { spansA, spansB }),
         });
     });

@@ -31,7 +31,7 @@ function createComparePages(ctx) {
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const requesterOf = (req) => `user:${req.viewer.subject}`;
     const page = (req, res, body, { status = 200, title = 'Compare the ways' } = {}) => send(res, status, {
-        viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/compare.css'], scripts: ['js/compare.js'],
+        viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/compare.css'], scripts: ['js/compare.js'], sharedScripts: ['ov-scroll.js'],
     });
     const usd = (n) => (n == null ? '—' : n === 0 ? 'free' : n < 0.001 ? 'under $0.001' : `$${Number(n).toFixed(n < 0.1 ? 4 : 2)}`);
     const secs = (n) => (n == null ? '—' : n < 60 ? `${n} s` : `${Math.floor(n / 60)} min ${Math.round(n % 60)} s`);
@@ -97,7 +97,7 @@ ${mine.length ? html`<section class="cmp-sec" aria-labelledby="cmp-mine-h"><h2 i
         const card = (x) => html`<article class="cmp-side${x.won ? ' is-best' : ''} is-${x.state}">
 <header><b>${x.label}</b>${x.won ? html`<span class="cmp-best">Best</span>` : ''}<span class="cmp-state">${({ queued: 'Waiting', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Did not finish', cancelled: 'Stopped' })[x.state] || x.state}</span></header>
 ${x.score != null ? html`<p class="cmp-score cmp-score--big"><span class="cmp-bar" style="--v:${Math.round((x.score / (j.out_of || 4)) * 100)}%"></span>${x.score.toFixed(2)} <small>of ${j.out_of || 4}</small></p>` : ''}
-<div class="cmp-answer">${x.answer ? raw(markdown(String(x.answer).slice(0, 12000))) : x.error ? html`<p class="cmp-err">${x.error.detail || x.error.code}</p>` : html`<p class="cmp-wait">${x.state === 'succeeded' ? 'No answer.' : 'Working on it…'}</p>`}</div>
+<div class="cmp-answer" data-ov-scroll="overlay">${x.answer ? raw(markdown(String(x.answer).slice(0, 12000))) : x.error ? html`<p class="cmp-err">${x.error.detail || x.error.code}</p>` : html`<p class="cmp-wait">${x.state === 'succeeded' ? 'No answer.' : 'Working on it…'}</p>`}</div>
 <footer><span>${secs(x.seconds)}</span><span>${usd(x.cost_usd)}</span>${x.model ? html`<span>${x.model}</span>` : ''}<a href="/chat/${x.task_id}">Its steps</a></footer>
 </article>`;
         page(req, res, html`<header class="cmp-head"><p class="cmp-kicker"><a href="/compare">Compare</a></p><h1>${c.task.length > 140 ? `${c.task.slice(0, 140)}…` : c.task}</h1>
