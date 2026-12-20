@@ -553,6 +553,10 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         let host = base;
         try { host = new URL(base).host; } catch { /* a plain host is fine */ }
         const provider = choice.provider;
+        // AI names these providers differently from our saved choices: google is gemini there, and our
+        // link (the person's own machine) is its node. Map at dispatch only — the saved choice stands,
+        // or a valid saved google key looks missing at AI (it looks up gemini).
+        const dispatchProvider = provider === 'google' ? 'gemini' : provider === 'link' ? 'node' : provider;
         const body = {
             model: choice.model || 'openvibe',
             messages,
@@ -561,7 +565,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
             temperature: 0.2,
             // L37: a wish, not a pin. The provider is the one the person's own key is for, so the wish holds.
-            prefer: { provider, ...(choice.model ? { model: choice.model } : {}) },
+            prefer: { provider: dispatchProvider, ...(choice.model ? { model: choice.model } : {}) },
             // The content tier (the Exchange remake's "uncensored"). AI checks the named person's 18+ confirmation
             // before it answers on that tier, and refuses the tier without one.
             ...(policy === 'uncensored' ? { policy: 'uncensored' } : {}),
@@ -582,7 +586,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                     accept: onDelta ? 'text/event-stream' : 'application/json',
                     ...(await tokens.authHeaders()),
                     // The person's own key for this provider, and who the person is (the bare usr_… id).
-                    'x-openvibe-credential': provider + ':' + choice.subject,
+                    'x-openvibe-credential': dispatchProvider + ':' + choice.subject,
                 },
                 body: JSON.stringify(body),
                 signal: sig,

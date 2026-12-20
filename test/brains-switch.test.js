@@ -51,9 +51,10 @@ async function until(fn) {
         await api(bea, '/resume', {});
         t.config.loop.selfReflections = 0;
         t.providers.reset(); t.providers.state.smart = 'tool';
-        t.providers.state.script = [{ content: 'I need your preferred city.', tool_calls: [{ id: 'ask_1', type: 'function', function: {
+        const askScript = () => ({ content: 'I need your preferred city.', tool_calls: [{ id: 'ask_1', type: 'function', function: {
             name: 'ask_person', arguments: JSON.stringify({ kind: 'answer_question', text: 'Which city should I research?', options: ['Paris', 'Berlin'] }),
-        } }] }];
+        } }] });
+        t.providers.state.script = [askScript()];
         const choicesSeen = [];
         const realWithChoice = t.ctx.models.withChoice;
         t.ctx.models.withChoice = (choice, fn) => { choicesSeen.push(choice); return realWithChoice(choice, fn); };
@@ -108,8 +109,14 @@ async function until(fn) {
         assert.notEqual(stolen.status, 200, 'another person cannot tap on this run');
         assert.equal(await override(), 'openvibe', 'the stranger tap changed nothing');
 
+        const waitReady = async (askId) => {
+            const row = await t.ctx.s.db.maybe('SELECT wait_id FROM actor_day_asks WHERE id=$1', [askId]);
+            await until(async () => (await t.ctx.waits.get(row.wait_id)).remaining_ms != null);
+        };
+
         // The end-to-end tap: own:deepseek, then the resumed step really runs on the person's own key.
         assert.equal((await tap('own:deepseek')).status, 200);
+        await waitReady(ask.id);
         const answered = await api(bea, '/asks/' + ask.id + '/answer', { text: 'Berlin' });
         assert.equal(answered.status, 200, answered.text);
         const end = await t.waitFor(id);
@@ -124,6 +131,91 @@ async function until(fn) {
         assert.ok(mine.some((c) => c.credential === 'deepseek:' + bea.subject && Array.isArray(c.body.tools) && c.body.tools.length), 'the loop tools travel with an own-key call');
         assert.ok(!JSON.stringify(aiCalls).includes('sk-'), 'no key material anywhere in the own-key calls');
         assert.ok(Number(end.cost_usd) >= 0.01, 'the AI-priced fee of the own-key step lands in the measured cost');
+
+        // Every mapped dispatch runs end to end under AI's provider name, metered; Auto follows the
+        // saved pick; OpenVibe and catalogue choices make no own-key AI call at all.
+        const cycle = async (choice, dispatched, { savedPick = null, expectModel = null } = {}) => {
+            if (savedPick === 'auto') assert.equal((await t.get('/api/v1/me/model', { as: bea, method: 'PUT', json: { choice: 'auto' }, headers: SAME })).status, 200, 'saved pick cleared to auto');
+            t.providers.reset(); t.providers.state.smart = 'tool';
+            t.providers.state.script = [askScript()];
+            await t.ctx.s.db.query('UPDATE actors SET next_due_at=$2 WHERE owner=$1', [owner, new Date(Date.now() - 60000).toISOString()]);
+            await t.ctx.s.db.query('UPDATE actor_day_goals SET next_due_at=$2 WHERE owner=$1 AND deleted_at IS NULL', [owner, new Date(Date.now() - 60000).toISOString()]);
+            await api(bea, '/resume', {});
+            const [runId] = await t.ctx.day.tick();
+            assert.ok(runId, `${choice} cycle starts`);
+            const park = await until(async () => (await t.ctx.day.asks(owner)).find((x) => x.kind === 'answer_question'));
+            await waitReady(park.id);
+            // The saved pick lands after parking: before the park the run must still start on the corridor stand-in.
+            if (savedPick && savedPick !== 'auto') assert.equal((await t.get('/api/v1/me/model', { as: bea, method: 'PUT', json: { choice: savedPick }, headers: SAME })).status, 200, 'saved pick stored');
+            const before = aiCalls.length;
+            assert.equal((await api(bea, `/runs/${runId}/model`, { model: choice })).status, 200, `${choice} tap accepted`);
+            assert.equal((await api(bea, '/asks/' + park.id + '/answer', { text: 'Berlin' })).status, 200, `${choice} answer accepted`);
+            const doneRun = await t.waitFor(runId);
+            assert.equal(doneRun.state, 'succeeded', doneRun.error_detail);
+            const fresh = aiCalls.slice(before).filter((c) => c.path.endsWith('/v1/chat/completions'));
+            if (dispatched) {
+                assert.ok(fresh.some((c) => c.credential === dispatched + ':' + bea.subject), `${choice} dispatched as ${dispatched}`);
+                assert.ok(fresh.some((c) => c.body.prefer.provider === dispatched), `${choice} preference dispatched as ${dispatched}`);
+                assert.ok(Number(doneRun.cost_usd) >= 0.01, `${choice} fee metered`);
+            } else {
+                assert.equal(fresh.length, 0, `${choice} made no own-key AI call`);
+            }
+            if (expectModel) {
+                const req = t.providers.requests.at(-1);
+                assert.equal(req.body.model, expectModel, `${choice} corridor call carries the tapped model`);
+            }
+        };
+        await cycle('own:google', 'gemini');
+        await cycle('own:node', 'node');
+        await cycle('own:link', 'node');
+        await cycle('auto', 'gemini', { savedPick: 'own:google' });
+        // OpenVibe and catalogue choices dispatch on the router/corridor path, covered at the seam below.
+
+        // Dispatch matrix at the seam itself: every choice through models.chat against a capturing
+        // fetch — dispatched provider name and metered cost for own keys, no AI call without one.
+        const { createModels } = require('../server/runtime/models');
+        const PERSON = 'usr_01JZ0000000000000000000AAA';
+        const unitCalls = [];
+        const unitReply = (status, obj) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json', 'x-request-id': 'req_unit' }), json: async () => obj, text: async () => JSON.stringify(obj) });
+        const unit = createModels({
+            config: {
+                models: { tiers: {}, providerOrder: ['openai'], listTimeoutMs: 200 },
+                providers: { openai: { apiKey: 'op-key', baseUrl: 'https://api.openai.test/v1', model: 'gpt-5-mini' } },
+                ai: { url: 'https://ai.openvibe.services', audience: 'openvibe.ai', scope: 'ai.run.create', clientId: 'actor', clientSecret: 'actor-secret', timeoutMs: 5000, router: true },
+                networkInternalUrl: 'https://network.test', networkUrl: 'https://openvibe.network',
+                oauth: { clientId: 'actor', clientSecret: 'actor-secret' },
+            },
+            fetchImpl: async (url, opts = {}) => {
+                const u = String(url);
+                if (u.includes('/oauth/token')) return unitReply(200, { access_token: 'tok', token_type: 'Bearer', expires_in: 300, scope: 'ai.run.create' });
+                const call = { url: u, headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null };
+                unitCalls.push(call);
+                if (u.includes('ai.openvibe.services') && call.body && call.body.workflow === 'ai.complete')
+                    return unitReply(200, { run: { id: 'run_1', status: 'succeeded', output: { choices: [{ message: { role: 'assistant', content: 'router answer' }, finish_reason: 'stop' }], model: 'gpt-5-mini' }, usage: { tokens_in: 5, tokens_out: 5, cost_usd: 0.01 } } });
+                if (u.includes('ai.openvibe.services')) return unitReply(200, { choices: [{ message: { role: 'assistant', content: 'ai answer' }, finish_reason: 'stop' }], model: 'x', usage: { prompt_tokens: 5, completion_tokens: 5 }, x_openvibe: { cost_usd: 0.01, provider: 'mapped' } });
+                return unitReply(200, { choices: [{ message: { role: 'assistant', content: 'corridor answer' }, finish_reason: 'stop' }], model: 'gpt-5.1', usage: { prompt_tokens: 10, completion_tokens: 5 } });
+            },
+            log: { log() {}, warn() {}, error() {} },
+        });
+        for (const [provider, dispatched] of [['openai', 'openai'], ['anthropic', 'anthropic'], ['deepseek', 'deepseek'], ['mistral', 'mistral'], ['openrouter', 'openrouter'], ['google', 'gemini'], ['link', 'node'], ['node', 'node']]) {
+            unitCalls.length = 0;
+            const r = await unit.withChoice({ subject: PERSON, provider }, () => unit.chat({ messages: [{ role: 'user', content: 'hi' }] }));
+            const ai = unitCalls.filter((c) => c.url.includes('ai.openvibe.services'));
+            assert.equal(ai.length, 1, `${provider} dispatched to AI once`);
+            assert.equal(ai[0].headers['x-openvibe-credential'], `${dispatched}:${PERSON}`, `${provider} credential dispatched as ${dispatched}`);
+            assert.equal(ai[0].body.prefer.provider, dispatched, `${provider} preference dispatched as ${dispatched}`);
+            assert.equal(r.cost_usd, 0.01, `${provider} metering lands`);
+        }
+        for (const [choice, expectModel] of [[{ subject: PERSON }, 'openvibe'], [{ subject: PERSON, model: 'gpt-5-mini' }, 'gpt-5-mini']]) {
+            unitCalls.length = 0;
+            const r = await unit.withChoice(choice, () => unit.chat({ messages: [{ role: 'user', content: 'hi' }] }));
+            const routed = unitCalls.filter((c) => c.body && c.body.workflow === 'ai.complete');
+            assert.equal(routed.length, 1, 'a choice without an own key rides the AI router, no credential');
+            assert.equal(routed[0].body.input.model, expectModel, `router model is ${expectModel}`);
+            assert.ok(!('x-openvibe-credential' in routed[0].headers), 'no own-key credential on the router call');
+            assert.equal(r.cost_usd, 0.01, 'router metering lands');
+            assert.ok(r.text, 'the router answer comes back');
+        }
 
         console.log('brains switch: every choice taps, refuses and runs end to end');
     } finally { await t.close(); aiStub.close(); }
