@@ -11,7 +11,15 @@ const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').t
 // ride the output event (ui_sources); only the name is kept, as display text for the owner's own Now card.
 const namedLooking = (e) => {
     const s = e && Array.isArray(e.ui_sources) ? e.ui_sources[0] : null;
-    return s ? plain(s.title || s.url, 300) : '';
+    if (!s) return '';
+    const title = plain(s.title, 300);
+    if (title) return title;
+    // No title: the address, without credentials, query or fragment — those carry tokens and are never the name.
+    if (typeof s.url !== 'string') return '';
+    try {
+        const u = new URL(s.url);
+        return /^https?:$/.test(u.protocol) ? plain(`${u.origin}${u.pathname}`, 300) : '';
+    } catch { return ''; }
 };
 const LOOKING_TEXT = { read_page: 'Reading a page.', search_web: 'Looking for useful information.',
     search_openvibe: 'Looking for useful information.', computer_read: 'Reading a file.',
@@ -199,6 +207,21 @@ function createDay(ctx) {
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=t.id) AS recorded
                 FROM tasks t WHERE t.id=$1`, [r.task_id]);
             const cost = Math.max(0, Number(extra.cost_usd == null ? totals.cost_usd : extra.cost_usd) - Number(totals.recorded));
+            // A screen look journalled twice (the day.screen row, then its tool_result) is one step: fold the
+            // result's cost and name into the row that already holds this picture, instead of a second row.
+            if (extra.foldThumbnail) {
+                const held = await s.db.maybe("SELECT id FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'media_id'=$2 ORDER BY id DESC LIMIT 1", [r.task_id, extra.foldThumbnail]);
+                if (held) {
+                    await s.db.query('UPDATE actor_day_journal SET looking_at=$2,cost_usd=cost_usd+$3 WHERE id=$1', [held.id, extra.looking_at || null, cost]);
+                    return;
+                }
+            }
+            // The same looking-at name twice in a row is one step, even when results overlap: the check runs
+            // inside the serialised charge above, so a concurrent duplicate cannot slip past it.
+            if (extra.looking_at && extra.dedupeLooking) {
+                const latest = await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]);
+                if (latest && plain(latest.looking_at, 300) === plain(extra.looking_at, 300)) return;
+            }
             await s.db.query(`INSERT INTO actor_day_journal (id,actor_id,goal_id,owner,task_id,text,looking_at,thumbnail,cost_usd,created_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [s.newId('ajr'), r.actor_id, r.goal_id, r.owner, r.task_id,
                 plain(text), extra.looking_at || null, JSON.stringify(extra.thumbnail || null), cost, s.iso()]);
@@ -322,21 +345,20 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const r = await run(taskId);
         if (!r) return;
         // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
-        if (e.step === 'tool_call' && LOOKING_TEXT[e.tool] && e.tool !== 'computer_screen') {
-            await journal(r, LOOKING_TEXT[e.tool], { looking_at: plain(e.input, 300) });
-        }
         if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
-        if (e.step === 'tool_result' && !e.is_error && LOOKING_TEXT[e.tool]) {
-            // The result names what it looked at; that name, not the tool input, is the Now card's line. The same
-            // name twice in a row adds no step (the card already shows it).
-            const named = namedLooking(e);
+        // Looking steps are journalled on the result only, never on the call: one look is one step, and the
+        // result names what it looked at (the call's raw input named nothing). An error still records the step,
+        // without a name. Repeated and overlapping results dedupe inside journal()'s serialised charge.
+        if (e.step === 'tool_result' && LOOKING_TEXT[e.tool]) {
+            const named = e.is_error ? '' : namedLooking(e);
             const image = (e.artifacts || []).find((x) => x.media_id);
             if (e.tool === 'computer_screen') {
-                if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id }, ...(named ? { looking_at: named } : {}) });
-                else if (named) await journal(r, 'Looked at the screen.', { looking_at: named });
+                if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id }, ...(named ? { looking_at: named } : {}), foldThumbnail: image.media_id, dedupeLooking: !!named });
+                else if (named) await journal(r, 'Looked at the screen.', { looking_at: named, dedupeLooking: true });
             } else if (named) {
-                const latest = await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [taskId]);
-                if (!latest || plain(latest.looking_at, 300) !== named) await journal(r, LOOKING_TEXT[e.tool], { looking_at: named });
+                await journal(r, LOOKING_TEXT[e.tool], { looking_at: named, dedupeLooking: true });
+            } else {
+                await journal(r, LOOKING_TEXT[e.tool], {});
             }
         }
     }

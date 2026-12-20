@@ -37,44 +37,62 @@ async function until(fn) {
         const rows = async () => (await t.ctx.s.db.maybe('SELECT count(*)::int AS n FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL', [id])).n;
         const looking = async () => (await t.ctx.day.now(owner)).now.looking_at;
 
-        // The tool call alone still journals its input (long-standing behaviour) ...
+        // The call alone journals nothing: one look is one step, taken on its result.
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_call', tool: 'computer_browser', input: 'dev_1: read' });
-        assert.equal(await looking(), 'dev_1: read');
-        const afterCall = await rows();
+        assert.equal(await looking(), null);
+        assert.equal(await rows(), 0);
 
-        // ... and the result replaces it with the page's own name.
         const pageResult = { kind: 'output', step: 'tool_result', tool: 'computer_browser',
             ui_sources: [{ title: 'My Post', url: 'https://blog.example/@ada/my-post' }] };
         await t.ctx.day.event(id, pageResult);
         assert.equal(await looking(), 'My Post', 'the Now card names the post, not the tool input');
-        assert.equal(await rows(), afterCall + 1, 'the named result is one journal step');
+        assert.equal(await rows(), 1, 'the named result is the one journal step');
 
         await t.ctx.day.event(id, pageResult);
-        assert.equal(await rows(), afterCall + 1, 'the same name again adds no row');
+        assert.equal(await rows(), 1, 'the same name again adds no row');
+        await Promise.all([t.ctx.day.event(id, pageResult), t.ctx.day.event(id, pageResult)]);
+        assert.equal(await rows(), 1, 'overlapping repeats add no row either');
         assert.equal(await looking(), 'My Post');
 
         // An error names nothing.
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_browser', is_error: true,
             ui_sources: [{ title: 'Should Not Show', url: 'https://blog.example/@ada/my-post' }] });
         assert.equal(await looking(), 'My Post');
-        assert.equal(await rows(), afterCall + 1);
+        assert.equal(await rows(), 1);
 
-        // A file result names the file.
+        // No title: the address only, without its query or fragment (those carry tokens).
+        await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_browser',
+            ui_sources: [{ title: '', url: 'https://blog.example/@ada/other-post?token=secret#frag' }] });
+        assert.equal(await looking(), 'https://blog.example/@ada/other-post');
+        assert.equal(await rows(), 2);
+
+        // A file result names the file by name only (no machine path is stored).
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_read',
-            ui_sources: [{ title: 'notes.txt', url: '/home/ada/notes.txt' }] });
+            ui_sources: [{ title: 'notes.txt' }] });
         assert.equal(await looking(), 'notes.txt');
+        assert.equal(await rows(), 3);
+
+        // A screen look is one step: the result folds its window name into the picture's row.
+        await t.ctx.day.screen(id, { media_id: 'med_1' }, 'what is on screen?');
+        await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
+            artifacts: [{ media_id: 'med_1' }], ui_sources: [{ title: 'Editor — notes.txt' }] });
+        const screenRows = await t.ctx.s.db.many("SELECT * FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'media_id'='med_1'", [id]);
+        assert.equal(screenRows.length, 1, 'one row per screen picture');
+        assert.equal(screenRows[0].looking_at, 'Editor — notes.txt', 'the window name replaces the question');
+        assert.equal(await looking(), 'Editor — notes.txt');
 
         // The person's own page shows the line; another person's Now does not.
         const page = await t.get('/you', { as: bea });
         assert.equal(page.status, 200, page.text);
         assert.match(page.text, /ay-looking/);
-        assert.match(page.text, /notes\.txt/);
+        assert.match(page.text, /Editor — notes\.txt/);
         assert.equal((await t.ctx.day.now('user:' + other.subject)).now.looking_at, null, 'looking-at is the owner\'s own');
 
-        await api(bea, '/asks/' + (await t.ctx.day.asks(owner))[0].id + '/answer', { text: 'Berlin' });
-        const end = await t.waitFor(id, ['succeeded'], 60000);
-        assert.equal(end.state, 'succeeded', end.error_detail);
-        console.log('watching now: named page, file, dedup, error and privacy');
+        // End by pausing (cancels the parked run): the named steps stay in the owner's journal.
+        await api(bea, '/pause', {});
+        const kept = (await t.ctx.day.journalPage(owner, '', 10)).find((j) => j.looking_at === 'Editor — notes.txt');
+        assert.ok(kept, 'the named step is kept after pause');
+        console.log('watching now: named page, file, window, dedup, stripped address, privacy');
     } finally { await t.close(); }
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
