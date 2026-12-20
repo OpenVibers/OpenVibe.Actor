@@ -23,6 +23,8 @@ const { html, raw, esc } = require('../render/html');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const approvals = require('../agents/approvals');
+const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
 const { MODES } = require('../agents/router');
@@ -412,7 +414,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
      * this person, with the last thing it did and Stop. Hidden when nothing runs; js/chat.js refreshes it from
      * GET /chat/now while a turn is open.
      */
-    function nowStrip(live) {
+    function nowStrip(live, total = live.length) {
         if (!live.length) return html`<section class="ct-now" data-ct-now hidden></section>`;
         const stepOf = (row, event) => {
             if (!event) return '';
@@ -428,7 +430,35 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
 <span class="ct-now-step">${stepOf(row, event)}</span>
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
-</li>`)}</ul></section>`;
+</li>`)}${total > live.length ? html`<li class="ct-now-more">+${String(total - live.length)} more running</li>` : ''}</ul></section>`;
+    }
+
+    /**
+     * What waits for the person while they chat (plan item 82, W9 — the panel the old Console's Waiting card
+     * folded away with it): pending approvals and pending agent suggestions, exact counts (pendingCount /
+     * pendingProposalCount, never a capped list's length), the newest few of each, and one-tap
+     * Approve/Decline on approvals (the same POST /me/approvals/:id the inbox page uses). Hidden when
+     * nothing waits. Machine approvals stay on the machine/Bot (the console said so too) — linking there
+     * is the cross-service remainder, still open.
+     */
+    async function waitingFor(requester) {
+        const [nApprovals, asked, nProposals, props] = await Promise.all([
+            approvals.pendingCount(s, requester).catch(() => 0),
+            approvals.list(s, requester).catch(() => []),
+            personal.pendingProposalCount(s, requester).catch(() => 0),
+            personal.pendingProposals(s, requester, 4).catch(() => []),
+        ]);
+        return { nApprovals, nProposals, approvalRows: asked.filter((a) => a.state === 'pending').slice(0, 4), proposalRows: props };
+    }
+    function waitingStrip(w) {
+        const total = w.nApprovals + w.nProposals;
+        if (!total) return html`<section class="ct-waiting" data-ct-waiting hidden></section>`;
+        const parts = [];
+        if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
+        if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
+        return html`<section class="ct-waiting" data-ct-waiting aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h">Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
+<ul class="ct-waiting-list">${w.approvalRows.map((a) => html`<li class="ct-waiting-item"><a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a><form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="decline">Decline</button></form></li>`)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
+${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
 
     function answerBlock(row, t) {
@@ -817,11 +847,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      */
     async function render(req, res, { row = null, problem = null, text = '', status = 200, shared = false } = {}) {
         const requester = requesterOf(req);
-        const [chats, turns, today, live] = await Promise.all([
+        const [chats, turns, today, live, nLive, waiting] = await Promise.all([
             shared ? Promise.resolve([]) : chatsFor(requester),
             row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
+            shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => 0),
+            shared ? Promise.resolve(null) : waitingFor(requester).catch(() => null),
         ]);
         const first = turns[0] || null;
         const lastTurn = turns[turns.length - 1] || null;
@@ -846,7 +878,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
-                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live))),
+                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live, nLive)) + (waiting ? String(waitingStrip(waiting)) : '')),
                 turns: turnHtmls.map(String),
                 empty: first ? '' : String(html`<div class="ct-hello"><span class="ct-hello-mark" aria-hidden="true"></span><h2>What should Actor do?</h2><p>It browses, clicks and types for you. Watch it work, steer it, or go do something else.</p>
 <ul class="ct-suggest">${STARTERS.slice(0, 4).map(([icon, k, v]) => html`<li><button type="button" class="ct-suggest-chip" data-ovt-starter="${v}">${raw(glyphs.svg(icon, { size: 16 }))}<span>${k}</span></button></li>`)}</ul></div>`),
@@ -1032,7 +1064,9 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
     r.get('/chat/now', async (req, res) => {
         res.set('Cache-Control', 'private, no-store');
         if (!signedIn(req)) return res.status(401).type('text/html').send('');
-        return res.type('text/html').send(String(nowStrip(await liveFor(requesterOf(req)))));
+        const live = await liveFor(requesterOf(req));
+        const total = await store.liveCount(s, requesterOf(req), NOW_STATES).catch(() => live.length);
+        return res.type('text/html').send(String(nowStrip(live, total)));
     });
 
     r.get('/chat/model', async (req, res) => {

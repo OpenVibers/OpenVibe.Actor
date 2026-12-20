@@ -201,6 +201,24 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
   .ct-now-item { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px; }
   .ct-now-step { display: none; }
 }
+/* Waiting for you (item 82): pending approvals + agent suggestions on the chat itself, exact counts,
+   one-tap Approve/Decline. Hidden when nothing waits. */
+.ct-waiting { margin: 0; padding: 6px 16px 10px; background: var(--bg-primary, #0a0f1c); }
+.ct-waiting[hidden] { display: none; }
+.ct-waiting h2 { margin: 4px 0 8px; font-size: 13.5px; font-weight: 700; color: var(--text-primary, #e6edf7); }
+.ct-waiting .ct-count { padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #f97316) 16%, transparent); color: var(--accent, #f97316); font-size: 12px; font-weight: 700; }
+.ct-waiting-sub { font-weight: 500; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
+.ct-waiting-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ct-waiting-item { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-card, #131c2e); }
+.ct-waiting-item a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; font-weight: 650; }
+.ct-waiting-meta { flex: none; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
+.ct-waiting-acts { display: flex; gap: 6px; margin: 0; flex: none; }
+.ct-waiting-acts button { min-width: 60px; min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 650; cursor: pointer; }
+.ct-waiting-more { margin: 6px 0 0; font-size: 12.5px; }
+.ct-now-more { color: var(--text-secondary, #a8b3c7); font-size: 12.5px; padding: 2px 10px; }
+@media (max-width: 720px) {
+  .ct-waiting { padding: 6px 10px 10px; }
+}
 
 /* ── A running task in the conversation is a card, not a separate panel: title, state, the last steps and Stop. The
    shared thread's card and button look; js/chat.js refreshes it in place. */

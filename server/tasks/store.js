@@ -111,6 +111,11 @@ async function listTasks(s, requester, { limit = 20, before = null, via = null, 
     return { rows: page, next: rows.length > limit ? page[page.length - 1].id : null };
 }
 
+/** Exact count of a requester's tasks in `states` (default OPEN, not hidden) — listTasks caps its page at `limit`, a badge must not. */
+async function liveCount(s, requester, states = OPEN) {
+    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND hidden_at IS NULL AND state = ANY($2)', [requester, states]));
+}
+
 /** Patch a task's columns (only the ones named). */
 async function updateTask(s, id, patch) {
     const cols = Object.keys(patch);
@@ -410,4 +415,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

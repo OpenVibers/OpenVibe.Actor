@@ -8,6 +8,8 @@
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
+const personal = require('../server/agents/personal');
+const approvals = require('../server/agents/approvals');
 
 (async () => {
     const t = await boot();
@@ -49,6 +51,38 @@ const store = require('../server/tasks/store');
             assert.strictEqual((r.text.match(/class="cn-bar"/g) || []).length, 30);
             assert.strictEqual((await t.get('/me/spend')).status, 302, 'signed out: sign in first');
             assert.match((await t.get('/chat/settings', { as: ada })).text, /href="\/me\/spend"/, 'Settings links it');
+        });
+
+        await check('the chat panel’s Waiting queue: exact counts (approvals + suggestions), one-tap approve, only the person’s own', async () => {
+            const cyd = t.network.addUser('cyd');
+            const cydOwner = `user:${cyd.subject}`;
+            const agent = (await personal.create(t.ctx.s, t.config, cydOwner, { name: 'Cyd helper', instructions: 'Help Cyd.', mode: 'balanced', budget_per_run_usd: 0.01, daily_runs_max: 1, schedule: 'off', status: 'active' })).row;
+            assert.ok(agent, 'cyd’s agent created');
+            const p1 = await personal.addProposal(t.ctx.s, cydOwner, agent.id, 'Always cite the source line');
+            await personal.addProposal(t.ctx.s, cydOwner, agent.id, 'Second suggestion for cyd');
+            const p3 = await personal.addProposal(t.ctx.s, cydOwner, agent.id, 'Dismissed suggestion for cyd');
+            await personal.decide(t.ctx.s, cydOwner, agent.id, p3.id, 'dismiss');
+            assert.ok(p1 && p1.state === 'pending', 'a suggestion is pending');
+            for (let i = 0; i < 105; i++) {
+                await approvals.request(t.ctx.s, { owner: cydOwner, kind: 'codes.task', summary: `Cyd approval ${i}`, payload: { task: 'x' } });
+            }
+            for (let i = 0; i < 25; i++) {
+                const id = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id, requester: cydOwner, task: `Running ${i}`, mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: t.ctx.s.iso() });
+                await store.updateTask(t.ctx.s, id, { state: 'running' });
+            }
+            const r = await t.get('/chat', { as: cyd });
+            assert.strictEqual(r.status, 200);
+            assert.match(r.text, /Waiting for you <span class="ct-count">107<\/span>/, 'exact count: 105 approvals + 2 suggestions, not a capped list length');
+            assert.ok(r.text.includes('(105 approvals · 2 suggestions)'), 'the count breaks down by kind');
+            assert.ok(r.text.includes('Always cite the source line'), 'a pending suggestion is listed on the chat');
+            assert.ok(r.text.includes('Cyd approval'), 'a pending approval is listed');
+            assert.ok(/action="\/me\/approvals\/apr_/.test(r.text), 'approvals carry the one-tap decide form');
+            assert.ok(r.text.includes('+5 more running'), 'the Now count is exact past the 20-row strip');
+            await approvals.request(t.ctx.s, { owner: `user:${bo.subject}`, kind: 'codes.task', summary: 'Bo private approval', payload: { task: 'y' } });
+            const boPage = await t.get('/chat', { as: bo });
+            assert.ok(!boPage.text.includes('Cyd approval') && !boPage.text.includes('Always cite the source line'), 'another person’s waiting queue never shows');
+            assert.match(boPage.text, /Waiting for you <span class="ct-count">1<\/span>/, 'bo sees exactly his own one');
         });
 
         await check('the pages and modules the console used are still here (approvals, agents, computers, robots)', async () => {
