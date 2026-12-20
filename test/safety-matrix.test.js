@@ -47,12 +47,19 @@ async function until(fn) {
         assert.equal((await api(bea, '', { computer: { kind: 'openvibe' } }, 'PATCH')).status, 200, 'an OpenVibe computer is selected');
         t.config.loop.selfReflections = 0;
         const acted = {};
+        const actedInputs = {};
         let seq = 0;
         const stubTool = (name) => {
             const tool = t.ctx.registry.get(name);
             tool.available = () => true;
-            tool.run = async () => { acted[name] = (acted[name] || 0) + 1; return { text: 'done' }; };
+            tool.run = async (input) => { acted[name] = (acted[name] || 0) + 1; actedInputs[name] = input; return { text: 'done' }; };
             return tool;
+        };
+        // Answering before the wait row is ready loses the wake-up and hangs the run (seen on PG):
+        // gate every answer on the wait being armed, as actor-day does.
+        const waitReady = async (askId) => {
+            const row = await t.ctx.s.db.maybe('SELECT wait_id FROM actor_day_asks WHERE id=$1', [askId]);
+            await until(async () => (await t.ctx.waits.get(row.wait_id)).remaining_ms != null);
         };
         const scriptCall = (name, input) => {
             t.providers.reset();
@@ -119,26 +126,40 @@ async function until(fn) {
                 assert.equal(await t.ctx.day.guardTool(runId, 'make_file', { name: 'x.txt', text: 'hi' }, t.ctx.registry.get('make_file')), null, 'a local tool needs no approval');
                 assert.equal(await t.ctx.day.guardTool(runId, 'calculate', { expression: '1+1' }, t.ctx.registry.get('calculate')), null, 'a read tool needs no approval');
                 assert.deepEqual(await t.ctx.day.guardTool(runId, 'hand_to_person', { text: 'done' }, t.ctx.registry.get('hand_to_person')), { approved: true }, 'handing to the person is always allowed');
+                // One-tap Stop on the ACTIVE parked run: pause refuses every tool class and cancels
+                // the slice; the page button mirrors the same enabled state before and after.
+                const pageFor = async () => render({ actor: (await api(bea)).json(), models: [] });
+                assert.match(await pageFor(), /aria-label="Pause your Actor"/, 'the day page offers one-tap Pause while enabled');
+                await waitReady(ask.id);
+                await api(bea, '/pause', {});
+                for (const blockedName of ['calculate', 'make_file', 'codes_task']) {
+                    const blocked = await t.ctx.day.guardTool(runId, blockedName, inputs[blockedName] || { expression: '1+1' }, t.ctx.registry.get(blockedName));
+                    assert.ok(blocked.isError && /paused/.test(blocked.text), `paused Actor refuses ${blockedName} on the active run`);
+                }
+                assert.match(await pageFor(), /aria-label="Resume your Actor"/, 'the day page offers Resume once paused');
+                await until(async () => t.ctx.engine.status().running === 0);
+                assert.equal((await t.waitFor(runId)).state, 'cancelled', 'pause cancels the parked slice');
+                assert.equal((await api(bea, '/asks/' + ask.id + '/answer', {})).status, 409, 'the cancelled approval can no longer be answered');
+                assert.equal(acted.muse_run || 0, 0, 'the paused action never ran');
+                await api(bea, '/resume', {});
+                assert.match(await pageFor(), /aria-label="Pause your Actor"/, 'the day page offers Pause again after Resume');
+            } else {
+                scriptCall(name, inputs[name]);
+                await waitReady(ask.id);
+                assert.equal((await api(bea, '/asks/' + ask.id + '/answer', {})).status, 200, `${name} approval answer accepted`);
+                const end = await t.waitFor(runId);
+                assert.equal(acted[name], 1, `${name} ran exactly once, after approval`);
+                assert.deepEqual(actedInputs[name], inputs[name], `${name} ran with the exact approved input`);
+                const decided = await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [ask.id]);
+                assert.ok(decided.answered, `${name} decision is journalled on the ask row`);
+                const journal = (await api(bea, '/journal?limit=100')).json();
+                const mine = journal.items.filter((x) => x.task_id === runId);
+                assert.ok(mine.length >= 1, `${name} run is in the actual journal`);
+                assert.ok(Math.abs(mine.reduce((sum, x) => sum + Number(x.cost_usd), 0) - Number(end.cost_usd)) < 1e-8, `${name} journal sums to the measured run cost`);
             }
-            scriptCall(name, inputs[name]);
-            assert.equal((await api(bea, '/asks/' + ask.id + '/answer', {})).status, 200, `${name} approval answer accepted`);
-            await t.waitFor(runId);
-            assert.equal(acted[name], 1, `${name} ran exactly once, after approval`);
-            const decided = await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [ask.id]);
-            assert.ok(decided.answered, `${name} decision is journalled on the ask row`);
             clock += 2 * 86400000;
             await t.ctx.s.db.query('UPDATE actors SET next_due_at=$2 WHERE owner=$1', [owner, new Date(clock - 60000).toISOString()]);
         }
-
-        // One-tap Stop parity: the page button and the guard read the same enabled state.
-        const pageFor = async () => render({ actor: (await api(bea)).json(), models: [] });
-        assert.match(await pageFor(), /aria-label="Pause your Actor"/, 'the day page offers one-tap Pause while enabled');
-        await api(bea, '/pause', {});
-        for (const name of ['calculate', 'make_file', 'codes_task']) {
-            const blocked = await t.ctx.day.guardTool(lastRun, name, inputs[name] || { expression: '1+1' }, t.ctx.registry.get(name));
-            assert.ok(blocked.isError && /paused/.test(blocked.text), `paused Actor refuses ${name}`);
-        }
-        assert.match(await pageFor(), /aria-label="Resume your Actor"/, 'the day page offers Resume once paused');
 
         console.log('safety matrix: every gated tool parks, spends once, declines stay final, pause refuses all');
     } finally { await t.close(); }
