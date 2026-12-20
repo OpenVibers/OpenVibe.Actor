@@ -251,6 +251,11 @@ async function createApp(opts = {}) {
     // none. server/index.js flushes it on stop and keeps the table to 14 days.
     ctx.telemetry = createHttpTelemetry({ service: 'actor', sink: opts.telemetrySink || createPgTelemetrySink({ db: s.db, log }), skipPrefixes: ['/shared'], intervalMs: 60_000 });
     app.use(ctx.telemetry.middleware());
+    // Server request analytics to Network's P1 ingest (server/analytics.js, plan-analytics-1219 P1): created once at
+    // boot from ANALYTICS_INGEST_URL. Unset (tests, drills, not yet turned on) -> null, nothing mounted, nothing sent.
+    const analytics = opts.analytics !== undefined ? opts.analytics : require('./analytics').createAnalyticsCollector({ config, fetchImpl, log, env: opts.env || process.env });
+    if (analytics) app.use(analytics);
+    ctx.analytics = analytics;
     app.locals.ctx = ctx;
     const valkey = opts.valkey !== undefined ? opts.valkey : (config.valkey.url ? require('openvibe-sdk/valkey').createValkey({ url: config.valkey.url, prefix: config.valkey.prefix, log }) : null);
     ctx.valkey = valkey;
