@@ -410,37 +410,27 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-/**
- * The session-report outbox (item 30): one pending delivery per ended task, written with the terminal
- * transition. The payload (and the effective audience frozen into it) survives a restart; the row is
- * deleted only when Report answers with a confirmed report id. Audience 'unknown' rows carry no payload
- * yet — the drain re-resolves the sharing record, then builds or drops the delivery.
- */
-async function enqueueReport(s, { taskId, payload = null, audience, lastError = null }) {
+/** A task reference only, committed with its terminal state and cascaded on erasure. */
+async function enqueueReport(s, taskId) {
     await s.db.query(
-        `INSERT INTO report_outbox (task_id, payload, audience, last_error) VALUES ($1, $2::jsonb, $3, $4)
-         ON CONFLICT (task_id) DO UPDATE SET payload = EXCLUDED.payload, audience = EXCLUDED.audience, last_error = EXCLUDED.last_error`,
-        [String(taskId), payload ? JSON.stringify(payload) : null, String(audience), lastError]);
+        'INSERT INTO report_outbox (task_id, next_attempt_at) VALUES ($1, $2) ON CONFLICT (task_id) DO NOTHING',
+        [String(taskId), s.iso()]);
 }
 
-async function pendingReports(s, limit = 50) {
-    const rows = await s.db.many(
-        'SELECT task_id, payload, audience, attempts, last_error FROM report_outbox ORDER BY created_at ASC, task_id ASC LIMIT $1', [limit]);
-    return rows.map((r) => ({ ...r, payload: r.payload == null ? null : parse(r.payload) }));
-}
-
-async function setReportPayload(s, taskId, payload, audience) {
-    await s.db.query('UPDATE report_outbox SET payload = $2::jsonb, audience = $3, last_error = NULL WHERE task_id = $1',
-        [String(taskId), JSON.stringify(payload), String(audience)]);
+async function pendingReports(s, limit = 50, due = s.iso()) {
+    return s.db.many(
+        'SELECT task_id, attempts FROM report_outbox WHERE next_attempt_at <= $1 ORDER BY next_attempt_at, task_id LIMIT $2',
+        [due, limit]);
 }
 
 async function ackReport(s, taskId) {
     await s.db.query('DELETE FROM report_outbox WHERE task_id = $1', [String(taskId)]);
 }
 
-async function bumpReportAttempt(s, taskId, error) {
-    await s.db.query('UPDATE report_outbox SET attempts = attempts + 1, last_error = $2 WHERE task_id = $1',
-        [String(taskId), String(error || '').slice(0, 300)]);
+async function bumpReportAttempt(s, { task_id, attempts }) {
+    const delay = Math.min(300_000, 1000 * 2 ** Math.min(10, Number(attempts) || 0));
+    await s.db.query('UPDATE report_outbox SET attempts = attempts + 1, next_attempt_at = $2 WHERE task_id = $1',
+        [String(task_id), new Date(s.now() + delay).toISOString()]);
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded, enqueueReport, pendingReports, setReportPayload, ackReport, bumpReportAttempt };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded, enqueueReport, pendingReports, ackReport, bumpReportAttempt };

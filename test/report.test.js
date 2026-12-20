@@ -3,19 +3,21 @@
  *  both against fake fetch — no network, no boot. check() throughout so failures count (done() exits 1). */
 const assert = require('assert');
 const { check, done } = require('./helpers/boot');
-const { createReportClient, buildActorReport } = require('../server/report');
+const { createReportClient, buildActorReport, REPORT_SKIPPED } = require('../server/report');
+const OWNER = 'usr_' + '0'.repeat(25) + '1';
+const REPORT = 'rps_' + '0'.repeat(25) + '1';
 
 (async () => {
     {
         await check('buildActorReport: a succeeded standalone task becomes one actor report', async () => {
             const row = {
-                id: 'tsk_01', requester: 'user:usr_01', task: 'Summarize the inbox', state: 'succeeded',
+                id: 'tsk_01', requester: 'user:' + OWNER, task: 'Summarize the inbox', state: 'succeeded',
                 created_at: '2026-12-20T00:00:00.000Z', started_at: '2026-12-20T00:00:05.000Z', finished_at: '2026-12-20T00:02:05.000Z',
                 result: { answer: 'Three letters matter.', tests: { passed: 4, failed: 0 } }, model: 'muse-x',
             };
             const body = buildActorReport(row, '2026-12-20T00:03:00.000Z', 'public');
             assert.equal(body.source, 'actor');
-            assert.equal(body.owner, 'usr_01', 'owner is the bare subject');
+            assert.equal(body.owner, OWNER, 'owner is the bare subject');
             assert.equal(body.task.ref, 'tsk_01');
             assert.equal(body.outcome, 'done');
             assert.equal(body.summary, 'Three letters matter.');
@@ -29,7 +31,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
 
         await check('buildActorReport: failed and cancelled map to failed/stopped with reasons kept', async () => {
             const base = {
-                id: 'tsk_02', requester: 'user:usr_02', task: 'Do a thing', created_at: '2026-12-20T00:00:00.000Z',
+                id: 'tsk_02', requester: 'user:' + OWNER, task: 'Do a thing', created_at: '2026-12-20T00:00:00.000Z',
                 started_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: null, model: null,
             };
             const failed = buildActorReport({ ...base, state: 'failed', error_detail: 'the tool timed out' }, '2026-12-20T00:02:00.000Z', 'public');
@@ -45,7 +47,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
 
         await check('buildActorReport: a Private task or a non-user requester produces NO report (privacy gate)', async () => {
             const base = {
-                id: 'tsk_priv', requester: 'user:usr_01', task: 'Secret errand', state: 'succeeded',
+                id: 'tsk_priv', requester: 'user:' + OWNER, task: 'Secret errand', state: 'succeeded',
                 created_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: { answer: 'done quietly' },
             };
             assert.equal(buildActorReport({ ...base, mode: 'private' }, 't', 'public'), null, 'mode private sends nothing');
@@ -67,7 +69,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
 
         await check('buildActorReport: the stored string cost and the receipt cost/model both reach Report', async () => {
             const base = {
-                id: 'tsk_cost', requester: 'user:usr_01', task: 'Costed work', state: 'succeeded',
+                id: 'tsk_cost', requester: 'user:' + OWNER, task: 'Costed work', state: 'succeeded',
                 created_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:01:00.000Z', result: { answer: 'ok' },
             };
             const stored = buildActorReport({ ...base, cost_usd: '$0.025' }, 't', 'public');
@@ -171,10 +173,11 @@ const { createReportClient, buildActorReport } = require('../server/report');
             async send(payload) {
                 sent.push(payload);
                 if (failSends) throw new Error('Report is down');
-                return { id: 'srp_x' };
+                return { id: REPORT };
             },
         };
-        const t = await boot({ reportClient: fakeClient });
+        let now = Date.now();
+        const t = await boot({ reportClient: fakeClient, now: () => now });
         try {
             t.ctx.engine.setSharing({ AUDIENCES: ['public', 'link', 'people', 'private'], audienceOf: async () => 'public', defaultOf: async () => 'private' });
             const u = t.network.addUser('rep');
@@ -208,6 +211,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
             // A cancelled task reports stopped (the person stopped it — still reportable, not private).
             // The earlier failed delivery is still pending and retries on this drain (durable outbox).
             failSends = false;
+            now += 2000;
             const cancelId = await insert('Stop me');
             await t.ctx.engine.setState(cancelId, 'cancelled', { finished_at: t.ctx.s.iso() });
             await t.ctx.engine.flushReports();
@@ -237,8 +241,8 @@ const { createReportClient, buildActorReport } = require('../server/report');
             send(payload) {
                 sent.push(payload);
                 sendCount += 1;
-                if (sendCount > 1) return Promise.resolve({ id: 'srp_fast' });
-                return new Promise((resolve) => { releaseSend = () => { firstSendSettled = true; resolve({ id: 'srp_stall' }); }; });
+                if (sendCount > 1) return Promise.resolve({ id: REPORT });
+                return new Promise((resolve) => { releaseSend = () => { firstSendSettled = true; resolve({ id: REPORT }); }; });
             },
         };
         const t = await boot({ reportClient: stallClient });
@@ -255,6 +259,7 @@ const { createReportClient, buildActorReport } = require('../server/report');
             // The row is ended and the stream closed even though the report has not landed.
             const row = await store.getTask(t.ctx.s, id);
             assert.equal(row.state, 'succeeded');
+            for (let i = 0; !releaseSend && i < 100; i++) await new Promise((done) => setTimeout(done, 10));
             assert.equal(sent.length, 1, 'the send was kicked off in the background');
             releaseSend();
             await t.ctx.engine.flushReports();
@@ -278,92 +283,180 @@ const { createReportClient, buildActorReport } = require('../server/report');
         }
     });
 
-    await check('engine hook: effective sharing audience gates the report; pending deliveries persist, retry and ack only on a confirmed id', async () => {
+    await check('Report model priority: nested receipt, actual result, then requested; metered cost wins', async () => {
+        const { receiptOf } = require('../server/tasks/engine');
+        const row = { id: 'fixture', requester: 'user:' + OWNER, state: 'succeeded', model: 'requested',
+            result: { model: { name: 'actual', provider: 'sample' } }, cost_usd: '$0.025' };
+        assert.deepEqual(buildActorReport(row, 't', 'public').models, [{ id: 'actual', provider: 'sample' }]);
+        const receipt = { model: { id: { model: 'used', provider: 'metered' } }, cost: { usd: 0.8 } };
+        const body = buildActorReport({ ...row, receipt }, 't', 'link');
+        assert.deepEqual(body.models, [{ id: 'used', provider: 'metered' }]);
+        assert.equal(body.cost_usd, 0.025);
+        assert.equal(buildActorReport({ ...row, requester: 'user:unverified' }, 't', 'public'), null);
+        assert.deepEqual(receiptOf([{ rung: 'plan', model: { id: 'provider-model' }, provider: 'sample', usd: 0.025 }]).model,
+            { id: 'provider-model', provider: 'sample' });
+    });
+
+    await check('client: expiry, bounded 401 refresh, and current sharing before every attempt', async () => {
+        const wall = Date.now;
+        let now = wall();
+        let tokens = 0;
+        let refreshed = false;
+        let refuse = false;
+        const posts = [];
+        const config = { oauth: { clientId: 'actor', clientSecret: 'fake' }, networkInternalUrl: 'http://net.test', reportInternalUrl: 'http://report.test' };
+        const c = createReportClient({ config, retryDelayMs: () => 0, fetchImpl: async (url, init) => {
+            if (url.endsWith('/oauth/token')) {
+                const form = new URLSearchParams(init.body);
+                assert.equal(form.get('grant_type'), 'client_credentials');
+                assert.equal(form.get('audience'), 'openvibe.report');
+                assert.equal(form.get('scope'), 'report.session.write');
+                return Response.json({ access_token: 'fixture-' + (++tokens), expires_in: 300 });
+            }
+            const body = JSON.parse(init.body);
+            posts.push([init.headers.Authorization, body.visibility]);
+            if (refuse || refreshed) { refreshed = false; return Response.json({}, { status: 401 }); }
+            return Response.json({ id: REPORT });
+        } });
+        Date.now = () => now;
+        try {
+            await c.send({ visibility: 'public' });
+            now += 300_001;
+            await c.send({ visibility: 'public' });
+            assert.deepEqual(posts.slice(0, 2), [['Bearer fixture-1', 'public'], ['Bearer fixture-2', 'public']]);
+            refreshed = true;
+            let reads = 0;
+            await c.send({}, { authorize: async () => ({ visibility: reads++ ? 'unlisted' : 'public' }) });
+            assert.deepEqual(posts.slice(2), [['Bearer fixture-2', 'public'], ['Bearer fixture-3', 'unlisted']]);
+            refuse = true;
+            await assert.rejects(c.send({ visibility: 'public' }), (err) => err.status === 401);
+            assert.equal(posts.length, 6, 'two 401s stop rather than looping');
+            assert.equal(await c.send({}, { authorize: async () => null }), REPORT_SKIPPED);
+            assert.equal(posts.length, 6, 'no POST after sharing is revoked');
+            let finishToken;
+            let allow = true;
+            const slow = createReportClient({ config, fetchImpl: async (url) => {
+                assert.ok(url.endsWith('/oauth/token'), 'no report POST while the owner has removed sharing');
+                return new Promise((resolve) => { finishToken = resolve; });
+            } });
+            const pending = slow.send({}, { authorize: async () => allow ? { visibility: 'public' } : null });
+            allow = false;
+            finishToken(Response.json({ access_token: 'fixture-delayed', expires_in: 300 }));
+            assert.equal(await pending, REPORT_SKIPPED);
+        } finally { Date.now = wall; }
+    });
+
+    await check('durable delivery: real sharing, lookup retries, valid acknowledgments and erasure', async () => {
         const { boot } = require('./helpers/boot');
         const store = require('../server/tasks/store');
-        const sent = [];
-        let mode = 'ok'; // ok | down | noid
-        const fakeClient = {
-            async send(payload) {
-                sent.push(payload);
-                if (mode === 'down') throw new Error('Report is down');
-                if (mode === 'noid') return {};
-                return { id: 'rps_confirmed' };
-            },
+        let time = Date.now();
+        let mode = 'down';
+        let unknown = 0;
+        const posted = [];
+        const accepted = new Set();
+        const client = { async send(payload) {
+            posted.push(payload);
+            if (mode === 'down') throw Error('stand-in down');
+            accepted.add(payload.task.ref); // Report's durable unique key is source + task.ref
+            if (mode === 'bad-id') return { id: {} };
+            return { id: REPORT };
+        } };
+        const t = await boot({ reportClient: client, now: () => time });
+        const { s, engine, sharing } = t.ctx;
+        const owner = 'user:' + t.network.addUser('report-owner').subject;
+        const outbox = () => s.db.many('SELECT * FROM report_outbox ORDER BY task_id');
+        const task = async (name, state = 'queued') => {
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: owner, task: name, mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso(), state });
+            return id;
         };
-        const t = await boot({ reportClient: fakeClient });
         try {
-            const u = t.network.addUser('outbox');
-            const owner = `user:${u.subject}`;
-            let audience = 'public';
-            let audienceThrows = false;
-            t.ctx.engine.setSharing({
-                AUDIENCES: ['public', 'link', 'people', 'private'],
-                audienceOf: async () => { if (audienceThrows) throw new Error('shares table busy'); return audience; },
-                defaultOf: async () => 'private',
-            });
-            const insert = async (task) => {
-                const id = t.ctx.s.newId('tsk');
-                await store.insertTask(t.ctx.s, { id, requester: owner, task, mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: t.ctx.s.iso() });
-                return id;
-            };
-            const pending = async () => store.pendingReports(t.ctx.s, 50);
-
-            // Effective private / people: nothing persisted, nothing sent.
-            for (const aud of ['private', 'people']) {
-                audience = aud;
-                const id = await insert(`aud ${aud}`);
-                await t.ctx.engine.setState(id, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
-                await t.ctx.engine.flushReports();
-                assert.equal((await pending()).filter((r) => r.task_id === id).length, 0, `${aud} persists no delivery`);
+            await sharing.setDefault(owner, 'public');
+            const missing = await task('missing share stays private');
+            await engine.setState(missing, 'succeeded', { result: { answer: 'not shared' } });
+            await engine.flushReports();
+            assert.equal(posted.length, 0);
+            const narrowed = await task('public before queue');
+            const erased = await task('will be erased');
+            const downgraded = await task('will become link');
+            const removed = await task('will lose share row');
+            for (const id of [narrowed, erased, downgraded, removed]) {
+                await sharing.register(owner, id, 'public');
+                await engine.setState(id, 'succeeded', { result: { answer: 'test only' } });
+                await engine.flushReports();
             }
-            assert.equal(sent.length, 0, 'private/people audiences sent nothing');
+            assert.equal((await outbox()).length, 4);
+            assert.deepEqual(Object.keys((await outbox())[0]).sort(), ['attempts', 'next_attempt_at', 'task_id'], 'no saved payload or audience');
+            await s.db.query("UPDATE shares SET audience = 'people' WHERE resource_id = $1", [narrowed]);
+            await s.db.query("UPDATE shares SET audience = 'link' WHERE resource_id = $1", [downgraded]);
+            await s.db.query("DELETE FROM shares WHERE resource_id = $1", [removed]);
+            await s.db.query('DELETE FROM tasks WHERE id = $1', [erased]);
+            assert.ok(!(await outbox()).some((r) => r.task_id === erased), 'task deletion cascades immediately');
+            mode = 'bad-id'; time += 2000;
+            engine.setSharing({ audienceOf: async (id) => { if (id === downgraded && unknown++ < 2) throw Error('stand-in lookup failure'); return sharing.audienceOf(id); } });
+            await engine.flushReports();
+            assert.deepEqual((await outbox()).map((r) => r.task_id), [downgraded], 'only the unresolved, still-existing outbox reference remains');
+            time += 4000; await engine.flushReports();
+            assert.equal((await outbox()).length, 1, 'second lookup failure still pending');
+            time += 8000; await engine.flushReports();
+            assert.equal((await outbox()).length, 1, 'truthy malformed ack does not delete');
+            assert.equal(posted.at(-1).task.ref, downgraded);
+            assert.equal(posted.at(-1).visibility, 'unlisted');
+            const stop = engine.startReportJobs(5);
+            try {
+                mode = 'ok'; time += 16_000;
+                for (let i = 0; (await outbox()).length && i < 100; i++) await new Promise((done) => setTimeout(done, 10));
+                assert.equal((await outbox()).length, 0, 'the periodic drain delivered without another task ending');
+                assert.equal(accepted.size, 1, 'retry used the same report reference');
+            } finally { stop(); }
+        } finally { await t.close(); }
+    });
 
-            // Unknown at the transition: persisted pending; resolves at drain and sends with the frozen decision.
-            audienceThrows = true;
-            const unknownId = await insert('unknown aud');
-            await t.ctx.engine.setState(unknownId, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
-            const unknownRow = (await pending()).find((r) => r.task_id === unknownId);
-            assert.ok(unknownRow && unknownRow.audience === 'unknown' && !unknownRow.payload, 'the unknown audience persists pending with no payload');
-            audienceThrows = false;
-            audience = 'link';
-            await t.ctx.engine.flushReports();
-            assert.equal(sent.length, 1, 'the resolved delivery sent');
-            assert.equal(sent[0].visibility, 'unlisted', 'the resolved link audience froze as unlisted');
-            assert.equal((await pending()).filter((r) => r.task_id === unknownId).length, 0, 'acked on the confirmed id');
-
-            // Down at first drain: the row survives (the restart case) and delivers on the next drain — boot recovery drains too.
-            audience = 'public';
-            mode = 'down';
-            const downId = await insert('down first');
-            await t.ctx.engine.setState(downId, 'failed', { error_detail: 'boom', finished_at: t.ctx.s.iso() });
-            await t.ctx.engine.flushReports();
-            const downRow = (await pending()).find((r) => r.task_id === downId);
-            assert.ok(downRow && downRow.attempts >= 1, 'a failed send leaves the pending row with its attempt counted');
-            mode = 'ok';
-            await t.ctx.engine.resumeInterrupted();
-            await t.ctx.engine.flushReports();
-            assert.equal((await pending()).filter((r) => r.task_id === downId).length, 0, 'boot recovery drained and acked the survivor');
-
-            // Cancelled tasks persist and deliver too.
-            const cancelId = await insert('cancel me');
-            await t.ctx.engine.setState(cancelId, 'cancelled', { finished_at: t.ctx.s.iso() });
-            await t.ctx.engine.flushReports();
-            const cancelSent = sent.filter((p) => p.task.ref === cancelId);
-            assert.equal(cancelSent.length, 1, 'a cancelled task delivered');
-            assert.equal(cancelSent[0].outcome, 'stopped');
-
-            // An answer without a report id is not an ack: the row stays until a confirmed id arrives.
-            mode = 'noid';
-            const noidId = await insert('no id ack');
-            await t.ctx.engine.setState(noidId, 'succeeded', { result: { answer: 'x' }, finished_at: t.ctx.s.iso() });
-            await t.ctx.engine.flushReports();
-            assert.equal((await pending()).filter((r) => r.task_id === noidId).length, 1, 'no confirmed id, no ack');
-            mode = 'ok';
-            await t.ctx.engine.flushReports();
-            assert.equal((await pending()).filter((r) => r.task_id === noidId).length, 0, 'the confirmed id acks');
-            assert.equal(sent.filter((p) => p.task.ref === noidId).length, 2, 'the duplicate delivery is the same report (idempotent per ref)');
+    await check('durable delivery: mid-drain arrivals and a 51-row batch do not strand; enqueue failure rolls back task and boot', async () => {
+        const { boot } = require('./helpers/boot');
+        const store = require('../server/tasks/store');
+        let release, entered;
+        const first = new Promise((resolve) => { entered = resolve; });
+        const seen = [];
+        const client = { async send(payload) {
+            seen.push(payload.task.ref);
+            if (seen.length === 1) { entered(); await new Promise((resolve) => { release = resolve; }); }
+            return { id: REPORT };
+        } };
+        const t = await boot({ reportClient: client });
+        const { s, engine } = t.ctx;
+        const owner = 'user:' + t.network.addUser('fair').subject;
+        const insert = async (state = 'running') => {
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: owner, task: 'fixture', mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso() });
+            await store.updateTask(s, id, { state });
+            return id;
+        };
+        const enqueue = store.enqueueReport;
+        try {
+            engine.setSharing({ audienceOf: async () => 'public' });
+            const original = await insert();
+            store.enqueueReport = async () => { throw Error('fixture queue write failed'); };
+            await assert.rejects(engine.setState(original, 'succeeded'), /queue write failed/);
+            assert.equal((await store.getTask(s, original)).state, 'running');
+            await assert.rejects(engine.resumeInterrupted(), /queue write failed/);
+            assert.equal((await store.getTask(s, original)).state, 'running', 'boot rollback leaves source recoverable');
+            store.enqueueReport = enqueue;
+            await engine.resumeInterrupted();
+            await Promise.race([first, require('node:timers/promises').setTimeout(2000, null, { ref: false }).then(() => { throw Error('no recovered report delivery'); })]);
+            const late = await insert();
+            await engine.setState(late, 'cancelled');
+            await s.tx(async () => {
+                for (let i = 0; i < 51; i++) await enqueue(s, await insert('succeeded'));
+            });
+            release();
+            await engine.flushReports();
+            assert.equal(new Set(seen).size, 53);
+            assert.ok(seen.includes(late));
+            assert.equal(await s.db.value('SELECT count(*)::int FROM report_outbox'), 0);
         } finally {
+            store.enqueueReport = enqueue;
+            if (release) release();
             await t.close();
         }
     });

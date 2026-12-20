@@ -230,6 +230,8 @@ async function makeSkillInstall(t, subject, agentId) {
         try {
             const aTask = await makeTask(t, A, 'person-a');
             const bTask = await makeTask(t, B, 'person-b');
+            await taskStore.enqueueReport(t.ctx.s, aTask);
+            await taskStore.enqueueReport(t.ctx.s, bTask);
             await makeArtifact(t, A, aTask, 'notes.md', 'A private notes');
             await makeArtifact(t, B, bTask, 'other.md', 'B private notes');
             await makeSpan(t, aTask);
@@ -250,6 +252,8 @@ async function makeSkillInstall(t, subject, agentId) {
             const res = await t.get('/internal/events', { method: 'POST', body: bodyOf(deleteEvent), headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(bodyOf(deleteEvent), SECRET) } });
             assert.strictEqual(res.status, 200);
             assert.strictEqual(res.json().outcome, 'erased');
+            assert.equal(await count('SELECT count(*)::int FROM report_outbox WHERE task_id = $1', [aTask]), 0, 'erasure drops this pending report delivery');
+            assert.equal(await count('SELECT count(*)::int FROM report_outbox WHERE task_id = $1', [bTask]), 1, 'another person keeps their delivery');
             assert.strictEqual(await count('SELECT count(*)::int FROM tasks WHERE requester = $1', [`user:${A}`]), 0, 'the person\'s tasks are gone');
             assert.strictEqual(await count('SELECT count(*)::int FROM task_events WHERE task_id = $1', [aTask]), 0, 'their events went with them (cascade)');
             assert.strictEqual(await count('SELECT count(*)::int FROM spend_daily WHERE requester = $1', [`user:${A}`]), 0, 'their spend rows are gone');

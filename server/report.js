@@ -1,5 +1,10 @@
 'use strict';
 
+const { serviceAuth } = require('openvibe-contracts');
+const REPORT_ID = /^rps_[0-9A-HJKMNP-TV-Z]{26}$/;
+const PERSON_REQUESTER = /^user:(usr_[0-9A-HJKMNP-TV-Z]{26})$/;
+const REPORT_SKIPPED = Symbol('report sharing no longer allows delivery');
+
 /**
  * Actor's session-report producer (plan item 30, S3): when one of Actor's standalone tasks ends, Actor
  * tells OpenVibe.Report about it — the same POST /internal/session-reports Live's stream part and Codes'
@@ -9,65 +14,58 @@
  *
  * The token is Actor's own service token, for the audience openvibe.report with the capability
  * report.session.write (Network's principals seed) — the same client-credentials flow as Live's
- * server/report.js. Without a client secret the send fails and the engine logs it once per task;
+ * server/report.js. Without a client secret the delivery stays pending;
  * a report can never fail the task it describes.
  *
- * Privacy is gated on the task's EFFECTIVE sharing audience (the shares record, else the owner's
- * default — resolved by the engine and frozen into the durable outbox row with the terminal
- * transition): private and people-only audiences produce no report at all, public/link send with
- * that audience named, and an unknown audience sends nothing. A Private task (mode or visibility)
- * and a non-`user:` requester (app/agent/service) are likewise skipped — Report would otherwise
- * read an unnamed audience as "no choice made" and widen it to the owner's Report-side default.
- * Sends run off the task-ending path (the engine never awaits the network) from the persisted
- * outbox, retry transient failures, and ack a delivery only on Report's confirmed report id;
- * Report's (source, ref) idempotence makes a retry or a duplicate delivery answer the same report.
+ * Reportable tasks must have current public/link sharing. Pending deliveries carry no content or
+ * cached sharing decision; Report deduplicates retries by (source, task ref).
  */
-const TOKEN_TTL_MS = 10 * 60_000;
-
-function createReportClient({ config = {}, fetchImpl = globalThis.fetch, log = console, now = () => Date.now(), retryDelayMs = null } = {}) {
+function createReportClient({ config = {}, fetchImpl = globalThis.fetch, retryDelayMs = null } = {}) {
     const base = String(config.reportInternalUrl || process.env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080').replace(/\/+$/, '');
     const networkUrl = String(config.networkInternalUrl || process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
-    let cached = null;
-
-    async function token() {
-        if (cached && cached.until > now()) return cached.token;
-        const clientId = (config.oauth && config.oauth.clientId) || process.env.OV_OAUTH_CLIENT_ID || 'actor';
-        const clientSecret = (config.oauth && config.oauth.clientSecret) || process.env.OV_OAUTH_CLIENT_SECRET || '';
+    const clientId = (config.oauth && config.oauth.clientId) || process.env.OV_OAUTH_CLIENT_ID || 'actor';
+    const clientSecret = (config.oauth && config.oauth.clientSecret) || process.env.OV_OAUTH_CLIENT_SECRET || '';
+    const tokens = serviceAuth.createTokenClient({
+        tokenUrl: networkUrl + '/oauth/token', clientId, clientSecret,
+        audience: 'openvibe.report', scope: 'report.session.write', fetchImpl, timeoutMs: 15_000,
+    });
+    const token = () => {
         if (!clientId || !clientSecret) throw new Error('Actor has no Network client secret, so it cannot write a session report');
-        const body = new URLSearchParams({
-            grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret,
-            audience: 'openvibe.report', scope: 'report.session.write',
-        });
-        const res = await fetchImpl(`${networkUrl}/oauth/token`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-            body: body.toString(),
-            signal: AbortSignal.timeout(15_000),
-        });
-        const doc = await res.json().catch(() => null);
-        if (!res.ok || !doc || !doc.access_token) throw new Error(`OpenVibe.Network answered ${res.status}`);
-        cached = { token: String(doc.access_token), until: now() + TOKEN_TTL_MS };
-        return cached.token;
-    }
+        return tokens.getToken();
+    };
 
     /**
      * Tell Report that one Actor task ended. Transient failures (a stalled Network token endpoint, a
      * 5xx or a dropped connection from Report) retry with a short backoff — Report stores idempotently
-     * per (source, task ref), so a retry can never duplicate; a 4xx is a refusal and fails at once.
+     * per (source, task ref), so a retry can never duplicate; a Report 401 refreshes once. Other 4xx responses fail at once.
      * The caller (the engine hook) does not await this on the task's ending path.
      */
-    async function send(payload) {
+    async function send(payload, { authorize = null } = {}) {
         let lastErr = null;
+        let refreshed = false;
+        async function post() {
+            const t = await token();
+            // Check after token retrieval, just before every POST, including transport/auth retries.
+            const current = authorize ? await authorize() : payload;
+            if (!current) return null;
+            return fetchImpl(base + '/internal/session-reports', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + t },
+                body: JSON.stringify(current),
+                signal: AbortSignal.timeout(15_000),
+            });
+        }
         for (let attempt = 0; attempt < 3; attempt++) {
             if (attempt) await new Promise((ok) => setTimeout(ok, retryDelayMs ? retryDelayMs(attempt) : (attempt === 1 ? 250 : 1000)));
             try {
-                const t = await token();
-                const res = await fetchImpl(`${base}/internal/session-reports`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${t}` },
-                    body: JSON.stringify(payload),
-                    signal: AbortSignal.timeout(15_000),
-                });
+                let res = await post();
+                if (res && res.status === 401 && !refreshed) {
+                    refreshed = true;
+                    tokens.invalidate();
+                    res = await post();
+                }
+                if (!res) return REPORT_SKIPPED;
+                if (res.status === 401) tokens.invalidate();
                 const doc = await res.json().catch(() => null);
                 if (!res.ok) {
                     const err = new Error((doc && (doc.detail || doc.error)) || `OpenVibe.Report answered ${res.status}`);
@@ -94,7 +92,9 @@ const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' 
 function parseMoney(value) {
     if (value == null || value === '') return null;
     if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-    const n = Number(String(value).replace(/[$,\s]/g, ''));
+    const dollars = String(value).replace(/[$,\s]/g, '');
+    if (!dollars) return null;
+    const n = Number(dollars);
     return Number.isFinite(n) ? n : null;
 }
 
@@ -109,34 +109,35 @@ function parseJson(value) {
  * person whose audience choice Report can honour, never a borrowed identity.
  */
 function ownerOf(row) {
-    const requester = String((row && row.requester) || '');
-    return requester.startsWith('user:') ? requester.slice(5) : null;
+    return PERSON_REQUESTER.exec(String((row && row.requester) || ''))?.[1] || null;
 }
 
-/** The POST body for one ended Actor task row (the wire shape Report's cleanBody accepts), or null
- *  when the task must not be reported: no resolvable person owner, or a Private task. Private is
- *  checked on the task's own mode/visibility — Report would otherwise read `private` as "no choice
- *  made" and apply the owner's Everyone/Link default to content the person marked private. Pure. */
-/** A model id as Report names one: a non-empty string, from a string or an object's id/model/name. Never String(object). */
-function modelIdOf(value) {
-    if (typeof value === 'string') return value.trim() || null;
-    if (value && typeof value === 'object') {
-        for (const key of ['id', 'model', 'name']) {
-            const id = value[key];
-            if (typeof id === 'string' && id.trim()) return id;
-        }
+const modelText = (value) => typeof value === 'string' && value.trim() && value.trim() !== '[object Object]' ? value.trim() : null;
+
+/** Use model ids from actual provider metadata, including existing nested receipt objects. */
+function modelOf(value, provider = null, depth = 0) {
+    const id = modelText(value);
+    if (id) return { id, ...(provider ? { provider } : {}) };
+    if (!value || typeof value !== 'object' || depth >= 3) return null;
+    const source = modelText(value.provider) || provider;
+    for (const key of ['id', 'model', 'name']) {
+        const model = modelOf(value[key], source, depth + 1);
+        if (model) return model;
     }
     return null;
 }
 
-function providerOf(value) {
-    return value && typeof value === 'object' && typeof value.provider === 'string' && value.provider.trim()
-        ? value.provider : null;
+function hasReportOwner(row) {
+    return Boolean(ownerOf(row)) && row.mode !== 'private' && row.visibility !== 'private';
+}
+
+function isReportAck(ack) {
+    return Boolean(ack && [ack.id, ack.report_id].some((id) => typeof id === 'string' && REPORT_ID.test(id)));
 }
 
 /**
  * The POST body for one ended task, or null when it must not be reported. `audience` is the task's
- * EFFECTIVE sharing audience (the shares record, else the owner's default), resolved by the engine —
+ * current sharing record, resolved by the engine —
  * never the task row's own visibility field, which Report-side defaults would widen past. Only public
  * and link audiences are ever sent (as Report's public/unlisted); private, people-only and unknown
  * audiences send nothing, so the choice is preserved instead of inherited away.
@@ -144,9 +145,8 @@ function providerOf(value) {
 function buildActorReport(row, nowIso, audience) {
     if (!row) return null;
     if (!['succeeded', 'failed', 'cancelled'].includes(row.state)) return null;
+    if (!hasReportOwner(row)) return null;
     const owner = ownerOf(row);
-    if (!owner) return null;
-    if (row.mode === 'private' || row.visibility === 'private') return null;
     const visibility = audience === 'public' ? 'public' : audience === 'link' ? 'unlisted' : null;
     if (!visibility) return null;
     const result = parseJson(row.result) || {};
@@ -158,16 +158,7 @@ function buildActorReport(row, nowIso, audience) {
     const started = (row && (row.started_at || row.created_at)) || null;
     const ended = (row && row.finished_at) || nowIso || null;
     const worked = started && ended ? Math.max(0, Math.round((Date.parse(ended) - Date.parse(started)) / 1000)) : 0;
-    const receiptModel = receipt.model && typeof receipt.model === 'object' ? receipt.model : null;
-    const modelEntry = (() => {
-        const fromReceipt = modelIdOf(receiptModel);
-        if (fromReceipt) return { id: fromReceipt, ...(providerOf(receiptModel) ? { provider: providerOf(receiptModel) } : {}) };
-        const fromRow = modelIdOf(row.model);
-        if (fromRow) return { id: fromRow };
-        const fromResult = modelIdOf(result.model);
-        if (fromResult) return { id: fromResult, ...(providerOf(result.model) ? { provider: providerOf(result.model) } : {}) };
-        return null;
-    })();
+    const modelEntry = modelOf(receipt.model) || modelOf(result.model) || modelOf(row.model);
     // The saved cost first (the task row's cost_usd is what Actor metered), then the receipt's total.
     const rawCost = parseMoney(row.cost_usd) ?? parseMoney(receipt.cost && receipt.cost.usd)
         ?? parseMoney(result.cost_usd) ?? parseMoney(result.cost && typeof result.cost === 'object' ? result.cost.usd : result.cost);
@@ -195,10 +186,10 @@ function buildActorReport(row, nowIso, audience) {
         cost_usd: cost,
         models: modelEntry ? [modelEntry] : [],
         highlights: [],
-        // The effective sharing audience, frozen by the caller: public or unlisted, always named —
+        // The current sharing audience: public or unlisted, always named —
         // omitting it would let Report widen the report to the owner's Report-side default.
         visibility,
     };
 }
 
-module.exports = { createReportClient, buildActorReport, ownerOf, parseMoney };
+module.exports = { createReportClient, buildActorReport, hasReportOwner, isReportAck, modelOf, REPORT_SKIPPED };
