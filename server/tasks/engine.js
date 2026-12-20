@@ -37,6 +37,7 @@ const { route, whyNone } = require('../agents/router');
 const { check } = require('../agents/check');
 const { check: checkClaims } = require('../runtime/check');
 const approvals = require('../agents/approvals');
+const { buildActorReport } = require('../report');
 const allows = require('../agents/allows');
 const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
@@ -92,7 +93,7 @@ function receiptOf(calls) {
     return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
 }
 
-function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
+function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null, reportClient = null }) {
     // The engines that answer without the loop (server/engines): one model, the Decisions API, an outside agent (A2A).
     const standalone = createEngines({ models, log, connectors: connectorsService });
     // The router asks the Decisions API only where it is configured (models.decideReady); a stand-in models object
@@ -275,6 +276,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (day && row) await day.taskState(row);
         const saved = await store.updateTask(s, id, { state, ...patch });
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
+        // The session report (item 30): one ended standalone task is one report to OpenVibe.Report,
+        // idempotent there per (source, task ref). Never able to fail the task it describes.
+        if (ended && reportClient && saved) await reportClient.send(buildActorReport(saved, s.iso ? s.iso() : new Date().toISOString())).catch((err) => log.warn && log.warn('[Actor] session report:', id, (err && err.message) || err));
         if (ended) runTokens.drop(id);
         if (ended) stream.end(id);
         // The agent improves its own skills (Teach, plan §AD.33): a run that used one of the person's skills and failed
@@ -1298,7 +1302,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setState, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
