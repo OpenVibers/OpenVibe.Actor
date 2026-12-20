@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { Engine, initial } = require('../server/fabric/engine');
+const { Engine, initial, MAX_DELIVERY_ATTEMPTS } = require('../server/fabric/engine');
 const { gate, policy } = require('../server/fabric/policy');
 const { translate, receiveEvent, schedule, tick } = require('../server/fabric/sources');
 const cfg = () => ({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['room'], receive_all: ['room'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix requested defects', mode: 'auto' }], sources: { chat: { allowed: ['alice'], bots: ['ci'], admission: { room: { unlisted_addressed: 'inferred', unlisted_unaddressed: 'inferred' } } } }, budget: { usd: 1, tokens: 1000, wall_minutes: 10 } } });
@@ -175,6 +175,20 @@ test('003 Channel: Source off waits; permanent drop records when and why and nev
     e.reply(args); e.s.sources.chat.enabled = false; assert.equal(e.claim({ kinds: ['reply'] }), null); e.s.sources.chat.enabled = true;
     const w = e.claim({ kinds: ['reply'] }); e.settle({ id: w.id, claim: w.claim, permanent_reason: 'destination_cannot_receive' });
     assert.equal(e.reply(args).state, 'dropped'); assert.equal(e.reply(args).finished_at, e.now);
+});
+test('003 Stored work: delivery retries stop at the cap and drop honestly', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS; i++) {
+        const w = e.claim({ kinds: ['reply'] });
+        assert.ok(w, `attempt ${i} claims`);
+        e.settle({ id: w.id, claim: w.claim, ok: false });
+        const row = e.s.work.find(x => x.id === w.id);
+        assert.equal(row.attempts, i);
+        if (i < MAX_DELIVERY_ATTEMPTS) { assert.equal(row.state, 'pending'); e.now = row.due; }
+        else { assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.finished_at, e.now); }
+    }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply never claims again');
 });
 test('001 Source plugins: Chat mention/DM and Mail bind scope and owner; cursor shares intake', () => {
     const e = engine(); e.s.sources.chat.scopes = ['global', 'dm:2']; e.s.sources.chat.mentions = ['actor']; e.s.sources.chat.owner_subject = 'alice';
