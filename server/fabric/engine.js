@@ -375,7 +375,7 @@ class Engine {
         assert(Array.isArray(trigger_ids), 'Read needs trigger ids');
         // Worker calls this after a report/turn end, not merely after transport delivery.
         const newly = [];
-        for (const id of trigger_ids) { assert(m.owned.includes(id), 'Worker did not own input'); if (!m.read.includes(id)) { m.read.push(id); newly.push(id); } }
+        for (const id of trigger_ids) { assert(m.owned.includes(id) || this.s.accepted[id] === ticket_id, 'Worker did not own input'); if (!m.read.includes(id)) { m.read.push(id); newly.push(id); } }
         if (newly.length) {
             const seq = ++this.s.read_seq;
             this.s.reads.push({ id: `read_${seq}`, seq, at: this.iso(), ticket_id, trigger_ids: newly });

@@ -292,6 +292,9 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         if (ticket.state !== 'open') return;
         const report = reportFor(row, ticket);
         const owned = new Set((state.meta[ticketId] && state.meta[ticketId].owned) || []);
+        // Tickets accepted before the origin trigger joined owned (and any whose owned list was
+        // cleared since) still own it by acceptance: recovering runs claim it the same way.
+        for (const [id, t] of Object.entries(state.accepted || {})) if (t === ticketId) owned.add(id);
         const readTriggerIds = row.state === 'succeeded'
             ? (Array.isArray(link && link.trigger_ids) ? link.trigger_ids : []).filter(id => owned.has(id))
             : [];

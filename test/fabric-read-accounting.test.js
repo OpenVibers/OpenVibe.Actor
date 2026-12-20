@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
 const contacts = require('../server/agents/contacts');
 
+const isoDaysAgo = (days, at = 'T23:59:59.000Z') => new Date(Date.now() - days * 86400000).toISOString().slice(0, 10) + at;
 const A = 'usr_01JZ0000000000000000000AAA';
 const B = 'usr_01JZ0000000000000000000BBB';
 const policy = () => ({
@@ -117,6 +118,31 @@ const event = (id, text) => ({ event_id: `ev${id}`, event_type: 'chat.message.cr
             const mirrored = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent, ticketId]);
             assert.equal(mirrored, 0, 'and the SQL ledger');
             assert.equal((await fabric.readAccounting(owner, agent)).totals.read_events, 0, 'read-accounting no longer reports it');
+        });
+
+        await check('aged reads expire through read-accounting and the fabric tick, with no snapshot read', async () => {
+            const aged = isoDaysAgo(40);
+            const rawState = async () => (await t.ctx.s.db.maybe('SELECT state FROM actor_work_fabric WHERE agent_id = $1', [agent2])).state;
+            const seedAged = async (id, seq, ticketId) => {
+                await t.ctx.s.db.query(`INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at) VALUES ($1, $2, $3, $4, $5, ARRAY['x1'], $6)`, [id, agent2, owner, seq, ticketId, aged]);
+                const st = await rawState();
+                const parsed = typeof st === 'string' ? JSON.parse(st) : st;
+                parsed.reads = [...(parsed.reads || []), { id, seq, at: aged, ticket_id: ticketId, trigger_ids: ['x1'] }];
+                await t.ctx.s.db.query('UPDATE actor_work_fabric SET state = $2::jsonb WHERE agent_id = $1', [agent2, JSON.stringify(parsed)]);
+            };
+            await seedAged('read_8', 8, 'tD');
+            const afterAccounting = await fabric.readAccounting(owner, agent2);
+            assert.ok(!afterAccounting.tickets.some((x) => x.ticket_id === 'tD'), 'read-accounting excludes the aged read');
+            assert.equal(await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent2, 'tD']), 0, 'and the SQL copy is expired');
+            const stAfter = await rawState();
+            assert.ok(!(stAfter.reads || []).some((r) => r.ticket_id === 'tD'), 'and the snapshot copy is expired');
+            await t.ctx.s.db.query(`INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at) VALUES ('read_9', $1, $2, 9, 'tC', ARRAY['x9'], $3)`, [agent2, owner, aged]);
+            const st2 = await rawState();
+            const parsed2 = typeof st2 === 'string' ? JSON.parse(st2) : st2;
+            parsed2.reads = [...(parsed2.reads || []), { id: 'read_9', seq: 9, at: aged, ticket_id: 'tC', trigger_ids: ['x9'] }];
+            await t.ctx.s.db.query('UPDATE actor_work_fabric SET state = $2::jsonb WHERE agent_id = $1', [agent2, JSON.stringify(parsed2)]);
+            await fabric.tick();
+            assert.equal(await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent2, 'tC']), 0, 'the tick expires aged reads on its own');
         });
 
         await check('manual deletion erases only that ticket reads, in SQL and snapshot', async () => {

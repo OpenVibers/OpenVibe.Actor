@@ -107,6 +107,20 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 return { deleted: true, ticket_id: ticketId, tasks: tasks.length };
             });
         },
+        // Reads expire on the same 30-day retention as ended Tickets, in both copies. Driven by
+        // snapshot, read-accounting and the fabric tick itself, so accounting answers and account
+        // exports stop including aged reads without anyone reading a snapshot first.
+        async expireReads(owner, agent) {
+            const cutoff = new Date(Date.now() - WORK_RETENTION_MS).toISOString();
+            let changed = false;
+            await transact(owner, agent, engine => {
+                const before = (engine.s.reads || []).length;
+                engine.s.reads = (engine.s.reads || []).filter(r => String(r.at || '') >= cutoff);
+                changed = engine.s.reads.length !== before;
+            });
+            const gone = await s.db.query('DELETE FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2 AND created_at < $3', [agent, owner, cutoff]);
+            return changed || (gone && gone.rowCount > 0);
+        },
         async snapshot(owner, agent) {
             enabledCheck();
             let row = await s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
@@ -116,7 +130,8 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             const expired = Object.entries(state.tickets || {}).filter(([id, ticket]) => ticket.state === 'ended'
                 && Date.parse(state.meta?.[id]?.created_at || '') < cutoff).map(([id]) => id);
             for (const id of expired) await this.deleteTicket(owner, agent, id);
-            if (expired.length) row = await s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
+            const readsGone = await this.expireReads(owner, agent);
+            if (expired.length || readsGone) row = await s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
             return row;
         },
         async command(owner, agent, name, args = {}) {
@@ -167,6 +182,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             enabledCheck();
             const exists = await s.db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2', [agent, owner]);
             if (!exists) throw Object.assign(new Error('Agent not found'), { status: 404 });
+            if (await s.db.maybe('SELECT 1 AS ok FROM actor_work_fabric WHERE agent_id = $1 AND owner = $2', [agent, owner])) await this.expireReads(owner, agent);
             const tickets = await s.db.many(`SELECT ticket_id, count(*)::int AS read_events,
                 COALESCE(sum(array_length(trigger_ids, 1)), 0)::int AS messages_read,
                 min(created_at) AS first_read_at, max(created_at) AS last_read_at
@@ -216,7 +232,10 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
         async tick() {
             if (!enabled) return;
             const rows = await s.db.many('SELECT agent_id, owner FROM actor_work_fabric ORDER BY agent_id');
-            for (const row of rows) await transact(row.owner, row.agent_id, sources.tick);
+            for (const row of rows) {
+                await this.expireReads(row.owner, row.agent_id);
+                await transact(row.owner, row.agent_id, sources.tick);
+            }
         },
         // An injected adapter performs work only AFTER claim commits. Stable keys are required at the receiver:
         // transport is at-least-once, and a crash after send but before settle retries the same key.

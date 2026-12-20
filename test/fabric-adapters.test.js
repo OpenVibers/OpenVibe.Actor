@@ -140,6 +140,10 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.deepEqual(failed.args.read_trigger_ids, [], 'a failed run claims no read');
         const recovered = await endWith(recovery.e.s, recovery.k.id, 'tsk_2', 'succeeded');
         assert.deepEqual(recovered.args.read_trigger_ids, ['a'], 'the recovery run claims the bound origin trigger');
+        const legacy = accepted();
+        legacy.e.s.meta[legacy.k.id].owned = [];
+        const legacyReport = await endWith(legacy.e.s, legacy.k.id, 'tsk_1', 'succeeded');
+        assert.deepEqual(legacyReport.args.read_trigger_ids, ['a'], 'a pre-upgrade ticket claims its origin by acceptance, owned list or not');
     });
 
     await test('reportFor: failed and dropped are the executor\'s remaining report states', () => {

@@ -154,6 +154,13 @@ test('003 Channel: Source off waits; permanent drop records when and why and nev
     const w = e.claim({ kinds: ['reply'] }); e.settle({ id: w.id, claim: w.claim, permanent_reason: 'destination_cannot_receive' });
     assert.equal(e.reply(args).state, 'dropped'); assert.equal(e.reply(args).finished_at, e.now);
 });
+test('003 Stored work: a read claims by acceptance when the owned list was cleared', () => {
+    const e = engine(), k = accept(e);
+    e.s.meta[k.id].owned = [];
+    e.read({ ticket_id: k.id, trigger_ids: [k.trigger_id] });
+    assert.equal(e.s.reads.length, 1, 'the origin read records');
+    assert.throws(() => e.read({ ticket_id: k.id, trigger_ids: ['never-accepted'] }), /did not own/, 'a trigger nobody accepted still refuses');
+});
 test('001 Source plugins: Chat mention/DM and Mail bind scope and owner; cursor shares intake', () => {
     const e = engine(); e.s.sources.chat.scopes = ['global', 'dm:2']; e.s.sources.chat.mentions = ['actor']; e.s.sources.chat.owner_subject = 'alice';
     const event = { id: 'ev1', event_type: 'chat.message.created', payload: { message_id: 1, room: { type: 'global' }, user_subject: 'alice', text: '@actor fix test' } };
