@@ -36,6 +36,29 @@ Every enabled rule must appear exactly once in rule_assessments. Quote evidence 
 quote that is not in the text invalidates the assessment. Return:
 {"decision":"accept|ignore|unavailable","scope":"one short sentence naming the work","direction":{"implementation_requested":true|false,"target_basis":"specified|existing-standard|undetermined","requires_design_decision":true|false,"evidence":[{"trigger_id":"...","quote":"..."}]},"rule_assessments":[{"rule_id":"...","matched":true|false,"reason":"one short sentence"}]}`;
 
+/**
+ * The wire idempotency key for one agent's reply work. Chat dedupes per service principal — Actor posts as one
+ * principal for every agent — so the key carries the agent's scope, or two agents' same-named work falsely
+ * replays there. It is stable across retries and inside both receivers' limits (Chat: ASCII, 160 chars; Mail:
+ * 200); a key that would break either limit is hashed down deterministically, scope included in the hash.
+ */
+function transportKey(agentId, workKey) {
+    if (!workKey) return null;
+    const scoped = `a:${agentId}:${workKey}`;
+    if (scoped.length <= 160 && /^[\x20-\x7E]*$/.test(scoped)) return scoped;
+    const digest = createHash('sha256').update(scoped).digest('hex');
+    const head = `a:${agentId}:`;
+    const prefix = /^[\x20-\x7E]*$/.test(head) && head.length < 120 ? head : 'a:';
+    return `${prefix}${digest}`.slice(0, 160);
+}
+
+/** A channel scope names its owner's user id; Chat's wire contract wants a positive integer, never the raw string. */
+function channelRoomFor(scope) {
+    if (!/^channel:/.test(scope || '')) return null;
+    const id = Number(String(scope).slice(8));
+    return Number.isInteger(id) && id > 0 ? { type: 'channel', channel_user_id: id } : null;
+}
+
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
 const stripFences = (text) => String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
 
@@ -226,12 +249,12 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             const source = sourceOf(state, payload.source);
             if (!source) return;
             // The stable work key is the transport dedupe key: engine work payloads carry no key of their own,
-            // so drain's idempotency_key (the work item's key) is what Chat/Mail dedupe a crash-retry on.
-            const key = workKey || payload.key || null;
+            // so drain's idempotency_key (the work item's key) is what Chat/Mail dedupe a crash-retry on. It
+            // crosses as transportKey(agentId, ...): scoped per agent for Chat's per-principal dedupe (above).
+            const key = transportKey(agentId, workKey || payload.key || null);
             if (source.kind === 'chat' && chat) {
                 const room = payload.source_scope === 'global' ? { type: 'global' }
-                    : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
-                        : null;
+                    : channelRoomFor(payload.source_scope);
                 if (!room) return;
                 const out = await chat.post({ key, room, text: payload.text });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
