@@ -98,23 +98,57 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const payload = { ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Done' };
         await a.handlers(OWNER, AGENT).reply(payload, { idempotency_key: 'reply:ticket_1:ack' });
         await a.handlers(OWNER, AGENT).reply(payload, { idempotency_key: 'reply:ticket_1:ack' }); // a retry after a lost settle
-        assert.deepEqual(posts[0], { key: 'reply:ticket_1:ack', room: { type: 'global' }, text: 'Done' });
+        assert.deepEqual(posts[0].room, { type: 'global' });
+        assert.equal(posts[0].text, 'Done');
+        assert.match(posts[0].key, /^actor:[0-9a-f]{48}$/, 'Chat sees a digest key scoped to this owner and agent, inside its pattern and length');
         assert.equal(posts[1].key, posts[0].key, 'both attempts post under the one stable key');
+        const other = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
+        await other.handlers(OWNER, 'agt_01JZ0000000000000000000BBB').reply(payload, { idempotency_key: 'reply:ticket_1:ack' });
+        assert.notEqual(posts[2].key, posts[0].key, 'another fabric\'s identical ticket and key does not collide service-wide');
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'channel:123', text: 'In channel' }, { idempotency_key: 'reply:ticket_1:chan' });
-        assert.deepEqual(posts[2].room, { type: 'channel', channel_user_id: 123 });
-        assert.equal(typeof posts[2].room.channel_user_id, 'number', 'the channel id goes out as a number, as Chat\'s API takes it');
+        assert.deepEqual(posts[3].room, { type: 'channel', channel_user_id: 123 });
+        assert.equal(typeof posts[3].room.channel_user_id, 'number', 'the channel id goes out as a number, as Chat\'s API takes it');
+        await a.handlers(OWNER, AGENT).reply(payload, { idempotency_key: `reply:ünïcode key with spaces/${'x'.repeat(300)}` });
+        assert.match(posts[4].key, /^[A-Za-z0-9:._-]+$/, 'any valid Actor key maps inside Chat\'s key pattern');
+        assert.ok(posts[4].key.length <= 160, 'and inside its length');
     });
 
-    await test('reply: a Mail answer goes to the inbox slug the source is configured with', async () => {
+    await test('reply: a Mail answer goes through the owner-approval gate under the inbox slug', async () => {
+        const state = fabricState({ ticket: ticket() });
+        state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', owner_subject: 'user:usr_person', scopes: ['inbox:1'] };
+        state.triggers.trigger_a.actor = { source: 'mail', id: 'stranger@example.com', kind: 'person' };
+        const sent = [];
+        const gated = [];
+        const a = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {},
+            mail: { reply: async (args) => { sent.push(args); return { ok: true }; } },
+            ctx: { agentMail: { fabricReply: async (args) => { gated.push(args); return { awaiting: true, approvalId: 'apr_1' }; } } } });
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'By mail' }, { idempotency_key: 'reply:ticket_1:mail' });
+        assert.equal(sent.length, 0, 'the fabric path never sends mail itself: the gate owns the send');
+        assert.equal(gated.length, 1);
+        assert.equal(gated[0].agentName, 'helper', 'Mail\'s path segment is the configured mail_agent slug, not the fabric agent id');
+        assert.equal(gated[0].peer, 'stranger@example.com');
+        assert.equal(gated[0].messageId, '1');
+        assert.equal(gated[0].inboxId, '1');
+        assert.equal(gated[0].text, 'By mail');
+    });
+
+    await test('reply: without the gate, an external Mail recipient fails closed and an own address still sends direct', async () => {
         const state = fabricState({ ticket: ticket() });
         state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', owner_subject: 'user:usr_person', scopes: ['inbox:1'] };
         const sent = [];
-        const a = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
-        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'By mail' }, { idempotency_key: 'reply:ticket_1:mail' });
-        assert.equal(sent.length, 1);
-        assert.equal(sent[0].agentId, 'helper', 'Mail\'s path segment is the configured mail_agent slug, not the fabric agent id');
-        assert.equal(sent[0].messageId, '1');
-        assert.equal(sent[0].body, 'By mail');
+        const mail = { reply: async (args) => { sent.push(args); return { ok: true }; } };
+        const config = { mail: { addresses: { base: 'example.org' } } };
+        state.triggers.trigger_a.actor = { source: 'mail', id: 'stranger@example.com', kind: 'person' };
+        const a = createFabricAdapters({ s: {}, config, fabric: fakeFabric(state), models: {}, mail });
+        await assert.rejects(
+            () => a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'By mail' }),
+            (err) => err.permanent === true, 'an external reply with no approval gate drops permanently instead of sending unapproved');
+        assert.equal(sent.length, 0);
+        state.triggers.trigger_a.actor = { source: 'mail', id: 'dana@example.org', kind: 'person' };
+        await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'Own mail' });
+        assert.equal(sent.length, 1, 'the owner\'s own address is still answered directly');
+        assert.equal(sent[0].agentId, 'helper');
+        assert.equal(sent[0].body, 'Own mail');
     });
 
     await test('reply: definitive 4xx refusals are permanent; network, 408, 429 and 5xx stay transient', async () => {
@@ -132,7 +166,9 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
     await test('reply: Mail lookup 404 and outbound-closed 409 wait; a definitive Mail refusal drops', async () => {
         const state = fabricState({ ticket: ticket() });
         state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', owner_subject: 'user:usr_person', scopes: ['inbox:1'] };
-        const reply = (out) => createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, mail: { reply: async () => out } })
+        // The owner's own address: answered direct, so Mail's refusal classification is what is on trial.
+        state.triggers.trigger_a.actor = { source: 'mail', id: 'dana@example.org', kind: 'person' };
+        const reply = (out) => createFabricAdapters({ s: {}, config: { mail: { addresses: { base: 'example.org' } } }, fabric: fakeFabric(state), models: {}, mail: { reply: async () => out } })
             .handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'Done' }, { idempotency_key: 'reply:ticket_1:mail' });
         for (const out of [
             { ok: false, status: 404, code: 'mail.not_found', error: 'no such inbox or letter there' },

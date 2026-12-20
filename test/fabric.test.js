@@ -208,11 +208,21 @@ test('003 Stored work: expired reply claims count toward the cap; exhausted work
     for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS; i++) {
         const w = e.claim({ kinds: ['reply'] });
         assert.ok(w, `dispatch ${i} claims`);
-        assert.equal(w.attempts, i, `dispatch ${i} is counted at claim, before any settle`);
         e.now += 30001; // let the lease expire unsettled (crash after send, before settle)
     }
-    assert.equal(e.claim({ kinds: ['reply'] }), null, 'no thirteenth dispatch: the exhausted reply drops instead');
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'no ninth dispatch: reclaiming the expired eighth drops it instead');
     const row = e.s.work.find(x => x.kind === 'reply');
+    assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.attempts, MAX_DELIVERY_ATTEMPTS);
+});
+test('003 Stored work: an expired legacy eighth attempt drops at reclaim, never a ninth dispatch', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    const w = e.claim({ kinds: ['reply'] });
+    assert.ok(w);
+    // As stored by the older counting (settled failures only): seven counted, the eighth in flight.
+    const row = e.s.work.find(x => x.id === w.id);
+    row.attempts = MAX_DELIVERY_ATTEMPTS - 1; row.lease_until = e.now - 1; e.now += 2;
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the expired eighth is accounted and dropped, not resent');
     assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.attempts, MAX_DELIVERY_ATTEMPTS);
 });
 test('003 Stored work: a reply stored already-exhausted is dropped at claim, launch work is not', () => {

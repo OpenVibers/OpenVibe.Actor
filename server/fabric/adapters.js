@@ -233,8 +233,14 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                         : null;
                 if (!room) return;
                 // The stable key is the drained work's own key (the handler's idempotency_key), so every
-                // retry of this reply posts under the same key and Chat dedups it.
-                const out = await chat.post({ key: workKey || payload.key, room, text: payload.text });
+                // retry of this reply posts under the same key and Chat dedups it. Chat dedups service-wide
+                // per (caller, key), and a fabric's ticket ids mean nothing outside it — so the key Chat
+                // sees is scoped to this owner and agent, as a digest: same retries, no collisions with
+                // another fabric's identical ticket/key, and always inside Chat's key pattern and length
+                // whatever characters the work's own key carries.
+                const stableKey = workKey || payload.key || '';
+                const chatKey = `actor:${createHash('sha256').update(`${owner}\0${agentId}\0${stableKey}`).digest('hex').slice(0, 48)}`;
+                const out = await chat.post({ key: chatKey, room, text: payload.text });
                 if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply', 'chat');
                 return;
             }
@@ -247,6 +253,23 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 // Mail's path segment is the configured inbox's agent slug (source.mail_agent, the slug
                 // its letters arrive under), not this fabric agent's id.
                 if (!source.mail_agent) return;
+                const peer = trigger && trigger.actor && trigger.actor.id ? String(trigger.actor.id) : null;
+                if (!peer) { const err = new Error('Mail reply without its recipient'); err.permanent = true; throw err; }
+                const inboxId = /^inbox:/.test(payload.source_scope || '') ? String(payload.source_scope).slice(6) : null;
+                // The existing per-reply owner approval (mail/service.js) gates every reply to anyone
+                // but the owner's own addresses — first attempt and retries alike: the gate answers
+                // 'awaiting' and owns the send once the person approves; this path never sends direct.
+                const gate = taskCtx && taskCtx.agentMail && typeof taskCtx.agentMail.fabricReply === 'function' ? taskCtx.agentMail : null;
+                if (gate) {
+                    const res = await gate.fabricReply({ owner, agentId, agentName: source.mail_agent, peer, messageId, inboxId, subject: (trigger && trigger.subject) || null, text: payload.text });
+                    if (res && (res.sent || res.awaiting)) return;
+                    throw refusal(res && res.out, 'Mail did not accept the reply', 'mail');
+                }
+                // Without the gate (an older wiring): only the owner's own addresses may be answered
+                // directly. Anyone else needs the person's approval this path cannot take, so it
+                // fails closed instead of sending unapproved mail.
+                const { isOwnAddress } = require('../mail/service');
+                if (!isOwnAddress(peer, config)) { const err = new Error('Mail reply needs the owner approval gate'); err.permanent = true; throw err; }
                 const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId: source.mail_agent, messageId, body: payload.text });
                 if (!out || !out.ok) throw refusal(out, 'Mail did not accept the reply', 'mail');
             }

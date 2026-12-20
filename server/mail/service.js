@@ -306,6 +306,59 @@ function createAgentMail(ctx) {
         return { sent: false, waiting: why === 'waiting', reason };
     }
 
+    /**
+     * A fabric worker's mail reply (server/fabric/adapters.js), under the same rule as answered() above:
+     * to one of the owner's own addresses it is sent at once; to anyone else it waits for the person's
+     * per-reply approval of kind 'send' — on the first attempt and on every retry, which finds the one
+     * run row and its one approval instead of making another. Approving that approval later sends via
+     * sendApproved(), which finds the run row claimed here. Answers { sent } | { awaiting, approvalId }
+     * | { sent: false, out } (Mail's refusal, for the caller's retry classification).
+     */
+    async function fabricReply({ owner, agentId, agentName, peer, messageId, inboxId, subject = null, text }) {
+        const existing = await s.db.maybe('SELECT * FROM actor_mail_runs WHERE message_id = $1 AND owner = $2', [messageId, owner]).catch(() => null);
+        if (existing && existing.reply_state === 'sent') return { sent: true, repeated: true };
+        if (existing && existing.reply_state === 'awaiting_person') return { awaiting: true, approvalId: existing.approval_id };
+        if (isOwnAddress(peer, config)) {
+            const sent = await mail.reply({ person: subjectOf(owner), agentId: agentName, messageId, body: text });
+            if (!sent.ok || !sent.data || !sent.data.sent) return { sent: false, out: sent };
+            const threadKey = await store.threadKeyFor({ s, owner, inboxId, agentId, messageId }).catch(() => `${agentId}:${inboxId}:${messageId}`);
+            await store.claimRun({ s, owner, inboxId, agentId, mailAgentName: agentName, messageId, threadKey, peer, subject }).catch(() => null);
+            await store.settle({ s, messageId, state: 'sent', replyTo: peer }).catch(() => null);
+            return { sent: true };
+        }
+        const threadKey = await store.threadKeyFor({ s, owner, inboxId, agentId, messageId }).catch(() => `${agentId}:${inboxId}:${messageId}`);
+        const run = await store.claimRun({ s, owner, inboxId, agentId, mailAgentName: agentName, messageId, threadKey, peer, subject });
+        if (!run) {
+            const again = await s.db.maybe('SELECT * FROM actor_mail_runs WHERE message_id = $1 AND owner = $2', [messageId, owner]);
+            if (again && again.reply_state === 'sent') return { sent: true, repeated: true };
+            if (again) return { awaiting: true, approvalId: again.approval_id };
+            return { sent: false, out: { ok: false, status: 503, code: 'mail.unreachable', error: 'the reply record could not be claimed' } };
+        }
+        const canSend = await mail.canSendOutside().catch(() => ({ enabled: false, reason: null }));
+        const ask = await approvals.request(s, {
+            owner,
+            agentId,
+            taskId: null,
+            kind: 'send',
+            summary: canSend.enabled
+                ? `Reply to ${peer} as ${capital(agentName)}`
+                : `Reply to ${peer} as ${capital(agentName)} (OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here)`,
+            target: null,
+            payload: {
+                to: peer,
+                subject: subject ? `Re: ${subject}` : null,
+                draft: text,
+                agent: agentName,
+                inbox: inboxId,
+                message_id: messageId,
+                outbound: canSend.enabled ? 'open' : 'closed',
+                note: canSend.enabled ? null : 'OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here.',
+            },
+        });
+        await store.settle({ s, messageId, state: 'awaiting_person', approvalId: ask.id, replyTo: peer });
+        return { awaiting: true, approvalId: ask.id };
+    }
+
     const capital = (word) => (word ? word[0].toUpperCase() + word.slice(1) : word);
 
     /**
@@ -349,7 +402,7 @@ function createAgentMail(ctx) {
     }
 
     return {
-        onEvent, answered, sendApproved, replyWaits, statusFor, setAnswering, slugOf,
+        onEvent, answered, sendApproved, fabricReply, replyWaits, statusFor, setAnswering, slugOf,
         parseEvent, plainAnswer, isOwnAddress, agentOf, readLetter,
         LIMITS: { PER_INBOX_PER_HOUR, PER_SENDER_PER_HOUR },
     };

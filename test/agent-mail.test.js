@@ -396,6 +396,40 @@ async function runOf(t, messageId) {
                 assert.ok(page.text.includes('no agent is bound to answer these letters'));
             });
         }
+
+        // ---- a fabric worker's mail reply takes the same per-reply approval gate -----------------------------
+        {
+            mail.state.letters.set('m-fabric-1', letter(dana, { inbox, messageId: 'm-fabric-1', from: 'stranger@example.com' }));
+            const sentBefore = mail.state.sent.length;
+            const args = { owner, agentId: agent.id, agentName: 'helper', peer: 'stranger@example.com', messageId: 'm-fabric-1', inboxId: inbox.id, subject: 'A letter for you', text: 'Fabric answer' };
+            const first = await t.ctx.agentMail.fabricReply(args);
+            await ok('a fabric reply to a stranger waits for the person, sending nothing', async () => {
+                assert.strictEqual(first.awaiting, true);
+                assert.ok(first.approvalId, 'the approval id');
+                assert.strictEqual(mail.state.sent.length, sentBefore, 'nothing was sent');
+                const ask = await approvals.get(t.ctx.s, owner, first.approvalId);
+                assert.strictEqual(ask.state, 'pending');
+                assert.strictEqual(ask.kind, 'send');
+                assert.ok(ask.summary.includes('stranger@example.com'), ask.summary);
+                assert.strictEqual((await runOf(t, 'm-fabric-1')).reply_state, 'awaiting_person');
+            });
+            const retry = await t.ctx.agentMail.fabricReply(args);
+            await ok('a retry of the same fabric reply finds the one approval, still sending nothing', async () => {
+                assert.strictEqual(retry.awaiting, true);
+                assert.strictEqual(retry.approvalId, first.approvalId);
+                assert.strictEqual(mail.state.sent.length, sentBefore);
+                const asks = await t.ctx.s.db.many("SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND kind = 'send'", [owner, agent.id]);
+                assert.strictEqual(asks.filter((a) => String((typeof a.payload === 'string' ? JSON.parse(a.payload) : a.payload).message_id) === 'm-fabric-1').length, 1);
+            });
+            mail.state.letters.set('m-fabric-own', letter(dana, { inbox, messageId: 'm-fabric-own', from: 'dana@openvibe.email' }));
+            const own = await t.ctx.agentMail.fabricReply({ ...args, peer: 'dana@openvibe.email', messageId: 'm-fabric-own' });
+            await ok('a fabric reply to the owner\'s own address sends at once, no approval', async () => {
+                assert.strictEqual(own.sent, true);
+                assert.strictEqual(mail.state.sent.length, sentBefore + 1);
+                assert.strictEqual(mail.state.sent.at(-1).to, 'dana@openvibe.email');
+                assert.strictEqual((await runOf(t, 'm-fabric-own')).reply_state, 'sent');
+            });
+        }
     } finally {
         await t.close();
         await mail.close();
