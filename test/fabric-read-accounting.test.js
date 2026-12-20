@@ -79,6 +79,56 @@ const event = (id, text) => ({ event_id: `ev${id}`, event_type: 'chat.message.cr
             const other = await t.get(`/api/v1/fabric/${agent}/read-accounting`, { as: bob });
             assert.equal(other.status, 404, 'another person gets the not-found answer');
         });
+
+        const agent2 = 'agt_01JZ0000000000000000000CCC';
+        await check('dedup is per agent: a second agent of the same owner keeps its own read_1', async () => {
+            await t.ctx.s.db.query(`INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, status, created_at, updated_at, face, voice, model_engine, model_id, computer, apps, memory_scope, level, is_vibe)
+                SELECT $2, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, status, created_at, updated_at, face, voice, model_engine, model_id, computer, apps, memory_scope, level, false FROM actor_agents WHERE id = $1`, [agent, agent2]);
+            await fabric.command(owner, agent2, 'configure', { sources: {}, policy: policy() });
+            const at = new Date().toISOString();
+            await t.ctx.s.db.query(`UPDATE actor_work_fabric SET state = state || jsonb_build_object('reads', $2::jsonb, 'tickets', $3::jsonb, 'meta', $4::jsonb) WHERE agent_id = $1`, [agent2,
+                JSON.stringify([{ id: 'read_1', seq: 1, at, ticket_id: 'tA', trigger_ids: ['x1'] }, { id: 'read_2', seq: 2, at, ticket_id: 'tB', trigger_ids: ['x2'] }]),
+                JSON.stringify({ tA: { id: 'tA', trigger_id: 'x1', state: 'ended', threads: [] } }),
+                JSON.stringify({ tA: { created_at: at, owned: [], read: ['x1'], reports: [], tasks: [], handbacks: [] } })]);
+            await fabric.command(owner, agent2, 'tick');
+            const mine2 = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1', [agent2]);
+            assert.equal(mine2, 2, 'both of the second agent reads mirrored, read_1 included');
+        });
+
+        await check('a retried report claims no second read', async () => {
+            const report = { ticket_id: ticketId, assignment_id: 'asg_1', state: 'ready', summary: 'Done', pr: null, tests_run: [], risks: [] };
+            await fabric.command(owner, agent, 'report', { ticket_id: ticketId, report, end: true, spent_usd: 0, task_id: 'tsk_retry_1', read_trigger_ids: [triggerId] });
+            await assert.rejects(
+                () => fabric.command(owner, agent, 'report', { ticket_id: ticketId, report, end: true, spent_usd: 0, task_id: 'tsk_retry_1', read_trigger_ids: [triggerId] }),
+                /ended/, 'the retried completion is refused once the ticket has ended');
+            const mirrored = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent, ticketId]);
+            assert.equal(mirrored, 1, 'still exactly one durable read row');
+        });
+
+        await check('30-day pruning erases the ticket reads from SQL and snapshot alike', async () => {
+            const state = (await fabric.snapshot(owner, agent)).state;
+            assert.equal(state.tickets[ticketId].state, 'ended', 'the reported ticket has ended');
+            const aged = JSON.parse(JSON.stringify(state));
+            aged.meta[ticketId].created_at = new Date(Date.now() - 40 * 86400000).toISOString();
+            await t.ctx.s.db.query('UPDATE actor_work_fabric SET state = $2::jsonb WHERE agent_id = $1', [agent, JSON.stringify(aged)]);
+            const pruned = (await fabric.snapshot(owner, agent)).state;
+            assert.ok(!pruned.tickets[ticketId], 'the aged ticket pruned');
+            assert.ok(!(pruned.reads || []).some((r) => r.ticket_id === ticketId), 'its reads leave the snapshot state');
+            const mirrored = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent, ticketId]);
+            assert.equal(mirrored, 0, 'and the SQL ledger');
+            assert.equal((await fabric.readAccounting(owner, agent)).totals.read_events, 0, 'read-accounting no longer reports it');
+        });
+
+        await check('manual deletion erases only that ticket reads, in SQL and snapshot', async () => {
+            await fabric.deleteTicket(owner, agent2, 'tA');
+            const sqlLeft = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent2, 'tA']);
+            assert.equal(sqlLeft, 0, 'tA reads erased from SQL');
+            const otherLeft = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent2, 'tB']);
+            assert.equal(otherLeft, 1, 'the other ticket reads stay');
+            const state2 = (await fabric.snapshot(owner, agent2)).state;
+            assert.ok(!(state2.reads || []).some((r) => r.ticket_id === 'tA'), 'tA reads erased from the snapshot');
+            assert.ok((state2.reads || []).some((r) => r.ticket_id === 'tB'), 'tB reads stay in the snapshot');
+        });
     } finally { await t.close(); }
     done();
 })().catch((err) => { process.stdout.write(`READ-ACCOUNTING FAIL: ${err && err.stack || err}\n`); process.exit(1); });

@@ -39,7 +39,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
         for (const r of state.reads || []) {
             if (Number(r.seq) <= lastRead) continue;
             await db.query(`INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+                VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (agent_id, id) DO NOTHING`,
             [r.id, agent, owner, Number(r.seq), r.ticket_id, r.trigger_ids || [], r.at || s.iso()]);
         }
         const lastLane = Number(await db.value('SELECT COALESCE(MAX(seq), 0) FROM actor_fabric_lane_changes WHERE agent_id = $1', [agent])) || 0;
@@ -83,6 +83,10 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 const triggerIds = new Set([ticket.trigger_id]);
                 const tasks = await db.many('SELECT task_id FROM actor_fabric_tasks WHERE owner = $1 AND agent_id = $2 AND ticket_id = $3', [owner, agent, ticketId]);
                 for (const task of tasks) await db.query('DELETE FROM tasks WHERE id = $1 AND requester = $2', [task.task_id, owner]);
+                // The ticket's reads go with it in both copies — the SQL ledger (and so the account
+                // export) and the snapshot state — or deleted work would keep its read accounting.
+                await db.query('DELETE FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2 AND ticket_id = $3', [agent, owner, ticketId]);
+                state.reads = (state.reads || []).filter(r => r.ticket_id !== ticketId);
                 delete state.tickets[ticketId]; delete state.meta[ticketId];
                 state.work = (state.work || []).filter(w => w.conversation !== `worker:${ticketId}` && w.payload?.ticket_id !== ticketId);
                 for (const thread of Object.values(state.threads || {})) {

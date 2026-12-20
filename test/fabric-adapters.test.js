@@ -114,6 +114,34 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.match(reply.args.text, /The test is fixed/); assert.equal(reply.args.key, 'report:tsk_1');
     });
 
+    await test('task end: initial and recovery runs claim the bound origin trigger as read', async () => {
+        const accepted = () => {
+            const e = new Engine(initial(), { now: 1000 });
+            e.configure({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['global'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix defects' }], sources: { chat: { allowed: ['alice'], bots: [], admission: {} } } } });
+            const t = { id: 'a', source: 'chat', actor: { source: 'chat', id: 'alice', kind: 'person' }, source_scope: 'global', threads: ['global'], occurred_at: '2026-11-09T12:00:00.000Z', text: 'Fix it', addresses_agent: 'mention' };
+            e.receive(t); const ev = e.start({ thread: 'global' });
+            return { e, k: e.decide({ evaluation: ev.id, decision: 'accept', scope: 'Fix it' }).ticket };
+        };
+        const endWith = async (state, ticketId, taskId, rowState) => {
+            const fabric = fakeFabric(state);
+            const s = { db: { maybe: async (sql) => sql.includes('actor_fabric_tasks')
+                ? { agent_id: AGENT, owner: OWNER, ticket_id: ticketId, trigger_ids: ['a'] }
+                : { state } } };
+            const a = createFabricAdapters({ s, config: {}, fabric, models: {} });
+            await a.onTaskState({ id: taskId, via: `agent:${AGENT}`, requester: OWNER, state: rowState, assignment_id: 'asg_1', result: { answer: 'Done' }, error_detail: 'boom', cost_usd: 0 });
+            return fabric.commands.find((c) => c.name === 'report');
+        };
+        const firstRun = accepted();
+        assert.deepEqual(firstRun.e.s.meta[firstRun.k.id].owned, ['a'], 'accepting the ticket owns its originating trigger');
+        const firstReport = await endWith(firstRun.e.s, firstRun.k.id, 'tsk_1', 'succeeded');
+        assert.deepEqual(firstReport.args.read_trigger_ids, ['a'], 'the initial run claims the message it consumed');
+        const recovery = accepted();
+        const failed = await endWith(recovery.e.s, recovery.k.id, 'tsk_1', 'failed');
+        assert.deepEqual(failed.args.read_trigger_ids, [], 'a failed run claims no read');
+        const recovered = await endWith(recovery.e.s, recovery.k.id, 'tsk_2', 'succeeded');
+        assert.deepEqual(recovered.args.read_trigger_ids, ['a'], 'the recovery run claims the bound origin trigger');
+    });
+
     await test('reportFor: failed and dropped are the executor\'s remaining report states', () => {
         assert.equal(reportFor({ id: 'tsk', state: 'failed', error_detail: 'the provider refused' }, { id: 'ticket' }).state, 'failed');
         assert.equal(reportFor({ id: 'tsk', state: 'cancelled' }, { id: 'ticket' }).state, 'dropped');
