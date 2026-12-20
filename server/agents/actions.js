@@ -29,6 +29,10 @@ function safeInput(input, { removeText = false } = {}) {
     for (const [k, v] of Object.entries(input && typeof input === 'object' ? input : {})) {
         if (SECRET_KEYS.has(k)) out[k] = '[redacted]';
         else if (removeText && k === 'text') out[k] = '[redacted]';
+        // Persisted evidence (removeText) keeps metadata only: no prompt/instruction text, and a command line
+        // shows its program and arg count, never a secret riding in an argument. Execution input is untouched.
+        else if (removeText && (k === 'prompt' || k === 'instruction')) out[k] = '[not shown]';
+        else if (removeText && k === 'argv' && Array.isArray(v)) out[k] = v.length > 1 ? [text(v[0], 120), `(+${v.length - 1} more args)`] : v.map((x) => text(x, 120));
         else if (k === 'files' && Array.isArray(v)) out[k] = v.slice(0, 20).map((f) => ({ path: text(f && f.path, 80), content: '[not shown]' }));
         else if (k === 'content' || k === 'text') out[k] = k === 'content' ? '[not shown]' : text(v, 300);
         else if (typeof v === 'string') out[k] = text(v, 300);

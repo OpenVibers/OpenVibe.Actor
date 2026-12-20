@@ -2,6 +2,8 @@
 
 const crypto = require('crypto');
 const { LANES, LOCAL, DESK } = require('./lanes');
+// The attached-session machine shape the actual handoff accepts (agents/computers.js isSession): run:ses_ + 26 Crockford chars.
+const OPEN_VIBE_SESSION = /^run:ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
@@ -343,7 +345,10 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             if (!a.enabled) fail('This Actor is paused.', 409);
             const existing = await s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 AND answered IS NULL ORDER BY created_at LIMIT 1', [taskId]);
             if (existing) return existing;
-            const w = await waits.create({ taskId, requester: r.owner, source: 'time', seconds: 6 * 3600, onTimeout: 'fail', line: plain(text, 200) });
+            // The wait line is echoed into the day journal (and the run's persisted output) as 'Waiting: …':
+            // for an approval it must stay generic safe metadata, never the raw step summary (which can quote
+            // a command line or typed text). The ask itself still shows the owner the full summary.
+            const w = await waits.create({ taskId, requester: r.owner, source: 'time', seconds: 6 * 3600, onTimeout: 'fail', line: kind === 'approve_action' ? 'your approval to act' : plain(text, 200) });
             return s.db.maybe(`INSERT INTO actor_day_asks (id,actor_id,goal_id,owner,task_id,wait_id,kind,text,options,action_hash,created_at,session_id,evidence)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb) RETURNING *`,
             [s.newId('ask'), r.actor_id, r.goal_id, r.owner, taskId, w.id, kind === 'sign_in' ? 'do_yourself' : kind, text, JSON.stringify(options), actionHash, s.iso(), kind === 'sign_in' ? input.session_id : null, JSON.stringify(input.evidence || null)]);
@@ -353,8 +358,13 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     async function notify(q) {
         const claimed = await s.db.maybe('UPDATE actor_day_asks SET notified_at=$2 WHERE id=$1 AND notified_at IS NULL RETURNING id', [q.id, s.iso()]);
-        if (claimed) await journal(await run(q.task_id), q.text);
-        if (claimed && notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: q.text, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
+        if (!claimed) return;
+        // Journal rows and notices persist (and leave the machine): safe metadata only, never the raw ask text,
+        // whose step summary can quote a command line or typed text. The ask itself still shows the owner the
+        // full summary in the app. Other asks keep their text with token-shaped secrets cleaned out.
+        const safe = q.kind === 'approve_action' ? 'An action is waiting for your approval.' : require('../agent-ui/redact').clean(q.text);
+        await journal(await run(q.task_id), safe);
+        if (notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: safe, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
     }
     async function answer(owner, id, body, decline = false) {
         const q = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
@@ -396,7 +406,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (DESK.includes(name)) {
             if (r.computer.kind === 'none') return { text: 'No computer is selected for this Actor.', isError: true };
             if (r.computer.kind === 'link' && input.machine !== r.computer.machine_id) return { text: 'Use only the Link computer your person selected.', isError: true };
-            if (r.computer.kind === 'openvibe' && input.machine && input.machine !== 'any' && !String(input.machine).startsWith('run:ses_')) return { text: 'Use the OpenVibe computer selected for this Actor.', isError: true };
+            if (r.computer.kind === 'openvibe' && input.machine && input.machine !== 'any' && !OPEN_VIBE_SESSION.test(String(input.machine))) return { text: 'Use the OpenVibe computer selected for this Actor.', isError: true };
         }
         if (name === 'hand_to_person') return { approved: true };
         if (tool.acts !== true || LOCAL.has(name)) return null;
@@ -409,8 +419,11 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         }
         const act = require('../agents/actions');
         const step = act.stepFor(name, input);
-        // Evidence is the step's redacted payload, never the raw input: typed or filled secrets must not reach the approvals table.
-        const evidence = step ? step.payload : act.safeInput(input, { removeText: true });
+        // Persisted evidence is safe metadata only, never the raw input or the raw step payload: typed or filled
+        // secrets, prompts and command-line arguments must not reach the approvals table. The step still
+        // executes from the original input once approved. The step target stays out too: for a run or muse step
+        // it embeds the command line / prompt verbatim, which is exactly what must not persist here.
+        const evidence = step ? { kind: step.kind, act: step.act, ...(step.category ? { category: step.category } : {}), input: act.safeInput(step.payload, { removeText: true }) } : act.safeInput(input, { removeText: true });
         return ask(taskId, { kind: 'approve_action', text: step ? step.summary : `Allow this step: ${tool.description.split('.')[0]}?`, options: ['Approve', 'Decline'], evidence: { text: plain(JSON.stringify(evidence), 2000) } }, hash);
     }
     async function tick() {
