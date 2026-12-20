@@ -247,6 +247,23 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * "succeeded" while its trigger's card still said "0 runs" would be a state that never existed;
      * PGlite, which keeps every statement in order, would never have shown it.
      */
+    // Session reports in flight (item 30): sends run off the ending path; flushReports() lets shutdown
+    // (and tests) wait for them. A duplicate is harmless — Report answers the existing report per ref.
+    const pendingReports = new Set();
+    function reportEnded(saved) {
+        if (!reportClient || !saved) return;
+        let payload = null;
+        try { payload = buildActorReport(saved, s.iso ? s.iso() : new Date().toISOString()); }
+        catch (err) { log.warn && log.warn('[Actor] session report build:', saved.id, (err && err.message) || err); return; }
+        if (!payload) return;
+        const p = Promise.resolve()
+            .then(() => reportClient.send(payload))
+            .catch((err) => log.warn && log.warn('[Actor] session report:', saved.id, (err && err.message) || err))
+            .finally(() => pendingReports.delete(p));
+        pendingReports.add(p);
+    }
+    async function flushReports() { await Promise.allSettled([...pendingReports]); }
+
     // The receipt calls of each task in flight (execute's receiptCalls): the turn's end writes its receipt with its state.
     const turnReceipts = new Map();
     async function setState(id, state, { agentForEvent, ...patch } = {}) {
@@ -276,9 +293,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (day && row) await day.taskState(row);
         const saved = await store.updateTask(s, id, { state, ...patch });
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
-        // The session report (item 30): one ended standalone task is one report to OpenVibe.Report,
-        // idempotent there per (source, task ref). Never able to fail the task it describes.
-        if (ended && reportClient && saved) await reportClient.send(buildActorReport(saved, s.iso ? s.iso() : new Date().toISOString())).catch((err) => log.warn && log.warn('[Actor] session report:', id, (err && err.message) || err));
+        // The session report (item 30): one ended task is one report to OpenVibe.Report, idempotent
+        // there per (source, task ref). Fire-and-forget on purpose: two remote requests (the token
+        // fetch, then the POST) must never delay stream/token cleanup, webhooks or cancellation
+        // behind a stalled Network/Report; the client retries transient failures itself.
+        if (ended && saved) reportEnded(saved);
         if (ended) runTokens.drop(id);
         if (ended) stream.end(id);
         // The agent improves its own skills (Teach, plan §AD.33): a run that used one of the person's skills and failed
@@ -1211,6 +1230,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (!checkpoints || !checkpoints.enabled) {
             const failed = await store.failInterrupted(s);
             for (const id of failed) await enqueueFailed(id);
+            // Boot recovery ends these tasks outside setState: their session reports go out from here.
+            for (const id of failed) reportEnded(await store.getTask(s, id).catch(() => null));
             return { resumed: [], failed, requeued: [] };
         }
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
@@ -1245,6 +1266,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
         const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
         for (const id of [...gone, ...lost]) await enqueueFailed(id);
+        for (const id of [...gone, ...lost]) reportEnded(await store.getTask(s, id).catch(() => null));
         return { resumed, failed: [...gone, ...lost], requeued };
     }
 
@@ -1302,7 +1324,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setState, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setState, flushReports, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
