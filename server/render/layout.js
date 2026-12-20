@@ -94,11 +94,11 @@ function renderPage(o) {
     return shell.page({
         name: NAME,
         lang: 'en',
-        title: o.title || `${NAME}: your agent for everything`,
+        title: o.title || `${NAME}: AI Agents That Do Your Tasks`,
         titleSuffix: o.title ? ` · ${NAME}` : '',
         siteName: NAME,
         // At most 160 characters, so search results show it whole.
-        description: o.description || 'Give a task in plain words. Actor picks the best agent for it, ours or another platform\'s, checks the answer and shows the cost and why.',
+        description: o.description || 'An AI agent that does your tasks: give work in plain words, Actor picks the best agent for it, checks the answer and shows the cost and why.',
         canonical,
         robots: o.index ? 'index, follow' : 'noindex, nofollow',
         // A page with a Markdown twin (o.agent) advertises it in the head and the Link header; the twin itself
