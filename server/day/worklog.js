@@ -46,9 +46,28 @@ function createWorklog(ctx) {
         return row;
     }
 
-    async function list(owner, teamId) {
+    // Newest first, paged by the seq cursor: without it the 101st line pushes the oldest (and its
+    // resolution) out of reach. Order is seq, not id/created_at, so lines appended in the same
+    // millisecond still read back in exact append order.
+    async function list(owner, teamId, { limit = 100, before = null } = {}) {
         const team = teamOf(teamId);
-        return s.db.many('SELECT * FROM actor_work_log WHERE owner = $1 AND team_id = $2 ORDER BY id DESC LIMIT 100', [owner, team]);
+        const lim = Number(limit);
+        if (!Number.isInteger(lim) || lim < 1 || lim > 200) fail('A page is 1-200 lines.');
+        const where = ['owner = $1', 'team_id = $2'];
+        const args = [owner, team];
+        if (before != null && String(before) !== '') {
+            const b = Number(before);
+            if (!Number.isInteger(b) || b < 1) fail('That page cursor is not one of ours.');
+            args.push(b); where.push(`seq < $${args.length}`);
+        }
+        args.push(lim + 1);
+        const rows = await s.db.many(`SELECT * FROM actor_work_log WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT $${args.length}`, args);
+        const items = rows.slice(0, lim);
+        return { items, next_cursor: rows.length > lim ? items[items.length - 1].seq : null };
+    }
+
+    async function detail(owner, teamId, id) {
+        return ownEntry(owner, teamId, id);
     }
 
     async function ownEntry(owner, teamId, id) {
@@ -59,11 +78,15 @@ function createWorklog(ctx) {
         return row;
     }
 
+    // A lost race (a concurrent dispute/settle landed first) answers 409 naming the CURRENT state,
+    // never a stale copy of the row as first read.
     async function dispute(owner, teamId, id) {
         const row = await ownEntry(owner, teamId, id);
         if (row.state !== 'open') fail(`This entry is ${row.state}; only an open entry can be disputed.`, 409);
         const [done] = await s.db.many("UPDATE actor_work_log SET state = 'disputed' WHERE id = $1 AND state = 'open' RETURNING *", [row.id]);
-        return done || row;
+        if (done) return done;
+        const cur = await ownEntry(owner, teamId, id);
+        fail(`This entry is ${cur.state}; only an open entry can be disputed.`, 409);
     }
 
     async function settle(owner, teamId, id, resolution) {
@@ -73,10 +96,12 @@ function createWorklog(ctx) {
         const [done] = await s.db.many(
             "UPDATE actor_work_log SET state = 'settled', resolution = $2, settled_at = $3 WHERE id = $1 AND state IN ('open','disputed') RETURNING *",
             [row.id, text, s.iso()]);
-        return done || fail('This entry is already settled.', 409);
+        if (done) return done;
+        const cur = await ownEntry(owner, teamId, id);
+        fail(`This entry is ${cur.state}.`, 409);
     }
 
-    return { append, list, dispute, settle };
+    return { append, list, detail, dispute, settle };
 }
 
 module.exports = { createWorklog };

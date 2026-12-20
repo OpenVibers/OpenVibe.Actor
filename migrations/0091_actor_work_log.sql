@@ -4,6 +4,7 @@
 -- only by the team owner with a written resolution kept beside the entries. Day-team enrollment (#850) names the
 -- teams this keys on; the log itself keys on (owner, team_id) text so it needs no FK to that in-flight table.
 CREATE TABLE IF NOT EXISTS actor_work_log (
+    seq bigint GENERATED ALWAYS AS IDENTITY,
     id text PRIMARY KEY,
     owner text NOT NULL,
     team_id text NOT NULL,
@@ -15,4 +16,4 @@ CREATE TABLE IF NOT EXISTS actor_work_log (
     created_at timestamptz NOT NULL,
     settled_at timestamptz
 );
-CREATE INDEX IF NOT EXISTS actor_work_log_team ON actor_work_log (owner, team_id, id DESC);
+CREATE INDEX IF NOT EXISTS actor_work_log_team ON actor_work_log (owner, team_id, seq DESC);
