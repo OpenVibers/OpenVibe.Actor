@@ -452,11 +452,11 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
     }
     function waitingStrip(w) {
         const total = w.nApprovals + w.nProposals;
-        if (!total) return html`<section class="ct-waiting" data-ct-waiting hidden></section>`;
+        if (!total) return html`<section class="ct-waiting" data-ct-queue hidden></section>`;
         const parts = [];
         if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
         if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
-        return html`<section class="ct-waiting" data-ct-waiting aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h">Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
+        return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h">Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
 <ul class="ct-waiting-list">${w.approvalRows.map((a) => html`<li class="ct-waiting-item"><a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a><form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="decline">Decline</button></form></li>`)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
 ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
