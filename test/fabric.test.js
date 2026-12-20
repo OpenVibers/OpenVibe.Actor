@@ -68,6 +68,28 @@ test('002 Observe default: would-accept is audit only, with no worker or reply',
     const d = e.decide({ evaluation: ev.id, decision: 'accept', assessment: good() }).decision;
     assert.equal(d.decision, 'ignore'); assert.equal(d.would_accept, true); assert(!e.s.work.some(w => ['launch', 'reply'].includes(w.kind)));
 });
+test('002 Lane inheritance: global auto never promotes an unlabelled lane; promote() is the only way in', () => {
+    const e = engine(), c = cfg();
+    delete c.policy.rules[0].mode;   // global auto, lane unlabelled: the lane stays in observe
+    e.configure(c);
+    e.receive(trigger('a', { addresses_agent: 'none' })); const ev = e.start({ thread: 'room' });
+    const d = e.decide({ evaluation: ev.id, decision: 'accept', assessment: good() }).decision;
+    assert.equal(d.decision, 'ignore'); assert.equal(d.would_accept, true);
+    assert(!e.s.work.some(w => ['launch', 'reply'].includes(w.kind)), 'nothing launched under global auto alone');
+    assert.equal(e.s.observe.at(-1).mode, 'observe');
+    // The owner promotes the lane after reading its observe record; the same assessment now launches.
+    assert.equal(e.promote({ lane: 'fix' }).mode, 'auto');
+    assert.equal(e.s.policy.mode, 'auto');
+    e.receive(trigger('b', { addresses_agent: 'none', text: 'Fix the broken test again' }));
+    const ev2 = e.start({ thread: 'room' });
+    const a2 = good(); a2.direction.evidence[0].trigger_id = 'b';
+    const k = e.decide({ evaluation: ev2.id, decision: 'accept', assessment: a2 }).ticket;
+    assert.equal(k.mandate.strength, 'inferred');
+    assert.ok(e.s.work.some(w => w.kind === 'launch'), 'the promoted lane launches');
+    // Demoting the only auto lane returns the whole agent to observe in the same policy change.
+    e.demote({ lane: 'fix', reason: 'test demotion' });
+    assert.equal(e.s.policy.mode, 'observe');
+});
 test('002 Routing: ignored-from-card skips assessment and cannot accept', () => {
     const e = engine(); e.receive(trigger('a', { addresses_agent: 'none' })); const ev = e.start({ thread: 'room' });
     assert.throws(() => e.decide({ evaluation: ev.id, decision: 'accept', ignored_from_card: true, reason: 'unrelated' }));
