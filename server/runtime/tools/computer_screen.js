@@ -43,7 +43,6 @@ module.exports = {
             }
         }
         const data = await lookAtScreen(person, a, ctx, core);
-        const sources = data && data.watching && data.watching.label ? [{ title: data.watching.label }] : [];
-        return { text: json(data), data, sources };
+        return { text: json(data), data, sources: [], watching: (data && data.watching) || null, artifacts: Array.isArray(data && data.artifacts) ? data.artifacts : [] };
     },
 };

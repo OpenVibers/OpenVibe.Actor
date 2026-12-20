@@ -325,7 +325,14 @@ function normalize(out) {
     const computer = out.computer === null ? null : out.computer && typeof out.computer === 'object' && !Array.isArray(out.computer)
         ? Object.fromEntries(['session_id', 'machine', 'where', 'cost_hint'].filter((k) => out.computer[k] != null).map((k) => [k, String(out.computer[k]).slice(0, 200)]))
         : undefined;
-    return { text, data, sources, artifacts, refs, isError: out.isError === true, secret: out.secret === true, park, ...(computer !== undefined ? { computer } : {}) };
+    // What the result was looking at, by name (item 16): carried apart from sources, which are URL citations
+    // only — a file or window name has no URL and must not be dropped (or dressed up as a citation). A result
+    // that failed (data.error) names nothing. Only the display fields are kept, clipped.
+    const watchingRaw = data && typeof data === 'object' && data.error ? null : (out.watching && typeof out.watching === 'object' ? out.watching : (data && typeof data === 'object' ? data.watching : null));
+    const watching = watchingRaw && typeof watchingRaw.label === 'string' && watchingRaw.label.trim()
+        ? { surface: String(watchingRaw.surface || '').slice(0, 20), label: watchingRaw.label.slice(0, 200), detail: String(watchingRaw.detail || '').slice(0, 300) }
+        : null;
+    return { text, data, sources, artifacts, refs, isError: out.isError === true, secret: out.secret === true, park, watching, ...(computer !== undefined ? { computer } : {}) };
 }
 
 module.exports = { createRegistry, validateTool, allowedBy, normalize, SCOPES, MAX_TIMEOUT_MS, DEFAULT_TIMEOUT_MS };

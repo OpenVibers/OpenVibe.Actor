@@ -20,8 +20,8 @@ module.exports = {
         if (!core.pcs.enabled || !person) return { text: json({ error: 'computers are only for a signed-in person\'s task' }), isError: true };
         const data = await core.pcs.read(person, input.machine, input.path, { offset: input.offset, signal: ctx.signal });
         // The file by name (its watching label when the machine sends one, else its basename), for the Now card.
-        // A local path is not a citation link: the source carries the name only, never the machine's path.
-        const title = data && !data.error ? ((data.watching && data.watching.label) || String(input.path || '').split(/[\\/]/).pop() || '') : '';
-        return { text: json(data), data, sources: title ? [{ title }] : [] };
+        // The name rides as watching, apart from sources: a local path is not a URL citation.
+        const label = data && !data.error ? ((data.watching && data.watching.label) || String(input.path || '').split(/[\\/]/).pop() || '') : '';
+        return { text: json(data), data, sources: [], watching: label ? { surface: 'file', label, detail: '' } : null };
     },
 };

@@ -94,6 +94,13 @@ const as = { requester: `user:${ME}` };
         const file = JSON.parse(await t.call('computer_read', { machine: PC, path: '/home/me/notes.md' }, as));
         assert.strictEqual(file.text, 'hello notes\n');
         assert.deepStrictEqual(file.watching, { surface: 'file', label: 'notes.md', detail: '/home/me/notes.md' }, 'the file\'s watching name passes through');
+        // Through the real registry normalizer (round 3): watching rides apart from URL citations, a title-only
+        // source never becomes a citation, and a failed result names nothing.
+        const { normalize } = require('../server/runtime/tools');
+        assert.deepStrictEqual(normalize({ data: { path: '/x/notes.md', watching: { surface: 'file', label: 'notes.md', detail: '/x/notes.md' } } }).watching,
+            { surface: 'file', label: 'notes.md', detail: '/x/notes.md' });
+        assert.equal(normalize({ data: { error: 'no such file' }, watching: { surface: 'file', label: 'notes.md' } }).watching, null, 'a failed read records no name');
+        assert.deepStrictEqual(normalize({ data: {}, sources: [{ title: 'No URL' }] }).sources, [], 'a name without a URL is not a citation');
         const git = JSON.parse(await t.call('computer_run', { machine: PC, argv: ['git', 'status'], cwd: '/home/me' }, as));
         assert.deepStrictEqual([git.exit_code, git.stdout], [0, 'On branch main\n']);
         const sent = bot.calls.find((c) => c.method === 'POST' && c.body.kind === 'exec');

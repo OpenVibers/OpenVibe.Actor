@@ -10,6 +10,10 @@ const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').t
 // What a result was looking at, by name: the page title (a post names itself), the file, the window. The sources
 // ride the output event (ui_sources); only the name is kept, as display text for the owner's own Now card.
 const namedLooking = (e) => {
+    // The result's own watching name first (file, window, page): it rides apart from URL citations, which a
+    // file or window name is not. A citation title is the fallback; a bare address is stripped to origin+path.
+    const wl = e && e.watching && typeof e.watching.label === 'string' ? plain(e.watching.label, 300) : '';
+    if (wl) return wl;
     const s = e && Array.isArray(e.ui_sources) ? e.ui_sources[0] : null;
     if (!s) return '';
     const title = plain(s.title, 300);
@@ -209,8 +213,8 @@ function createDay(ctx) {
             const cost = Math.max(0, Number(extra.cost_usd == null ? totals.cost_usd : extra.cost_usd) - Number(totals.recorded));
             // A screen look journalled twice (the day.screen row, then its tool_result) is one step: fold the
             // result's cost and name into the row that already holds this picture, instead of a second row.
-            if (extra.foldThumbnail) {
-                const held = await s.db.maybe("SELECT id FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'media_id'=$2 ORDER BY id DESC LIMIT 1", [r.task_id, extra.foldThumbnail]);
+            if (extra.foldUrl) {
+                const held = await s.db.maybe("SELECT id FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'url'=$2 ORDER BY id DESC LIMIT 1", [r.task_id, extra.foldUrl]);
                 if (held) {
                     await s.db.query('UPDATE actor_day_journal SET looking_at=$2,cost_usd=cost_usd+$3 WHERE id=$1', [held.id, extra.looking_at || null, cost]);
                     return;
@@ -351,9 +355,9 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         // without a name. Repeated and overlapping results dedupe inside journal()'s serialised charge.
         if (e.step === 'tool_result' && LOOKING_TEXT[e.tool]) {
             const named = e.is_error ? '' : namedLooking(e);
-            const image = (e.artifacts || []).find((x) => x.media_id);
+            const image = (e.artifacts || []).find((x) => x && x.url);
             if (e.tool === 'computer_screen') {
-                if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id }, ...(named ? { looking_at: named } : {}), foldThumbnail: image.media_id, dedupeLooking: !!named });
+                if (image) await journal(r, 'Looked at the screen.', { thumbnail: image, ...(named ? { looking_at: named } : {}), foldUrl: image.url, dedupeLooking: !!named });
                 else if (named) await journal(r, 'Looked at the screen.', { looking_at: named, dedupeLooking: true });
             } else if (named) {
                 await journal(r, LOOKING_TEXT[e.tool], { looking_at: named, dedupeLooking: true });

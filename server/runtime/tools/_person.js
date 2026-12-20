@@ -121,12 +121,6 @@ async function lookAtScreen(person, a, ctx, core) {
     // What the agent last saw, for the person's own task page (in memory only).
     const desks = ctx.state && ctx.state.desks;
     if (desks && desks.taskId) looks.put(desks.taskId, shot);
-    if (ctx.day && ctx.artifacts && ctx.artifacts.available) {
-        const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
-            .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
-        const artifact = await ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
-        await ctx.day.screen(ctx.taskId, artifact, (shot.watching && shot.watching.label) || a.question);
-    }
     const question = String(a.question || '').trim().slice(0, 500) || 'Describe what is on the screen: the windows, what each shows, and any message or error in full.';
     const r = await ctx.models.chat({
         tier: 'vision',
@@ -137,8 +131,18 @@ async function lookAtScreen(person, a, ctx, core) {
         maxTokens: 900, signal: ctx.signal,
     });
     if (ctx.meter) await ctx.meter(r.cost_usd);
+    // Journal the look only once vision has answered (a failed look records no step), and hand the picture back
+    // as an artifact so the tool_result event folds its window name into this row instead of adding another.
+    let artifact = null;
+    if (ctx.day && ctx.artifacts && ctx.artifacts.available) {
+        const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
+            .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
+        artifact = await ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
+        await ctx.day.screen(ctx.taskId, artifact, (shot.watching && shot.watching.label) || a.question);
+    }
     return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height,
-        ...(shot.watching ? { watching: shot.watching } : {}), answer: (r.text || '').trim() || 'The vision model gave no answer.' };
+        ...(shot.watching ? { watching: shot.watching } : {}), ...(artifact ? { artifacts: [artifact] } : {}),
+        answer: (r.text || '').trim() || 'The vision model gave no answer.' };
 }
 
 /**

@@ -43,7 +43,7 @@ async function until(fn) {
         assert.equal(await rows(), 0);
 
         const pageResult = { kind: 'output', step: 'tool_result', tool: 'computer_browser',
-            ui_sources: [{ title: 'My Post', url: 'https://blog.example/@ada/my-post' }] };
+            watching: { surface: 'page', label: 'My Post', detail: 'blog.example' } };
         await t.ctx.day.event(id, pageResult);
         assert.equal(await looking(), 'My Post', 'the Now card names the post, not the tool input');
         assert.equal(await rows(), 1, 'the named result is the one journal step');
@@ -68,15 +68,16 @@ async function until(fn) {
 
         // A file result names the file by name only (no machine path is stored).
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_read',
-            ui_sources: [{ title: 'notes.txt' }] });
+            watching: { surface: 'file', label: 'notes.txt', detail: '' } });
         assert.equal(await looking(), 'notes.txt');
         assert.equal(await rows(), 3);
 
         // A screen look is one step: the result folds its window name into the picture's row.
-        await t.ctx.day.screen(id, { media_id: 'med_1' }, 'what is on screen?');
+        const shot = { kind: 'image', name: 'screen-1.webp', mime: 'image/webp', url: 'https://actor.test/screen-1.webp' };
+        await t.ctx.day.screen(id, shot, 'what is on screen?');
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
-            artifacts: [{ media_id: 'med_1' }], ui_sources: [{ title: 'Editor — notes.txt' }] });
-        const screenRows = await t.ctx.s.db.many("SELECT * FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'media_id'='med_1'", [id]);
+            artifacts: [shot], watching: { surface: 'window', label: 'Editor — notes.txt', detail: '' } });
+        const screenRows = await t.ctx.s.db.many("SELECT * FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'url'=$2", [id, shot.url]);
         assert.equal(screenRows.length, 1, 'one row per screen picture');
         assert.equal(screenRows[0].looking_at, 'Editor — notes.txt', 'the window name replaces the question');
         assert.equal(await looking(), 'Editor — notes.txt');
