@@ -24,6 +24,20 @@ function loadCollector() {
     }
 }
 
+/**
+ * The route template of a request, with the mount in front of it: a route of the /api/v1/fabric router is
+ * "/api/v1/fabric/..." and not "/...", so the ingest does not merge two unrelated routes into one. A route
+ * that is a pattern (a regular expression) is not a template and is left to the collector.
+ */
+function routeTemplateOf(req) {
+    const path = req?.route?.path;
+    if (path == null) return null;
+    const one = Array.isArray(path) ? path[0] : path;
+    if (one instanceof RegExp) return null;
+    const base = typeof req?.baseUrl === 'string' ? req.baseUrl : '';
+    return base + String(one);
+}
+
 /** The site the events are counted for: this service's own host. */
 function siteOf(config) {
     try {
@@ -66,6 +80,9 @@ function createAnalyticsCollector({ config, fetchImpl = globalThis.fetch, log = 
             // The client's own address, as the trusted proxy reports it (app.set('trust proxy')): behind the proxy
             // every visitor shares one socket address, and two visitors must not become one.
             clientIp: (req) => req?.ip || req?.socket?.remoteAddress || null,
+            // The route template with its mount in front of it: a route of the /api/v1/fabric router is
+            // "/api/v1/fabric/...", not "/...", so the ingest does not merge two unrelated routes into one.
+            describeRequest: (req) => ({ route: routeTemplateOf(req) }),
             getServiceToken: async () => {
                 if (!tokens) throw new Error('Actor has no service token (OV_OAUTH_CLIENT_SECRET / Network internal URL), so analytics cannot be sent');
                 const headers = await tokens.authHeaders();

@@ -58,14 +58,21 @@ async function until(fn, ms = 8000) {
         await ask(t.base, '/openapi.json', { 'x-forwarded-for': '203.0.113.6', 'user-agent': 'Mozilla/5.0' });
         // The expert site's page view: the same process, another site.
         await ask(t.base, '/experts', { host: 'openvibe.expert', 'user-agent': 'Mozilla/5.0' });
+        // A route of a mounted router: the ingest must see the whole path.
+        await ask(t.base, '/api/v1/agent-systems', { 'x-forwarded-for': '203.0.113.5', 'user-agent': 'Mozilla/5.0' });
 
         await t.ctx.analytics.flush();
-        await until(() => events.length >= 2);
+        await until(() => events.length >= 3);
 
         await check('the requests of the site are counted, the expert page view is not', () => {
-            assert.equal(events.length, 2, 'two requests were answered, two events were sent');
-            assert.ok(events.every((e) => e.route === '/openapi.json'), 'the API document is counted like any other request');
+            assert.equal(events.length, 3, 'three requests were answered, three events were sent');
+            assert.equal(events.filter((e) => e.route === '/openapi.json').length, 2, 'the API document is counted like any other request');
             assert.equal(events[0].site, 'openvibe.actor', 'the events are counted for Actor');
+        });
+        await check('a route of a mounted router keeps its mount', () => {
+            const mounted = events.find((e) => e.route && e.route.startsWith('/api/v1'));
+            assert.ok(mounted, 'the mounted route is counted with its full path');
+            assert.equal(mounted.route, '/api/v1/agent-systems', 'and not the router-relative path');
         });
         await check('two clients behind the proxy are two visitors', () => {
             assert.ok(events[0].visitor && events[1].visitor, 'a visitor is counted');
