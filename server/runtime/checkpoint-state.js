@@ -144,7 +144,6 @@ function restore(snap) {
         depth: 0,
         tools: [],
         allow: new Set(Array.isArray(snap.allow) ? snap.allow : []),
-        fixedTier: false,
         brain: {
             understanding: clone(b.understanding || null),
             kind: b.kind || 'answer',
