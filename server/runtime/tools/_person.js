@@ -125,7 +125,7 @@ async function lookAtScreen(person, a, ctx, core) {
         const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
             .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
         const artifact = await ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
-        await ctx.day.screen(ctx.taskId, artifact, a.question);
+        await ctx.day.screen(ctx.taskId, artifact, (shot.watching && shot.watching.label) || a.question);
     }
     const question = String(a.question || '').trim().slice(0, 500) || 'Describe what is on the screen: the windows, what each shows, and any message or error in full.';
     const r = await ctx.models.chat({
@@ -137,7 +137,8 @@ async function lookAtScreen(person, a, ctx, core) {
         maxTokens: 900, signal: ctx.signal,
     });
     if (ctx.meter) await ctx.meter(r.cost_usd);
-    return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height, answer: (r.text || '').trim() || 'The vision model gave no answer.' };
+    return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height,
+        ...(shot.watching ? { watching: shot.watching } : {}), answer: (r.text || '').trim() || 'The vision model gave no answer.' };
 }
 
 /**

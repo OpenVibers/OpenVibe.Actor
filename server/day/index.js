@@ -7,6 +7,15 @@ const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+// What a result was looking at, by name: the page title (a post names itself), the file, the window. The sources
+// ride the output event (ui_sources); only the name is kept, as display text for the owner's own Now card.
+const namedLooking = (e) => {
+    const s = e && Array.isArray(e.ui_sources) ? e.ui_sources[0] : null;
+    return s ? plain(s.title || s.url, 300) : '';
+};
+const LOOKING_TEXT = { read_page: 'Reading a page.', search_web: 'Looking for useful information.',
+    search_openvibe: 'Looking for useful information.', computer_read: 'Reading a file.',
+    computer_browser: 'Looking at the browser.', computer_screen: 'Looked at the screen.' };
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const date = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => date(ms).slice(0, 10);
@@ -313,14 +322,22 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const r = await run(taskId);
         if (!r) return;
         // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
-        if (e.step === 'tool_call' && ['read_page', 'search_web', 'search_openvibe', 'computer_browser', 'computer_read'].includes(e.tool)) {
-            const text = e.tool === 'read_page' ? 'Reading a page.' : e.tool.startsWith('search') ? 'Looking for useful information.' : e.tool === 'computer_read' ? 'Reading a file.' : 'Looking at the browser.';
-            await journal(r, text, { looking_at: plain(e.input, 300) });
+        if (e.step === 'tool_call' && LOOKING_TEXT[e.tool] && e.tool !== 'computer_screen') {
+            await journal(r, LOOKING_TEXT[e.tool], { looking_at: plain(e.input, 300) });
         }
         if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
-        if (e.step === 'tool_result' && e.tool === 'computer_screen') {
+        if (e.step === 'tool_result' && !e.is_error && LOOKING_TEXT[e.tool]) {
+            // The result names what it looked at; that name, not the tool input, is the Now card's line. The same
+            // name twice in a row adds no step (the card already shows it).
+            const named = namedLooking(e);
             const image = (e.artifacts || []).find((x) => x.media_id);
-            if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id } });
+            if (e.tool === 'computer_screen') {
+                if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id }, ...(named ? { looking_at: named } : {}) });
+                else if (named) await journal(r, 'Looked at the screen.', { looking_at: named });
+            } else if (named) {
+                const latest = await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [taskId]);
+                if (!latest || plain(latest.looking_at, 300) !== named) await journal(r, LOOKING_TEXT[e.tool], { looking_at: named });
+            }
         }
     }
     async function screen(taskId, artifact, question) {

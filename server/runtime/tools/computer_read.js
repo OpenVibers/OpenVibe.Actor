@@ -19,6 +19,8 @@ module.exports = {
         const person = personOf(ctx.requester);
         if (!core.pcs.enabled || !person) return { text: json({ error: 'computers are only for a signed-in person\'s task' }), isError: true };
         const data = await core.pcs.read(person, input.machine, input.path, { offset: input.offset, signal: ctx.signal });
-        return { text: json(data), data };
+        // The file by name (its watching label when the machine sends one, else its basename), for the Now card.
+        const title = data && !data.error ? ((data.watching && data.watching.label) || String(input.path || '').split(/[\\/]/).pop() || '') : '';
+        return { text: json(data), data, sources: title ? [{ url: input.path, title }] : [] };
     },
 };
