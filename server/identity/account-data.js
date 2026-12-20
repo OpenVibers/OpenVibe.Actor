@@ -25,6 +25,11 @@ const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
  * store `user:usr_…` (server/tasks/store.js takes the requester straight from the principal).
  */
 const TABLES = [
+    // The teams a person named on their Actor day and the people they enrolled in them (A10, migration 0089):
+    // enrollment only, but the rows name the owner and each member, so both go with the person — members first,
+    // so their rows are counted and exported before the team's own cascade takes them.
+    { table: 'actor_day_team_members', subject: 'subject', value: (usr) => `user:${usr}`, file: 'day-team-members.json', erase: 'delete' },
+    { table: 'actor_day_teams', subject: 'owner', value: (usr) => `user:${usr}`, file: 'day-teams.json', erase: 'delete' },
     ...['actor_day_earnings', 'actor_day_asks', 'actor_day_journal', 'actor_day_messages', 'actor_day_usage', 'actor_day_runs', 'actor_day_goals', 'actors'].map((table) => ({
         table, subject: 'owner', value: (usr) => `user:${usr}`, file: table + '.json', erase: 'delete',
     })),
