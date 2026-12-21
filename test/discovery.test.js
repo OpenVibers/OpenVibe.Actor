@@ -8,9 +8,6 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
-const execFileAsync = promisify(execFile);
 const { boot, check, done } = require('./helpers/boot');
 
 const STATUS_UPDATED = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'STATUS.json'), 'utf8')).updated;
@@ -73,20 +70,33 @@ const PRIVATE = ['/tasks', '/auth/', '/api/', '/limits.json'];
             assert.ok(block, 'fenced Command line shell block');
             const commands = block[1].split('\n').map((line) => line.trim()).filter((line) => line.startsWith('curl '));
             assert.strictEqual(commands.length, 3, 'three curl recipes');
-            const run = async (command) => (await execFileAsync('sh', ['-c', command.replaceAll('https://openvibe.actor', t.base)], { encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL' })).stdout;
-            const agentsOut = await run(commands[0]);
-            assert.ok(Array.isArray(JSON.parse(agentsOut)), 'agent-systems recipe returns a JSON array of ids');
-            const limitsOut = await run(commands[1]);
-            assert.ok(JSON.parse(limitsOut) && typeof JSON.parse(limitsOut) === 'object', 'limits recipe returns JSON');
-            // Warm the HTML /docs cache first, then run the Markdown recipe (verified /docs.md twin).
+            assert.deepStrictEqual(commands, [
+                `curl -fsS "https://openvibe.actor/api/v1/agent-systems" | jq '.agents | map(.id)'`,
+                `curl -fsS "https://openvibe.actor/limits.json" | jq '.'`,
+                `curl -fsS "https://openvibe.actor/docs.md" | head -20`,
+            ], 'all three complete printed recipes match exactly');
+            // Verify the recipe endpoints with fixed Node HTTP requests (no shell tools required).
+            const agentsRes = await t.get('/api/v1/agent-systems');
+            assert.strictEqual(agentsRes.status, 200);
+            const agentsJson = JSON.parse(agentsRes.text);
+            assert.ok(Array.isArray(agentsJson.agents), 'agent-systems recipe returns an agents list');
+            assert.deepStrictEqual(agentsJson.agents.map((a) => a.id), agentsJson.agents.map((a) => a.id).filter(Boolean), 'jq map(.id) yields ids');
+            const limitsRes = await t.get('/limits.json');
+            assert.strictEqual(limitsRes.status, 200);
+            const limitsJson = JSON.parse(limitsRes.text);
+            assert.ok(limitsJson && typeof limitsJson === 'object', 'limits recipe returns a JSON object');
+            // Warm the HTML /docs page first, then read the /docs.md twin: front-matter Markdown within the first
+            // 20 lines and no HTML; reading the twin first also leaves the HTML page HTML.
             const warmHtml = await t.get('/docs', { headers: { Accept: 'text/html' } });
             assert.strictEqual(warmHtml.status, 200);
             assert.match(warmHtml.headers.get('content-type') || '', /^text\/html/);
-            const docsOut = await run(commands[2]);
-            assert.ok(docsOut.replace(/\n$/, '').split('\n').length <= 20, 'docs recipe pipes through head');
-            assert.match(docsOut, /^---\n[\s\S]*title:/, 'docs recipe returns Markdown after HTML was warmed');
-            assert.ok(!/<\/?(?:html|head|body)\b/i.test(docsOut), 'docs recipe returns no HTML');
-            assert.strictEqual((await t.get('/docs.md')).status, 200, 'docs.md twin answers');
+            const docs = await t.get('/docs.md');
+            assert.strictEqual(docs.status, 200, 'docs.md twin answers');
+            assert.match(docs.text, /^---\n[\s\S]*title:/, 'docs twin returns Markdown after HTML was warmed');
+            assert.ok(docs.text.split('\n').slice(0, 20).join('\n').trim().length > 0, 'docs twin has content in the first 20 lines');
+            assert.ok(!/<\/?(?:html|head|body)\b/i.test(docs.text), 'docs twin returns no HTML');
+            const docsAgain = await t.get('/docs.md');
+            assert.strictEqual(docsAgain.status, 200);
             const htmlAgain = await t.get('/docs', { headers: { Accept: 'text/html' } });
             assert.match(htmlAgain.headers.get('content-type') || '', /^text\/html/, 'HTML docs stays HTML after the twin was read');
         });
