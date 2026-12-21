@@ -33,15 +33,21 @@ const ID = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The categories of a step, as a list of the floor's words (money, password, delete, new_recipient). */
 const categoryList = (value) => (Array.isArray(value) ? value.filter((c) => levels.ALWAYS_ASK.includes(c)) : []);
 
-async function request(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null, categories = null }) {
+async function request(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null, categories = null, fabricReplyKey = null }) {
     if (!KINDS.includes(kind)) throw new Error(`unknown approval kind ${kind}`);
     const id = s.newId('apr');
     const now = s.iso();
     const expires = new Date(Date.parse(now) + EXPIRES_DAYS * 86400_000).toISOString();
-    return await s.db.one(`INSERT INTO actor_approvals (id, owner, agent_id, task_id, kind, summary, payload, target, categories, state, created_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, 'pending', $10, $11) RETURNING *`,
+    if (fabricReplyKey != null && (kind !== 'send' || !agentId || !/^[A-Za-z0-9:._-]{1,160}$/.test(fabricReplyKey))) {
+        throw new Error('invalid fabric reply approval identity');
+    }
+    const row = await s.db.maybe(`INSERT INTO actor_approvals (id, owner, agent_id, task_id, kind, summary, payload, target, categories, state, created_at, expires_at, fabric_reply_key)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, 'pending', $10, $11, $12)
+        ON CONFLICT (owner, agent_id, fabric_reply_key) DO NOTHING RETURNING *`,
     [id, owner, agentId, taskId, kind, String(summary).slice(0, 500), JSON.stringify(payload), allows.exact(target),
-        JSON.stringify(categoryList(categories)), now, expires]);
+        JSON.stringify(categoryList(categories)), now, expires, fabricReplyKey]);
+    return row || s.db.one('SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND fabric_reply_key = $3',
+        [owner, agentId, fabricReplyKey]);
 }
 
 /** Pending requests past their expiry become expired as they are read. */
@@ -141,6 +147,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
         [`ntf_${id.slice(4)}`, owner, row.agent_id, row.task_id, title, body, s.iso()]);
         return { row: done, note: 'The notification was added to your Action Center.', allow: allow.row ? allow.row.id : null };
     }
+    if (row.kind === 'send' && row.fabric_reply_key) return await approveFabricReply(ctx, owner, id, idempotent);
     // A coding task starts as the person's own task. Every other kind had already stopped when it asked: a yes is
     // consent for the person to run it again, never a replay of a call whose arguments only exist in the old run.
     if (row.kind !== 'codes.task') {
@@ -179,6 +186,29 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",
     [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, out.task.id]);
     return { row: done, task: out.task, allow: allow.row ? allow.row.id : null };
+}
+
+/** Keep the exact draft pending until Mail acknowledges it. One row lock serializes clicks and decline;
+ * a retry after an ambiguous result uses the same receiver key (Mail #286), not another approval or draft. */
+async function approveFabricReply(ctx, owner, id, idempotent) {
+    const { s } = ctx;
+    return await s.db.tx(async (db) => {
+        const row = await db.maybe('SELECT * FROM actor_approvals WHERE id = $1 AND owner = $2 FOR UPDATE', [id, owner]);
+        if (!row) return { error: 'No such request of yours.', status: 404 };
+        if (row.state !== 'pending') return idempotent ? { row } : { error: `This request is already ${row.state}.`, status: 409 };
+        if (row.expires_at < s.iso()) {
+            const done = await db.one("UPDATE actor_approvals SET state = 'expired', decided_at = $2 WHERE id = $1 RETURNING *", [id, s.iso()]);
+            return idempotent ? { row: done } : { error: 'This request has expired.', status: 409 };
+        }
+        const reply = await ctx.agentMail?.sendFabricApproved?.(owner, row).catch(() => null);
+        if (!reply?.sent) return { row, pending: true, waiting: reply?.waiting === true,
+            error: reply?.waiting ? 'OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here.'
+                : 'Mail did not confirm this reply. The same draft is still here; try again.',
+            status: reply?.waiting ? 409 : 503 };
+        const done = await db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = 'once' WHERE id = $1 RETURNING *",
+            [id, s.iso(), owner]);
+        return { row: done, note: 'Approved and sent.', mail: true };
+    });
 }
 
 /** A coding request's work as a task's words: { task } as it is, { repo, instruction } with its repository named. */
