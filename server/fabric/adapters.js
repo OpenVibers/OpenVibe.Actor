@@ -102,7 +102,7 @@ function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_
 
 // Chat namespaces by the Actor service, so keep the agent in the identity. Preserve keys the prior format
 // could send. For other keys use a disjoint namespace (no colon), not a lossy character replacement.
-function chatReplyKey(agentId, rawKey) {
+function replyTransportKey(agentId, rawKey) {
     if (!rawKey) return '';
     const scoped = `${agentId}:${rawKey}`;
     if (scoped.length > 160 && scoped.isWellFormed()) return createHash('sha256').update(scoped).digest('hex');
@@ -301,6 +301,8 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
             if (!source || (delivery && delivery.kind !== source.kind)) return;
+            // Preserve the existing Chat wire key; the same bounded work key also fits Mail.
+            const key = replyTransportKey(agentId, String(workKey || payload.key || ''));
             const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);
             if (source.kind === 'chat' && chat) {
                 // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
@@ -316,8 +318,6 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                     }
                 }
                 if (!room) return;
-                // The committed work key also exists on legacy queue rows without payload.key.
-                const key = chatReplyKey(agentId, String(workKey || payload.key || ''));
                 const out = await chat.post({ key, room, text: text() });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
@@ -328,7 +328,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: text() });
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: text(), idempotencyKey: key || null });
                 if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },

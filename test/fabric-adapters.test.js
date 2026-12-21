@@ -206,8 +206,13 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
         const m = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(mailState), models: {}, mail: realMail(mailHttp.fetchImpl) });
         await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: '話'.repeat(15000) }, { idempotency_key: 'reply:ticket_1:report:tsk_9' });
-        contracts.assertValid('mail.agent-reply-request@1', mailHttp.calls[0].body);
-        assert.ok(mailHttp.calls[0].body.body.length <= MAIL_REPLY_MAX_CHARS);
+        // The optional wire key accepted by Mail #286 is not in the pinned Contracts schema yet.
+        const { idempotency_key: key, ...request } = mailHttp.calls[0].body;
+        contracts.assertValid('mail.agent-reply-request@1', request);
+        assert.equal(key, `${AGENT}:reply:ticket_1:report:tsk_9`);
+        assert.ok(request.body.length <= MAIL_REPLY_MAX_CHARS);
+        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Old direct reply' });
+        assert.deepEqual(mailHttp.calls[1].body, { message_id: request.message_id, body: 'Old direct reply' });
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {

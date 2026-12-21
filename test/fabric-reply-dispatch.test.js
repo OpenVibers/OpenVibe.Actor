@@ -45,7 +45,10 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
     } });
     const mail = createMailClient({ config: mailConfig, tokens: auth, fetchImpl: async (_url, opts) => {
         const body = JSON.parse(opts.body);
-        contracts.assertValid('mail.agent-reply-request@1', body);
+        // Preserve strict validation of all base fields and check Mail #286's one extension separately.
+        const { idempotency_key: key, ...request } = body;
+        contracts.assertValid('mail.agent-reply-request@1', request);
+        assert.match(key, /^[A-Za-z0-9:._-]{1,200}$/);
         mailBodies.push(body);
         return reply(null, 200);
     } });
@@ -99,6 +102,7 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
             const h = adapt(f, 30).handlers(alice.owner, alice.agent);
             const send = async (key, text) => {
                 await h.reply({ ticket_id: 't', source: 'source', source_scope: 'global', key: kind + ':' + key, text });
+                if (kind === 'mail') assert.equal(out.at(-1).idempotency_key, alice.agent + ':mail:' + key);
                 return out.at(-1)[kind === 'chat' ? 'message' : 'body'];
             };
             await check(kind + ': excess outer padding preserves the answer and ordinary formatting', async () => {
