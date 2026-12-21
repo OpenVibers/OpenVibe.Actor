@@ -663,9 +663,9 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
     }
     function canvasWide(doc) {
         const n = canvases.countOf(doc);
-        return html`<aside class="ovt-panel cc-canvas cc-canvas-wide" aria-label="Canvas" data-cc-canvas data-thread="${doc.thread}">
+        return html`<aside class="ovt-panel cc-canvas cc-canvas-wide" data-ov-scroll="overlay" aria-label="Canvas" data-cc-canvas data-thread="${doc.thread}">
 <div class="ovt-panel-head"><h2>Canvas</h2><span class="cc-canvas-count" data-cc-canvas-count>${canvasItems(n)}</span></div>
-<div class="cc-canvas-body" data-ov-scroll="overlay"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
+<div class="cc-canvas-body"><div class="cc-canvas-host" data-cc-canvas-host>${canvasFallback(doc)}</div>
 <template data-cc-canvas-doc>${canvasJson(doc)}</template></div></aside>`;
     }
     function canvasPhone(doc) {
