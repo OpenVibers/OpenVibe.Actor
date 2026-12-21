@@ -21,9 +21,9 @@ const { boot, check, done } = require('./helpers/boot');
             const chatPages = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'chat-pages.js'), 'utf8');
             assert.strictEqual((chatPages.match(/class="cc-canvas-body" data-ov-scroll="overlay"/g) || []).length, 1, 'the phone canvas body (the element its CSS actually scrolls) is an overlay scroller');
             assert.ok(chatPages.includes('<aside class="ovt-panel cc-canvas cc-canvas-wide" data-ov-scroll="overlay"'), 'the wide canvas ASIDE is the overlay scroller: thread.css makes the panel itself the sticky overflow-y:auto scroller at >=1180px, so marking the inner body hid a rail that never scrolls while the panel kept its native bar');
-            assert.ok(chatPages.includes('<ol class="ct-replay-steps" data-ov-scroll="overlay">'), 'the replay step list is an overlay scroller');
+            assert.ok(chatPages.includes('<ol class="ct-replay-steps" data-ov-scroll="overlay" tabindex="0"'), 'the replay step list is a keyboard-reachable overlay scroller');
             const desks = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'desks.js'), 'utf8');
-            assert.ok(desks.includes('<aside class="ct-viewer-side" data-ov-scroll="overlay">'), 'the desk viewer side list is an overlay scroller');
+            assert.ok(desks.includes('<aside class="ct-viewer-side" data-ov-scroll="overlay" tabindex="0"'), 'the desk viewer side list is a keyboard-reachable overlay scroller');
         });
 
         done();
