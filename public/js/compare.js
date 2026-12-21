@@ -38,7 +38,34 @@
                 var nextSides = doc.querySelector('.cmp-sides');
                 var nextLede = doc.querySelector('[data-cmp-state]');
                 var sides = document.querySelector('.cmp-sides');
-                if (nextSides && sides && nextSides.innerHTML !== sides.innerHTML) sides.innerHTML = nextSides.innerHTML;
+                if (nextSides && sides) {
+                    // Swap only the cards that changed. ov-scroll's rail lives inside the live
+                    // cards, so compare rail-stripped: an unchanged card keeps its DOM node (and
+                    // its scroll position and focus) across polls instead of being rebuilt.
+                    var stripRails = function (node) {
+                        // Undo everything ov-scroll did to the live card: its rail subtree, the
+                        // host classes it adds/toggles, and the inline position it sets.
+                        var probe = node.cloneNode(true);
+                        Array.prototype.forEach.call(probe.querySelectorAll('.ovs-rail'), function (r) { r.remove(); });
+                        Array.prototype.forEach.call(probe.querySelectorAll('*'), function (el) {
+                            el.classList.remove('ovs-host', 'ovs-overlay', 'ovs-fits', 'ovs-moving', 'ovs-dragging');
+                            if (el.style && el.style.position === 'relative') {
+                                el.style.removeProperty('position');
+                                if (!el.style.cssText) el.removeAttribute('style');
+                            }
+                        });
+                        return probe.innerHTML;
+                    };
+                    var nextCards = nextSides.querySelectorAll(':scope > *');
+                    var cards = sides.querySelectorAll(':scope > *');
+                    if (nextCards.length === cards.length) {
+                        nextCards.forEach(function (next, i) {
+                            if (stripRails(cards[i]) !== next.innerHTML) cards[i].replaceWith(next.cloneNode(true));
+                        });
+                    } else if (nextSides.innerHTML !== stripRails(sides)) {
+                        sides.innerHTML = nextSides.innerHTML;
+                    }
+                }
                 if (nextLede) { lede.innerHTML = nextLede.innerHTML; lede.setAttribute('data-cmp-state', nextLede.getAttribute('data-cmp-state')); }
                 if (lede.getAttribute('data-cmp-state') !== 'done') setTimeout(tick, 3000);
             })

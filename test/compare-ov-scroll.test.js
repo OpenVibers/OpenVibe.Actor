@@ -23,6 +23,11 @@ const { boot, check, done } = require('./helpers/boot');
             assert.ok(comparePages.includes("sharedScripts: ['ov-scroll.js']"), 'the compare page shell loads ov-scroll');
             const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'pages.js'), 'utf8');
             assert.ok(pages.includes('<div class="cmp-answer prose" data-ov-scroll="overlay">'), 'the two-runs compare answer panel is an overlay scroller');
+            const taskCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'task.css'), 'utf8');
+            assert.ok(/\.cmp-answer \{ max-height: 28rem; overflow-y: auto;/.test(taskCss), 'the two-runs page caps its answer panels (its own stylesheet — compare.css never loads there), so the overlay has a scroller to float over');
+            const compareJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'compare.js'), 'utf8');
+            assert.ok(compareJs.includes('.ovs-rail') && compareJs.includes('ovs-host') && compareJs.includes('replaceWith'), 'the poll swaps cards per-card, comparing HTML with ov-scroll\u2019s rail, host classes and inline position stripped');
+            assert.ok(!compareJs.includes('nextSides.innerHTML !== sides.innerHTML'), 'the poll no longer compares live DOM (rails inside) against server HTML — that rebuilt every card every poll');
             assert.ok(pages.includes("body: comparePage(rowA, rowB, cmp, { spansA, spansB }),\n        });") && pages.includes("sharedScripts: ['ov-scroll.js']"), 'the two-runs compare page loads ov-scroll');
         });
 

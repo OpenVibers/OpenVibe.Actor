@@ -226,6 +226,7 @@
 .cmp-cost th, .cmp-cost td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border, #1f2d47); vertical-align: top; }
 .cmp-cost th { width: 34%; color: var(--text-muted, #7386a3); font-size: .82rem; }
 .cmp-foot { margin-top: 1rem; }
+.cmp-answer { max-height: 28rem; overflow-y: auto; overscroll-behavior: contain; }
 .cmp-answer .prose { font-size: .95rem; }
 
 @media (max-width: 640px) {
