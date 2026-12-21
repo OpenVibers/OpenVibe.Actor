@@ -9,7 +9,7 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'agent-pages.js'), 'utf8');
 assert.ok(src.includes('<code id="pa-mail-addr">${address}</code> <button type="button" class="pa-btn pa-copy" data-ovk-copy="#pa-mail-addr"'));
 assert.ok(!/data-copy="/.test(src), 'no unwired data-copy buttons');
-assert.ok(src.includes("sharedScripts: ['kit-web.js', ...(extra.sharedScripts || [])]"), 'agent pages load the kit\'s behaviour');
+assert.ok(src.includes("sharedScripts: ['kit-web.js', 'ov-scroll.js', ...(extra.sharedScripts || [])]"), 'agent pages load the kit\'s behaviour and the shared scrollbars');
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'agents.css'), 'utf8');
 assert.match(css, /\.pa-mail-address \.pa-copy \{ flex: none; white-space: nowrap; \}/);
 console.log('mail-address-copy: Copy copies and keeps its size');
