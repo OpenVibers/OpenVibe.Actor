@@ -25,6 +25,11 @@ function load(env = process.env) {
     const port = int(env.PORT, 4950);
     const baseUrl = trim(env.BASE_URL || (isProduction ? 'https://openvibe.actor' : `http://localhost:${port}`));
     const networkUrl = trim(env.OV_NETWORK_URL || 'https://openvibe.network');
+    // The fabric reply word cap: a strict positive integer from the environment, else the documented default
+    // (500) — an invalid setting (0, negative, fractional, junk) never silently becomes a 1-word cap.
+    const rawReplyCap = String(env.ACTOR_FABRIC_REPLY_MAX_WORDS ?? '').trim();
+    const parsedReplyCap = /^\d+$/.test(rawReplyCap) ? Number(rawReplyCap) : NaN;
+    const fabricReplyMaxWords = Number.isSafeInteger(parsedReplyCap) && parsedReplyCap > 0 ? parsedReplyCap : 500;
 
     return {
         service: 'actor',
@@ -35,7 +40,9 @@ function load(env = process.env) {
         // What an agent turn on the free AI takes, about (11-17: 11,134 and 10,986 tokens): less left and it never starts there.
         freeTurnTokens: Math.max(1000, Number(env.ACTOR_FREE_TURN_TOKENS) || 12000),
         a4ModelSwitch: env.ACTOR_A4_MODEL_SWITCH == null ? !selfHosted : bool(env.ACTOR_A4_MODEL_SWITCH),
-        fabric: { enabled: bool(env.ACTOR_WORK_FABRIC) },
+        // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
+        // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
+        fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: fabricReplyMaxWords },
         port,
         host: env.HOST || '127.0.0.1',
         nodeEnv,

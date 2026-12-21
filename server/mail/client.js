@@ -7,7 +7,7 @@
  *   getAnswering({ person, agentId })           → mail.inbox-answering@1 (the switch, off by default)
  *   setAnswering({ person, agentId, enabled })  → mail.inbox-answering@1 after the person's decision
  *   getMessage({ person, agentId, messageId })  → mail.agent-inbox-message@1 | null
- *   reply({ person, agentId, messageId, body }) → mail.agent-reply-result@1 (+ a code on the closed case)
+ *   reply({ person, agentId, messageId, body, idempotencyKey? }) → mail.agent-reply-result@1 (+ a code on the closed case)
  *   canSendOutside()                            → whether Mail may send outside OpenVibe at all
  *
  * All are loopback calls under Actor's own service token (audience openvibe.mail, the capabilities

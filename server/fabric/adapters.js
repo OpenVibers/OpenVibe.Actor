@@ -36,33 +36,79 @@ Every enabled rule must appear exactly once in rule_assessments. Quote evidence 
 quote that is not in the text invalidates the assessment. Return:
 {"decision":"accept|ignore|unavailable","scope":"one short sentence naming the work","direction":{"implementation_requested":true|false,"target_basis":"specified|existing-standard|undetermined","requires_design_decision":true|false,"evidence":[{"trigger_id":"...","quote":"..."}]},"rule_assessments":[{"rule_id":"...","matched":true|false,"reason":"one short sentence"}]}`;
 
-/**
- * The wire idempotency key for one agent's reply work. Chat dedupes per service principal — Actor posts as one
- * principal for every agent — so the key carries the agent's scope, or two agents' same-named work falsely
- * replays there. It is stable across retries and inside both receivers' limits (Chat: letters, digits and
- * `:._-` only, 160 chars; Mail: 200); a key outside that alphabet or over the limit is hashed down
- * deterministically, scope included in the hash — never passed through to be refused (400) and retried forever.
- */
-const TRANSPORT_KEY_ALPHABET = /^[A-Za-z0-9:._-]+$/;
-function transportKey(agentId, workKey) {
-    if (!workKey) return null;
-    const scoped = `a:${agentId}:${workKey}`;
-    if (scoped.length <= 160 && TRANSPORT_KEY_ALPHABET.test(scoped)) return scoped;
-    const digest = createHash('sha256').update(scoped).digest('hex');
-    const head = `a:${agentId}:`;
-    const prefix = TRANSPORT_KEY_ALPHABET.test(head) && head.length < 120 ? head : 'a:';
-    return `${prefix}${digest}`.slice(0, 160);
-}
-
-/** A channel scope names its owner's user id; Chat's wire contract wants a positive integer, never the raw string. */
-function channelRoomFor(scope) {
-    if (!/^channel:/.test(scope || '')) return null;
-    const id = Number(String(scope).slice(8));
-    return Number.isInteger(id) && id > 0 ? { type: 'channel', channel_user_id: id } : null;
-}
-
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
 const stripFences = (text) => String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+
+/** Message discipline (plan W10, item 83): a hard cap on every outgoing fabric reply, enforced at the one
+ *  transport exit (handlers.reply) so Chat and Mail inherit it alike. The word cap alone is not enough: the
+ *  receivers reject by characters (chat.send-request@1 message ≤ 2000; mail.agent-reply-request@1 body ≤ 10000),
+ *  and a whitespace word count never sees CJK text. So each transport also gets its character cap. Over-cap text
+ *  is cut with an attached ellipsis; under-cap text is untouched (formatting preserved). */
+const REPLY_MAX_WORDS = 500;
+const CHAT_REPLY_MAX_CHARS = 2000;
+const MAIL_REPLY_MAX_CHARS = 10000;
+function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const words = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+    if (words.length <= cap) return String(text == null ? '' : text);
+    return `${words.slice(0, cap).join(' ')}…`;
+}
+const GRAPHEMES = new Intl.Segmenter('und', { granularity: 'grapheme' });
+const WORD_SEGMENTS = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'word' }) : null;
+/** Cut after the cap-th word, where a "word" is a linguistic segment — so spaceless scripts (Japanese,
+ *  Chinese, Thai) count and cut at word boundaries too, instead of sailing past a whitespace count. */
+function capReplyWordsLinguistic(text, maxWords) {
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const s = String(text == null ? '' : text);
+    if (!WORD_SEGMENTS) return capReplyWords(s, cap);
+    let seen = 0;
+    for (const seg of WORD_SEGMENTS.segment(s)) {
+        if (!seg.isWordLike) continue;
+        seen += 1;
+        if (seen > cap) return `${s.slice(0, seg.index).trimEnd()}…`;
+    }
+    return s;
+}
+function capReplyChars(text, maxChars) {
+    const cap = Number.isInteger(maxChars) && maxChars > 1 ? maxChars : CHAT_REPLY_MAX_CHARS;
+    let s = String(text == null ? '' : text);
+    if (s.length <= cap) return s;
+    // Give the content the budget rather than cutting a padded answer down to an ellipsis.
+    // Do not trim a combining or prepend cluster in half, even at the outer edges.
+    const start = s.length - s.trimStart().length;
+    if (start === s.length) return '…';
+    const original = GRAPHEMES.segment(s);
+    const last = original.containing(s.trimEnd().length - 1);
+    s = s.slice(original.containing(start).index, last.index + last.segment.length);
+    if (s.length <= cap) return s;
+    const budget = cap - 1; // leave room for the ellipsis
+    let end = 0, boundary = 0;
+    for (const { segment, index } of GRAPHEMES.segment(s)) {
+        const next = index + segment.length;
+        if (next > budget) break;
+        if (!segment.trim()) {
+            if (end) boundary = end;
+        } else {
+            end = next;
+            if (/^[。！？.!?；;：:、，,]/u.test(segment)) boundary = end;
+        }
+    }
+    // Prefer a readable break when it uses at least half the budget; both paths end on a whole cluster.
+    return `${s.slice(0, boundary && boundary >= Math.floor(budget / 2) ? boundary : end)}…`;
+}
+function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_CHARS } = {}) {
+    return capReplyChars(capReplyWordsLinguistic(text, maxWords), maxChars);
+}
+
+// Chat namespaces by the Actor service, so keep the agent in the identity. Preserve keys the prior format
+// could send. For other keys use a disjoint namespace (no colon), not a lossy character replacement.
+function replyTransportKey(agentId, rawKey) {
+    if (!rawKey) return '';
+    const scoped = `${agentId}:${rawKey}`;
+    if (scoped.length > 160 && scoped.isWellFormed()) return createHash('sha256').update(scoped).digest('hex');
+    if (scoped.length <= 160 && !/[^A-Za-z0-9:._-]/.test(scoped)) return scoped;
+    return `fabric-reply.${createHash('sha256').update(JSON.stringify([agentId, rawKey])).digest('hex')}`;
+}
 
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
 function inputFor(trigger, ticket, recoveryNote = null) {
@@ -105,6 +151,11 @@ function reportFor(row, ticket) {
 }
 
 function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, log = console, agentFor = null, runAgent = null, chat = null, mail = null }) {
+    const replyMaxWords = config && config.fabric && Number.isSafeInteger(config.fabric.replyMaxWords) && config.fabric.replyMaxWords > 0
+        ? config.fabric.replyMaxWords : REPLY_MAX_WORDS;
+    const prepareReply = (kind, text) => capReply(text, {
+        maxWords: replyMaxWords, maxChars: kind === 'mail' ? MAIL_REPLY_MAX_CHARS : CHAT_REPLY_MAX_CHARS,
+    });
     const getAgent = agentFor || ((owner, id) => contacts.get(s, owner, id));
     const ctx = taskCtx || { s, config, engine: null, webhooks: null };
     const run = runAgent || ((runCtx, agent, input, options) => personal.run(runCtx, agent, input, options));
@@ -246,19 +297,28 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload, { idempotency_key: workKey } = {}) {
+        async reply(payload, { idempotency_key: workKey, reply_delivery: delivery } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
-            if (!source) return;
-            // The stable work key is the transport dedupe key: engine work payloads carry no key of their own,
-            // so drain's idempotency_key (the work item's key) is what Chat/Mail dedupe a crash-retry on. It
-            // crosses as transportKey(agentId, ...): scoped per agent for Chat's per-principal dedupe (above).
-            const key = transportKey(agentId, workKey || payload.key || null);
+            if (!source || (delivery && delivery.kind !== source.kind)) return;
+            // Preserve the existing Chat wire key; the same bounded work key also fits Mail.
+            const key = replyTransportKey(agentId, String(workKey || payload.key || ''));
+            const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);
             if (source.kind === 'chat' && chat) {
-                const room = payload.source_scope === 'global' ? { type: 'global' }
-                    : channelRoomFor(payload.source_scope);
+                // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
+                // number is restored here — only from the canonical decimal form (no leading zeros, signs or
+                // exponent spellings), and a scope that cannot name one is dropped like an unknown room.
+                let room = null;
+                if (payload.source_scope === 'global') room = { type: 'global' };
+                else {
+                    const m = /^channel:(0|[1-9]\d*)$/.exec(String(payload.source_scope || ''));
+                    if (m) {
+                        const channelUserId = Number(m[1]);
+                        if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
+                    }
+                }
                 if (!room) return;
-                const out = await chat.post({ key, room, text: payload.text });
+                const out = await chat.post({ key, room, text: text() });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
@@ -268,7 +328,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text, idempotencyKey: key });
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: text(), idempotencyKey: key || null });
                 if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },
@@ -278,7 +338,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     async function pump(owner, agentId, limit = 10) {
         const h = handlers(owner, agentId);
         for (let i = 0; i < limit; i++) {
-            const did = await fabric.drain(owner, agentId, h).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
+            const did = await fabric.drain(owner, agentId, h, prepareReply).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
             if (!did) return i;
         }
         return limit;
@@ -340,4 +400,4 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
 }
 
-module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS };
+module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS, REPLY_MAX_WORDS, CHAT_REPLY_MAX_CHARS, MAIL_REPLY_MAX_CHARS, capReplyWords, capReplyChars, capReply };

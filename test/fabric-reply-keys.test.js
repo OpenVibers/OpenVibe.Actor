@@ -53,8 +53,8 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.equal(posts.length, 3);
         assert.equal(posts[0].key, posts[1].key, 'a retry reuses the same key');
         assert.notEqual(posts[0].key, posts[2].key, 'two agents never share a transport key');
-        assert.match(posts[0].key, /^a:agt_a:/);
-        assert.match(posts[2].key, /^a:agt_b:/);
+        assert.equal(posts[0].key, 'agt_a:reply:ticket_1:ack');
+        assert.equal(posts[2].key, 'agt_b:reply:ticket_1:ack');
     });
 
     await test('mail: the idempotency key is agent-scoped and within the 200 limit', async () => {
@@ -64,7 +64,7 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const a = adaptersWith(state, { mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
         await a.handlers(OWNER, 'agt_a').reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'global', text: 'Done' }, { idempotency_key: 'reply:ticket_1:ack' });
         assert.equal(sent.length, 1);
-        assert.match(sent[0].idempotencyKey, /^a:agt_a:/);
+        assert.equal(sent[0].idempotencyKey, 'agt_a:reply:ticket_1:ack');
         assert.ok(sent[0].idempotencyKey.length <= 200);
     });
 

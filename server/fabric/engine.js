@@ -412,9 +412,11 @@ class Engine {
     }
     reply({ ticket_id, conversation, key, text: body, source }) {
         assert(own(this.s.tickets, ticket_id) && this.s.sources[source] && text(body) && text(conversation) && text(key), 'Invalid reply');
-        return this.enqueue('reply', `reply:${ticket_id}:${key}`, { ticket_id, text: body, source, source_scope: conversation }, `reply:${ticket_id}:${conversation}`);
+        // The payload carries its key: receivers (Chat) require it on the send itself, and a queued reply must
+        // not depend on the caller remembering a side channel. The work key stays the drain's fallback.
+        return this.enqueue('reply', `reply:${ticket_id}:${key}`, { ticket_id, text: body, source, source_scope: conversation, key }, `reply:${ticket_id}:${conversation}`);
     }
-    claim({ kinds, lease_ms = 30000 }) {
+    claim({ kinds, lease_ms = 30000 }, prepareReply = null) {
         assert(Array.isArray(kinds) && Number.isFinite(lease_ms) && lease_ms >= 1000 && lease_ms <= 300000, 'Invalid work claim');
         const pending = this.s.work.filter(w => !['done', 'dropped'].includes(w.state));
         for (const w of pending) {
@@ -424,6 +426,9 @@ class Engine {
                 const source = this.s.sources[w.payload.source];
                 if (!source || !source.scopes.includes(w.payload.source_scope)) { w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue; }
                 if (!source.enabled) continue;
+                // Persist the exact capped text before the first external send. The next claim can be on
+                // another process or under different settings; Chat compares body bytes for the same key.
+                if (prepareReply && !w.reply_delivery) w.reply_delivery = { kind: source.kind, text: prepareReply(source.kind, w.payload.text) };
             }
             w.state = 'running'; w.claim = this.id('claim'); w.lease_until = this.now + lease_ms;
             return copy(w);

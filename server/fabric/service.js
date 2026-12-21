@@ -189,12 +189,14 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
         },
         // An injected adapter performs work only AFTER claim commits. Stable keys are required at the receiver:
         // transport is at-least-once, and a crash after send but before settle retries the same key.
-        async drain(owner, agent, handlers) {
-            const work = await this.command(owner, agent, 'claim', { kinds: Object.keys(handlers) });
+        async drain(owner, agent, handlers, prepareReply = null) {
+            const work = await transact(owner, agent, engine => engine.claim({ kinds: Object.keys(handlers) }, prepareReply));
             if (!work) return false;
             try {
                 const ticket = work.payload.ticket?.id || work.payload.ticket_id;
-                await handlers[work.kind](work.payload, { idempotency_key: work.key, ...(ticket ? { worker: this.worker(owner, agent, ticket) } : {}) });
+                await handlers[work.kind](work.payload, { idempotency_key: work.key,
+                    ...(work.reply_delivery ? { reply_delivery: work.reply_delivery } : {}),
+                    ...(ticket ? { worker: this.worker(owner, agent, ticket) } : {}) });
                 await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: true });
             } catch {
                 await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false });
