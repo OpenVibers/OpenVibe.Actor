@@ -6,7 +6,9 @@ function createPageData(ctx, day) {
     async function session(owner) {
         const a = await day.ensure(owner);
         if (!a.active_task) return null;
-        const q = await s.db.maybe('SELECT session_id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1', [a.active_task]);
+        const q = await s.db.maybe(`SELECT q.session_id FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+            WHERE q.task_id=$1 AND q.session_id IS NOT NULL AND q.answered IS NULL AND w.status='waiting'
+               AND w.remaining_ms IS NOT NULL AND w.deadline_at>$2 ORDER BY q.created_at DESC LIMIT 1`, [a.active_task, s.iso()]);
         if (q) return q.session_id;
         const t = await tasks.getTask(s, a.active_task);
         const c = t && await tasks.taskComputer(s, t);

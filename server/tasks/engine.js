@@ -428,7 +428,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // One question, before any tool (stage V2-8): the task waits in needs_you; its clock waits with the person,
         // up to the same 15 minutes a desk hand-off gets. The answer resumes this same run.
         const askPerson = async ({ text, options, questionKind = 'question', tool = null, input = null } = {}) => {
-            const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+            const protectedAction = dayRun && questionKind === 'acting';
+            const clean = protectedAction ? 'The Actor stopped during a tool step. Check what happened before deciding whether to run it again.'
+                : String(text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
             const list = (Array.isArray(options) ? options : []).map((o) => String(o || '').replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 4);
             if (!clean || list.length < 2) return null;
             // The promise is armed before the state flips, so an answer can never arrive before the run waits for it.
@@ -443,7 +445,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // chooses whether to run it again, believe it happened, or stop. The event itself stays actor.task-event.
             await emit(id, {
                 kind: 'output', step: 'question', agent: LOOP_AGENT, text: clean, options: list,
-                ...(questionKind === 'acting' ? { question_kind: 'acting', tool: tool || null, input: input || null } : {}),
+                ...(questionKind === 'acting' ? { question_kind: 'acting', tool: protectedAction ? 'tool step' : tool || null, input: protectedAction ? null : input || null } : {}),
             });
             // The person is told before the task says it needs them: a reader that sees the task waiting
             // for an answer must find the notification already sent, the same way the run's own end is
@@ -840,7 +842,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         runPolicy: policyForRun,
                         // A fork carries its parent's state in the checkpoint, not as a follow-up conversation.
                         context,
-                        emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                        emit: (e) => emit(id, { kind: 'output', agent: agentId,
+                            ...(dayRun ? day.safeToolEvent(e) : e) }),
                         // The answer as it is written (plan L55 C2): to the readers that asked, never stored.
                         // The loop streams a model call only while such a reader is there (wanted).
                         delta: typeof stream.delta === 'function' ? Object.assign((d) => stream.delta(id, d), { wanted: () => stream.wants(id) }) : null,
@@ -878,7 +881,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});
                         await emit(id, { kind: 'output', step: 'text', agent: agentId, text: 'Waiting: ' + (wait ? wait.line : 'for something') + '. Nothing runs until it arrives or the deadline passes.' });
-                        if (wait) await waits.setRemaining(wait.id, left);
+                        if (wait) {
+                            if (dayRun) {
+                                const checkpoint = await checkpoints.last(id);
+                                if (checkpoint?.state?.parked_wait_id !== wait.id) {
+                                    throw Object.assign(new Error('The Actor could not save its waiting place.'), { code: 'actor.checkpoint.missing' });
+                                }
+                            }
+                            await waits.setRemaining(wait.id, left);
+                            if (dayRun) await day.waitReady(id, wait.id).catch(() => log.warn('[Actor] an armed ask could not notify yet'));
+                        }
                         return undefined;
                     }
                     if (unifiedCode) {

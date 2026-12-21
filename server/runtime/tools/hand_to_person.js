@@ -23,8 +23,11 @@ module.exports = {
         // A desk on a desk host (an OpenVibe.Run session) is not the person's to take over yet.
         const desks = ctx.state && ctx.state.desks;
         const target = input.machine === 'any' && desks ? desks.placed : input.machine;
-        if (ctx.day && core.pcs.isSession && core.pcs.isSession(target)) {
-            return ctx.day.ask(ctx.taskId, { kind: 'sign_in', text: input.what, options: ['Sign in on its screen', 'Done'], session_id: target.slice(4) });
+        if (ctx.day) {
+            const dayRun = await ctx.day.run(ctx.taskId);
+            if (dayRun?.computer.kind === 'openvibe' || (core.pcs.isSession && core.pcs.isSession(target))) {
+                return ctx.day.handoff(ctx.taskId, target, desks, ctx.signal);
+            }
         }
         if (core.pcs.isSession && core.pcs.isSession(target)) {
             // A Run desk's Ask: the viewer takes the session's lease and says so in Actor's driving marker. Wait for the

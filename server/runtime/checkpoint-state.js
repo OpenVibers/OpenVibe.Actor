@@ -62,6 +62,7 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         lastText: String(state.lastText || ''),
         dayMessageIds: clone(state.dayMessageIds || []),
         answered: state.answered === true,
+        parked_wait_id: typeof state.parked?.wait_id === 'string' ? state.parked.wait_id : null,
         // An acting tool call that started but had not returned: a resume must ask the person, never run it again on
         // its own (stage V2-9 follow-up).
         acting: clone(Array.isArray(state.acting) ? state.acting : []),

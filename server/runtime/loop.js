@@ -250,6 +250,10 @@ function eventArgs(name, args) {
     return safe;
 }
 
+function evidenceInput(ctx, name, args) {
+    return ctx.day ? ctx.day.safeToolInput(name, args) : args;
+}
+
 function summarize(args) {
     const a = args || {};
     const v = a.query || a.need || a.goal || a.url || a.instruction || (a.tool ? `${a.tool} ${JSON.stringify(a.input || {})}` : a.robot ? `${a.robot}: ${[].concat(a.steps || []).join(', ')}`
@@ -681,7 +685,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, p.name, p.args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             await ctx.emit({ step: 'tool_result', tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
@@ -1092,7 +1096,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, name, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             await ctx.emit({ step: 'tool_result', tool: shown, call_id: id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
@@ -1100,7 +1104,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text: clean, data: null });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
             await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
             note(name, false);
@@ -1122,7 +1126,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const startedAt = now();
             if (choice === 'happened') {
                 const text = 'The person said it happened; Actor did not run it again.';
-                const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
+                const item = state.ledger.add({ tool: name, input: evidenceInput(ctx, name, args), text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
                 await ctx.emit({ step: 'tool_result', tool: name, text });
                 note(name, true);
@@ -1210,6 +1214,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // delegate is kept only for a "best" run that already had it (never added by a fork).
         // The waits (plan A2) travel with the tool list: wait_for offers itself only when the run may wait.
         const dayRun = day ? await day.run(taskId) : null;
+        if (resume && dayRun && ctx.state.desks) ctx.state.desks.placed = await day.resumedDesk(taskId, signal);
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
             .filter((d) => !dayTools || dayTools.includes(d.function.name));

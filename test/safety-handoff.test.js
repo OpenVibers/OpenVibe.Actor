@@ -11,6 +11,8 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const http = require('node:http');
+const { once } = require('node:events');
 const { boot, check, done } = require('./helpers/boot');
 const levels = require('../server/agents/levels');
 const kinds = require('../server/agents/kinds');
@@ -23,6 +25,41 @@ const SECRET = 'hunter2-sentinel-secret';
 const SES = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
 const SES_MACHINE = 'run:' + SES;
 const notices = [];
+const sessions = new Map(), runModes = new Map(), runActions = [];
+let sessionNo = 0;
+function deferred() {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    return { promise, resolve };
+}
+const mockRun = http.createServer(async (req, res) => {
+    const subject = req.headers['x-ov-subject'];
+    const send = (data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    if (!subject || !req.headers.authorization) return send({}, 403);
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/sessions' && req.method === 'GET') return send({ sessions: [sessions.get(subject)].filter(Boolean) });
+    if (url.pathname === '/api/v1/sessions' && req.method === 'POST') {
+        let json = ''; for await (const chunk of req) json += chunk;
+        const data = JSON.parse(json);
+        const id = 'ses_' + String(++sessionNo).padStart(26,'0');
+        const session = { id, task_id: data.task_id, state: 'running' };
+        sessions.set(subject, session);
+        return send(session, 201);
+    }
+    const match = /^\/api\/v1\/sessions\/(ses_[0-9A-Z]{26})(.*)$/.exec(url.pathname);
+    const session = sessions.get(subject);
+    if (!match || !session || match[1] !== session.id) return send({}, 404);
+    const action = { '/control/grant': 'back', '/profile/save': 'save', '/end': 'end' }[match[2]];
+    if (!match[2] && req.method === 'GET') {
+        const mode = runModes.get(subject);
+        return send({ ...session, ...(mode === 'stale' ? { state: 'ended' } : {}),
+            ...(mode === 'wrong-task' ? { task_id: 'unrelated-fixture-task' } : {}) });
+    }
+    if (!action || req.method !== 'POST') return send({},404);
+    runActions.push({ subject, id: session.id, action });
+    if (action === 'end') session.state = 'ended';
+    return send({ ok: true });
+});
 
 async function until(fn) {
     const deadline = Date.now() + 15000;
@@ -31,9 +68,17 @@ async function until(fn) {
 }
 
 (async () => {
-    let clock = Date.now();
-    const t = await boot({ now: () => clock, env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') },
+    mockRun.listen(0, '127.0.0.1');
+    await once(mockRun, 'listening');
+    const runUrl = 'http://127.0.0.1:' + mockRun.address().port;
+    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_RUN_URL: runUrl, ACTOR_BOT_URL: runUrl },
         notifier: { needsYou: async (n) => { notices.push(n); }, taskEnded: async () => {} } });
+    const resumes = [];
+    const runLoop = t.ctx.loop.run;
+    t.ctx.loop.run = function (options) {
+        if (options.resume) resumes.push({ id: options.taskId, event: options.waitEvent });
+        return runLoop.call(this, options);
+    };
     const api = (user, path = '', json, method) => t.get('/api/v1/me/actor' + path, { as: user, json, method, headers: SAME });
     try {
         await check('floor: every always-ask category asks at full level, even with a matching always-allow rule', async () => {
@@ -69,117 +114,168 @@ async function until(fn) {
             assert.ok(!t.ctx.day.lanes.brief_me.tools.includes('hand_to_person'), 'brief_me carries no handoff');
         });
 
-        const bea = t.network.addUser('bea2');
-        const owner = 'user:' + bea.subject;
-        const tool = { acts: true, description: 'Hand a step to the person.' };
-        const park = async () => {
+
+        let fixtureNo = 0;
+        const reply = (content) => ({ content });
+        const call = (name, args) => ({
+            tool_calls: [{ id: 'call_' + (++fixtureNo), type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+        });
+        const byTool = (toolName, args) => () => call(toolName, args);
+        const arm = () => {
+            const entered = deferred(), gate = deferred(), real = t.ctx.waits.setRemaining;
+            t.ctx.waits.setRemaining = async (...args) => { entered.resolve(); await gate.promise; return real(...args); };
+            return { entered: entered.promise, release() { t.ctx.waits.setRemaining = real; gate.resolve(); } };
+        };
+        const newRun = async (script, { lane = 'custom', computer = 'openvibe', runMode = null } = {}) => {
             t.providers.reset();
             t.providers.state.smart = 'tool';
-            t.providers.state.script = [{ content: 'Which city?', tool_calls: [{ id: 'ask_1', type: 'function', function: {
-                name: 'ask_person', arguments: JSON.stringify({ kind: 'answer_question', text: 'Which city?', options: ['Paris', 'Berlin'] }) } }] }];
-            const [id] = await t.ctx.day.tick();
-            assert.ok(id, 'a due goal starts a run');
-            await until(async () => (await t.ctx.day.asks(owner))[0]);
-            return id;
+            t.providers.state.script = script;
+            const who = t.network.addUser('fixture-' + (++fixtureNo)), owner = 'user:' + who.subject;
+            if (runMode) runModes.set(who.subject, runMode);
+            assert.equal((await api(who, '', { computer: { kind: computer } }, 'PATCH')).status, 200);
+            assert.equal((await api(who, '/goals', { text: 'A local fixture goal', lane })).status, 201);
+            assert.equal((await api(who, '/resume', {})).status, 200);
+            const started = await t.ctx.day.tick();
+            const id = (await t.ctx.day.get(owner)).active_task || started.find(() => started.length === 1);
+            assert.ok(id, 'active durable fixture task');
+            return { who, owner, id };
         };
-        await check('handoff guard: lane and selected-computer bound, approved only for the chosen machine', async () => {
-            const actor = (await api(bea)).json();
-            assert.equal((await api(bea, '/resume', {})).status, 200);
-            const brief = (await api(bea, '/goals', { text: 'Brief me', lane: 'brief_me' })).json();
-            const briefId = await park();
-            const outside = await t.ctx.day.guardTool(briefId, 'hand_to_person', { machine: 'dev_1' }, tool);
-            assert.ok(outside.isError && /outside this goal/.test(outside.text), 'a lane without DESK refuses the handoff');
-            const briefAsk = (await t.ctx.day.asks(owner))[0];
-            const briefDone = t.waitFor(briefId, undefined, 60000);
-            assert.equal((await api(bea, '/asks/' + briefAsk.id + '/answer', { text: 'Paris' })).status, 200);
-            assert.strictEqual((await briefDone).state, 'succeeded', 'the answered briefing run finishes');
-            await api(bea, '/pause', {});
-            const patchRes = await api(bea, '/goals/' + brief.id, { enabled: false }, 'PATCH');
-            assert.strictEqual(patchRes.status, 200, 'disable brief goal: ' + patchRes.text);
-            clock += 2 * 86400000;
-            await api(bea, '/resume', {});
-            await api(bea, '/goals', { text: 'Custom work', lane: 'custom' });
-            const id = await park();
-            const noComputer = await t.ctx.day.guardTool(id, 'hand_to_person', { machine: 'dev_1' }, tool);
-            assert.ok(noComputer.isError && /No computer is selected/.test(noComputer.text), 'no selected computer refuses the handoff');
-            await t.ctx.s.db.query("UPDATE actors SET computer='{\"kind\":\"openvibe\"}' WHERE id=$1", [actor.id]);
-            const wrong = await t.ctx.day.guardTool(id, 'hand_to_person', { machine: 'dev_other' }, tool);
-            assert.ok(wrong.isError && /OpenVibe computer/.test(wrong.text), 'another machine refuses the handoff');
-            assert.ok(t.ctx.computers.isSession(SES_MACHINE), 'the fixture machine is a real attached-session shape the actual handoff accepts');
-            assert.deepStrictEqual(await t.ctx.day.guardTool(id, 'hand_to_person', { machine: SES_MACHINE, what: 'Sign in' }, tool), { approved: true }, 'the attached OpenVibe session may receive the handoff');
-            const placeholder = await t.ctx.day.guardTool(id, 'hand_to_person', { machine: 'run:ses_ABC', what: 'Sign in' }, tool);
-            assert.ok(placeholder.isError && /OpenVibe computer/.test(placeholder.text), 'a placeholder session id the actual handoff rejects is refused at the guard');
-            // Evidence: real parked cycles — stored approval evidence must not carry the secret.
-            const parkAsk = (await t.ctx.day.asks(owner))[0];
-            const parkDone = t.waitFor(id, undefined, 60000);
-            await api(bea, '/asks/' + parkAsk.id + '/decline', {});
-            assert.ok(['succeeded', 'failed', 'cancelled'].includes((await parkDone).state), 'the declined parked run reaches a terminal state');
-            // The attached-session handoff end: a sign_in ask answered through personSession save/back (inert stub, no Run service).
-            const sesCalls = [];
-            const previousPersonSession = t.ctx.computers.personSession;
-            t.ctx.computers.personSession = async (...args) => { sesCalls.push(args); return {}; };
+        const pending = (run, kind) => until(async () => (await api(run.who, '/asks')).json().find((q) => q.kind === kind));
+        const terminal = async (r) => {
+            assert.equal((await t.waitFor(r.id, undefined, 18000)).state, 'succeeded');
+            await api(r.who, '/pause', {});
+        };
+        const choose = (r, q, body, no = false) => api(r.who, '/asks/' + q.id + (no ? '/decline' : '/answer'), body);
+        const proposed = (r) => until(() => t.ctx.s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1', [r.id]));
+        const typedFixture = 'inert desk text marker blueberry';
+        const promptFixture = 'inert prompt marker paper swan';
+        const cmdFixture = 'inert argument marker golden rose';
+
+        for (const decline of [false, true]) await check('unarmed Ask is private; briefing ' + (decline ? 'decline' : 'answer') + ' reaches terminal', async () => {
+            const before = notices.length, block = arm();
             try {
-                const signIn = await t.ctx.day.ask(id, { kind: 'sign_in', text: 'Sign in to example.test', options: ['Done'], session_id: SES });
-                assert.equal((await api(bea, '/asks/' + signIn.data.id + '/answer', { text: 'Done' })).status, 200);
-                assert.deepStrictEqual(sesCalls.map((c) => c[2]), ['save', 'back'], 'answering the sign-in ask saves then hands the session back');
-                assert.ok(sesCalls.every((c) => c[1] === SES), 'personSession bound to the attached session');
-            } finally { t.ctx.computers.personSession = previousPersonSession; }
-            const evidenceOf = async (taskId) => t.ctx.s.db.maybe('SELECT evidence,kind FROM actor_day_asks WHERE task_id=$1 AND kind=$2 ORDER BY created_at DESC LIMIT 1', [taskId, 'approve_action']);
-            const drive = async (toolName, args) => {
-                const reg = t.ctx.registry.get(toolName);
-                let acted = 0;
-                let lastInput = null;
-                reg.available = () => true;
-                reg.run = async (input) => { acted++; lastInput = input; return { text: 'acted' }; };
-                t.providers.reset();
-                t.providers.state.smart = 'tool';
-                t.providers.state.script = [{ content: 'Working.', tool_calls: [{ id: 'call_1', type: 'function', function: {
-                    name: toolName, arguments: JSON.stringify(args) } }] }];
-                await api(bea, '/pause', {});
-                clock += 2 * 86400000;
-                await api(bea, '/resume', {});
-                await t.ctx.s.db.query("UPDATE actors SET computer='{\"kind\":\"openvibe\"}' WHERE id=$1", [actor.id]);
-                const [runId] = await t.ctx.day.tick();
-                assert.ok(runId, 'a due goal starts the evidence run');
-                const ask = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.kind === 'approve_action'));
-                assert.equal(acted, 0, 'nothing acted before approval');
-                const again = () => {
-                    t.providers.reset();
-                    t.providers.state.script = [{ content: 'Working.', tool_calls: [{ id: 'call_1', type: 'function', function: {
-                        name: toolName, arguments: JSON.stringify(args) } }] }, { content: 'Done.' }];
-                };
-                return { runId, ask, acted: () => acted, again, lastInput: () => lastInput };
-            };
-            const typed = await drive('computer_input', { machine: SES_MACHINE, action: 'type', text: SECRET });
-            const typedRow = await evidenceOf(typed.runId);
-            assert.ok(typedRow && !JSON.stringify(typedRow.evidence).includes(SECRET), 'approval evidence carries no typed secret');
-            typed.again();
-            const typedDone = t.waitFor(typed.runId, undefined, 60000);
-            assert.equal((await api(bea, '/asks/' + typed.ask.id + '/answer', {})).status, 200);
-            assert.strictEqual((await typedDone).state, 'succeeded', 'the approved typing run finishes');
-            assert.equal(typed.acted(), 1, 'the approved typing ran exactly once');
-            const filled = await drive('computer_browser', { machine: SES_MACHINE, action: 'fill', selector: '#password', text: SECRET });
-            const filledRow = await evidenceOf(filled.runId);
-            assert.ok(filledRow && !JSON.stringify(filledRow.evidence).includes(SECRET), 'approval evidence carries no filled secret');
-            filled.again();
-            const filledDone = t.waitFor(filled.runId, undefined, 60000);
-            assert.equal((await api(bea, '/asks/' + filled.ask.id + '/answer', {})).status, 200);
-            assert.strictEqual((await filledDone).state, 'succeeded', 'the approved fill run finishes');
-            assert.equal(filled.acted(), 1, 'the approved fill ran exactly once');
-            // A command line can carry a secret too: persisted evidence, journal and notices keep only safe metadata.
-            const ran = await drive('computer_run', { machine: SES_MACHINE, argv: ['deploy', '--token', SECRET] });
-            const ranRow = await evidenceOf(ran.runId);
-            assert.ok(ranRow && !JSON.stringify(ranRow.evidence).includes(SECRET), 'approval evidence carries no argv secret');
-            const journalRows = await t.ctx.s.db.many('SELECT text, looking_at FROM actor_day_journal WHERE task_id=$1', [ran.runId]);
-            assert.ok(journalRows.length && journalRows.every((j) => !j.text.includes(SECRET) && !(j.looking_at || '').includes(SECRET)), 'journal carries no argv secret: ' + JSON.stringify(journalRows));
-            assert.ok(notices.length && notices.every((n) => !JSON.stringify(n).includes(SECRET)), 'notices carry no argv secret');
-            ran.again();
-            const ranDone = t.waitFor(ran.runId, undefined, 60000);
-            assert.equal((await api(bea, '/asks/' + ran.ask.id + '/answer', {})).status, 200);
-            assert.strictEqual((await ranDone).state, 'succeeded', 'the approved run finishes');
-            assert.equal(ran.acted(), 1, 'the approved run executed exactly once');
-            assert.deepStrictEqual(ran.lastInput().argv, ['deploy', '--token', SECRET], 'authorized execution input intact after approval');
+                const r = await newRun([call('ask_person', { kind: 'answer_question', text: 'Which city?', options: ['Paris', 'Berlin'] }), reply('Brief finished.')], { lane: 'brief_me', computer: 'none' });
+                const req = await proposed(r);
+                await block.entered;
+                assert.deepStrictEqual((await api(r.who, '/asks')).json(), []);
+                assert.deepStrictEqual((await api(r.who, '/asks?all=true')).json(), []);
+                assert.equal(notices.length, before);
+                assert.equal((await choose(r, req, { text: 'Paris' }, decline)).status, 409);
+                assert.equal((await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [req.id])).answered, null);
+                block.release();
+                const q = await pending(r, 'answer_question');
+                assert.equal(q.text, 'Which city?');
+                const end = terminal(r);
+                assert.equal((await choose(r, q, { text: 'Paris' }, decline)).status, 200);
+                await end;
+            } finally { block.release(); }
         });
-    } finally { await t.close(); }
+
+        await check('selected lanes and computers still constrain the actual registry', async () => {
+            const r = await newRun([call('ask_person', { kind: 'answer_question', text: 'Ready?', options: ['Yes', 'No'] }), reply('Brief finished.')], { lane: 'brief_me', computer: 'none' });
+            const q = await pending(r, 'answer_question');
+            const result = await t.ctx.day.guardTool(r.id, 'hand_to_person', { machine: SES_MACHINE }, t.ctx.registry.get('hand_to_person'));
+            assert.ok(result.isError && /outside this goal/.test(result.text));
+            assert.equal((await choose(r, q, { text: 'Yes' })).status, 200);
+            await terminal(r);
+            const r2 = await newRun([call('ask_person', { kind: 'answer_question', text: 'Ready?', options: ['Yes', 'No'] }), reply('Work finished.')], { computer: 'none' });
+            const q2 = await pending(r2, 'answer_question');
+            const denied = await t.ctx.day.guardTool(r2.id, 'hand_to_person', { machine: SES_MACHINE }, t.ctx.registry.get('hand_to_person'));
+            assert.ok(denied.isError && /No computer/.test(denied.text));
+            assert.equal((await choose(r2, q2, {}, true)).status, 200);
+            await terminal(r2);
+        });
+
+        for (const [name, args, marker, decline] of [
+            ['computer_input', { machine: 'any', action: 'type', text: typedFixture }, typedFixture, false],
+            ['computer_browser', { machine: 'any', action: 'fill', selector: '#fixture-field', text: typedFixture }, typedFixture, false],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, false],
+            ['muse_run', { machine: 'any', prompt: promptFixture }, promptFixture, false],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, true],
+        ]) await check('protected ' + name + (decline ? ' decline' : ' approval') + ' preserves only safe receipts and exact execution', async () => {
+            const reg = t.ctx.registry.get(name), original = { run: reg.run, available: reg.available }, executed = [];
+            reg.available = () => true;
+            reg.run = async (input) => { executed.push(input); return { text: 'Inert call finished.' }; };
+            try {
+                const block = arm();
+                let r;
+                try {
+                    r = await newRun([byTool(name,args)(), byTool(name,args)(), reply('Fixture step finished.')]);
+                    const before = await proposed(r);
+                    await block.entered;
+                    assert.deepStrictEqual((await api(r.who, '/asks')).json(), []);
+                    assert.equal((await choose(r,before,{},decline)).status,409);
+                } finally { block.release(); }
+                const q = await pending(r, 'approve_action');
+                assert.ok(q.evidence && typeof q.evidence.label === 'string');
+                assert.deepStrictEqual(executed, []);
+                assert.equal((await choose(r, q, { text: marker }, decline)).status, 200);
+                await terminal(r);
+                assert.deepStrictEqual(executed, decline ? [] : [args]);
+                const stored = await t.ctx.s.db.maybe('SELECT text,evidence,answered FROM actor_day_asks WHERE id=$1', [q.id]);
+                const journal = await t.ctx.s.db.many('SELECT text,looking_at FROM actor_day_journal WHERE task_id=$1', [r.id]);
+                const events = await t.ctx.s.db.many('SELECT body,ui_detail FROM task_events WHERE task_id=$1', [r.id]);
+                const wake = await t.ctx.day.wakePayload(r.id);
+                const page = await api(r.who, '/page');
+                for (const v of [q, stored, journal, events, wake, page.json(), notices]) {
+                    assert.ok(!JSON.stringify(v).includes(marker), 'a protected marker must not reach a persisted or displayed receipt');
+                }
+                const continuation = resumes.find(p => p.id === r.id)?.event;
+                assert.ok(continuation?.event?.event_type === 'actor.ask.answered', 'the real resumed loop receives the safe decision event');
+                assert.ok(!JSON.stringify(continuation).includes(marker), 'the resumed event never contains Ask inputs or submitted filler');
+                const modelEvents = t.providers.requests.flatMap(({ body }) => (body?.messages || []).map(m => m.content))
+                    .flatMap(text => typeof text === 'string' ? [...text.matchAll(/<untrusted_event type="actor\.ask\.answered"[^>]*>([\s\S]*?)<\/untrusted_event>/g)] : [])
+                    .map(match => match[1]);
+                assert.ok(modelEvents.length && modelEvents.every(text => !text.includes(marker) && text.includes(decline ? '"decline"' : '"answer"')),
+                    'the actual resumed model receives the decision event, but no protected Ask text');
+                assert.ok(!JSON.stringify((await t.waitFor(r.id)).result).includes(marker), 'the saved task evidence uses safe inputs');
+            } finally { Object.assign(reg, original); }
+        });
+
+        await check('the real handoff rejects an unattached but syntactically valid session', async () => {
+            const r = await newRun([call('hand_to_person', { machine: SES_MACHINE, what: 'Fixture only' }), reply('Nothing was handed over.')]);
+            await terminal(r);
+            assert.equal((await t.ctx.s.db.many('SELECT id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL',[r.id])).length, 0);
+            assert.ok((await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id=$1',[r.id])).some(e => e.body.tool === 'hand_to_person' && e.body.is_error));
+        });
+
+        for (const mode of ['different', 'stale', 'wrong-task', 'decline', 'answer', 'stale-before-answer']) {
+            await check('actual computer_desk → hand_to_person: ' + mode, async () => {
+                const desk = { machine: 'any', action: 'start' };
+                const r = await newRun([
+                    call('computer_desk', desk), call('computer_desk', desk),
+                    call('hand_to_person', { machine: mode === 'different' ? SES_MACHINE : 'any', what: promptFixture }),
+                    reply('Handoff path finished.'),
+                ], { runMode: mode });
+                const startAsk = await pending(r, 'approve_action');
+                assert.equal((await choose(r,startAsk,{})).status,200);
+                if (['different','stale','wrong-task'].includes(mode)) {
+                    await terminal(r);
+                    assert.equal((await t.ctx.s.db.many('SELECT id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL',[r.id])).length, 0);
+                    assert.ok((await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id=$1',[r.id])).some(e => e.body.tool === 'hand_to_person' && e.body.is_error));
+                    return;
+                }
+                const q = await pending(r,'sign_in');
+                assert.equal(q.screen_url, '/you?screen=1');
+                assert.ok(!q.text.includes(promptFixture));
+                const selected = sessions.get(r.owner.slice(5));
+                assert.ok(selected && selected.task_id === r.id);
+                const ownerOps = () => runActions.filter(a => a.subject === r.owner.slice(5) && a.id === selected.id && ['save','back'].includes(a.action)).map(a => a.action);
+                const prior = ownerOps().length;
+                if (mode === 'stale-before-answer') {
+                    selected.state = 'ended';
+                    assert.equal((await choose(r,q,{text:typedFixture})).status,409);
+                    assert.deepStrictEqual(ownerOps().slice(prior),[]);
+                }
+                const decline = mode !== 'answer';
+                assert.equal((await choose(r,q,{text:typedFixture},decline)).status,200);
+                await terminal(r);
+                assert.deepStrictEqual(ownerOps().slice(prior),decline ? [] : ['save','back']);
+                const wake = await t.ctx.day.wakePayload(r.id);
+                assert.ok(!JSON.stringify(wake).includes(typedFixture));
+                assert.equal(wake.event.payload.answers.find(a => a.kind === 'sign_in').answered.decision, decline ? 'decline' : 'answer');
+            });
+        }
+    } finally { await t.close(); mockRun.close(); }
     done();
-})().catch((err) => { console.error(err); process.exit(1); });
+})().catch((err) => { console.error(err); mockRun.close(); process.exit(1); });
