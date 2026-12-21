@@ -112,5 +112,24 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.strictEqual(bodies[1].is_global, true);
     });
 
+    await test('a work key with a space is hashed into Chat’s reply-key alphabet, stable and per agent', async () => {
+        const posts = [];
+        const chat = { post: async (args) => { posts.push(args); return { ok: true }; } };
+        const a = adaptersWith(fabricState({ ticket: ticket() }), { chat });
+        const b = adaptersWith(fabricState({ ticket: ticket() }), { chat });
+        const payload = { ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Done' };
+        // The engine accepts an ordinary key like 'first reply'; Chat accepts only letters, digits and :._-
+        // in a reply key, so the transport key must be hashed into that alphabet, not passed through.
+        await a.handlers(OWNER, 'agt_a').reply({ ...payload, key: 'first reply' });
+        await a.handlers(OWNER, 'agt_a').reply({ ...payload, key: 'first reply' });
+        await b.handlers(OWNER, 'agt_b').reply({ ...payload, key: 'first reply' });
+        for (const p of posts) {
+            assert.match(p.key, /^[A-Za-z0-9:._-]+$/, `key is inside Chat's alphabet: ${p.key}`);
+            assert.ok(p.key.length <= 160);
+        }
+        assert.equal(posts[0].key, posts[1].key, 'a retry reuses the same hashed key');
+        assert.notEqual(posts[0].key, posts[2].key, 'two agents never share a hashed key');
+    });
+
     console.log(`fabric-reply-keys: ${count} focused tests passed`);
 })().catch((err) => { console.error(err); process.exit(1); });

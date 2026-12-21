@@ -39,16 +39,18 @@ quote that is not in the text invalidates the assessment. Return:
 /**
  * The wire idempotency key for one agent's reply work. Chat dedupes per service principal — Actor posts as one
  * principal for every agent — so the key carries the agent's scope, or two agents' same-named work falsely
- * replays there. It is stable across retries and inside both receivers' limits (Chat: ASCII, 160 chars; Mail:
- * 200); a key that would break either limit is hashed down deterministically, scope included in the hash.
+ * replays there. It is stable across retries and inside both receivers' limits (Chat: letters, digits and
+ * `:._-` only, 160 chars; Mail: 200); a key outside that alphabet or over the limit is hashed down
+ * deterministically, scope included in the hash — never passed through to be refused (400) and retried forever.
  */
+const TRANSPORT_KEY_ALPHABET = /^[A-Za-z0-9:._-]+$/;
 function transportKey(agentId, workKey) {
     if (!workKey) return null;
     const scoped = `a:${agentId}:${workKey}`;
-    if (scoped.length <= 160 && /^[\x20-\x7E]*$/.test(scoped)) return scoped;
+    if (scoped.length <= 160 && TRANSPORT_KEY_ALPHABET.test(scoped)) return scoped;
     const digest = createHash('sha256').update(scoped).digest('hex');
     const head = `a:${agentId}:`;
-    const prefix = /^[\x20-\x7E]*$/.test(head) && head.length < 120 ? head : 'a:';
+    const prefix = TRANSPORT_KEY_ALPHABET.test(head) && head.length < 120 ? head : 'a:';
     return `${prefix}${digest}`.slice(0, 160);
 }
 
