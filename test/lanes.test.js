@@ -264,45 +264,93 @@ const READ = { acts: false, description: 'Read only.' };
                 } finally { t.config.allowance.perTaskUsd = saveTask; t.config.taskTimeoutMs = saveTimeout; }
             }
             console.log('lanes: goal, Actor, balance-floor and lane caps each bind exactly');
+            // Use actual accounting rows from a completed lane run, and a separate, unsubmitted task
+            // reserving part of the same person's allowance. Pin the resulting values, not the formula.
+            const { s: store, day } = t.ctx;
+            const saved = { daily: t.config.allowance.perDayUsd, task: t.config.allowance.perTaskUsd, timeout: t.config.taskTimeoutMs };
+            t.config.allowance.perDayUsd = 0.5;
+            t.config.allowance.perTaskUsd = 0.25;
+            t.config.taskTimeoutMs = 20 * 60000;
+            try {
+                for (const c of [
+                    { name: 'daily', caps: { usd: 0.1875, minutes: 8 }, expected: [0.125, 300000] },
+                    { name: 'goal', caps: { usd: 0.375, minutes: 18 }, sameGoal: { usd: 0.125, minutes: 8 }, expected: [0.0625, 300000] },
+                    { name: 'floor', caps: { usd: 0.5, minutes: 18, balance_floor_usd: 0.25 }, reserve: true, expected: [0.0625, 900000] },
+                    { name: 'empty-cash', caps: { usd: 0.5, minutes: 18, balance_floor_usd: 0.3125 }, reserve: true, expected: null },
+                    { name: 'empty-time', caps: { usd: 0.5, minutes: 3 }, expected: null },
+                ]) {
+                    const user = t.network.addUser('used-' + c.name);
+                    const owner = 'user:' + user.subject;
+                    const set = await api(user, '', { caps: { balance_floor_usd: 0, ...c.caps } }, 'PATCH');
+                    assert.equal(set.status, 200, set.text);
+                    const goal = async (text, budget) => {
+                        const r = await api(user, '/goals', { text, lane: 'custom', ...(budget ? { budget } : {}) });
+                        assert.equal(r.status, 201, r.text);
+                        return r.json().id;
+                    };
+                    const priorGoal = await goal('Completed fixture work', c.sameGoal);
+                    assert.equal((await api(user, '/resume', {})).status, 200);
+                    const started = await api(user, '/do-now', { goal: priorGoal });
+                    assert.equal(started.status, 200, started.text);
+                    const prior = started.json().active_task;
+                    assert.ok(prior, c.name + ': prior run started');
+                    const held = await day.run(prior);
+                    await tasks.updateTask(store, prior, { state: 'running' });
+                    await day.taskState(await tasks.getTask(store, prior));
+                    clock += 3 * 60000;
+                    await tasks.addSpend(store, owner, 0.0625);
+                    await day.recordSpend(prior, 0.0625);
+                    await tasks.updateTask(store, prior, { cost_usd: 0.0625 });
+                    await day.segmentEnd(prior);
+                    assert.deepEqual(await day.usage(held.actor_id, priorGoal), {
+                        usd: Number(held.reserved_usd), minutes: Number(held.reserved_ms) / 60000, cost_usd: 0.0625,
+                    }, c.name + ': the unfinished run holds only its unused money and time on top of recorded usage');
+                    await tasks.updateTask(store, prior, { state: 'succeeded', finished_at: store.iso() });
+                    await day.taskState(await tasks.getTask(store, prior));
+
+                    const actor = await day.get(owner);
+                    assert.ok((await day.run(prior)).finished_at, c.name + ': prior remainder is released');
+                    assert.deepEqual(await day.usage(actor.id, priorGoal), { usd: 0.0625, minutes: 3, cost_usd: 0.0625 });
+                    let target = priorGoal;
+                    if (!c.sameGoal) {
+                        assert.equal((await api(user, '/goals/' + priorGoal, { enabled: false }, 'PATCH')).status, 200);
+                        target = await goal('Next fixture work');
+                        assert.deepEqual(await day.usage(actor.id, target), { usd: 0, minutes: 0, cost_usd: 0 });
+                    }
+                    const other = c.reserve ? await tasks.insertTask(store, {
+                        id: store.newId('tsk'), requester: owner, task: 'Queued fixture; never submitted', mode: 'balanced',
+                        budget_task: 0.125, budget_day: 0.5, created_at: store.iso(),
+                    }) : null;
+                    const balance = await tasks.spendToday(store, owner);
+                    assert.deepEqual([balance.usd, balance.reserved], [0.0625, other ? 0.125 : 0]);
+                    try {
+                        const next = await api(user, '/do-now', { goal: target });
+                        assert.equal(next.status, 200, next.text);
+                        const active = next.json().active_task;
+                        if (c.expected) {
+                            assert.ok(active && active !== prior, c.name + ': a newly capped run starts');
+                            const row = await day.run(active);
+                            const task = await tasks.getTask(store, active);
+                            assert.equal(row.goal_id, target);
+                            assert.deepEqual([Number(row.reserved_usd), Number(row.reserved_ms)], c.expected, c.name + ': exact remaining reservation');
+                            assert.deepEqual([Number(task.budget_task), Number(task.timeout_ms)], c.expected, c.name + ': the engine gets the same limits');
+                        } else {
+                            assert.equal(active, null, c.name + ': no run starts with no remaining limit');
+                        }
+                    } finally {
+                        if (other) await tasks.updateTask(store, other.id, { state: 'cancelled', finished_at: store.iso() });
+                        await api(user, '/pause', {});
+                    }
+                }
+            } finally {
+                t.config.allowance.perDayUsd = saved.daily;
+                t.config.allowance.perTaskUsd = saved.task;
+                t.config.taskTimeoutMs = saved.timeout;
+            }
+            console.log('lanes: completed usage and outstanding allowance trim exact reservations; exhausted limits start nothing');
         } finally { t.ctx.engine.submit = submit; }
-        // One real engine run on the custom lane: the model asks to run codes_task, the run parks
-        // before anything acts, the person approves over HTTP, and the exact action runs once.
-        {
-            const until = async (fn) => { for (let i = 0; i < 400; i++) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 25)); } throw new Error('timed out waiting'); };
-            const user = t.network.addUser('lane-real');
-            const owner = 'user:' + user.subject;
-            await api(user);
-            const tool = t.ctx.registry.get('codes_task');
-            let acted = 0;
-            tool.available = () => true;
-            const codeInputs = [];
-            tool.run = async (input) => { acted++; codeInputs.push(input); return { text: 'Made the thing.' }; };
-            const args = { instruction: 'Make the thing', repo: 'https://github.com/example/thing' };
-            const call = () => ({ content: 'I will make the thing.', tool_calls: [{ id: 'code_1', type: 'function', function: { name: 'codes_task', arguments: JSON.stringify(args) } }] });
-            await api(user, '/goals', { text: 'Build the thing', lane: 'custom' });
-            await api(user, '/resume', {});
-            t.providers.reset(); t.providers.state.script = [call()];
-            const [realId] = await t.ctx.day.tick();
-            assert.ok(realId, 'real run: the custom goal starts');
-            const approval = await until(async () => (await t.ctx.day.asks(owner))[0]);
-            const approvalRow = await t.ctx.s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [approval.id]);
-            await until(async () => (await t.ctx.waits.get(approvalRow.wait_id)).remaining_ms != null);
-            assert.equal(approval.kind, 'approve_action');
-            assert.equal(acted, 0, 'real run: nothing acted before approval');
-            t.providers.state.script = [call()];
-            assert.equal((await api(user, '/asks/' + approval.id + '/answer', {})).status, 200);
-            assert.equal((await t.waitFor(realId)).state, 'succeeded', 'real run: the approved run finishes');
-            assert.equal(acted, 1, 'real run: the approved exact action ran once');
-            assert.deepStrictEqual(codeInputs, [args], 'real run: the tool received the exact approved args');
-            const usedRow = await t.ctx.s.db.maybe('SELECT used_at FROM actor_day_asks WHERE id=$1', [approval.id]);
-            assert.ok(usedRow.used_at, 'real run: the approval is spent');
-            await api(user, '/pause', {});
-            console.log('lanes: real custom run parks, approval resumes, action runs once');
-        }
-        // Both Custom actions through REAL dispatch (scripted model, inert tool effects): the desk
-        // write parks and runs its exact approved args once on the OpenVibe and Link routes, is
-        // refused with no computer and on the wrong Link machine, and declines never act — for the
-        // desk write and codes_task alike.
+        // The real dispatcher sees scripted offers and local approval rows, but all effect callbacks
+        // below record in-memory inputs only. No downstream Codes task, file write, or computer is contacted.
         {
             const until = async (fn) => { for (let i = 0; i < 400; i++) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 25)); } throw new Error('timed out waiting'); };
             const deskTool = t.ctx.registry.get('computer_write');
@@ -310,10 +358,10 @@ const READ = { acts: false, description: 'Read only.' };
             deskTool.available = () => true;
             deskTool.run = async (input) => { deskCalls.push(input); return { text: 'Wrote it.' }; };
             const codeTool = t.ctx.registry.get('codes_task');
-            let codeActed = 0;
+            const codeCalls = [];
             codeTool.available = () => true;
-            codeTool.run = async () => { codeActed++; return { text: 'Made it.' }; };
-            const callFor = (name, args) => () => ({ content: 'Working.', tool_calls: [{ id: 'c1', type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+            codeTool.run = async (input) => { codeCalls.push(input); return { text: 'Recorded inert Codes input.' }; };
+            const callFor = (name, args) => (id = 'c1', input = args) => ({ content: 'Working.', tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(input) } }] });
             const freshUser = async (label, computer) => {
                 const user = t.network.addUser(label);
                 const owner = 'user:' + user.subject;
@@ -324,19 +372,67 @@ const READ = { acts: false, description: 'Read only.' };
                 return { user, owner };
             };
             const startReal = async (label, owner, script) => {
-                t.providers.reset(); t.providers.state.script = script;
-                const [taskId] = await t.ctx.day.tick();
-                assert.ok(taskId, `${label}: run starts`);
+                t.providers.reset();
+                t.providers.state.smart = 'answer';
+                t.providers.state.script = script;
+                const started = await t.ctx.day.tick();
+                const taskId = (await t.ctx.day.get(owner)).active_task;
+                assert.ok(started.includes(taskId), label + ': the fixture Actor starts its own run');
                 return taskId;
             };
-            const park = async (label, owner) => {
-                const approval = await until(async () => (await t.ctx.day.asks(owner))[0]);
+            const park = async (label, owner, taskId) => {
+                const approval = await until(async () => {
+                    const waiting = (await t.ctx.day.asks(owner))[0];
+                    if (waiting) return waiting;
+                    const task = await tasks.getTask(t.ctx.s, taskId);
+                    assert.ok(!['succeeded', 'failed', 'cancelled'].includes(task.state), label + ': ended in ' + task.state + ' before asking');
+                    return null;
+                });
                 const row = await t.ctx.s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [approval.id]);
+                assert.equal(row.task_id, taskId, label + ': this run owns the receipt');
                 await until(async () => (await t.ctx.waits.get(row.wait_id)).remaining_ms != null);
-                assert.equal(approval.kind, 'approve_action', `${label}: parks for approval`);
+                assert.equal(approval.kind, 'approve_action', label + ': parks for approval');
                 return approval;
             };
             const askRow = (id) => t.ctx.s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]);
+
+            async function assertOneApproval({ label, user, owner, taskId, call, args, calls, before, changed }) {
+                const approved = await park(label, owner, taskId);
+                assert.deepEqual(calls, before, label + ': no effect before approval');
+
+                // Change one ordinary argument while the first approval is still unused.
+                t.providers.state.script = [call('different-offer', changed)];
+                assert.equal((await api(user, '/asks/' + approved.id + '/answer', {})).status, 200);
+                const different = await park(label + ' different', owner, taskId);
+                assert.notEqual(different.id, approved.id, label + ': changed args require their own approval');
+                assert.equal((await askRow(approved.id)).used_at, null, label + ': another offer cannot spend that approval');
+                assert.deepEqual(calls, before, label + ': changed args did not invoke the callback');
+
+                // Declining the changed offer must not revoke the original. Re-offering the exact
+                // approved action twice can invoke the inert callback once, under distinct call ids.
+                t.providers.state.script = [call('approved-offer'), call('repeat-offer'), { content: 'The fixture is finished.' }];
+                assert.equal((await api(user, '/asks/' + different.id + '/decline', {})).status, 200);
+                assert.equal((await t.waitFor(taskId)).state, 'succeeded');
+                assert.deepEqual(calls, [...before, args], label + ': only the original, exact args ran once');
+                assert.ok((await askRow(approved.id)).used_at, label + ': approval was consumed');
+                const declined = await askRow(different.id);
+                assert.equal(declined.answered.decision, 'decline', label + ': changed args were declined');
+                assert.equal(declined.used_at, null, label + ': the declined receipt remained unused');
+                const events = await tasks.eventsDetailed(t.ctx.s, taskId);
+                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.call_id === 'repeat-offer'
+                    && ev.is_error && /approval has already been used/i.test(ev.text)), label + ': the repeat reached dispatch and was refused as spent');
+                await api(user, '/pause', {});
+            }
+
+            {
+                const { user, owner } = await freshUser('real-code-approve');
+                const args = { instruction: 'Record the first fixture input', repo: 'https://github.com/example/thing' };
+                const call = callFor('codes_task', args);
+                const before = codeCalls.slice();
+                const taskId = await startReal('codes approve', owner, [call('codes-first')]);
+                await assertOneApproval({ label: 'codes approve', user, owner, taskId, call, args, calls: codeCalls, before,
+                    changed: { ...args, instruction: 'Record a different fixture input' } });
+            }
 
             // codes_task decline through dispatch: nothing acts, the decline is recorded.
             {
@@ -344,12 +440,12 @@ const READ = { acts: false, description: 'Read only.' };
                 const args = { instruction: 'Make it', repo: 'https://github.com/example/thing' };
                 const call = callFor('codes_task', args);
                 const taskId = await startReal('codes decline', owner, [call()]);
-                const approval = await park('codes decline', owner);
-                assert.strictEqual(codeActed, 0, 'codes decline: nothing acted before the answer');
+                const approval = await park('codes decline', owner, taskId);
+                assert.equal(codeCalls.length, 1, 'codes decline: nothing acted before the answer');
                 t.providers.state.script = [call()];
                 assert.equal((await api(user, '/asks/' + approval.id + '/decline', {})).status, 200);
                 assert.equal((await t.waitFor(taskId)).state, 'succeeded');
-                assert.strictEqual(codeActed, 0, 'codes decline: the declined action never ran');
+                assert.equal(codeCalls.length, 1, 'codes decline: the declined action never ran');
                 assert.strictEqual((await askRow(approval.id)).answered.decision, 'decline');
                 await api(user, '/pause', {});
             }
@@ -368,15 +464,10 @@ const READ = { acts: false, description: 'Read only.' };
                 const { user, owner } = await freshUser('real-desk-openvibe', { kind: 'openvibe' });
                 const args = { machine: 'any', path: 'notes/hello.txt', text: 'hello desk' };
                 const call = callFor('computer_write', args);
+                const before = deskCalls.slice();
                 const taskId = await startReal('desk openvibe', owner, [call()]);
-                const approval = await park('desk openvibe', owner);
-                assert.deepStrictEqual(deskCalls, [], 'desk openvibe: nothing wrote before approval');
-                t.providers.state.script = [call()];
-                assert.equal((await api(user, '/asks/' + approval.id + '/answer', {})).status, 200);
-                assert.equal((await t.waitFor(taskId)).state, 'succeeded');
-                assert.deepStrictEqual(deskCalls, [args], 'desk openvibe: the exact approved args ran once');
-                assert.ok((await askRow(approval.id)).used_at, 'desk openvibe: the approval is spent');
-                await api(user, '/pause', {});
+                await assertOneApproval({ label: 'desk openvibe', user, owner, taskId, call, args, calls: deskCalls, before,
+                    changed: { ...args, text: 'different inert note' } });
             }
             // Desk write decline on the OpenVibe computer: nothing acts.
             {
@@ -384,7 +475,7 @@ const READ = { acts: false, description: 'Read only.' };
                 const args = { machine: 'any', path: 'notes/nope.txt', text: 'never' };
                 const call = callFor('computer_write', args);
                 const taskId = await startReal('desk decline', owner, [call()]);
-                const approval = await park('desk decline', owner);
+                const approval = await park('desk decline', owner, taskId);
                 t.providers.state.script = [call()];
                 assert.equal((await api(user, '/asks/' + approval.id + '/decline', {})).status, 200);
                 assert.equal((await t.waitFor(taskId)).state, 'succeeded');
@@ -392,26 +483,35 @@ const READ = { acts: false, description: 'Read only.' };
                 assert.strictEqual((await askRow(approval.id)).answered.decision, 'decline');
                 await api(user, '/pause', {});
             }
-            // Desk write on a Link computer: 'any' is refused in dispatch; the exact selected
-            // machine parks and runs its exact args once.
+            // Prove the Link machine binding separately: a first denied offer should not affect
+            // whether the model is allowed to offer another tool while testing the approval itself.
+            {
+                const machineId = 'dev_' + 'C'.repeat(26);
+                const { user, owner } = await freshUser('real-desk-link-none', { kind: 'link', machine_id: machineId });
+                const before = deskCalls.slice();
+                const wrong = { machine: 'any', path: 'notes/link.txt', text: 'inert wrong-machine fixture' };
+                const taskId = await startReal('desk link selection', owner, [
+                    callFor('computer_write', wrong)('wrong-machine'),
+                    { content: 'The fixture is finished.' },
+                ]);
+                assert.equal((await t.waitFor(taskId)).state, 'succeeded');
+                assert.deepEqual(deskCalls, before, 'desk link: no callback on a nonselected machine');
+                assert.deepEqual(await t.ctx.day.asks(owner), [], 'desk link: no approval on a nonselected machine');
+                const events = await tasks.eventsDetailed(t.ctx.s, taskId);
+                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.is_error && /use only the Link computer/i.test(ev.text)));
+                await api(user, '/pause', {});
+            }
             {
                 const machineId = 'dev_' + 'C'.repeat(26);
                 const { user, owner } = await freshUser('real-desk-link', { kind: 'link', machine_id: machineId });
-                const wrong = { machine: 'any', path: 'notes/link.txt', text: 'wrong machine' };
-                const right = { machine: machineId, path: 'notes/link.txt', text: 'right machine' };
-                const wrongCall = callFor('computer_write', wrong), rightCall = callFor('computer_write', right);
-                const taskId = await startReal('desk link', owner, [wrongCall(), rightCall()]);
-                const approval = await park('desk link', owner);
-                assert.strictEqual(deskCalls.length, 1, 'desk link: the wrong-machine call wrote nothing');
-                t.providers.state.script = [rightCall()];
-                assert.equal((await api(user, '/asks/' + approval.id + '/answer', {})).status, 200);
-                assert.equal((await t.waitFor(taskId)).state, 'succeeded');
-                assert.deepStrictEqual(deskCalls[1], right, 'desk link: the exact selected-machine args ran');
-                assert.strictEqual(deskCalls.length, 2, 'desk link: exactly one approved write ran');
-                assert.ok((await askRow(approval.id)).used_at, 'desk link: the approval is spent');
-                await api(user, '/pause', {});
+                const args = { machine: machineId, path: 'notes/link.txt', text: 'inert selected-machine fixture' };
+                const call = callFor('computer_write', args);
+                const before = deskCalls.slice();
+                const taskId = await startReal('desk link', owner, [call('selected-machine')]);
+                await assertOneApproval({ label: 'desk link', user, owner, taskId, call, args, calls: deskCalls, before,
+                    changed: { ...args, text: 'different inert note' } });
             }
-            console.log('lanes: both Custom actions through real dispatch (approve/decline, no-computer/OpenVibe/Link)');
+            console.log('lanes: one-use exact approval through inert Codes, OpenVibe and Link dispatch');
         }
         console.log('lanes: schedule, reservation, tools, asks and approval per lane');
     } finally { await t.close(); }
