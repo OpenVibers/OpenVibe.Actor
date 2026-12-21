@@ -224,26 +224,57 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Replay ' + width + ' ' + theme + ': overlay, trusted scroll and last step\n');
 
                 await context.addCookies([{ name: deskName, value: deskValue, url: t.base }]);
+                // Make the first stylesheet response late on the Desk-only navigation. A cold
+                // rail must not measure an unstyled track and keep that size after CSS arrives.
+                await context.route(/\/shared\/ov-scroll\.css(?:\?|$)/, async (route) => {
+                    if (!route.request().url().startsWith(t.base + '/')) return route.abort();
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                    await route.continue();
+                });
                 assert.equal((await page.goto(t.base + '/chat/' + desk, { waitUntil: 'domcontentloaded' })).status(), 200);
                 assert.equal(await page.locator('.ct-viewer').count(), 0, 'the desk side comes from the real delayed viewer mount');
+                assert.equal(await page.locator('head link#ov-scroll-css').evaluate((link) => !!link.sheet), true, 'the rail stylesheet is already applied before opening the Desk');
                 const open = page.locator('[data-ct-desk-open]').first();
-                if (phone) await open.tap(); else await open.click();
-                await page.locator('.ct-viewer').waitFor({ state: 'visible' });
-                if (phone) {
+                const close = page.locator('[data-ct-viewer-close]');
+                const hiddenSide = async () => {
                     assert.equal(await page.locator(DESK).isVisible(), false, 'the desktop-only side is hidden on a phone');
-                    await page.locator('[data-ct-viewer-close]').tap();
+                    await page.waitForFunction((sel) => !document.querySelector(sel).contains(document.activeElement), DESK);
+                    assert.equal(await page.locator(DESK).evaluate((el) => { el.focus(); return document.activeElement === el; }), false, 'the hidden side is not focusable');
+                };
+                const reveal = async () => {
+                    if (phone) await open.tap(); else await open.click();
+                    await page.locator('.ct-viewer').waitFor({ state: 'visible' });
+                };
+                await reveal();
+                if (phone) {
+                    await hiddenSide();
+                    await close.tap();
+                    await page.locator('.ct-viewer').waitFor({ state: 'hidden' });
+                    await reveal();
+                    await hiddenSide();
+                    await close.tap();
                 } else {
-                    const deskSize = await state(page, DESK);
-                    await waitRail(page, DESK, deskSize.withoutRail > deskSize.height + 2);
+                    await waitRail(page, DESK, false);
                     await page.setViewportSize({ width, height: 400 });
                     await waitRail(page, DESK, true);
                     await scroll(page, DESK, false);
                     await page.keyboard.press('Escape');
+                    await page.locator('.ct-viewer').waitFor({ state: 'hidden' });
+                    await page.setViewportSize({ width, height });
+                    await reveal();
+                    assert.equal((await waitRail(page, DESK, false)).top, 0, 'a reopened fitting Desk starts at the top');
+                    await page.locator(DESK).focus();
+                    await page.setViewportSize({ width: 390, height });
+                    await hiddenSide();
+                    await page.setViewportSize({ width, height });
+                    await waitRail(page, DESK, false);
+                    await close.click();
                 }
                 await page.locator('.ct-viewer').waitFor({ state: 'hidden' });
+                assert.equal(await page.locator('head link[href*="/ov-scroll.css"]').count(), 1, 'Shared reuses the head stylesheet');
                 assert.equal(await page.locator('.ovs-rail .ovs-rail').count(), 0, 'no nested rails');
                 assert.deepEqual(errors, []);
-                process.stdout.write('Delayed desk ' + width + ' ' + theme + ': open, responsive side, scroll where visible, close\n');
+                process.stdout.write('Delayed desk ' + width + ' ' + theme + ': cold style, fit, reopen, responsive focus, valid native scroll, close\n');
             } finally { await context.close(); await browser.close(); browser = null; }
         }
         process.stdout.write('chat-canvas-scroll-chrome: Canvas, replay, delayed desk at 390/1280 in Paper and Vibe passed\n');
