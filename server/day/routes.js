@@ -1,6 +1,7 @@
 'use strict';
 
 const { asyncRouter } = require('../http/router');
+const { journalThumbnailPath } = require('../runtime/artifacts');
 const { http } = require('openvibe-contracts');
 function router(ctx) {
     const r = asyncRouter();
@@ -53,7 +54,10 @@ function router(ctx) {
     r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body)));
     r.post('/asks/:id/decline', route((owner, req) => day.answer(owner, req.params.id, req.body, true)));
     r.get('/journal', route(async (owner, req) => {
-        const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
+        const items = (await day.journalPage(owner, String(req.query.before || ''), req.query.limit)).map(j => {
+            const src = journalThumbnailPath(j.task_id, j.thumbnail);
+            return src ? { ...j, thumbnail_src: src } : j;
+        });
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };
     }));
     r.post('/tell', route((owner, req) => day.tell(owner, req.body && req.body.text, req.body && req.body.attachments), 201));

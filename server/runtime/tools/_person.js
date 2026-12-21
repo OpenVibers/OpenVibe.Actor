@@ -131,18 +131,20 @@ async function lookAtScreen(person, a, ctx, core) {
         maxTokens: 900, signal: ctx.signal,
     });
     if (ctx.meter) await ctx.meter(r.cost_usd);
-    // Journal the look only once vision has answered (a failed look records no step), and hand the picture back
-    // as an artifact so the tool_result event folds its window name into this row instead of adding another.
-    let artifact = null;
-    if (ctx.day && ctx.artifacts && ctx.artifacts.available) {
-        const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
-            .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
-        artifact = await ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
-        await ctx.day.screen(ctx.taskId, artifact, (shot.watching && shot.watching.label) || a.question);
-    }
-    return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height,
-        ...(shot.watching ? { watching: shot.watching } : {}), ...(artifact ? { artifacts: [artifact] } : {}),
-        answer: (r.text || '').trim() || 'The vision model gave no answer.' };
+    const answer = typeof r.text === 'string' ? r.text.trim() : '';
+    const result = { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height };
+    if (!answer) return { ...result, answer: 'The vision model gave no answer.' };
+    // The paid answer is independent of optional storage. Day decides whether this look needs a picture before
+    // invoking the saver, and journals the label (or clears an old one) even when no picture can be stored.
+    const artifact = ctx.day && await ctx.day.screen(ctx.taskId, {
+        label: shot.watching?.label,
+        saveThumbnail: ctx.artifacts?.available ? async () => {
+            const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
+                .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
+            return ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
+        } : null,
+    });
+    return { ...result, ...(shot.watching ? { watching: shot.watching } : {}), ...(artifact ? { artifacts: [artifact] } : {}), answer };
 }
 
 /**

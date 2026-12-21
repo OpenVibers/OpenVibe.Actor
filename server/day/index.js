@@ -25,6 +25,16 @@ const namedLooking = (e) => {
         return /^https?:$/.test(u.protocol) ? plain(`${u.origin}${u.pathname}`, 300) : '';
     } catch { return ''; }
 };
+// Journal writes are serialized per task; random ULID suffixes alone don't order two writes in one millisecond.
+function journalId(id, previous) {
+    if (!previous || id > previous) return id;
+    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    for (let i = previous.length - 1; i >= 4; i--) {
+        const digit = alphabet.indexOf(previous[i]);
+        if (digit < alphabet.length - 1) return previous.slice(0, i) + alphabet[digit + 1] + '0'.repeat(previous.length - i - 1);
+    }
+    return id;
+}
 const LOOKING_TEXT = { read_page: 'Reading a page.', search_web: 'Looking for useful information.',
     search_openvibe: 'Looking for useful information.', computer_read: 'Reading a file.',
     computer_browser: 'Looking at the browser.', computer_screen: 'Looked at the screen.' };
@@ -203,32 +213,35 @@ function createDay(ctx) {
         if (r) await addUsage(r, dayOf(s.now()), usd, 0);
     }
     async function journal(r, text, extra = {}) {
-        await s.tx(async () => {
-            // Serialise journal charges for parallel tool results. Each row owns only the cost since the last row.
+        return s.tx(async () => {
+            // The same lock covers look selection, optional file creation and cost, even across workers.
             const locked = await s.db.maybe('SELECT task_id FROM actor_day_runs WHERE task_id=$1 FOR UPDATE', [r.task_id]);
-            if (!locked) return;
+            if (!locked) return null;
             const totals = await s.db.maybe(`SELECT t.cost_usd,
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=t.id) AS recorded
                 FROM tasks t WHERE t.id=$1`, [r.task_id]);
+            if (!totals) return null;
             const cost = Math.max(0, Number(extra.cost_usd == null ? totals.cost_usd : extra.cost_usd) - Number(totals.recorded));
-            // A screen look journalled twice (the day.screen row, then its tool_result) is one step: fold the
-            // result's cost and name into the row that already holds this picture, instead of a second row.
-            if (extra.foldUrl) {
-                const held = await s.db.maybe("SELECT id FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'url'=$2 ORDER BY id DESC LIMIT 1", [r.task_id, extra.foldUrl]);
-                if (held) {
-                    await s.db.query('UPDATE actor_day_journal SET looking_at=$2,cost_usd=cost_usd+$3 WHERE id=$1', [held.id, extra.looking_at || null, cost]);
-                    return;
-                }
+            const label = extra.looking_at ?? null; // empty is a successful unnamed screen, not an unrelated step
+            const latest = label ? await s.db.maybe('SELECT id,text,looking_at,thumbnail FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]) : null;
+            const repeated = latest && latest.text === text && latest.looking_at === label;
+            let thumbnail = null;
+            // Reuse the row, not an old picture as a result of this capture. If the last save failed, a repeat can fill it.
+            if (extra.saveThumbnail && (!repeated || !latest.thumbnail)) {
+                // An insert that fails must not abort the journal transaction or discard the metered answer.
+                thumbnail = await s.tx(extra.saveThumbnail).catch(() => null);
             }
-            // The same looking-at name twice in a row is one step, even when results overlap: the check runs
-            // inside the serialised charge above, so a concurrent duplicate cannot slip past it.
-            if (extra.looking_at && extra.dedupeLooking) {
-                const latest = await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]);
-                if (latest && plain(latest.looking_at, 300) === plain(extra.looking_at, 300)) return;
+            if (repeated) {
+                if (thumbnail || cost) await s.db.query(
+                    'UPDATE actor_day_journal SET thumbnail=COALESCE($2::jsonb,thumbnail),cost_usd=cost_usd+$3 WHERE id=$1',
+                    [latest.id, thumbnail ? JSON.stringify(thumbnail) : null, cost]);
+                return thumbnail;
             }
+            const prior = await s.db.maybe('SELECT id FROM actor_day_journal WHERE task_id=$1 ORDER BY id DESC LIMIT 1', [r.task_id]);
             await s.db.query(`INSERT INTO actor_day_journal (id,actor_id,goal_id,owner,task_id,text,looking_at,thumbnail,cost_usd,created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [s.newId('ajr'), r.actor_id, r.goal_id, r.owner, r.task_id,
-                plain(text), extra.looking_at || null, JSON.stringify(extra.thumbnail || null), cost, s.iso()]);
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [journalId(s.newId('ajr'), prior?.id), r.actor_id, r.goal_id, r.owner, r.task_id,
+                plain(text), label, JSON.stringify(thumbnail), cost, s.iso()]);
+            return thumbnail;
         });
     }
     const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
@@ -246,7 +259,7 @@ function createDay(ctx) {
         const avatarUrl = face ? `${String((config && config.baseUrl) || '').replace(/\/+$/, '')}/faces/${face}` : null;
         return { ...a, avatar: a.avatar || { person: owner.slice(5) }, avatar_url: avatarUrl, now: {
             current_step: pending.length ? pending[0].text : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
-            looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
+            looking_at: looking?.looking_at || null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
             cost_today: (await usage(a.id)).cost_usd }, asks: pending };
     }
@@ -350,25 +363,21 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (!r) return;
         // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
         if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
-        // Looking steps are journalled on the result only, never on the call: one look is one step, and the
-        // result names what it looked at (the call's raw input named nothing). An error still records the step,
-        // without a name. Repeated and overlapping results dedupe inside journal()'s serialised charge.
-        if (e.step === 'tool_result' && LOOKING_TEXT[e.tool]) {
+        // The screen tool journals directly, before publishing its optional artifact and result. Other looks use
+        // the result only, never its raw input. An error can record generic progress, but names nothing.
+        if (e.step === 'tool_result' && e.tool !== 'computer_screen' && LOOKING_TEXT[e.tool]) {
             const named = e.is_error ? '' : namedLooking(e);
-            const image = (e.artifacts || []).find((x) => x && x.url);
-            if (e.tool === 'computer_screen') {
-                if (image) await journal(r, 'Looked at the screen.', { thumbnail: image, ...(named ? { looking_at: named } : {}), foldUrl: image.url, dedupeLooking: !!named });
-                else if (named) await journal(r, 'Looked at the screen.', { looking_at: named, dedupeLooking: true });
-            } else if (named) {
-                await journal(r, LOOKING_TEXT[e.tool], { looking_at: named, dedupeLooking: true });
-            } else {
-                await journal(r, LOOKING_TEXT[e.tool], {});
-            }
+            await journal(r, LOOKING_TEXT[e.tool], { looking_at: named || null });
         }
     }
-    async function screen(taskId, artifact, question) {
-        const r = await run(taskId);
-        if (r) await journal(r, 'Looked at the screen.', { thumbnail: artifact, looking_at: plain(question, 300) });
+    async function screen(taskId, { label, saveThumbnail }) {
+        try {
+            const r = await run(taskId);
+            if (r) return await journal(r, LOOKING_TEXT.computer_screen, { looking_at: plain(label, 300), saveThumbnail });
+        } catch {
+            ctx.log.warn('[Actor] could not journal a screen look');
+        }
+        return null;
     }
     const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id
         WHERE q.owner=$1 AND ($2 OR (q.answered IS NULL AND t.state IN ('queued','running','verifying','needs_you')))

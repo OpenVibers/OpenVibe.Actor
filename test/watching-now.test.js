@@ -5,6 +5,10 @@
 // names nothing, and another person's Now never shows it.
 const assert = require('assert');
 const crypto = require('crypto');
+const sharp = require('sharp');
+const { lookAtScreen } = require('../server/runtime/tools/_person');
+const { normalize } = require('../server/runtime/tools');
+const { createArtifactStore, journalThumbnailPath } = require('../server/runtime/artifacts');
 const { boot, done } = require('./helpers/boot');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 async function until(fn) {
@@ -72,26 +76,161 @@ async function until(fn) {
         assert.equal(await looking(), 'notes.txt');
         assert.equal(await rows(), 3);
 
-        // A screen look is one step: the result folds its window name into the picture's row.
-        const shot = { kind: 'image', name: 'screen-1.webp', mime: 'image/webp', url: 'https://actor.test/screen-1.webp' };
-        await t.ctx.day.screen(id, shot, 'what is on screen?');
-        await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
-            artifacts: [shot], watching: { surface: 'window', label: 'Editor — notes.txt', detail: '' } });
-        const screenRows = await t.ctx.s.db.many("SELECT * FROM actor_day_journal WHERE task_id=$1 AND thumbnail->>'url'=$2", [id, shot.url]);
-        assert.equal(screenRows.length, 1, 'one row per screen picture');
-        assert.equal(screenRows[0].looking_at, 'Editor — notes.txt', 'the window name replaces the question');
-        assert.equal(await looking(), 'Editor — notes.txt');
-
-        // The person's own page shows the line; another person's Now does not.
+        // Exercise the real capture -> answer -> artifact -> normalizer -> journal and mounted /you path.
+        const pictures = async () => (await t.ctx.day.journalPage(owner, '', 100)).filter(j => j.thumbnail);
+        const screenSteps = async () => (await t.ctx.day.journalPage(owner, '', 100)).filter(j => j.text === 'Looked at the screen.');
+        const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#31a679' } }).png().toBuffer();
+        const artifactStore = createArtifactStore({ store: t.ctx.s, config: t.config, taskId: id, requester: owner });
+        const meter = async usd => {
+            meters.push(usd);
+            await t.ctx.s.db.query('UPDATE tasks SET cost_usd=cost_usd+$2 WHERE id=$1', [id, usd]);
+            await t.ctx.day.recordSpend(id, usd);
+        };
+        const answer = 'The fixture editor is visible.';
+        const editor = 'Editor — notes.txt';
+        const meters = [];
+        const initialUsage = (await t.ctx.day.now(owner)).now.cost_today;
+        const capture = async (label, { reply = answer, store = artifactStore, shotError, bytes = png } = {}) => {
+            const shot = { format: 'png', width: 32, height: 32, content_b64: bytes.toString('base64'),
+                ...(label == null ? {} : { watching: { surface: 'window', label, detail: 'Fixture detail must not be journaled' } }) };
+            const result = await lookAtScreen(bea.subject, { machine: 'fixture', question: 'Fixture question must not be the label' }, {
+                taskId: id, day: t.ctx.day, artifacts: store, meter, budgetLeft: () => 1, models: { chat: async () => {
+                    if (reply instanceof Error) throw reply;
+                    return { text: reply, cost_usd: 0.004 };
+                } },
+            }, { pcs: { screen: async () => shotError ? { error: shotError } : shot } });
+            const out = normalize({ data: result, watching: result.watching, artifacts: result.artifacts, sources: [] });
+            await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
+                artifacts: out.artifacts, watching: out.watching, ui_sources: out.sources, is_error: out.isError });
+            return out;
+        };
+        const first = await capture(editor);
+        assert.equal(first.data.answer, answer);
+        assert.deepEqual(first.sources, []);
+        assert.equal(first.watching.label, editor);
+        assert.equal(await looking(), editor);
+        assert.equal((await pictures()).length, 1);
+        const image = new URL(first.artifacts[0].url).pathname;
+        const bytes = await t.get(image, { as: bea });
+        assert.equal(bytes.status, 200);
+        assert.match(bytes.headers.get('content-type'), /^image\/webp/);
+        assert.equal(bytes.headers.get('cache-control'), 'private, no-store');
+        assert.equal(bytes.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(bytes.buffer.toString('ascii', 8, 12), 'WEBP');
         const page = await t.get('/you', { as: bea });
         assert.equal(page.status, 200, page.text);
+        assert.equal(page.headers.get('cache-control'), 'private, no-store');
+        assert.ok(page.text.includes('alt="Screen from this step" src="' + image + '"'));
         assert.match(page.text, /ay-looking/);
-        assert.match(page.text, /Editor — notes\.txt/);
-        assert.equal((await t.ctx.day.now('user:' + other.subject)).now.looking_at, null, 'looking-at is the owner\'s own');
+        assert.ok(page.text.includes(editor));
+        assert.ok(!page.text.includes('Fixture detail must not be journaled') && !page.text.includes('Fixture question must not be the label'));
+        const fragment = await t.get('/you?fragment=1', { as: bea });
+        assert.ok(fragment.text.includes('alt="Screen from this step" src="' + image + '"'));
+        assert.equal(fragment.headers.get('cache-control'), 'private, no-store');
+        const ownOtherPage = await t.get('/you', { as: other });
+        assert.ok(!ownOtherPage.text.includes(image) && !ownOtherPage.text.includes(editor), 'the other account’s own Day is distinct');
+        assert.equal((await t.ctx.day.now('user:' + other.subject)).now.looking_at, null);
+        const artId = image.split('/').pop();
+        assert.equal(journalThumbnailPath(id, { media_id: artId }), '/api/v1/tasks/' + id + '/artifacts/' + artId);
+        assert.equal(journalThumbnailPath(id, { mime: 'text/plain', url: image }), '');
+        assert.equal(journalThumbnailPath(id, { mime: 'image/webp', url: '/assets/fixture.webp' }), '');
+
+        // The already-held row and file stay singular, and all actual model calls still count once.
+        const repeated = [await capture(editor), ...(await Promise.all([capture(editor), capture(editor)]))];
+        assert.ok(repeated.every(e => e.data.answer === answer && e.artifacts.length === 0));
+        assert.equal((await pictures()).length, 1);
+        assert.equal((await artifactStore.used()).files, 1);
+        assert.equal((await screenSteps()).length, 1);
+        assert.ok(Math.abs(Number((await screenSteps())[0].cost_usd) - 0.016) < 0.000001);
+        assert.deepEqual(meters, [0.004, 0.004, 0.004, 0.004]);
+
+        // Accepted text, blanks and transport errors are distinct. A blank is charged but doesn't replace Now.
+        const blank = await capture('Blank Vision', { reply: '   ' });
+        assert.equal(blank.data.answer, 'The vision model gave no answer.');
+        assert.equal(blank.watching, null);
+        assert.equal(blank.artifacts.length, 0);
+        assert.equal(await looking(), editor);
+        assert.equal((await screenSteps()).length, 1);
+        assert.deepEqual(meters, Array(5).fill(0.004));
+        await assert.rejects(capture('Failed Vision', { reply: new Error('fixture model refusal') }), /fixture model refusal/);
+        assert.equal((await capture('Failed Capture', { shotError: 'fixture screen unavailable' })).data.error, 'fixture screen unavailable');
+        assert.equal((await screenSteps()).length, 1);
+        assert.deepEqual(meters, Array(5).fill(0.004));
+
+        // Older pages use the same authenticated local source as the server-rendered journal.
+        await t.ctx.day.event(id, { kind: 'output', step: 'text', text: 'Fixture next journal entry' });
+        const latest = (await t.ctx.day.journalPage(owner, '', 1))[0];
+        const earlier = await api(bea, '/journal?limit=100&before=' + encodeURIComponent(latest.id));
+        assert.equal(earlier.status, 200);
+        assert.match(earlier.headers.get('cache-control'), /no-store/);
+        assert.ok(earlier.json().items.some(j => j.thumbnail_src === image));
+        assert.ok(!earlier.json().items.some(j => j.text === 'Fixture next journal entry'));
+        assert.ok(!(await api(other, '/journal')).json().items.some(j => j.thumbnail_src === image));
+
+        // Freeze the normal injected store clock: a valid unnamed look clears the previous label even in one millisecond.
+        const later = t.ctx.s.now() + 1000;
+        const wallClock = t.ctx.s.now;
+        const newId = t.ctx.s.newId;
+        t.ctx.s.now = () => later;
+        // Descending valid suffixes witness the ordering bug deterministically, not by relying on timing.
+        const stamp = require('openvibe-contracts').ids.ulid(later).slice(0, 10);
+        const suffixes = ['Y', 'D', 'B', 'A', '0'];
+        t.ctx.s.newId = kind => kind === 'ajr' ? 'ajr_' + stamp + suffixes.shift().repeat(16) : newId(kind);
+        try {
+            const unknown = await capture(null);
+            assert.equal(unknown.data.answer, answer);
+            assert.equal(unknown.artifacts.length, 1);
+            assert.equal(await looking(), null, 'a good unnamed capture clears an unrelated stale window');
+            assert.equal((await capture(editor)).artifacts.length, 1, 'returning to the earlier window is another step');
+            assert.equal(await looking(), editor);
+            const unavailable = await capture('No Storage Window', { store: { available: false } });
+            assert.equal(unavailable.data.answer, answer);
+            assert.equal(unavailable.artifacts.length, 0);
+            assert.equal(await looking(), 'No Storage Window');
+            // A malformed synthetic image can still have a valid provider answer; no thumbnail is fabricated.
+            const failed = await capture('Preview unavailable', { bytes: Buffer.from('not a fixture image') });
+            assert.equal(failed.data.answer, answer);
+            assert.equal(failed.artifacts.length, 0);
+            assert.equal(await looking(), 'Preview unavailable');
+            const recovered = await capture('Preview unavailable');
+            assert.equal(recovered.artifacts.length, 1, 'a new successful save fills the same journal row');
+            assert.equal((await screenSteps()).filter(j => j.looking_at === 'Preview unavailable').length, 1);
+        } finally { t.ctx.s.now = wallClock; t.ctx.s.newId = newId; }
+
+        const failedStore = { available: true, save: async input => {
+            await artifactStore.save(input);
+            throw new Error('fixture thumbnail store interruption');
+        } };
+        const usedBefore = await artifactStore.used();
+        const interrupted = await capture('Interrupted Preview', { store: failedStore });
+        assert.equal(interrupted.data.answer, answer);
+        assert.equal(interrupted.artifacts.length, 0);
+        assert.deepEqual(await artifactStore.used(), usedBefore, 'failed optional write rolls back instead of keeping an orphan');
+        assert.equal(await looking(), 'Interrupted Preview');
+
+        const smallStore = createArtifactStore({ store: t.ctx.s, config: { ...t.config, artifacts: { maxFileBytes: 1024, maxTaskBytes: 1024 } }, taskId: id, requester: owner });
+        const left = 1024 - (await smallStore.used()).bytes;
+        await smallStore.save({ name: 'fixture-near-byte-cap.txt', mime: 'text/plain', bytes: Buffer.alloc(left - 1, 32) });
+        const byteLimit = await capture('Byte Limit', { store: smallStore });
+        assert.equal(byteLimit.data.answer, answer);
+        assert.equal(byteLimit.artifacts.length, 0);
+        assert.equal((await smallStore.used()).bytes, 1023);
+        assert.equal(await looking(), 'Byte Limit');
+
+        for (let count = (await artifactStore.used()).files; count < 20; count++) {
+            await artifactStore.save({ name: 'fixture-' + count + '.txt', mime: 'text/plain', bytes: 'inert' });
+        }
+        const quota = await capture('File Limit');
+        assert.equal(quota.data.answer, answer);
+        assert.equal(quota.artifacts.length, 0);
+        assert.equal((await artifactStore.used()).files, 20);
+        assert.equal(await looking(), 'File Limit');
+        assert.equal(meters.length, 13, 'every usable or blank paid answer is metered exactly once');
+        assert.ok(Math.abs((await t.ctx.day.now(owner)).now.cost_today - initialUsage - 0.052) < 0.000001);
 
         // End by pausing (cancels the parked run): the named steps stay in the owner's journal.
         await api(bea, '/pause', {});
-        const kept = (await t.ctx.day.journalPage(owner, '', 10)).find((j) => j.looking_at === 'Editor — notes.txt');
+        const kept = (await t.ctx.day.journalPage(owner, '', 10)).find((j) => j.looking_at === editor);
         assert.ok(kept, 'the named step is kept after pause');
         console.log('watching now: named page, file, window, dedup, stripped address, privacy');
     } finally { await t.close(); }
