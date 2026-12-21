@@ -22,6 +22,8 @@ const schedule = require('./schedule');
 const REFLECT_MINUTES = 20;
 const DEFAULT_REFLECT_EVERY_MINUTES = 180;
 const MINUTE_MS = 60000;
+const QUARTER_MS = 15 * MINUTE_MS;
+const nextQuarter = (at) => (Math.floor(at / QUARTER_MS) + 1) * QUARTER_MS;
 
 const isOpenDefault = (goal, ms) => schedule.open(goal.schedule, ms);
 // Run length in ms, honest to the millisecond: an explicit `minutes` (including a fraction
@@ -60,7 +62,7 @@ function pickNext(goals, ms, lastLane = null, isOpen = isOpenDefault) {
  * their schedule window, and the whole day fits inside `budgetMinutes`. A reflect is inserted
  * only after new work and once the day clock since the last reflect reaches
  * `reflectEveryMinutes`, including during the final idle. It is optional if it would make the
- * next otherwise-runnable goal miss its window or no longer fit the day.
+ * otherwise-runnable work that is already eligible miss its window or no longer fit the day.
  */
 function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = DEFAULT_REFLECT_EVERY_MINUTES, isOpen = isOpenDefault } = {}) {
     if (!Number.isFinite(startMs)) throw new TypeError('planDay needs a startMs');
@@ -75,7 +77,39 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
     let lastReflectEnd = startMs;
     let workSinceReflect = false;
     const fits = (goal, at) => at + runMs(goal) <= dayEnd;
-    const pickFitting = (at) => dueGoals(pool, at, lastLane, isOpen).find((g) => fits(g, at));
+    // Spacing runs from an actual start, including when a goal missed its earlier due time.
+    const advanceRun = ({ goal, at }) => {
+        goal.nextDueAtMs = at + everyMs(goal);
+        return at + runMs(goal);
+    };
+    const sameWindow = (goal, before, after) => {
+        if (isOpen === isOpenDefault && !goal.schedule) return true;
+        for (let t = nextQuarter(before); t < after; t = nextQuarter(t)) {
+            if (!isOpen(goal, t)) return false;
+        }
+        return true; // findNext already checked the actual start itself.
+    };
+    // Forecast against copies with the same lane re-picking, due clocks and fit checks as
+    // the planner. Protect one pending run for each already-eligible goal that actually
+    // would run; don't reserve all its hypothetical future recurrences.
+    const projectBatch = (from, pending, original = null) => {
+        const jobs = pool.map((goal) => ({ ...goal }));
+        const remaining = new Set(pending);
+        const projected = new Map();
+        let at = from;
+        let last = lastLane;
+        for (let guard = 0; remaining.size && guard < 10000; guard++) {
+            const next = findNext(jobs, at, last);
+            if (!next) break;
+            const slot = jobs.indexOf(next.goal);
+            if (remaining.delete(slot) && (!original || sameWindow(next.goal, original.get(slot), next.at))) {
+                projected.set(slot, next.at);
+            }
+            at = advanceRun(next);
+            last = next.goal.lane;
+        }
+        return projected;
+    };
     const placeReflect = (next) => {
         // The clock can trigger a reflection during idle, but only if a run has supplied new work.
         const start = Math.max(cursor, lastReflectEnd + reflectEveryMs);
@@ -83,12 +117,10 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
         if (!workSinceReflect || end > dayEnd) return false;
         if (next && start > next.at) return false;
         if (next && end > next.at) {
-            const after = pickFitting(end);
-            if (!after) return false;
-            // The re-pick may favor another lane, but its run must not take the last slot
-            // of the work we would otherwise do now.
-            const nextStart = after === next.goal ? end : end + runMs(after);
-            if (!fits(next.goal, nextStart) || !isOpen(next.goal, nextStart)) return false;
+            const due = dueGoals(pool, next.at, lastLane, isOpen)
+                .filter((goal) => fits(goal, next.at)).map((goal) => pool.indexOf(goal));
+            const before = projectBatch(next.at, due);
+            if (projectBatch(end, before.keys(), before).size !== before.size) return false;
         }
         segments.push({ type: 'reflect', startMs: start, endMs: end, minutes: REFLECT_MINUTES });
         cursor = lastReflectEnd = end;
@@ -101,36 +133,31 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
     // jumped to directly, and at any instant the most-preferred goal that FITS before dayEnd
     // wins: a goal too long for the remaining day never stops the planner while a shorter
     // eligible goal still fits.
-    const findNext = () => {
-        let t = cursor;
+    const findNext = (jobs, from, previousLane) => {
+        let t = from;
         for (let guard = 0; guard < 100000 && t < dayEnd; guard++) {
-            const goal = pickFitting(t);
+            const goal = dueGoals(jobs, t, previousLane, isOpen).find((g) => fits(g, t));
             if (goal) return { goal, at: t };
-            const quarter = 15 * MINUTE_MS;
-            let next = (Math.floor(t / quarter) + 1) * quarter;
-            for (const g of pool) if (g.nextDueAtMs > t && g.nextDueAtMs < next) next = g.nextDueAtMs;
+            let next = nextQuarter(t);
+            for (const g of jobs) if (g.nextDueAtMs > t && g.nextDueAtMs < next) next = g.nextDueAtMs;
             t = next;
         }
         return null;
     };
     for (let guard = 0; guard < 10000; guard++) {
         if (cursor >= dayEnd) break;
-        const found = findNext();
+        const found = findNext(pool, cursor, lastLane);
         if (!found) {
             // The final idle may contain one reflection, never one without new work.
             placeReflect();
             break;
         }
-        // Protect the work that would run next; after a reflection, re-pick from the new
-        // cursor so a newly eligible alternate lane can take its normal priority.
+        // After a safe reflection, re-pick from the new cursor so a newly eligible
+        // alternate lane can take its normal priority.
         if (placeReflect(found)) continue;
         const { goal, at } = found;
-        const durMs = runMs(goal);
-        segments.push({ type: 'run', goalId: goal.id, lane: goal.lane, startMs: at, endMs: at + durMs, minutes: durMs / MINUTE_MS });
-        // Spacing runs from the run itself, not the old due time: an overdue or window-delayed
-        // goal must not be immediately re-pickable (review round on #866).
-        goal.nextDueAtMs = at + everyMs(goal);
-        cursor = at + durMs;
+        cursor = advanceRun(found);
+        segments.push({ type: 'run', goalId: goal.id, lane: goal.lane, startMs: at, endMs: cursor, minutes: (cursor - at) / MINUTE_MS });
         lastLane = goal.lane;
         workSinceReflect = true;
     }
