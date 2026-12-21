@@ -43,14 +43,15 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
         if (loseAcknowledgment) { loseAcknowledgment = false; return reply('Retry with the same key', 503); }
         return reply(null, 200);
     } });
-    const mail = createMailClient({ config: mailConfig, tokens: auth, fetchImpl: async (_url, opts) => {
+    const mail = createMailClient({ config: mailConfig, tokens: auth, fetchImpl: async (url, opts) => {
+        if (url.includes('/own-sender?')) return { ok: true, status: 200, text: async () => '{"owned":true}' };
         const body = JSON.parse(opts.body);
         // Preserve strict validation of all base fields and check Mail #286's one extension separately.
         const { idempotency_key: key, ...request } = body;
         contracts.assertValid('mail.agent-reply-request@1', request);
         assert.match(key, /^[A-Za-z0-9:._-]{1,200}$/);
         mailBodies.push(body);
-        return reply(null, 200);
+        return { ok: true, status: 200, text: async () => '{"sent":true}' };
     } });
     let clock = Date.parse('2026-11-09T12:00:00Z');
     const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' }, now: () => clock, chatClient: chat });
@@ -58,7 +59,7 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
         const s = t.ctx.s;
         const fabric = () => createFabric({ s, enabled: true, validate: () => {} });
         const adapt = (f, cap = 20) => createFabricAdapters({ s, fabric: f, chat, mail, models: {},
-            config: load({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: String(cap) }) });
+            config: { ...load({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: String(cap) }), mail: { addresses: { base: 'example.test' } } } });
         const mount = async (subject, name) => {
             const person = t.network.addUser(name); person.subject = subject;
             const owner = 'user:' + subject;
@@ -95,13 +96,13 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
             const out = kind === 'chat' ? chatBodies : mailBodies;
             const f = { async snapshot() {
                 return { state: {
-                    sources: { source: { kind } }, tickets: { t: { trigger_id: 'r' } },
-                    triggers: { r: { read_pointer: 'http://mail.test/messages/message_1' } },
+                    sources: { source: { kind, mail_agent: 'helper' } }, tickets: { t: { trigger_id: 'r' } },
+                    triggers: { r: { read_pointer: 'http://mail.test/messages/message_1', actor: { id: 'own@example.test' } } },
                 } };
             } };
             const h = adapt(f, 30).handlers(alice.owner, alice.agent);
             const send = async (key, text) => {
-                await h.reply({ ticket_id: 't', source: 'source', source_scope: 'global', key: kind + ':' + key, text });
+                await h.reply({ ticket_id: 't', source: 'source', source_scope: kind === 'mail' ? 'inbox:1' : 'global', key: kind + ':' + key, text });
                 if (kind === 'mail') assert.equal(out.at(-1).idempotency_key, alice.agent + ':mail:' + key);
                 return out.at(-1)[kind === 'chat' ? 'message' : 'body'];
             };

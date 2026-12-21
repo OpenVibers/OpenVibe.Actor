@@ -34,7 +34,7 @@ function fabricState({ source = { kind: 'chat', enabled: true, scopes: ['global'
 const ticket = () => ({ id: 'ticket_1', trigger_id: 'trigger_a', mandate: { policy_version: 'v', scope: 'Fix the broken test', strength: 'explicit', matched_rules: [], actor: { source: 'chat', id: 'usr_person', kind: 'person' }, source_scope: 'global', budget: { usd: 1, tokens: 1000, wall_minutes: 10 } }, state: 'open', stage: 'working/queued', threads: ['thread_a'] });
 
 function adaptersWith(state, { chat = null, mail = null } = {}) {
-    return createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(state), models: {}, chat, mail });
+    return createFabricAdapters({ s: {}, config: { mail: { addresses: { base: 'example.test' } } }, fabric: fakeFabric(state), models: {}, chat, mail });
 }
 
 let count = 0;
@@ -60,9 +60,13 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
     await test('mail: the idempotency key is agent-scoped and within the 200 limit', async () => {
         const sent = [];
         const state = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
-        state.sources.mail = { kind: 'mail', enabled: true, scopes: ['global'] };
-        const a = adaptersWith(state, { mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
-        await a.handlers(OWNER, 'agt_a').reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'global', text: 'Done' }, { idempotency_key: 'reply:ticket_1:ack' });
+        state.sources.mail = { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['inbox:1'] };
+        state.triggers.trigger_a.actor.id = 'own@example.test';
+        const a = adaptersWith(state, { mail: {
+            ownsSender: async () => ({ ok: true, data: { owned: true } }),
+            reply: async (args) => { sent.push(args); return { ok: true, data: { sent: true } }; },
+        } });
+        await a.handlers(OWNER, 'agt_a').reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'inbox:1', text: 'Done' }, { idempotency_key: 'reply:ticket_1:ack' });
         assert.equal(sent.length, 1);
         assert.equal(sent[0].idempotencyKey, 'agt_a:reply:ticket_1:ack');
         assert.ok(sent[0].idempotencyKey.length <= 200);

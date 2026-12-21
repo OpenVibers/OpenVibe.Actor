@@ -17,10 +17,13 @@ function fakeHttp() {
     const calls = [];
     const fetchImpl = async (url, opts) => {
         calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
-        return { ok: true, status: 200, json: async () => ({ id: 7 }), text: async () => '{}' };
+        const data = url.includes('/own-sender?') ? { owned: true } : { id: 7, sent: true };
+        return { ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data) };
     };
     return { calls, fetchImpl };
 }
+const localMail = { addresses: { base: 'example.test' } };
+const owned = async () => ({ ok: true, data: { owned: true } });
 const fakeTokens = { authHeaders: async () => ({ Authorization: 'Bearer test' }) };
 const realChat = (fetchImpl) => createChatClient({ config: { chat: { url: 'http://chat.test' }, oauth: { clientSecret: 'x' }, networkInternalUrl: 'http://network.test' }, fetchImpl, tokens: fakeTokens });
 const realMail = (fetchImpl) => createMailClient({ config: { services: { mailUrl: 'http://mail.test/' }, oauth: { clientSecret: 'x' }, networkInternalUrl: 'http://network.test' }, fetchImpl, tokens: fakeTokens });
@@ -42,6 +45,7 @@ function fabricState({ ticket = null, source = { kind: 'chat', enabled: true, sc
     const e = new Engine(initial(), { now: 1000 });
     e.configure({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['global'], receive_all: ['global'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix requested defects' }], sources: { chat: { allowed: [], bots: [], admission: {} } } } });
     const trigger = { id: 'trigger_a', source: 'chat', actor: { source: 'chat', id: 'usr_person', kind: 'person' }, source_scope: 'global', threads: ['thread_a'], occurred_at: '2026-11-09T12:00:00.000Z', text: 'Fix the broken test', addresses_agent: 'mention', read_pointer: 'https://openvibe.chat/messages/1' };
+    if (source.kind === 'mail') trigger.actor.id = 'own@example.test';
     e.s.triggers[trigger.id] = trigger;
     e.s.sources.chat = source;
     if (ticket) { e.s.tickets[ticket.id] = ticket; e.s.meta[ticket.id] = { basis: 'addressed', owned: [], handbacks: [], read: [], reports: [], tasks: [] }; }
@@ -157,12 +161,12 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         assert.equal(loadConfig({ NODE_ENV: 'test' }).fabric.replyMaxWords, REPLY_MAX_WORDS, 'default word cap loads');
         assert.equal(loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '7' }).fabric.replyMaxWords, 7, 'env override loads');
         for (const bad of ['0', '-3', '7.5', 'abc', '']) assert.equal(loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: bad }).fabric.replyMaxWords, REPLY_MAX_WORDS, `invalid cap "${bad}" falls back to the documented default`);
-        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
+        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['inbox:1'] } });
         const sent = [];
-        const b = createFabricAdapters({ s: {}, config: loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '3' }), fabric: fakeFabric(mailState), models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
-        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail', text: words(10) });
+        const b = createFabricAdapters({ s: {}, config: { ...loadConfig({ NODE_ENV: 'test', ACTOR_FABRIC_REPLY_MAX_WORDS: '3' }), mail: localMail }, fabric: fakeFabric(mailState), models: {}, mail: { ownsSender: owned, reply: async (args) => { sent.push(args); return { ok: true, data: { sent: true } }; } } });
+        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'inbox:1', key: 'reply:mail', text: words(10) });
         assert.equal(sent[0].body, 'w0 w1 w2…', 'Mail receives the same capped text');
-        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:mail-cjk', text: '話'.repeat(15000) });
+        await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'inbox:1', key: 'reply:mail-cjk', text: '話'.repeat(15000) });
         assert.ok(sent[1].body.length <= MAIL_REPLY_MAX_CHARS && sent[1].body.endsWith('…'), 'CJK mail body is cut inside Mail characters');
     });
 
@@ -203,16 +207,56 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         }
         // And Mail, through its real client, validates against its own contract.
         const mailHttp = fakeHttp();
-        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
-        const m = createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(mailState), models: {}, mail: realMail(mailHttp.fetchImpl) });
-        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: '話'.repeat(15000) }, { idempotency_key: 'reply:ticket_1:report:tsk_9' });
+        const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['inbox:1'] } });
+        const m = createFabricAdapters({ s: {}, config: { mail: localMail }, fabric: fakeFabric(mailState), models: {}, mail: realMail(mailHttp.fetchImpl) });
+        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'inbox:1', text: '話'.repeat(15000) }, { idempotency_key: 'reply:ticket_1:report:tsk_9' });
         // The optional wire key accepted by Mail #286 is not in the pinned Contracts schema yet.
-        const { idempotency_key: key, ...request } = mailHttp.calls[0].body;
+        const { idempotency_key: key, ...request } = mailHttp.calls[1].body;
         contracts.assertValid('mail.agent-reply-request@1', request);
         assert.equal(key, `${AGENT}:reply:ticket_1:report:tsk_9`);
+        assert.equal(request.to, 'own@example.test');
+        assert.ok(mailHttp.calls[1].url.endsWith('/agents/helper/reply'));
         assert.ok(request.body.length <= MAIL_REPLY_MAX_CHARS);
-        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Old direct reply' });
-        assert.deepEqual(mailHttp.calls[1].body, { message_id: request.message_id, body: 'Old direct reply' });
+        await m.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'inbox:1', text: 'Old direct reply' });
+        assert.deepEqual(mailHttp.calls[3].body, { message_id: request.message_id, to: request.to, body: 'Old direct reply' });
+    });
+
+    await test('Mail retries carry the stored draft, inbox slug and existing key to the approval gate', async () => {
+        const state = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['inbox:1'] } });
+        state.triggers.trigger_a.actor.id = 'other@example.test';
+        const gated = [];
+        const a = createFabricAdapters({ s: {}, config: { mail: localMail }, fabric: fakeFabric(state), models: {},
+            mail: { reply: async () => assert.fail('unapproved mail') },
+            ctx: { agentMail: { fabricReply: async args => { gated.push(args); return { awaiting: true, approvalId: 'fixture' }; } } } });
+        const payload = { ticket_id: 'ticket_1', source: 'chat', source_scope: 'inbox:1', text: 'Uncapped value' };
+        const delivery = { idempotency_key: 'reply:ticket_1:ack', reply_delivery: { kind: 'mail', text: 'Frozen exact draft' } };
+        await a.handlers(OWNER, AGENT).reply(payload, delivery);
+        await a.handlers(OWNER, AGENT).reply(payload, delivery);
+        assert.deepEqual(gated[0], gated[1]);
+        assert.equal(gated[0].key, `${AGENT}:reply:ticket_1:ack`);
+        assert.equal(gated[0].text, 'Frozen exact draft');
+        assert.equal(gated[0].agentName, 'helper');
+        assert.equal(gated[0].peer, 'other@example.test');
+        assert.equal(gated[0].messageId, '1');
+        assert.equal(gated[0].inboxId, '1');
+    });
+
+    await test('permanent replies drop; missing acknowledgement, lookup and rate/server failures retry', async () => {
+        const payload = { ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:2', text: 'Done' };
+        const runChat = (out) => createFabricAdapters({ s: {}, config: {}, fabric: fakeFabric(fabricState({ ticket: ticket() })), models: {}, chat: { post: async () => out } })
+            .handlers(OWNER, AGENT).reply(payload);
+        for (const status of [403, 404]) await assert.rejects(() => runChat({ status, ok: false }), e => e.permanent === true);
+        for (const out of [null, ...[200, 408, 429, 503].map(status => ({ status, ok: false }))]) {
+            await assert.rejects(() => runChat(out), e => !e.permanent);
+        }
+        const state = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['inbox:1'] } });
+        const runMail = (out, check = owned) => createFabricAdapters({ s: {}, config: { mail: localMail }, fabric: fakeFabric(state), models: {},
+            mail: { ownsSender: check, reply: async () => out } }).handlers(OWNER, AGENT).reply({ ...payload, source_scope: 'inbox:1' });
+        for (const out of [{ status: 404 }, { status: 409, code: 'mail.outbound_closed' }, { status: 503 }, { status: 200, ok: true, data: { sent: false } }]) {
+            await assert.rejects(() => runMail(out), e => !e.permanent);
+        }
+        await assert.rejects(() => runMail({ status: 403 }), e => e.permanent === true);
+        await assert.rejects(() => runMail(null, async () => ({ ok: true, data: { owned: false } })), e => e.permanent === true);
     });
 
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {

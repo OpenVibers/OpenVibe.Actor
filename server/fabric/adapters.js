@@ -319,20 +319,49 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 }
                 if (!room) return;
                 const out = await chat.post({ key, room, text: text() });
-                if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
+                if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply', 'chat');
                 return;
             }
             if (source.kind === 'mail' && mail) {
-                const ticket = (await snapshot(owner, agentId)).tickets[payload.ticket_id];
-                const trigger = ticket && (await snapshot(owner, agentId)).triggers[ticket.trigger_id];
+                const ticket = state.tickets[payload.ticket_id];
+                const trigger = ticket && state.triggers[ticket.trigger_id];
                 const pointer = trigger && trigger.read_pointer;
-                const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
-                if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: text(), idempotencyKey: key || null });
-                if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
+                const inboxId = typeof payload.source_scope === 'string' && payload.source_scope.startsWith('inbox:')
+                    ? payload.source_scope.slice(6) : null;
+                const peer = trigger?.actor?.id;
+                if (!pointer || !source.mail_agent || !peer || !inboxId) {
+                    throw refusal({ status: 422 }, 'Mail reply is missing its original inbox or recipient', 'mail');
+                }
+                let messageId;
+                try { messageId = decodeURIComponent(String(pointer).split('/').pop()); }
+                catch { throw refusal({ status: 422 }, 'Mail reply has an invalid message id', 'mail'); }
+                if (!messageId || messageId === 'undefined') throw refusal({ status: 422 }, 'Mail reply is missing its message id', 'mail');
+                const gate = taskCtx?.agentMail;
+                if (typeof gate?.fabricReply === 'function') {
+                    const res = await gate.fabricReply({ owner, agentId, agentName: source.mail_agent, peer, messageId,
+                        inboxId, subject: trigger.subject || null, text: text(), key });
+                    if (res?.sent || res?.awaiting) return;
+                    throw refusal(res?.out, 'Mail did not accept the reply', 'mail');
+                }
+                // Without the approval gate there is no permission for any other recipient, even at a local domain.
+                const { ownsReplyRecipient } = require('../mail/service');
+                const person = String(owner).replace(/^user:/, '');
+                const own = await ownsReplyRecipient(mail, config, { person, agentId: source.mail_agent, address: peer });
+                if (own !== true) throw refusal({ status: own === null ? 503 : 403 }, 'Mail reply needs the owner approval gate', 'mail');
+                const out = await mail.reply({ person, agentId: source.mail_agent, messageId, to: peer, body: text(), idempotencyKey: key || null });
+                if (!out?.ok || out.data?.sent !== true) throw refusal(out, 'Mail did not accept the reply', 'mail');
             }
         },
     });
+
+    function refusal(out, fallback, kind) {
+        const err = new Error(out?.error || out?.code || fallback);
+        const st = Number(out?.status) || 0;
+        // A missing acknowledgement, throttling, a closed route and Mail's lookup misses all allow retry.
+        err.permanent = st >= 400 && st < 500 && st !== 408 && st !== 429
+            && !(kind === 'mail' && (st === 404 || out?.code === 'mail.outbound_closed'));
+        return err;
+    }
 
     /** One pump: claim and perform work for one agent until its queue is empty or the budget is used. */
     async function pump(owner, agentId, limit = 10) {

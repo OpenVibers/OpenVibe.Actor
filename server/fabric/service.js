@@ -198,8 +198,13 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                     ...(work.reply_delivery ? { reply_delivery: work.reply_delivery } : {}),
                     ...(ticket ? { worker: this.worker(owner, agent, ticket) } : {}) });
                 await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: true });
-            } catch {
-                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false });
+            } catch (err) {
+                // A handler that marked its refusal permanent (a destination that will not take this
+                // reply) drops the work now instead of riding the doubling retry schedule forever.
+                const permanent_reason = work.kind === 'reply' && err && err.permanent
+                    ? (['source_no_longer_listens', 'destination_cannot_receive'].includes(err.reason) ? err.reason : 'destination_cannot_receive')
+                    : undefined;
+                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false, ...(permanent_reason ? { permanent_reason } : {}) });
             }
             return true;
         },
