@@ -95,11 +95,11 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const posts = [];
         const a = createFabricAdapters({ s: {}, config: {}, fabric, models: {}, chat: { post: async (args) => { posts.push(args); return { ok: true }; } } });
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', key: 'reply:1', text: 'Done' });
-        assert.deepEqual(posts[0], { key: 'reply:1', room: { type: 'global' }, text: 'Done' });
+        assert.deepEqual(posts[0], { key: 'a:agt_01JZ0000000000000000000AAA:reply:1', room: { type: 'global' }, text: 'Done' });
         // The production path: engine work payloads carry no key field (the work key lives on the work item),
         // so drain's idempotency_key is what Chat dedupes on — a crash-retry re-posts under the same key.
         await a.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'chat', source_scope: 'global', text: 'Done' }, { idempotency_key: 'reply:ticket_1:ack' });
-        assert.deepEqual(posts[1], { key: 'reply:ticket_1:ack', room: { type: 'global' }, text: 'Done' });
+        assert.deepEqual(posts[1], { key: 'a:agt_01JZ0000000000000000000AAA:reply:ticket_1:ack', room: { type: 'global' }, text: 'Done' });
         // Mail replies carry the same stable key to Mail, which dedupes the send on it.
         const mailState = fabricState({ ticket: ticket(), source: { kind: 'mail', enabled: true, scopes: ['global'] } });
         mailState.sources.mail = { kind: 'mail', enabled: true, scopes: ['global'] };
@@ -107,7 +107,7 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const sent = [];
         const b = createFabricAdapters({ s: {}, config: {}, fabric: mailFabric, models: {}, mail: { reply: async (args) => { sent.push(args); return { ok: true }; } } });
         await b.handlers(OWNER, AGENT).reply({ ticket_id: 'ticket_1', source: 'mail', source_scope: 'global', text: 'Done' }, { idempotency_key: 'reply:ticket_1:ack' });
-        assert.equal(sent[0].idempotencyKey, 'reply:ticket_1:ack');
+        assert.equal(sent[0].idempotencyKey, 'a:agt_01JZ0000000000000000000AAA:reply:ticket_1:ack');
         assert.equal(sent[0].messageId, '1');
     });
 
