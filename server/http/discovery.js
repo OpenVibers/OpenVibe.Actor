@@ -99,7 +99,7 @@ Public Actor JSON and Markdown with curl and jq:
 \`\`\`sh
 curl -fsS "${abs('/api/v1/agent-systems')}" | jq '.agents | map(.id)'
 curl -fsS "${abs('/limits.json')}" | jq '.'
-curl -fsS -H "Accept: text/markdown" "${abs('/docs')}" | head -20
+curl -fsS "${abs('/docs.md')}" | head -20
 \`\`\`
 `;
     r.get('/llms.txt', (_req, res) => {
