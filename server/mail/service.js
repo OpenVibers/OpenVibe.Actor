@@ -93,6 +93,14 @@ function isOwnAddress(address, config) {
     return [addresses.base, addresses.mask, ...(addresses.burners || [])].filter(Boolean).some((d) => String(d).toLowerCase() === domain);
 }
 
+/** Domain membership is not ownership. Mail resolves mailbox/masks/burners for this person. */
+async function ownsReplyRecipient(mail, config, args) {
+    if (!isOwnAddress(args.address, config)) return false;
+    if (typeof mail.ownsSender !== 'function') return null;
+    const result = await mail.ownsSender(args).catch(() => null);
+    return result?.ok && typeof result.data?.owned === 'boolean' ? result.data.owned : null;
+}
+
 function createAgentMail(ctx) {
     const { s, config, engine, webhooks, notifier, log = console } = ctx;
     const mail = mailFor(ctx);
@@ -306,57 +314,54 @@ function createAgentMail(ctx) {
         return { sent: false, waiting: why === 'waiting', reason };
     }
 
-    /**
-     * A fabric worker's mail reply (server/fabric/adapters.js), under the same rule as answered() above:
-     * to one of the owner's own addresses it is sent at once; to anyone else it waits for the person's
-     * per-reply approval of kind 'send' — on the first attempt and on every retry, which finds the one
-     * run row and its one approval instead of making another. Approving that approval later sends via
-     * sendApproved(), which finds the run row claimed here. Answers { sent } | { awaiting, approvalId }
-     * | { sent: false, out } (Mail's refusal, for the caller's retry classification).
-     */
-    async function fabricReply({ owner, agentId, agentName, peer, messageId, inboxId, subject = null, text }) {
-        const existing = await s.db.maybe('SELECT * FROM actor_mail_runs WHERE message_id = $1 AND owner = $2', [messageId, owner]).catch(() => null);
-        if (existing && existing.reply_state === 'sent') return { sent: true, repeated: true };
-        if (existing && existing.reply_state === 'awaiting_person') return { awaiting: true, approvalId: existing.approval_id };
-        if (isOwnAddress(peer, config)) {
-            const sent = await mail.reply({ person: subjectOf(owner), agentId: agentName, messageId, body: text });
-            if (!sent.ok || !sent.data || !sent.data.sent) return { sent: false, out: sent };
-            const threadKey = await store.threadKeyFor({ s, owner, inboxId, agentId, messageId }).catch(() => `${agentId}:${inboxId}:${messageId}`);
-            await store.claimRun({ s, owner, inboxId, agentId, mailAgentName: agentName, messageId, threadKey, peer, subject }).catch(() => null);
-            await store.settle({ s, messageId, state: 'sent', replyTo: peer }).catch(() => null);
-            return { sent: true };
+    /** The approval itself is the durable, immutable per-reply record. No per-letter marker can strand it. */
+    async function fabricReply({ owner, agentId, agentName, peer, messageId, inboxId, subject = null, text, key }) {
+        if (!agentId || !agentName || !peer || !messageId || !inboxId || !text?.trim()
+            || !/^[A-Za-z0-9:._-]{1,160}$/.test(key || '')) {
+            return { sent: false, out: { status: 422, error: 'Mail reply is missing its work key or original letter' } };
         }
-        const threadKey = await store.threadKeyFor({ s, owner, inboxId, agentId, messageId }).catch(() => `${agentId}:${inboxId}:${messageId}`);
-        const run = await store.claimRun({ s, owner, inboxId, agentId, mailAgentName: agentName, messageId, threadKey, peer, subject });
-        if (!run) {
-            const again = await s.db.maybe('SELECT * FROM actor_mail_runs WHERE message_id = $1 AND owner = $2', [messageId, owner]);
-            if (again && again.reply_state === 'sent') return { sent: true, repeated: true };
-            if (again) return { awaiting: true, approvalId: again.approval_id };
-            return { sent: false, out: { ok: false, status: 503, code: 'mail.unreachable', error: 'the reply record could not be claimed' } };
+        const body = String(text).slice(0, MAX_REPLY);
+        const exact = (row) => {
+            const p = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+            if (!p || p.agent !== agentName || p.inbox !== inboxId || p.message_id !== messageId || p.to !== peer || p.draft !== body) {
+                return { sent: false, out: { status: 409, error: 'Mail work key belongs to another reply' } };
+            }
+            if (row.state === 'approved') return { sent: true, repeated: true };
+            if (row.state === 'pending' && row.expires_at >= s.iso()) return { awaiting: true, approvalId: row.id };
+            return { sent: false, out: { status: 403, error: 'This Mail approval was declined or expired' } };
+        };
+        const previous = await s.db.maybe('SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND fabric_reply_key = $3', [owner, agentId, key]);
+        if (previous) return exact(previous);
+        const person = subjectOf(owner);
+        const own = await ownsReplyRecipient(mail, config, { person, agentId: agentName, address: peer });
+        if (own === null) return { sent: false, out: { status: 503, error: 'Mail could not confirm which address belongs to this owner' } };
+        if (own) {
+            const out = await mail.reply({ person, agentId: agentName, messageId, to: peer, body, idempotencyKey: key });
+            return out?.ok && out.data?.sent === true ? { sent: true } : { sent: false, out };
         }
-        const canSend = await mail.canSendOutside().catch(() => ({ enabled: false, reason: null }));
+
+        const canSend = isOwnAddress(peer, config) || (await mail.canSendOutside().catch(() => ({ enabled: false }))).enabled;
+        const waiting = 'OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here.';
         const ask = await approvals.request(s, {
-            owner,
-            agentId,
-            taskId: null,
-            kind: 'send',
-            summary: canSend.enabled
-                ? `Reply to ${peer} as ${capital(agentName)}`
-                : `Reply to ${peer} as ${capital(agentName)} (OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here)`,
-            target: null,
-            payload: {
-                to: peer,
-                subject: subject ? `Re: ${subject}` : null,
-                draft: text,
-                agent: agentName,
-                inbox: inboxId,
-                message_id: messageId,
-                outbound: canSend.enabled ? 'open' : 'closed',
-                note: canSend.enabled ? null : 'OpenVibe Mail cannot send outside OpenVibe yet: the reply waits here.',
-            },
+            owner, agentId, taskId: null, kind: 'send', target: null, fabricReplyKey: key,
+            summary: `Reply to ${peer} as ${capital(agentName)}${canSend ? '' : ' (' + waiting + ')'}`,
+            payload: { to: peer, subject: subject ? `Re: ${subject}` : null, draft: body, agent: agentName,
+                inbox: inboxId, message_id: messageId, outbound: canSend ? 'open' : 'closed', note: canSend ? null : waiting },
         });
-        await store.settle({ s, messageId, state: 'awaiting_person', approvalId: ask.id, replyTo: peer });
-        return { awaiting: true, approvalId: ask.id };
+        return exact(ask);
+    }
+
+    /** Called only while handling the owner's approval under its row lock. The stored bytes and recipient win. */
+    async function sendFabricApproved(owner, row) {
+        const p = typeof row.payload === 'string' ? JSON.parse(row.payload || '{}') : row.payload;
+        if (row.owner !== owner || row.state !== 'pending' || row.kind !== 'send' || !row.fabric_reply_key
+            || !p?.inbox || !p.message_id || !p.draft || !p.agent || !p.to) return { sent: false };
+        if (!isOwnAddress(p.to, config) && !(await mail.canSendOutside().catch(() => ({ enabled: false }))).enabled) {
+            return { sent: false, waiting: true };
+        }
+        const out = await mail.reply({ person: subjectOf(owner), agentId: p.agent, messageId: p.message_id,
+            to: p.to, body: p.draft, idempotencyKey: row.fabric_reply_key });
+        return { sent: out?.ok && out.data?.sent === true, waiting: out?.code === 'mail.outbound_closed' };
     }
 
     const capital = (word) => (word ? word[0].toUpperCase() + word.slice(1) : word);
@@ -402,10 +407,10 @@ function createAgentMail(ctx) {
     }
 
     return {
-        onEvent, answered, sendApproved, fabricReply, replyWaits, statusFor, setAnswering, slugOf,
+        onEvent, answered, sendApproved, fabricReply, sendFabricApproved, replyWaits, statusFor, setAnswering, slugOf,
         parseEvent, plainAnswer, isOwnAddress, agentOf, readLetter,
         LIMITS: { PER_INBOX_PER_HOUR, PER_SENDER_PER_HOUR },
     };
 }
 
-module.exports = { createAgentMail, parseEvent, plainAnswer, isOwnAddress, slugOf, PER_INBOX_PER_HOUR, PER_SENDER_PER_HOUR, MAIL_NOTE };
+module.exports = { createAgentMail, parseEvent, plainAnswer, isOwnAddress, ownsReplyRecipient, slugOf, PER_INBOX_PER_HOUR, PER_SENDER_PER_HOUR, MAIL_NOTE };
