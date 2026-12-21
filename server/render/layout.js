@@ -91,6 +91,10 @@ function renderPage(o) {
         ? html`<nav class="crumbs" aria-label="Breadcrumbs">${o.crumbs.map((c, i) => html`${i ? ' / ' : ''}${c.href ? html`<a href="${c.href}">${c.label}</a>` : c.label}`)}</nav>`
         : '';
     const scripts = (o.sharedScripts || []).map((name) => html`<script src="${ovServe.url(name)}" defer></script>`).concat((o.scripts || []).map((rel) => html`<script src="${asset(rel)}" defer></script>`));
+    // A delayed, grid-sized Desk aside can attach its first rail before Shared's dynamic CSS arrives.
+    // Put the CSS in the head before the deferred script, using Shared's id so it is not loaded twice.
+    const styles = [...new Set(['showcase.css', ...(o.styles || [])])].map((name) =>
+        `<link${name === 'ov-scroll.css' ? ' id="ov-scroll-css"' : ''} rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n');
     return shell.page({
         name: NAME,
         lang: 'en',
@@ -114,7 +118,7 @@ function renderPage(o) {
 ${appIcon.headTags({ site: 'actor' })}
 <link rel="stylesheet" href="${asset('css/actor.css')}">
 <!-- The shared showcase stylesheet on every page, not only the home: inner pages use its buttons (sc-btn), and without it a sign-in button drew as a bare link (phone sweep, 2026-11-01). It is scoped to its own sc- classes. -->
-${[...new Set(['showcase.css', ...(o.styles || [])])].map((name) => `<link rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n')}
+${styles}
 ${(o.css || []).map((rel) => `<link rel="stylesheet" href="${asset(rel)}">`).join('\n')}
 ${render(scripts)}
 <meta name="ov-boost" content="actor@${esc(RELEASE)}">

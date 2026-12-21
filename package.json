@@ -38,6 +38,7 @@
     "node": ">=22.0.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.8"
+    "@electric-sql/pglite": "^0.5.8",
+    "playwright-core": "1.62.1"
   }
 }
