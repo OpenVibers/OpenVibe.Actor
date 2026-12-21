@@ -27,8 +27,9 @@ function load(env = process.env) {
     const networkUrl = trim(env.OV_NETWORK_URL || 'https://openvibe.network');
     // The fabric reply word cap: a strict positive integer from the environment, else the documented default
     // (500) — an invalid setting (0, negative, fractional, junk) never silently becomes a 1-word cap.
-    const fabricReplyMaxWords = /^\d+$/.test(String(env.ACTOR_FABRIC_REPLY_MAX_WORDS == null ? '' : env.ACTOR_FABRIC_REPLY_MAX_WORDS).trim()) && Number(env.ACTOR_FABRIC_REPLY_MAX_WORDS) > 0
-        ? Number(env.ACTOR_FABRIC_REPLY_MAX_WORDS) : 500;
+    const rawReplyCap = String(env.ACTOR_FABRIC_REPLY_MAX_WORDS ?? '').trim();
+    const parsedReplyCap = /^\d+$/.test(rawReplyCap) ? Number(rawReplyCap) : NaN;
+    const fabricReplyMaxWords = Number.isSafeInteger(parsedReplyCap) && parsedReplyCap > 0 ? parsedReplyCap : 500;
 
     return {
         service: 'actor',

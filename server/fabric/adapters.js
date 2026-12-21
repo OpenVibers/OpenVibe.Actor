@@ -48,17 +48,17 @@ const REPLY_MAX_WORDS = 500;
 const CHAT_REPLY_MAX_CHARS = 2000;
 const MAIL_REPLY_MAX_CHARS = 10000;
 function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
-    const cap = Number.isInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
     const words = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
     if (words.length <= cap) return String(text == null ? '' : text);
     return `${words.slice(0, cap).join(' ')}…`;
 }
-const GRAPHEMES = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'grapheme' }) : null;
+const GRAPHEMES = new Intl.Segmenter('und', { granularity: 'grapheme' });
 const WORD_SEGMENTS = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'word' }) : null;
 /** Cut after the cap-th word, where a "word" is a linguistic segment — so spaceless scripts (Japanese,
  *  Chinese, Thai) count and cut at word boundaries too, instead of sailing past a whitespace count. */
 function capReplyWordsLinguistic(text, maxWords) {
-    const cap = Number.isInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
     const s = String(text == null ? '' : text);
     if (!WORD_SEGMENTS) return capReplyWords(s, cap);
     let seen = 0;
@@ -71,29 +71,43 @@ function capReplyWordsLinguistic(text, maxWords) {
 }
 function capReplyChars(text, maxChars) {
     const cap = Number.isInteger(maxChars) && maxChars > 1 ? maxChars : CHAT_REPLY_MAX_CHARS;
-    const s = String(text == null ? '' : text);
+    let s = String(text == null ? '' : text);
+    if (s.length <= cap) return s;
+    // Give the content the budget rather than cutting a padded answer down to an ellipsis.
+    // Do not trim a combining or prepend cluster in half, even at the outer edges.
+    const start = s.length - s.trimStart().length;
+    if (start === s.length) return '…';
+    const original = GRAPHEMES.segment(s);
+    const last = original.containing(s.trimEnd().length - 1);
+    s = s.slice(original.containing(start).index, last.index + last.segment.length);
     if (s.length <= cap) return s;
     const budget = cap - 1; // leave room for the ellipsis
-    // Preserve readable text: prefer ending at the last sentence/clause/word boundary inside the budget
-    // when that keeps at least half of it; the boundary characters cover CJK and Latin punctuation alike.
-    const head = s.slice(0, budget);
-    let boundaryEnd = -1;
-    for (const m of head.matchAll(/[。！？.!?；;：:、，,\n\u3000 ]/g)) {
-        boundaryEnd = /\s/.test(m[0]) ? m.index : m.index + m[0].length;
+    let end = 0, boundary = 0;
+    for (const { segment, index } of GRAPHEMES.segment(s)) {
+        const next = index + segment.length;
+        if (next > budget) break;
+        if (!segment.trim()) {
+            if (end) boundary = end;
+        } else {
+            end = next;
+            if (/^[。！？.!?；;：:、，,]/u.test(segment)) boundary = end;
+        }
     }
-    if (boundaryEnd >= Math.floor(budget / 2)) return `${s.slice(0, boundaryEnd).trimEnd()}…`;
-    // Otherwise fill the budget, but only whole grapheme clusters — never a split surrogate pair, ZWJ
-    // sequence or combining sequence.
-    let out = '', used = 0;
-    const clusters = GRAPHEMES ? [...GRAPHEMES.segment(s)].map((x) => x.segment) : [...s];
-    for (const cluster of clusters) {
-        if (used + cluster.length > budget) break;
-        out += cluster; used += cluster.length;
-    }
-    return `${out}…`;
+    // Prefer a readable break when it uses at least half the budget; both paths end on a whole cluster.
+    return `${s.slice(0, boundary && boundary >= Math.floor(budget / 2) ? boundary : end)}…`;
 }
 function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_CHARS } = {}) {
     return capReplyChars(capReplyWordsLinguistic(text, maxWords), maxChars);
+}
+
+// Chat namespaces by the Actor service, so keep the agent in the identity. Preserve keys the prior format
+// could send. For other keys use a disjoint namespace (no colon), not a lossy character replacement.
+function chatReplyKey(agentId, rawKey) {
+    if (!rawKey) return '';
+    const scoped = `${agentId}:${rawKey}`;
+    if (scoped.length > 160 && scoped.isWellFormed()) return createHash('sha256').update(scoped).digest('hex');
+    if (scoped.length <= 160 && !/[^A-Za-z0-9:._-]/.test(scoped)) return scoped;
+    return `fabric-reply.${createHash('sha256').update(JSON.stringify([agentId, rawKey])).digest('hex')}`;
 }
 
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
@@ -137,8 +151,11 @@ function reportFor(row, ticket) {
 }
 
 function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, log = console, agentFor = null, runAgent = null, chat = null, mail = null }) {
-    const replyMaxWords = config && config.fabric && Number.isInteger(config.fabric.replyMaxWords) && config.fabric.replyMaxWords > 0
+    const replyMaxWords = config && config.fabric && Number.isSafeInteger(config.fabric.replyMaxWords) && config.fabric.replyMaxWords > 0
         ? config.fabric.replyMaxWords : REPLY_MAX_WORDS;
+    const prepareReply = (kind, text) => capReply(text, {
+        maxWords: replyMaxWords, maxChars: kind === 'mail' ? MAIL_REPLY_MAX_CHARS : CHAT_REPLY_MAX_CHARS,
+    });
     const getAgent = agentFor || ((owner, id) => contacts.get(s, owner, id));
     const ctx = taskCtx || { s, config, engine: null, webhooks: null };
     const run = runAgent || ((runCtx, agent, input, options) => personal.run(runCtx, agent, input, options));
@@ -280,18 +297,11 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload, { idempotency_key: workKey } = {}) {
+        async reply(payload, { idempotency_key: workKey, reply_delivery: delivery } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
-            if (!source) return;
-            // The real queue's stable key is the work key the drain passes in (and, for work enqueued now, the
-            // payload's own key); Chat requires it on every send and a retry must reuse it. Older queued payloads
-            // have no key of their own, so the work key is the fallback that keeps them deliverable. The key is
-            // scoped per agent: Chat namespaces idempotency by the shared Actor service identity, so two agents'
-            // independent replies with the same ticket/key shape must not collide into one applied send.
-            const rawKey = String(workKey || payload.key || '');
-            const scopedKey = rawKey ? `${agentId}:${rawKey}` : '';
-            const key = scopedKey.length > 160 ? createHash('sha256').update(scopedKey).digest('hex') : scopedKey;
+            if (!source || (delivery && delivery.kind !== source.kind)) return;
+            const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);
             if (source.kind === 'chat' && chat) {
                 // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
                 // number is restored here — only from the canonical decimal form (no leading zeros, signs or
@@ -306,19 +316,19 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                     }
                 }
                 if (!room) return;
-                const text = capReply(payload.text, { maxWords: replyMaxWords, maxChars: CHAT_REPLY_MAX_CHARS });
-                const out = await chat.post({ key, room, text });
+                // The committed work key also exists on legacy queue rows without payload.key.
+                const key = chatReplyKey(agentId, String(workKey || payload.key || ''));
+                const out = await chat.post({ key, room, text: text() });
                 if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
                 return;
             }
             if (source.kind === 'mail' && mail) {
-                const cappedText = capReply(payload.text, { maxWords: replyMaxWords, maxChars: MAIL_REPLY_MAX_CHARS });
                 const ticket = (await snapshot(owner, agentId)).tickets[payload.ticket_id];
                 const trigger = ticket && (await snapshot(owner, agentId)).triggers[ticket.trigger_id];
                 const pointer = trigger && trigger.read_pointer;
                 const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
                 if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: cappedText });
+                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: text() });
                 if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
             }
         },
@@ -328,7 +338,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     async function pump(owner, agentId, limit = 10) {
         const h = handlers(owner, agentId);
         for (let i = 0; i < limit; i++) {
-            const did = await fabric.drain(owner, agentId, h).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
+            const did = await fabric.drain(owner, agentId, h, prepareReply).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
             if (!did) return i;
         }
         return limit;
