@@ -32,6 +32,39 @@ const fixtureBlocks = ({ label, items }) => [
     })),
 ];
 
+// Browser context preferences exist before the first Actor document. The real, parser-blocking Shared
+// loader still has to paint them; never write data-theme ourselves or wait successfully on a default Vibe.
+function themeState(base, theme) {
+    const at = Date.now();
+    return { cookies: [], origins: [{ origin: new URL(base).origin, localStorage: [
+        { name: 'ov_theme', value: JSON.stringify({ id: theme.id, variables: theme.variables, at }) },
+        { name: 'ov_display', value: JSON.stringify({ seasonal: 'off', scheme: 'manual', motion: 'off', at }) },
+    ] }] };
+}
+
+async function waitTheme(page, theme, label, themeAsset, errors) {
+    const expected = { id: theme.id, mode: theme.mode, bg: theme.variables['--bg-primary'], motion: 'off' };
+    try {
+        await page.waitForFunction(({ id, mode, bg, motion }) => {
+            const root = document.documentElement;
+            return typeof window.OpenVibeThemeLoader?.getCurrent === 'function'
+                && window.OpenVibeThemeLoader.getCurrent() === id
+                && root.getAttribute('data-theme') === id
+                && root.getAttribute('data-theme-mode') === mode
+                && root.getAttribute('data-ov-motion') === motion
+                && getComputedStyle(root).getPropertyValue('--bg-primary').trim() === bg;
+        }, expected, { polling: 100, timeout: 8500 });
+    } catch (error) {
+        const painted = await page.evaluate(() => {
+            const root = document.documentElement;
+            return { loader: typeof window.OpenVibeThemeLoader, id: root.getAttribute('data-theme'),
+                mode: root.getAttribute('data-theme-mode'), motion: root.getAttribute('data-ov-motion'),
+                bg: getComputedStyle(root).getPropertyValue('--bg-primary').trim() };
+        }).catch(() => null);
+        throw Error(label + ': Shared theme did not paint: ' + JSON.stringify({ expected, painted, themeAsset, errors }), { cause: error });
+    }
+}
+
 async function state(page, selector) {
     return page.locator(selector).evaluate((el) => {
         const rail = el.querySelector(':scope > .ovs-rail');
@@ -158,19 +191,24 @@ async function scroll(page, selector, phone) {
                 '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-vulkan', '--use-gl=disabled',
                 '--disable-background-networking', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
             ] });
-            const context = await browser.newContext({ viewport: { width, height }, hasTouch: phone, colorScheme: theme === 'paper' ? 'light' : 'dark' });
+            const preset = BUILTIN_THEMES.find((v) => v.id === theme);
+            assert.ok(preset, 'the pinned Shared theme must exist: ' + theme);
+            const context = await browser.newContext({ viewport: { width, height }, hasTouch: phone,
+                colorScheme: preset.mode, storageState: themeState(t.base, preset) });
             try {
                 await context.route('**/*', (route) => route.request().url().startsWith(t.base + '/') ? route.continue() : route.abort());
-                await context.addCookies([{ name, value, url: t.base }]);
-                await context.addInitScript((theme) => {
-                    if (location.protocol !== 'http:') return;
-                    localStorage.setItem('ov_theme', JSON.stringify({ id: theme.id, variables: theme.variables, at: Date.now() }));
-                    localStorage.setItem('ov_display', JSON.stringify({ seasonal: 'off', scheme: 'manual', motion: 'off', at: Date.now() }));
-                }, BUILTIN_THEMES.find((v) => v.id === theme));
+                // Shared uses this host-only preference as its real first-paint fallback. The auth cookies stay
+                // separate, including when the Desk path changes from Alice to Bob.
+                await context.addCookies([{ name, value, url: t.base }, { name: 'ov_theme_id', value: preset.id, url: t.base }]);
                 const page = await context.newPage();
                 page.setDefaultTimeout(8500);
                 page.setDefaultNavigationTimeout(20000);
                 const errors = [];
+                const themeAsset = [];
+                const themeLoader = url => new URL(url).pathname === '/shared/theme-loader.js';
+                page.on('response', res => { if (themeLoader(res.url())) themeAsset.push(res.status()); });
+                page.on('requestfailed', req => { if (themeLoader(req.url())) themeAsset.push(req.failure()?.errorText || 'failed'); });
+                const painted = route => waitTheme(page, preset, route + ' ' + width + ' ' + theme, themeAsset, errors);
                 page.on('pageerror', (err) => errors.push(err.message));
                 page.on('console', (message) => {
                     if (message.type() === 'error' && /ResizeObserver loop/.test(message.text())) errors.push(message.text());
@@ -182,7 +220,7 @@ async function scroll(page, selector, phone) {
                     page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok()),
                 ]);
                 assert.equal(initial.status(), 200);
-                await page.waitForFunction((id) => document.documentElement.dataset.theme === id, theme, { timeout: 3500 });
+                await painted('Canvas');
                 const selector = phone ? PHONE : DESKTOP;
                 if (phone) {
                     assert.equal(await page.locator('.cc-canvas-phone').evaluate((el) => el.open), false);
@@ -215,6 +253,7 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Canvas ' + width + ' ' + theme + ': fit, live growth and both shrinks, keyboard, ' + (phone ? 'touch, fold' : 'wheel') + ', resize\n');
 
                 assert.equal((await page.goto(t.base + '/chat/' + replay, { waitUntil: 'domcontentloaded' })).status(), 200);
+                await painted('Replay');
                 const replaySummary = page.locator('.ct-replay > summary');
                 if (phone) await replaySummary.tap(); else await replaySummary.click();
                 await waitRail(page, REPLAY, true);
@@ -232,6 +271,7 @@ async function scroll(page, selector, phone) {
                     await route.continue();
                 });
                 assert.equal((await page.goto(t.base + '/chat/' + desk, { waitUntil: 'domcontentloaded' })).status(), 200);
+                await painted('Desk');
                 assert.equal(await page.locator('.ct-viewer').count(), 0, 'the desk side comes from the real delayed viewer mount');
                 assert.equal(await page.locator('head link#ov-scroll-css').evaluate((link) => !!link.sheet), true, 'the rail stylesheet is already applied before opening the Desk');
                 const open = page.locator('[data-ct-desk-open]').first();
