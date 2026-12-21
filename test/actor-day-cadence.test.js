@@ -46,7 +46,7 @@ const lanesOf = (segs) => segs.filter((s) => s.type === 'run').map((s) => s.lane
         for (const r of reflects) assert.strictEqual(r.minutes, REFLECT_MINUTES);
         // Between two reflects at least reflectEveryMinutes of day clock pass.
         let lastEnd = T0;
-        for (const r of reflects) { assert.ok(r.startMs - lastEnd >= 90 * M || r === reflects[reflects.length - 1], 'reflect spacing'); lastEnd = r.endMs; }
+        for (const r of reflects) { assert.ok(r.startMs - lastEnd >= 90 * M, 'reflect spacing'); lastEnd = r.endMs; }
         const total = segs.reduce((n, s) => n + s.minutes, 0);
         assert.ok(total <= 400, `the day cap holds (${total} <= 400)`);
     });
@@ -120,6 +120,89 @@ const lanesOf = (segs) => segs.filter((s) => s.type === 'run').map((s) => s.lane
             goal({ id: 'b', lane: 'watch_deals', everyMinutes: 100000, minutes: 5 }),
         ], startMs: T0, budgetMinutes: 95, reflectEveryMinutes: 60 });
         assert.deepStrictEqual(tight.map((s) => `${s.type}:${s.goalId || ''}`), ['run:a', 'run:b'], `5-minute work still runs when the 20-minute reflect cannot fit (${JSON.stringify(tight.map((s) => s.type))})`);
+    });
+
+    const clocked = (segs, startMs = T0) => segs.map((s) =>
+        [s.goalId || s.type, (s.startMs - startMs) / M, s.minutes]);
+    const once = (id, minutes, offset = 0, over = {}) => goal({
+        id, minutes, nextDueAtMs: T0 + offset * M, everyMinutes: 10000, ...over,
+    });
+
+    await check('sparse work: each reflection needs a new run, before another run and in the final idle tail', async () => {
+        const opts = { goals: [once('a', 10, 0, { everyMinutes: 600 })], startMs: T0 };
+        assert.deepStrictEqual(clocked(planDay({ ...opts, budgetMinutes: 700 })), [
+            ['a', 0, 10], ['reflect', 180, 20], ['a', 600, 10], ['reflect', 610, 20],
+        ]);
+        assert.deepStrictEqual(clocked(planDay({ ...opts, budgetMinutes: 580 })), [
+            ['a', 0, 10], ['reflect', 180, 20],
+        ]);
+        assert.deepStrictEqual(planDay({ ...opts, goals: [once('zero', 0)], budgetMinutes: 700 }), []);
+    });
+
+    await check('post-run reflection: eligible shorter work wins whether a reflection fits alone or not', async () => {
+        const opts = { goals: [once('first', 180), once('short', 10, 180),
+            once('long alternate', 30, 180, { lane: 'watch_deals' })], startMs: T0 };
+        for (const cap of [195, 200, 205, 209]) {
+            assert.deepStrictEqual(clocked(planDay({ ...opts, budgetMinutes: cap })), [['first', 0, 180], ['short', 180, 10]]);
+        }
+        assert.deepStrictEqual(clocked(planDay({ ...opts, goals: opts.goals.slice(0, 2), budgetMinutes: 210 })), [
+            ['first', 0, 180], ['reflect', 180, 20], ['short', 200, 10],
+        ]);
+    });
+
+    await check('idle reflection: spare the next run at the day cap; use the true idle slot when both fit', async () => {
+        const opts = { goals: [once('first', 10), once('late', 10, 190)], startMs: T0 };
+        assert.deepStrictEqual(clocked(planDay({ ...opts, budgetMinutes: 205 })), [['first', 0, 10], ['late', 190, 10]]);
+        assert.deepStrictEqual(clocked(planDay({ ...opts, budgetMinutes: 210 })), [
+            ['first', 0, 10], ['reflect', 180, 20], ['late', 200, 10],
+        ]);
+        assert.deepStrictEqual(clocked(planDay({ ...opts, goals: [once('first', 10), once('late', 10, 210)], budgetMinutes: 220 })), [
+            ['first', 0, 10], ['reflect', 180, 20], ['late', 210, 10],
+        ]);
+    });
+
+    await check('a due reflection leaves a closing work window intact, during idle and after a run', async () => {
+        const window = { days: [1], start: 9, end: 10, zone: 'UTC' };
+        const later = once('outside window', 5, 130, { lane: 'watch_deals' });
+        for (const [firstDuration, reflectEveryMinutes, earlyEnd] of [[10, 105, 115], [105, 105, 115], [10, 100, 115]]) {
+            const goals = [once('first', firstDuration), once('closing window', 5, 110, { schedule: window }), later];
+            assert.deepStrictEqual(clocked(planDay({ goals, startMs: T0, budgetMinutes: 175, reflectEveryMinutes })), [
+                ['first', 0, firstDuration], ['closing window', 110, 5], ['reflect', earlyEnd, 20], ['outside window', 135, 5],
+            ]);
+        }
+        assert.deepStrictEqual(clocked(planDay({ goals: [once('first', 10), once('still open', 5, 110, { schedule: window })],
+            startMs: T0, budgetMinutes: 150, reflectEveryMinutes: 99 })), [
+            ['first', 0, 10], ['reflect', 99, 20], ['still open', 119, 5],
+        ], 'the window limits the start, not the finish, as before');
+    });
+
+    await check('lane preference is recomputed once the optional reflection and work both fit', async () => {
+        const goals = [once('first', 180), once('same', 5, 180), once('other', 5, 190, { lane: 'watch_deals' })];
+        assert.deepStrictEqual(clocked(planDay({ goals, startMs: T0, budgetMinutes: 210 })), [
+            ['first', 0, 180], ['reflect', 180, 20], ['other', 200, 5], ['same', 205, 5],
+        ]);
+        const alternateLastSlot = [goals[0], goals[1], { ...goals[2], minutes: 8 }];
+        assert.deepStrictEqual(clocked(planDay({ goals: alternateLastSlot, startMs: T0, budgetMinutes: 210 })), [
+            ['first', 0, 180], ['same', 180, 5], ['other', 190, 8],
+        ], 'a re-pick cannot consume the original short goal’s last slot');
+        const closingSlot = [once('first', 10),
+            once('same', 5, 96, { schedule: { days: [1], start: 9, end: 10, zone: 'UTC' } }),
+            once('other', 11, 105, { lane: 'watch_deals' })];
+        assert.deepStrictEqual(clocked(planDay({ goals: closingSlot, startMs: T0, budgetMinutes: 140, reflectEveryMinutes: 90 })), [
+            ['first', 0, 10], ['same', 96, 5], ['reflect', 101, 20], ['other', 121, 11],
+        ], 'the alternate would otherwise push the original goal past 10:00');
+    });
+
+    await check('Los Angeles DST: missing spring hour does not run, and the fall hour repeats with real spacing', async () => {
+        const spring = Date.UTC(2026, 2, 8, 9, 47);
+        const fall = Date.UTC(2026, 10, 1, 7, 47);
+        const la = (start, end) => ({ days: [0], start, end, zone: 'America/Los_Angeles' });
+        const inputs = { budgetMinutes: 120, reflectEveryMinutes: 10000 };
+        assert.deepStrictEqual(planDay({ ...inputs, startMs: spring, goals: [goal({ minutes: 10, schedule: la(2, 3) })] }), []);
+        assert.deepStrictEqual(clocked(planDay({ ...inputs, startMs: spring,
+            goals: [goal({ minutes: 10, schedule: la(3, 4), everyMinutes: 10000 })] }), spring), [['g1', 13, 10]]);
+        assert.deepStrictEqual(clocked(planDay({ ...inputs, startMs: fall,
+            goals: [goal({ minutes: 10, schedule: la(1, 2) })] }), fall), [['g1', 13, 10], ['g1', 73, 10]]);
     });
 
     await check('pure: deterministic and the input rows are not mutated', async () => {

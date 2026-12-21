@@ -23,14 +23,25 @@ const parseSoul = (v) => {
     try { return JSON.parse(v); } catch { return null; }
 };
 const soulError = (v) => (v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.errors[0].why}` : 'soul is invalid.');
-const soulPrompt = (agent) => {
-    const soul = parseSoul(agent && agent.soul);
-    if (!soul) return '';
+/**
+ * The stored soul as the prompt may use it (W8): 'ok' renders, 'none' is no soul, and anything else — the
+ * stored shape no longer validates after an SDK upgrade, or it cannot even be parsed — is 'invalid' with the
+ * reason. An invalid soul never reaches a prompt, but it is never dropped silently either: promptLayers
+ * names it with its error so the person can see and repair what an upgrade stranded, while their say-so
+ * instructions (a separate column, never rewritten by a soul change) ride on untouched.
+ */
+const soulState = (agent) => {
+    if (agent == null || agent.soul == null) return { state: 'none', text: '', error: null };
+    if (typeof agent.soul === 'string' && !agent.soul.trim()) return { state: 'none', text: '', error: null };
+    const soul = parseSoul(agent.soul);
+    if (!soul) return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
     try {
         const v = soulSdk.validate(soul);
-        return v.ok ? soulSdk.toPrompt(soul, { name: agent.name }) : '';
-    } catch { return ''; }
+        if (!v.ok) return { state: 'invalid', text: '', error: soulError(v) };
+        return { state: 'ok', text: soulSdk.toPrompt(soul, { name: agent.name }), error: null };
+    } catch (e) { return { state: 'invalid', text: '', error: String((e && e.message) || e).slice(0, 300) }; }
 };
+const soulPrompt = (agent) => soulState(agent).text;
 
 // Quiet hours (quiet_from to quiet_to, HH:MM UTC; the window may cross midnight, like 22:00 to 07:00): no scheduled run
 // starts inside them. An hourly run waits for the end; a daily or weekly time inside them is refused when it is set.
@@ -407,15 +418,18 @@ function prompt(agent, notes, input = '', skills = [], { mailNote = '' } = {}) {
 /** Inspectable, source-named prompt parts for the agent's read-only prompt view. */
 function promptLayers(agent, notes = [], input = '', skills = [], { mailNote = '' } = {}) {
     const active = (notes || []).filter(note => note.status === 'active').slice(0, 50);
-    const soul = soulPrompt(agent);
+    const soul = soulState(agent);
     return [
-        ...(soul ? [{ name: 'soul', layer: 'person', source: 'actor_agents.soul', version: String(agent.updated_at || '1'), text: soul }] : []),
+        // A stranded soul (invalid after an upgrade) keeps its layer with the reason and no text: the view
+        // shows the person what is broken instead of quietly presenting an agent with no soul at all.
+        ...(soul.state === 'ok' ? [{ name: 'soul', layer: 'person', source: 'actor_agents.soul', version: String(agent.updated_at || '1'), text: soul.text }]
+            : soul.state === 'invalid' ? [{ name: 'soul', layer: 'person', source: 'actor_agents.soul', version: String(agent.updated_at || '1'), text: '', error: soul.error }] : []),
         { name: 'person-instructions', layer: 'person', source: 'actor_agents.instructions', version: String(agent.updated_at || '1'), text: String(agent.instructions || '') },
         { name: 'memory', layer: 'person', source: 'actor_agent_memory', version: '1', text: active.map(note => `[${note.pinned ? 'pinned ' : ''}${note.source} note, ${note.kind}] ${note.text}`).join('\n') },
         { name: 'installed-skills', layer: 'role', source: 'actor_skill_listings', version: '1', text: (skills || []).map(skill => `${skill.name}: ${skill.description}`).join('\n') },
         { name: 'mail-context', layer: 'task', source: 'mail trigger', version: '1', text: String(mailNote || '') },
         { name: 'task', layer: 'task', source: 'run input', version: '1', text: String(input || '') },
-    ].filter(part => part.text.trim());
+    ].filter(part => part.text.trim() || part.error);
 }
 
 /**
