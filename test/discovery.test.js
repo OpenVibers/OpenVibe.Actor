@@ -59,6 +59,11 @@ const PRIVATE = ['/tasks', '/auth/', '/api/', '/limits.json'];
             assert.ok(r.text.includes('(https://openvibe.services)'), 'no pointer to the developer platform');
             assert.ok(r.text.includes('https://openvibe.actor/sitemap.xml'), 'sitemap not listed');
             assert.ok(r.text.includes('(https://openvibe.actor/llms-full.txt)'), 'llms-full.txt not listed');
+            assert.ok(r.text.includes('## Command line'), 'llms.txt has a Command line section');
+            assert.ok(r.text.includes(`curl -fsS "https://openvibe.actor/api/v1/agent-systems" | jq '.agents | map(.id)'`));
+            assert.ok(r.text.includes(`curl -fsS "https://openvibe.actor/limits.json" | jq '.'`));
+            assert.ok(r.text.includes(`curl -fsS -H "Accept: text/markdown" "https://openvibe.actor/docs" | head -20`));
+            assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
             for (const p of ['/tasks', '/auth/']) assert.ok(!r.text.includes(`https://openvibe.actor${p}`), `private path in llms.txt: ${p}`);
         });
 
