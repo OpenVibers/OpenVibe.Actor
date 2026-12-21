@@ -78,7 +78,7 @@ function createAgentPages(ctx) {
     const owner = (req) => `user:${req.viewer.subject}`;
     const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra,
         // The kit's behaviour (12-16, UI note #1465: the mail address's Copy had no handler): its copy buttons, menus, sheets.
-        sharedScripts: ['kit-web.js', ...(extra.sharedScripts || [])] });
+        sharedScripts: ['kit-web.js', 'ov-scroll.js', ...(extra.sharedScripts || [])] });
     const login = (req, res) => res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
     const write = (req, res) => {
         if (!signed(req)) { login(req, res); return false; }
@@ -259,10 +259,10 @@ ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
 ${floor.length ? html`<p class="pa-caution" role="note">${floor.map((c) => CAUTION[c]).join(' ')}</p>` : ''}
 ${money ? moneyCard : (coding
             ? html`<section class="pa-panel"><h2>What it would do</h2><p>Start a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with this request. You get the summary, the changed files and the patch; it pushes nowhere unless the request asks for a branch and your machine holds a GitHub token.</p>
-<pre class="pa-pre">${String(p.task || '').slice(0, 8000)}</pre></section>`
+<pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre></section>`
             : html`<section class="pa-panel"><h2>${device ? 'Why your agent asks' : 'What it would do'}</h2><p>${device ? (p && p.why || a.summary) : a.summary}</p>
-${cmd ? html`<p class="pa-cmd-where">${where ? html`On <b>${where}</b>, it runs:` : 'It runs:'}</p><pre class="pa-pre pa-cmd">${cmd}</pre>${p && p.cwd ? html`<p class="pa-hint">In ${String(p.cwd).slice(0, 300)}</p>` : ''}` : ''}
-<h3 class="pa-sub">The exact request</h3><pre class="pa-pre">${JSON.stringify(p, null, 2).slice(0, 8000)}</pre></section>`)}
+${cmd ? html`<p class="pa-cmd-where">${where ? html`On <b>${where}</b>, it runs:` : 'It runs:'}</p><pre class="pa-pre pa-cmd" data-ov-scroll="overlay">${cmd}</pre>${p && p.cwd ? html`<p class="pa-hint">In ${String(p.cwd).slice(0, 300)}</p>` : ''}` : ''}
+<h3 class="pa-sub">The exact request</h3><pre class="pa-pre" data-ov-scroll="overlay">${JSON.stringify(p, null, 2).slice(0, 8000)}</pre></section>`)}
 ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { styles: ['ov-upload.css'], sharedScripts: ['ov-upload.js'] } : {});
     };
     r.get('/me/approvals/:id', async (req, res) => {
@@ -411,7 +411,7 @@ ${answered.length ? html`<h3 class="pa-sub">The last letters it answered</h3><ul
         page(req, res, doc.name, html`<p class="crumbs"><a href="/">OpenVibe.Actor</a></p>
 <header class="pa-head"><p class="pa-eyebrow">A shared voice</p><h1>${doc.name}</h1>
 ${doc.bio ? html`<p class="pa-lede">${doc.bio}</p>` : ''}</header>
-<section class="pa-panel"><h2>Its instructions</h2><p class="pa-hint">What it is told to do on every run. Borrowing it gives your agent exactly these words; read them first.</p><pre class="pa-pre">${doc.instructions}</pre></section>
+<section class="pa-panel"><h2>Its instructions</h2><p class="pa-hint">What it is told to do on every run. Borrowing it gives your agent exactly these words; read them first.</p><pre class="pa-pre" data-ov-scroll="overlay">${doc.instructions}</pre></section>
 <section class="pa-panel"><h2>Its rules</h2>${doc.rules && doc.rules.length ? html`<ul>${doc.rules.map((r) => html`<li>${r}</li>`)}</ul>` : html`<p>No rules: it speaks in one voice.</p>`}</section>
 ${doc.apps && doc.apps.length ? html`<section class="pa-panel"><h2>The apps it uses</h2><p>${doc.apps.join(', ')}</p><p class="pa-hint">A borrowed agent gets none of them: you connect each one yourself, with your own account, on its page.</p></section>` : ''}
 <section class="pa-panel"><h2>Borrow this agent</h2>
