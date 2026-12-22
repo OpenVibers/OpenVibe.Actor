@@ -18,6 +18,10 @@ const levels = require('../server/agents/levels');
 const kinds = require('../server/agents/kinds');
 const allows = require('../server/agents/allows');
 const actions = require('../server/agents/actions');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createApp } = require('../server/app');
+const quiet = { log() {}, info() {}, warn() {}, error() {} };
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const SECRET = 'hunter2-sentinel-secret';
@@ -146,6 +150,21 @@ async function until(fn) {
             await api(r.who, '/pause', {});
         };
         const choose = (r, q, body, no = false) => api(r.who, '/asks/' + q.id + (no ? '/decline' : '/answer'), body);
+        // The person's own controls: the button as /you renders it, sent the way public/js/you.js sends a click
+        // (data-answer → /answer with its data-text, data-decline → /decline).
+        const youJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'you.js'), 'utf8');
+        assert.ok(youJs.includes("(b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }"),
+            'the page script still routes data-decline to /decline and data-answer to /answer');
+        const press = async (r, q, label) => {
+            const html = (await t.get('/you', { as: r.who })).text;
+            const article = html.split('<article class="ay-ask">').slice(1).find((a) => a.includes('"' + q.id + '"'));
+            assert.ok(article, 'the Ask is on the page');
+            const tag = [...article.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].find((m) => m[1] === label);
+            assert.ok(tag, 'the page shows ' + label);
+            const attr = (name) => (new RegExp(name + '="([^"]*)"').exec(tag[0]) || [])[1];
+            const declineId = attr('data-decline'), answerId = attr('data-answer');
+            return { refused: Boolean(declineId), res: await api(r.who, '/asks/' + (declineId || answerId) + (declineId ? '/decline' : '/answer'), { text: attr('data-text') || '' }) };
+        };
         const proposed = (r) => until(() => t.ctx.s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1', [r.id]));
         const typedFixture = 'inert desk text marker blueberry';
         const promptFixture = 'inert prompt marker paper swan';
@@ -186,13 +205,18 @@ async function until(fn) {
             await terminal(r2);
         });
 
-        for (const [name, args, marker, decline] of [
-            ['computer_input', { machine: 'any', action: 'type', text: typedFixture }, typedFixture, false],
-            ['computer_browser', { machine: 'any', action: 'fill', selector: '#fixture-field', text: typedFixture }, typedFixture, false],
-            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, false],
-            ['muse_run', { machine: 'any', prompt: promptFixture }, promptFixture, false],
-            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, true],
-        ]) await check('protected ' + name + (decline ? ' decline' : ' approval') + ' preserves only safe receipts and exact execution', async () => {
+        // control: 'api' answers with the marker as filler, 'api-decline' declines the same way; the others press the
+        // page's own button of that name.
+        for (const [name, args, marker, control] of [
+            ['computer_input', { machine: 'any', action: 'type', text: typedFixture }, typedFixture, 'api'],
+            ['computer_browser', { machine: 'any', action: 'fill', selector: '#fixture-field', text: typedFixture }, typedFixture, 'Approve'],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, 'api'],
+            ['muse_run', { machine: 'any', prompt: promptFixture }, promptFixture, 'api'],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, 'api-decline'],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, 'Decline'],
+            ['computer_run', { machine: 'any', argv: ['fixture', '--label', cmdFixture] }, cmdFixture, 'Not now'],
+        ]) await check('protected ' + name + ' (' + control + ') preserves only safe receipts and exact execution', async () => {
+            const decline = !['api', 'Approve'].includes(control);
             const reg = t.ctx.registry.get(name), original = { run: reg.run, available: reg.available }, executed = [];
             reg.available = () => true;
             reg.run = async (input) => { executed.push(input); return { text: 'Inert call finished.' }; };
@@ -200,7 +224,8 @@ async function until(fn) {
                 const block = arm();
                 let r;
                 try {
-                    r = await newRun([byTool(name,args)(), byTool(name,args)(), reply('Fixture step finished.')]);
+                    // One proposal: an approval runs that exact call in its own place, the model never re-sends it.
+                    r = await newRun([byTool(name,args)(), reply('Fixture step finished.')]);
                     const before = await proposed(r);
                     await block.entered;
                     assert.deepStrictEqual((await api(r.who, '/asks')).json(), []);
@@ -209,9 +234,16 @@ async function until(fn) {
                 const q = await pending(r, 'approve_action');
                 assert.ok(q.evidence && typeof q.evidence.label === 'string');
                 assert.deepStrictEqual(executed, []);
-                assert.equal((await choose(r, q, { text: marker }, decline)).status, 200);
+                if (control.startsWith('api')) assert.equal((await choose(r, q, { text: marker }, decline)).status, 200);
+                else {
+                    const pressed = await press(r, q, control);
+                    assert.equal(pressed.res.status, 200);
+                    assert.equal(pressed.refused, decline, control + (decline ? ' is a refusal control' : ' approves'));
+                }
                 await terminal(r);
                 assert.deepStrictEqual(executed, decline ? [] : [args]);
+                assert.equal((await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [q.id])).answered.decision, decline ? 'decline' : 'answer');
+                assert.ok(!JSON.stringify(t.providers.requests).includes(marker), 'no model request after the Ask carries the protected arguments');
                 const stored = await t.ctx.s.db.maybe('SELECT text,evidence,answered FROM actor_day_asks WHERE id=$1', [q.id]);
                 const journal = await t.ctx.s.db.many('SELECT text,looking_at FROM actor_day_journal WHERE task_id=$1', [r.id]);
                 const events = await t.ctx.s.db.many('SELECT body,ui_detail FROM task_events WHERE task_id=$1', [r.id]);
@@ -243,7 +275,7 @@ async function until(fn) {
             await check('actual computer_desk → hand_to_person: ' + mode, async () => {
                 const desk = { machine: 'any', action: 'start' };
                 const r = await newRun([
-                    call('computer_desk', desk), call('computer_desk', desk),
+                    call('computer_desk', desk),
                     call('hand_to_person', { machine: mode === 'different' ? SES_MACHINE : 'any', what: promptFixture }),
                     reply('Handoff path finished.'),
                 ], { runMode: mode });
@@ -273,9 +305,76 @@ async function until(fn) {
                 assert.deepStrictEqual(ownerOps().slice(prior),decline ? [] : ['save','back']);
                 const wake = await t.ctx.day.wakePayload(r.id);
                 assert.ok(!JSON.stringify(wake).includes(typedFixture));
+                assert.ok(!JSON.stringify(t.providers.requests).includes(promptFixture), 'the resumed model never reads the handoff prompt back');
                 assert.equal(wake.event.payload.answers.find(a => a.kind === 'sign_in').answered.decision, decline ? 'decline' : 'answer');
             });
         }
+
+        await check('a Link handoff keeps the model\'s prompt out of the journal line and the notice', async () => {
+            const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
+            const who = t.network.addUser('link-fixture');
+            const emitted = [], noticed = [];
+            const out = await t.ctx.registry.get('hand_to_person').run({ machine, what: promptFixture }, {
+                config: t.config, requester: 'user:' + who.subject, taskId: 'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2A',
+                day: { run: async () => ({ computer: { kind: 'link', machine_id: machine } }) },
+                state: { desks: null }, signal: AbortSignal.abort(), waitForPerson: () => 1,
+                emit: async (e) => { emitted.push(e); }, notifyTask: async (kind, payload) => { noticed.push(payload); },
+            });
+            assert.ok(out && out.data, 'the Link handoff ran');
+            assert.ok(emitted.some((e) => e.step === 'text') && noticed.length, 'the person is still told, in the journal and by a notice');
+            assert.ok(!JSON.stringify([emitted, noticed]).includes(promptFixture), 'the model\'s handoff prompt is not what the person is told');
+        });
+
+        // A stop between the guard writing the Ask and the engine arming its wait, on either side of the parking
+        // checkpoint: a second app on the same database is the process that stops; this one is the restart.
+        for (const side of ['after', 'before']) await check('a restart ' + side + ' the parking checkpoint shows the Ask and acts exactly once', async () => {
+            const reg = t.ctx.registry.get('computer_run'), original = { run: reg.run, available: reg.available }, executed = [];
+            reg.available = () => true;
+            reg.run = async (input) => { executed.push(input); return { text: 'Inert call finished.' }; };
+            const stopped = deferred();
+            const hang = () => { stopped.resolve(); return new Promise(() => {}); };
+            const checkpoints = side === 'before'
+                ? { ...t.ctx.checkpoints, save: (a) => (a && a.state && a.state.parked_wait_id ? hang() : t.ctx.checkpoints.save(a)) }
+                : t.ctx.checkpoints;
+            const old = await createApp({ config: t.config, store: t.ctx.s, registry: t.ctx.registry, models: t.ctx.models, checkpoints, log: quiet,
+                notifier: { needsYou: async (n) => { notices.push(n); }, taskEnded: async () => {} } });
+            try {
+                if (side === 'after') old.ctx.waits.setRemaining = hang;
+                const args = { machine: 'any', argv: ['fixture', '--label', cmdFixture] };
+                t.providers.reset();
+                t.providers.state.smart = 'tool';
+                t.providers.state.script = [call('computer_run', args), reply('Fixture step finished.')];
+                const who = t.network.addUser('restart-' + side), owner = 'user:' + who.subject;
+                assert.equal((await api(who, '', { computer: { kind: 'openvibe' } }, 'PATCH')).status, 200);
+                assert.equal((await api(who, '/goals', { text: 'A local fixture goal', lane: 'custom' })).status, 201);
+                assert.equal((await api(who, '/resume', {})).status, 200);
+                const [id] = await old.ctx.day.tick();
+                assert.ok(id, 'the stopping process started the run');
+                await stopped.promise;
+                await old.ctx.engine.stop();
+                const r = { who, owner, id };
+                const ask = await t.ctx.s.db.maybe('SELECT q.id,q.wait_id,w.remaining_ms FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.task_id=$1', [id]);
+                assert.equal(ask.remaining_ms, null, 'the process stopped before the wait was armed');
+                assert.deepStrictEqual((await api(who, '/asks')).json(), [], 'an unarmed Ask is private');
+                const before = notices.length;
+                await t.ctx.engine.resumeInterrupted();
+                const q = await pending(r, 'approve_action');
+                assert.equal(q.id, ask.id, 'the same Ask is shown, not a second one');
+                assert.ok(notices.slice(before).some((n) => String(n.url).endsWith('?ask=' + q.id)), 'the person is told once it is armed');
+                assert.deepStrictEqual(executed, [], 'nothing ran before the approval');
+                assert.equal((await choose(r, q, {})).status, 200);
+                await terminal(r);
+                assert.deepStrictEqual(executed, [args], 'the approved call ran once');
+                assert.equal((await t.ctx.s.db.many('SELECT id FROM actor_day_asks WHERE task_id=$1', [id])).length, 1);
+                assert.ok(!JSON.stringify(t.providers.requests).includes(cmdFixture), 'the resumed model never reads the command line');
+            } finally {
+                Object.assign(reg, original);
+                await old.ctx.engine.stop().catch(() => {});
+                try { await old.ctx.webhooks.stop(); } catch { /* stopped */ }
+                try { old.ctx.keys.client.stop(); } catch { /* stopped */ }
+                try { if (old.ctx.vibeDelivery) old.ctx.vibeDelivery.stop(); } catch { /* stopped */ }
+            }
+        });
     } finally { await t.close(); mockRun.close(); }
     done();
 })().catch((err) => { console.error(err); mockRun.close(); process.exit(1); });

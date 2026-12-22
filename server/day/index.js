@@ -409,6 +409,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: safe, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
     }
 
+    // A refusal word sent to /answer (a page from before the Decline control went to /decline) never approves.
+    const REFUSAL = /^(?:decline|not now|no)$/i;
     async function answer(owner, id, body, decline = false) {
         const row = await s.tx(async () => {
             const q = await s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at,w.remaining_ms,a.enabled,a.active_task,t.state AS task_state
@@ -419,6 +421,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             if (q.wait_status !== 'waiting' || q.deadline_at <= s.iso() || !q.enabled || q.active_task !== q.task_id
                 || !['running','needs_you'].includes(q.task_state)) fail('This ask has ended.', 409);
             if (q.remaining_ms == null) fail('The Actor is saving its place. Please try again.', 409);
+            if (q.kind === 'approve_action' && REFUSAL.test(plain(body && body.text, 40))) decline = true;
             const text = !q.session_id && q.kind !== 'approve_action' && !decline ? plain(clean(body && body.text), 4000) : '';
             if (!decline && q.kind === 'answer_question' && !text) fail('Write your answer.');
             if (q.session_id && !decline) {
@@ -460,7 +463,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             return { id: r.id, kind: r.session_id ? 'sign_in' : r.kind,
                 ...(!protectedAsk ? { text: clean(r.text) } : {}), answered: safeAnswer(r.answered, protectedAsk) };
         });
-        return answers.length ? { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.',
+        return answers.length ? { notice: 'Your person answered. Continue this goal within its limits. An approved action runs once, in its own place, and its result is there: do not repeat it. A decline is final.',
             event: { event_type: 'actor.ask.answered', payload: { answers } } } : null;
     }
     async function guardTool(taskId, name, input, tool) {
@@ -478,12 +481,27 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const hash = fingerprint(name, input);
         const prior = await s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 AND action_hash=$2 ORDER BY created_at DESC LIMIT 1', [taskId, hash]);
         if (prior && prior.answered) {
-            if (prior.answered.decision === 'decline') return { text: 'Your person declined this action. Continue without it.', isError: true };
+            // Only an explicit approval runs; any other recorded decision refuses.
+            if (prior.answered.decision !== 'answer') return { text: 'Your person declined this action. Continue without it.', isError: true };
             const won = await s.db.maybe('UPDATE actor_day_asks SET used_at=$2 WHERE id=$1 AND used_at IS NULL RETURNING id', [prior.id, s.iso()]);
             return won ? { approved: true } : { text: 'This approval has already been used. Check the result; do not repeat the action.', isError: true };
         }
         return ask(taskId, { kind: 'approve_action', evidence: actions.dayAction(name, input) }, hash);
     }
+    // The approval a parked call waited for, for the exact input it parked with (the resumed run executes it in place,
+    // so the model never needs the protected arguments back). null: not an approval, or not answered yet.
+    async function parkedDecision(taskId, waitId, name, input) {
+        const q = await s.db.maybe('SELECT kind,action_hash,answered FROM actor_day_asks WHERE task_id=$1 AND wait_id=$2', [taskId, waitId]);
+        if (!q || q.kind !== 'approve_action' || !q.answered) return null;
+        if (q.answered.decision !== 'answer') return 'decline';
+        return q.action_hash && q.action_hash === fingerprint(name, input) ? 'answer' : 'changed';
+    }
+    // A step the guard runs only after an atomic approval claim (used_at): after a stop it can go back through the
+    // guard, which either asks again or refuses a used approval, so it never runs twice.
+    const guarded = (name, tool) => Boolean(tool && tool.acts === true && !LOCAL.has(name) && name !== 'hand_to_person');
+    // An Ask whose wait was written but never armed (the process stopped before the engine saved remaining_ms).
+    const unarmedAsk = (taskId) => s.db.maybe(`SELECT q.id,q.wait_id FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+        WHERE q.task_id=$1 AND q.answered IS NULL AND w.status='waiting' AND w.remaining_ms IS NULL ORDER BY q.created_at DESC LIMIT 1`, [taskId]);
     async function tick() {
         if (config.drill || !checkpoints || !checkpoints.enabled) return [];
         await resumeAnswers();
@@ -509,6 +527,6 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
     return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
-        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, handoff, resumedDesk, waitReady, safeToolEvent: actions.dayToolEvent, safeToolInput: actions.dayToolInput, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
+        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, guarded, parkedDecision, unarmedAsk, handoff, resumedDesk, waitReady, safeToolEvent: actions.dayToolEvent, safeToolInput: actions.dayToolInput, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

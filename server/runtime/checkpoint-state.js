@@ -63,6 +63,9 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         dayMessageIds: clone(state.dayMessageIds || []),
         answered: state.answered === true,
         parked_wait_id: typeof state.parked?.wait_id === 'string' ? state.parked.wait_id : null,
+        // A day run's call that parked for approval: the sealed input an approved resume executes in place (the model's
+        // own copy of the call keeps only safe metadata).
+        parked_call: state.parked?.call && typeof state.parked.call === 'object' ? clone(state.parked.call) : null,
         // An acting tool call that started but had not returned: a resume must ask the person, never run it again on
         // its own (stage V2-9 follow-up).
         acting: clone(Array.isArray(state.acting) ? state.acting : []),
@@ -127,6 +130,7 @@ function restore(snap) {
         dayMessageIds: clone(snap.dayMessageIds || []),
         answered: snap.answered === true,
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
+        parkedCall: snap.parked_call && typeof snap.parked_call === 'object' ? clone(snap.parked_call) : null,
         model: snap.model || null,
         family: snap.family || null,
         provider: snap.provider || null,

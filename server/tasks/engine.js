@@ -1208,6 +1208,27 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     }
 
     /**
+     * A day Ask written but never armed (remaining_ms unset): the process stopped between the guard and the engine's
+     * park. After the parking checkpoint, the wait is armed and the person told, exactly as the park would have; the
+     * parked call runs only when they approve. Before it, true: the task resumes from its last checkpoint, where the
+     * step goes back through the guard and parks on the same Ask (an action behind the guard never ran unapproved).
+     */
+    async function reopenUnarmedAsk(row) {
+        if (!day || !checkpoints || !checkpoints.enabled || !await day.run(row.id)) return false;
+        const q = await day.unarmedAsk(row.id);
+        if (!q) return false;
+        let last = null;
+        try { last = await checkpoints.last(row.id); } catch { last = null; }
+        if (last?.state?.parked_wait_id !== q.wait_id) return true;
+        await day.segmentEnd(row.id);
+        const dayRun = await day.run(row.id);
+        const left = Math.max(1, Math.min(Number(row.timeout_ms) || config.taskTimeoutMs, Number(dayRun.reserved_ms) - Number(dayRun.active_ms)));
+        await waits.setRemaining(q.wait_id, left);
+        await day.waitReady(row.id, q.wait_id).catch(() => log.warn && log.warn('[Actor] an armed ask could not notify yet'));
+        return false;
+    }
+
+    /**
      * Boot (stage V2-9): what a stopped process left open. A queued task that never ran is started again; a task that
      * was running resumes from its newest checkpoint; a task with no checkpoint (or past the resume cap) is failed as
      * before, with its webhooks told. Without ACTOR_CHECKPOINT_KEY this is exactly the old failInterrupted.
@@ -1227,8 +1248,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const capped = [];
         const failed = [];
         for (const row of rows) {
-            // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
-            if (waits && await waits.hasOpenWait(row.id)) continue;
+            // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline. A day Ask
+            // whose wait was written but not armed when the process stopped is recovered first, on either side of the
+            // parking checkpoint, so it is never left hidden until its deadline.
+            if (waits && await waits.hasOpenWait(row.id) && !await reopenUnarmedAsk(row)) continue;
             const start = await loadStart(row, { boot: true });
             if (!start) {
                 if (row.state === 'queued' && !Number(row.resumes)) {

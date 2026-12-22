@@ -254,6 +254,25 @@ function evidenceInput(ctx, name, args) {
     return ctx.day ? ctx.day.safeToolInput(name, args) : args;
 }
 
+/**
+ * A day run's protected calls, as the model will see them again: each desk or approval tool call keeps its name and
+ * safe metadata only (actions.dayAction). The sealed parked call, not the conversation, carries the input an approved
+ * step executes, so a resumed model never receives typed text, a command line or a prompt it proposed.
+ */
+function protectDayCalls(state, ctx) {
+    if (!ctx.day || typeof ctx.day.safeToolInput !== 'function') return;
+    for (const m of state.messages || []) {
+        if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+        m.tool_calls = m.tool_calls.map((c) => {
+            const name = c && c.function && c.function.name;
+            const args = name ? toolArgs(c.function.arguments) : null;
+            if (!args) return c;
+            const safe = ctx.day.safeToolInput(name, args);
+            return safe === args ? c : { ...c, function: { ...c.function, arguments: JSON.stringify(safe) } };
+        });
+    }
+}
+
 function summarize(args) {
     const a = args || {};
     const v = a.query || a.need || a.goal || a.url || a.instruction || (a.tool ? `${a.tool} ${JSON.stringify(a.input || {})}` : a.robot ? `${a.robot}: ${[].concat(a.steps || []).join(', ')}`
@@ -668,7 +687,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const out = results[i++];
             // A tool that parks the run (plan A2): the wait is written and the loop stops here.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
-            if (out && out.park) state.parked = out.park;
+            if (out && out.park) state.parked = { ...out.park, ...(ctx.day ? { call: { id: String(p.call.id), tool: p.name, args: p.args, wait_id: out.park.wait_id } } : {}) };
             const calledArgs = eventArgs(p.name, p.args);
             await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
             if (out && out.delegate) {
@@ -935,6 +954,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     }
                 }
             }
+            // A day run parks with its protected calls reduced to safe metadata (the parked call keeps the input).
+            if (state.parked) protectDayCalls(state, ctx);
             await saveCheckpoint(state, ctx);
             // A parked run (plan A2): the wait is written, the model stops, and this step is
             // saved so the run picks up here when the event or the deadline comes. It is not
@@ -1077,6 +1098,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const calls = assistant.tool_calls || [];
         const choices = new Map();
         for (const intent of pending) {
+            // A day step behind the approval guard cannot have run twice: it goes back through the guard, which asks
+            // again (the action never ran) or refuses an approval already claimed. No card is needed for it.
+            if (ctx.day && typeof ctx.day.guarded === 'function' && ctx.day.guarded(intent.tool, registry.get(intent.tool))) {
+                choices.set(String(intent.call_id), 'guard');
+                continue;
+            }
             const label = String(intent.tool || 'a tool').replace(/_/g, ' ');
             const what = actingSummary(intent.input);
             const secret = /\[redacted|\[not stored/.test(JSON.stringify(intent.input || {}));
@@ -1115,13 +1142,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (!id) continue;
             if (state.messages.some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
-            const args = toolArgs(call.function && call.function.arguments);
-            if (!args) {
+            const choice = choices.get(id);
+            // A guarded day step uses its saved intent: the conversation's copy keeps only safe metadata.
+            const args = choice === 'guard' ? byCall.get(id).input : toolArgs(call.function && call.function.arguments);
+            if (!args || typeof args !== 'object' || Array.isArray(args)) {
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
             await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
-            const choice = choices.get(id);
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
             if (choice === 'happened') {
@@ -1130,7 +1158,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
                 await ctx.emit({ step: 'tool_result', tool: name, text });
                 note(name, true);
-            } else if (choice === 'again' && redacted) {
+            } else if ((choice === 'again' || choice === 'guard') && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
             } else if (!choice && isActing(name, ctx)) {
                 // The safety net: an acting call with no recorded choice is never run on a resume.
@@ -1138,6 +1166,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             } else {
                 try {
                     const out = await registry.run(name, args, ctx);
+                    // Back through the day guard, a step that still needs its person parks again on the same Ask.
+                    if (out && out.park && ctx.day) state.reparked = { ...out.park, call: { id, tool: name, args, wait_id: out.park.wait_id } };
                     await record(name, args, out, id, startedAt);
                 } catch (err) {
                     await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
@@ -1146,6 +1176,51 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        state.acting = [];
+        await saveCheckpoint(state, ctx);
+    }
+
+    /**
+     * A day run resumed from the Ask its call parked on: an approval runs that exact sealed call here, once, in the
+     * call's own place; a decline (or an input that could not be restored exactly) answers the call without running
+     * it. The intent is saved before the run with no result, so a stop inside it resumes through the guard, whose
+     * claimed approval refuses a second run.
+     */
+    async function runParkedCall(state, ctx, call) {
+        if (!call || !call.id || !call.tool || !call.wait_id || typeof ctx.day.parkedDecision !== 'function') return;
+        const at = state.messages.findIndex((m) => m && m.role === 'tool' && String(m.tool_call_id) === String(call.id));
+        const args = call.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : null;
+        if (at < 0 || !args) return;
+        const decision = await ctx.day.parkedDecision(ctx.taskId, call.wait_id, call.tool, args);
+        if (!decision) return;
+        const shown = displayName(call.tool, ctx);
+        if (decision !== 'answer') {
+            const text = decision === 'decline' ? 'Your person declined this action. It did not run.' : 'The approved step could not be restored exactly, so it did not run.';
+            state.messages[at] = { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ error: text, tool: shown }) };
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: call.id, text, is_error: true });
+            return;
+        }
+        state.messages.splice(at, 1);
+        state.acting = [{ call_id: call.id, tool: call.tool, input: args, step: state.calls, started_at: new Date(now()).toISOString() }];
+        await saveCheckpoint(state, ctx);
+        const calledArgs = eventArgs(call.tool, args);
+        await ctx.emit({ step: 'tool_call', tool: call.tool, call_id: call.id, args: calledArgs, input: summarize(calledArgs) });
+        const startedAt = now();
+        let out;
+        try {
+            out = await registry.run(call.tool, args, ctx);
+        } catch (err) {
+            out = { text: redactText(clip(`the tool failed: ${(err && err.message) || err}`, 300)), data: null, sources: [], isError: true };
+        }
+        await spanCall(ctx.trace, { kind: 'tool', name: call.tool, startedAt, ms: now() - startedAt, ok: !out.isError, errorCode: out.isError ? 'actor.tool.failed' : null, step: state.calls });
+        const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, call.tool, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+        state.messages.splice(at, 0, { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
+        await ctx.emit({ step: 'tool_result', tool: shown, call_id: call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+        if (state.brain) {
+            state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
+            if (state.brain.tools) state.brain.tools.add(call.tool);
+            if (Array.isArray(state.brain.steps)) state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: call.tool, ok: !out.isError });
+        }
         state.acting = [];
         await saveCheckpoint(state, ctx);
     }
@@ -1175,6 +1250,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!models.resolve(baseTier).available) throw Object.assign(new Error(models.resolve(baseTier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
         const artifacts = createArtifactStore({ store, config, taskId, requester, log, now });
         const state = restored;
+        // The sealed call a day run parked on is for an approved resume only; a fork starts without it.
+        const parkedCall = resume ? state.parkedCall : null;
+        delete state.parkedCall;
         state.task = String(task);
         state.requester = requester;
         state.taskId = taskId;
@@ -1271,6 +1349,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // and it never changes the budget, the tools or the permissions. The wait is
                 // over, so the run is no longer parked.
                 delete state.parked;
+                if (ctx.day && parkedCall) await runParkedCall(state, ctx, parkedCall);
                 if (waitEvent) {
                     if (waitEvent.notice) state.messages.push({ role: 'user', content: clip(String(waitEvent.notice), 2000) });
                     if (waitEvent.event) {
@@ -1280,6 +1359,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     }
                 }
             }
+
+            // What the resumed day model reads again: its protected calls as safe metadata only.
+            if (ctx.day) protectDayCalls(state, ctx);
 
             // The live assumptions form, on a resumed run too.
             if (control && typeof control === 'object') {
@@ -1303,6 +1385,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
 
         try {
+            // A stop before a day Ask was armed: the step went back through its guard and parks on that Ask again.
+            if (state.reparked) {
+                state.parked = state.reparked;
+                delete state.reparked;
+                protectDayCalls(state, ctx);
+                await saveCheckpoint(state, ctx);
+                return { ...resultOf(state), parked: state.parked };
+            }
             // The checkpoint after the final answer turn: deliver it, then the engine's check runs as usual. Nothing is
             // fetched twice.
             if (state.answered && state.lastText) {

@@ -4,6 +4,7 @@ const { serviceFor, json, personOf } = require('./_openvibe');
 const { handToPerson, PERSON_WAIT_MS, PERSON_POLL_MS } = require('./_person');
 const driving = require('../../agents/driving');
 
+const DAY_LINK_STEP = 'Your Actor needs you to finish one step on its desk.';
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
 
 module.exports = {
@@ -44,7 +45,8 @@ module.exports = {
             }
             return { text: json({ done: false, note: took ? 'The person was still using the desk when the wait ended: tell them what is left.' : 'The person did not take the desk in time: tell them in your answer what is left for them to do.' }), data: { done: false } };
         }
-        const data = await handToPerson(person, input, ctx, core);
+        // A day run's journal and notices are not a prompt log: the person reads a fixed line, never the model's words.
+        const data = await handToPerson(person, ctx.day ? { ...input, what: DAY_LINK_STEP } : input, ctx, core);
         return { text: json(data), data };
     },
 };
