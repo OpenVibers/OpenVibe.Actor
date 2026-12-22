@@ -50,13 +50,39 @@ function safeMessage(message) {
  * ran the call, so a resume or a fork that restores a checkpoint keeps the original owner, and the same call noted
  * again (a replayed step) is not counted twice.
  *
- *   noteSeen(state, { call_id, step, tool, kind: 'read' | 'action', outcome: 'done' | 'error' | 'confirmed' })
- *   seenAccount(seen, { task_id?, attempt? }) → { reads, actions }: completed work, for one session or attempt
+ * An owner that is not known is never guessed: a missing task or attempt stays null, never the current run's and never
+ * attempt 0, and `attribution` says how much is known ('known' both, 'partial' one, 'unknown' neither). An intent
+ * written before AW-06 carries no owner, so an action it started is 'unknown', not this attempt's.
+ *
+ *   ownerOf(task_id, attempt) → { task_id | null, attempt | null, attribution }
+ *   attemptOf(resumes, { resuming }) → the attempt a run is: the row's count, 0 for a first run, null when unknown
+ *   noteSeen(state, { call_id, step, tool, kind: 'read' | 'action', outcome: 'done' | 'error' | 'confirmed', owner? })
+ *   seenAccount(seen, { task_id?, attempt? }) → { reads, actions }: completed work, for one session or attempt; a
+ *     filter of null matches only records whose owner is not known
  */
+const given = (v) => v !== undefined && v !== null && v !== '';
+const attemptNumber = (v) => {
+    const n = given(v) && typeof v !== 'boolean' ? Number(v) : NaN;
+    return Number.isInteger(n) && n >= 0 ? n : null;
+};
+
+function ownerOf(taskId, attempt) {
+    const task_id = given(taskId) ? String(taskId) : null;
+    const a = attemptNumber(attempt);
+    const attribution = task_id !== null && a !== null ? 'known' : (task_id !== null || a !== null ? 'partial' : 'unknown');
+    return { task_id, attempt: a, attribution };
+}
+
+function attemptOf(resumes, { resuming = false } = {}) {
+    // A run that continues a checkpoint while the row never counted its resumes is an attempt nobody wrote down.
+    if (resumes === undefined || resumes === null) return resuming ? null : 0;
+    return attemptNumber(resumes);
+}
+
 function noteSeen(state, rec = {}) {
     if (!state || !rec.call_id) return null;
     if (!Array.isArray(state.seen)) state.seen = [];
-    const by = state.seenBy || { task_id: state.taskId || null, attempt: 0 };
+    const src = rec.owner ? rec.owner : (state.seenBy || { task_id: state.taskId, attempt: null });
     const entry = {
         call_id: String(rec.call_id),
         step: Number(rec.step) || 0,
@@ -64,8 +90,7 @@ function noteSeen(state, rec = {}) {
         kind: rec.kind === 'action' ? 'action' : 'read',
         outcome: ['error', 'confirmed'].includes(rec.outcome) ? rec.outcome : 'done',
         evidence: rec.evidence || null,
-        task_id: rec.task_id !== undefined ? rec.task_id : by.task_id,
-        attempt: Number(rec.attempt !== undefined ? rec.attempt : by.attempt) || 0,
+        ...ownerOf(src.task_id, src.attempt),
     };
     const same = (e) => e.task_id === entry.task_id && e.step === entry.step && e.call_id === entry.call_id;
     if (state.seen.some(same)) return null;
@@ -74,10 +99,21 @@ function noteSeen(state, rec = {}) {
     return entry;
 }
 
+/** A record read back from a checkpoint: an owner field it lacks is unknown (null), never filled in. */
+function seenRecord(e) {
+    if (!e || typeof e !== 'object') return null;
+    return { ...e, ...ownerOf(e.task_id, e.attempt) };
+}
+
 function seenAccount(seen, { task_id: taskId, attempt } = {}) {
     const out = { reads: 0, actions: 0 };
-    for (const e of Array.isArray(seen) ? seen : []) {
-        if (!e || (taskId !== undefined && e.task_id !== taskId) || (attempt !== undefined && e.attempt !== Number(attempt))) continue;
+    const wantAttempt = attempt === undefined ? undefined : (attempt === null ? null : attemptNumber(attempt));
+    if (attempt != null && wantAttempt === null) return out; // a filter that is not an attempt matches nothing
+    for (const raw of Array.isArray(seen) ? seen : []) {
+        const e = seenRecord(raw);
+        if (!e) continue;
+        if (taskId !== undefined && e.task_id !== (taskId === null ? null : String(taskId))) continue;
+        if (wantAttempt !== undefined && e.attempt !== wantAttempt) continue;
         if (e.kind === 'action' && (e.outcome === 'done' || e.outcome === 'confirmed')) out.actions += 1;
         else if (e.kind === 'read' && e.outcome === 'done') out.reads += 1;
     }
@@ -169,7 +205,7 @@ function restore(snap) {
         dayMessageIds: clone(snap.dayMessageIds || []),
         answered: snap.answered === true,
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
-        seen: clone(Array.isArray(snap.seen) ? snap.seen : []),
+        seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
         model: snap.model || null,
         family: snap.family || null,
         provider: snap.provider || null,
@@ -235,4 +271,4 @@ function restore(snap) {
     return state;
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, VERSION, MAX_MESSAGES, MAX_SEEN };
+module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, VERSION, MAX_MESSAGES, MAX_SEEN };

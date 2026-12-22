@@ -53,6 +53,7 @@ const learn = require('../runtime/brain/learn');
 const canvases = require('../canvases');
 // The connectors of a run (plan §Z.6): the owner's switches and the person's own.
 const connectors = require('../runtime/connectors');
+const { attemptOf } = require('../runtime/checkpoint-state');
 
 const { engineOf, label: engineLabel, createEngines } = require('../engines');
 
@@ -879,8 +880,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         chatPolicy, approveChatTool: chatPolicy ? (tool, input) => require('../chat-apps/policy').approve(s, { taskId: id, owner: row.requester, tool, input, signal }) : null,
                         personText, agentId: ownAgent, notifyTask,
                         askPerson, control, resume, fork, spent: () => spent,
-                        // Which attempt of this task runs now (plan 18, AW-06): each read and action is noted with it.
-                        attempt: Number(row.resumes) || 0,
+                        // Which attempt of this task runs now (plan 18, AW-06): each read and action is noted with it. A
+                        // resume whose row never counted its resumes is an unknown attempt (null), not attempt 0.
+                        attempt: attemptOf(row.resumes, { resuming: !!resume }),
                         waits, waitEvent: wakePayload, attachments,
                         // What this agent may spend this week (plan HO7): the spending tool is offered only
                         // when the person set a weekly allowance on the agent's page.

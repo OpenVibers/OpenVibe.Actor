@@ -10,7 +10,7 @@
 const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
 const { stripSecrets } = require('../server/runtime/checkpoints');
-const { snapshot, restore, noteSeen, seenAccount } = require('../server/runtime/checkpoint-state');
+const { snapshot, restore, noteSeen, seenAccount, attemptOf } = require('../server/runtime/checkpoint-state');
 const configLib = require('../server/config');
 const store = require('../server/tasks/store');
 const { testDb } = require('./helpers/db');
@@ -103,7 +103,7 @@ const waitFor = async (fn, ms = 5000) => {
         assert.deepStrictEqual(afterAction.state.seen.map((e) => [e.call_id, e.kind, e.outcome, e.task_id, e.attempt]),
             [['p1', 'read', 'done', T, 0], ['a1', 'action', 'done', T, 0]]);
         const results = events.filter((e) => e.step === 'tool_result');
-        assert.deepStrictEqual(results.map((e) => e.seen_by), [{ task_id: T, attempt: 0 }, { task_id: T, attempt: 0 }], 'each step says who ran it');
+        assert.deepStrictEqual(results.map((e) => e.seen_by), [{ task_id: T, attempt: 0, attribution: 'known' }, { task_id: T, attempt: 0, attribution: 'known' }], 'each step says who ran it');
     });
 
     await ok('resume as attempt 1: the action is not run again, counted once, and the page says it was done before', async () => {
@@ -146,7 +146,7 @@ const waitFor = async (fn, ms = 5000) => {
         const seen = cps.last(F).state.seen;
         assert.deepStrictEqual(seenAccount(seen, { task_id: F }), { reads: 1, actions: 0 });
         assert.deepStrictEqual(seenAccount(seen, { task_id: T }), { reads: 1, actions: 1 });
-        assert.deepStrictEqual(events.filter((e) => e.step === 'tool_result').map((e) => e.seen_by), [{ task_id: F, attempt: 0 }]);
+        assert.deepStrictEqual(events.filter((e) => e.step === 'tool_result').map((e) => e.seen_by), [{ task_id: F, attempt: 0, attribution: 'known' }]);
     });
 
     await ok('failure before the action finished: the resume asks, and a confirmed action belongs to the attempt that started it', async () => {
@@ -166,7 +166,7 @@ const waitFor = async (fn, ms = 5000) => {
         const seen = cps.last(T).state.seen;
         assert.deepStrictEqual(seen.map((e) => [e.call_id, e.kind, e.outcome, e.attempt]), [['a2', 'action', 'confirmed', 0]]);
         assert.deepStrictEqual(seenAccount(seen, { task_id: T, attempt: 1 }), { reads: 0, actions: 0 });
-        assert.deepStrictEqual(events.find((e) => e.step === 'tool_result').seen_by, { task_id: T, attempt: 0 });
+        assert.deepStrictEqual(events.find((e) => e.step === 'tool_result').seen_by, { task_id: T, attempt: 0, attribution: 'known' });
         world.release(new Error('stopped'));
         await running;
     });
@@ -175,7 +175,59 @@ const waitFor = async (fn, ms = 5000) => {
         const state = { taskId: T, seenBy: { task_id: T, attempt: 4 }, seen: [] };
         noteSeen(state, { call_id: 'c1', step: 1, tool: 'lookup', kind: 'read', evidence: 'E1' });
         const back = restore(JSON.parse(JSON.stringify(stripSecrets(snapshot(state)))));
-        assert.deepStrictEqual(back.seen, [{ call_id: 'c1', step: 1, tool: 'lookup', kind: 'read', outcome: 'done', evidence: 'E1', task_id: T, attempt: 4 }]);
+        assert.deepStrictEqual(back.seen, [{ call_id: 'c1', step: 1, tool: 'lookup', kind: 'read', outcome: 'done', evidence: 'E1', task_id: T, attempt: 4, attribution: 'known' }]);
+    });
+
+    await ok('legacy-missing-partial-explicit-owner: an owner the checkpoint does not name stays unknown, apart from attempt 0', async () => {
+        // A checkpoint from before AW-06 has no `seen`, and its acting intents name no owner; a partial one names only
+        // its task. Three actions were stopped mid-call: one legacy, one partial, one with an explicit attempt 0.
+        world.sent = 0;
+        const base = checkpointStore();
+        const first = loopWith([{ tools: [call('lookup', { q: 'address' }, 'p1')] }, new Error('the process stopped')], base);
+        await assert.rejects(first.run(args([], { attempt: 0 })), /the process stopped/);
+        const legacy = JSON.parse(JSON.stringify(base.last(T)));
+        delete legacy.state.seen;
+        const step = legacy.state.calls;
+        legacy.state.messages.push({ role: 'assistant', content: null, tool_calls: [call('send_note', { to: 'Ana' }, 'a3'), call('send_note', { to: 'Bo' }, 'a4'), call('send_note', { to: 'Cy' }, 'a5')] });
+        const intent = (id, to, owner) => ({ call_id: id, tool: 'send_note', input: { to }, step, started_at: new Date(0).toISOString(), ...owner });
+        legacy.state.acting = [intent('a3', 'Ana', {}), intent('a4', 'Bo', { task_id: T }), intent('a5', 'Cy', { task_id: T, attempt: 0 })];
+        assert.deepStrictEqual(restore(legacy.state).seen, [], 'a legacy checkpoint restores no record, and none is made up');
+
+        const cps = checkpointStore();
+        const events = [];
+        const loop = loopWith([{ text: 'The notes were sent [E2].' }], cps);
+        await loop.run(args(events, { attempt: 2, resume: { step: legacy.step, state: legacy.state }, askPerson: async () => 'It happened, go on' }));
+        assert.strictEqual(world.sent, 0, 'nothing is run again');
+        const seen = cps.last(T).state.seen;
+        assert.deepStrictEqual(seen.map((e) => [e.call_id, e.outcome, e.task_id, e.attempt, e.attribution]), [
+            ['a3', 'confirmed', null, null, 'unknown'],
+            ['a4', 'confirmed', T, null, 'partial'],
+            ['a5', 'confirmed', T, 0, 'known'],
+        ]);
+        assert.deepStrictEqual(events.filter((e) => e.step === 'tool_result').map((e) => e.seen_by), [
+            { task_id: null, attempt: null, attribution: 'unknown' },
+            { task_id: T, attempt: null, attribution: 'partial' },
+            { task_id: T, attempt: 0, attribution: 'known' },
+        ], 'the page shows the same labels, never the asking attempt');
+        assert.deepStrictEqual(seenAccount(seen, { task_id: T, attempt: 2 }), { reads: 0, actions: 0 }, 'the attempt that only asked claims nothing');
+        assert.deepStrictEqual(seenAccount(seen, { task_id: T, attempt: 0 }), { reads: 0, actions: 1 }, 'only the explicit attempt 0 is attempt 0');
+        assert.deepStrictEqual(seenAccount(seen, { attempt: null }), { reads: 0, actions: 2 }, 'unknown attempts are their own label');
+        assert.deepStrictEqual(seenAccount(seen, { task_id: null }), { reads: 0, actions: 1 });
+        assert.deepStrictEqual(seenAccount(seen, { attempt: 'x' }), { reads: 0, actions: 0 }, 'a filter that is not an attempt matches nothing');
+
+        // A stored record that lost a field reads back as partial, not as the zero it would coerce to.
+        const back = restore({ ...legacy.state, seen: [{ call_id: 'c9', step: 1, tool: 'lookup', kind: 'read', outcome: 'done', task_id: T }] }).seen;
+        assert.deepStrictEqual(back.map((e) => [e.task_id, e.attempt, e.attribution]), [[T, null, 'partial']]);
+        assert.deepStrictEqual(seenAccount(back, { task_id: T, attempt: 0 }), { reads: 0, actions: 0 });
+        // A state with no owner of its own (a sub-agent, an old caller) is not attempt 0.
+        const bare = { taskId: T, seen: [] };
+        assert.deepStrictEqual([noteSeen(bare, { call_id: 'c1', step: 1, tool: 'lookup' })].map((e) => [e.task_id, e.attempt, e.attribution]), [[T, null, 'partial']]);
+        // A run whose caller names no attempt notes an unknown attempt; one that names 0 notes 0.
+        const quiet = [];
+        await loopWith([{ tools: [call('lookup', { q: 'zip' }, 'p7')] }, { text: 'Found [E1].' }], checkpointStore()).run(args(quiet));
+        assert.deepStrictEqual(quiet.find((e) => e.step === 'tool_result').seen_by, { task_id: T, attempt: null, attribution: 'partial' });
+        // The engine's attempt: the row's count; 0 only for a first run; a resume the row never counted is unknown.
+        assert.deepStrictEqual([attemptOf(null), attemptOf(undefined), attemptOf(null, { resuming: true }), attemptOf(0, { resuming: true }), attemptOf(3, { resuming: true }), attemptOf('2')], [0, 0, null, 0, 3, 2]);
     });
 
     const d = await testDb();
