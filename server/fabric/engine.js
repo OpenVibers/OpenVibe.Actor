@@ -6,7 +6,7 @@ const own = (map, key) => Object.hasOwn(map, key) ? map[key] : undefined;
 const emptyDirection = () => ({ implementation_requested: false, target_basis: 'undetermined', requires_design_decision: false, evidence: [] });
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
-const FEED_REVIEW = 'A request from the Feed waits for your review: nothing was started. Feed requests never start work on their own.';
+const FEED_REVIEW = 'A request from the Feed waits for your review: nothing was started and no model has read it. Feed requests never start work on their own.';
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
 // a destination that never takes a reply must not be retried on the doubling schedule forever.
@@ -15,7 +15,10 @@ const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' 
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
         // S5: what each lane would have done, and every promotion/demotion with its reason (mirrored to SQL by service.js).
-        observe: [], observe_seq: 0, lane_changes: [], lane_seq: 0 };
+        observe: [], observe_seq: 0, lane_changes: [], lane_seq: 0,
+        // Triggers whose origin grants no authority (the Feed): kept with the aggregate, so a later Source change
+        // never turns them into ordinary requests.
+        review_only: {} };
 }
 // All methods are synchronous. The repository loads and locks an agent's aggregate, invokes exactly one command,
 // then commits its state and outbox together. No model, timer, promise or network port is reachable here.
@@ -25,6 +28,52 @@ class Engine {
         this.estimate = typeof estimate === 'function' ? estimate : () => NO_ESTIMATE;
         // Rows written before S5 have no observe state; they gain it on their next command.
         this.s.observe ||= []; this.s.observe_seq ||= 0; this.s.lane_changes ||= []; this.s.lane_seq ||= 0;
+        this.s.review_only ||= {};
+        for (const [id, t] of Object.entries(this.s.triggers || {})) if (this.s.sources[t.source]?.kind === 'feed') this.s.review_only[id] ||= 'feed';
+    }
+    /** The Trigger ids among these that only the owner may take further (the Feed); no assessor or worker reads them. */
+    reviewOnly(ids) {
+        return ids.filter(id => Object.hasOwn(this.s.review_only, id) || this.s.sources[this.s.triggers[id]?.source]?.kind === 'feed');
+    }
+    /**
+     * Finish an evaluation that holds a review-only Trigger before any model or worker sees it: an ignore decision and
+     * an observe record with the posts' links that says the request waits for the owner's review.
+     */
+    holdForReview(th, thread) {
+        const e = th.evaluation;
+        const links = [...new Set(this.reviewOnly(e.ids).map(id => this.s.triggers[id]?.read_pointer).filter(Boolean))];
+        th.expiries = 0;
+        const decision = this.finish(th, 'ignore', { reason: 'review_required' });
+        const observe = this.recordObserve({
+            thread, mode: 'observe', trigger_ids: e.ids, rule_ids: [],
+            gate: { admitted: true, strength: e.strength, basis: e.basis || null, decision: 'review' },
+            decision: 'ignore', would_accept: false, scope: null, direction: emptyDirection(), rule_assessments: [],
+            would_do: { action: 'review', summary: FEED_REVIEW }, estimate: { ...NOTHING_RUNS }, demoted_rules: [], reason: FEED_REVIEW,
+            review: { source: 'feed', links },
+        });
+        return { decision, observe };
+    }
+    /**
+     * A Feed request's text is kept only while its Source still takes that site in: when the owner turns the Source
+     * off, removes it or the site, the Triggers go, with their pending places and any work that carries them.
+     */
+    dropLapsedReview() {
+        const optedIn = (t) => {
+            const src = t && this.s.sources[t.source];
+            return !!src && src.kind === 'feed' && src.enabled === true && src.scopes.includes(t.source_scope) && (src.receive_all || []).includes(t.source_scope);
+        };
+        const drop = new Set(Object.keys(this.s.review_only).filter(id => !optedIn(this.s.triggers[id])));
+        if (!drop.size) return [];
+        const carries = (w) => [...(Array.isArray(w.payload?.triggers) ? w.payload.triggers : []), w.payload?.trigger].some(t => t && drop.has(t.id));
+        for (const th of Object.values(this.s.threads)) {
+            if (th.evaluation && th.evaluation.ids.some(id => drop.has(id))) this.finish(th, 'ignore', { reason: 'source_turned_off' });
+            th.pending = th.pending.filter(id => !drop.has(id));
+            if (th.triggers) th.triggers = th.triggers.filter(id => !drop.has(id));
+        }
+        this.s.work = this.s.work.filter(w => !carries(w));
+        for (const m of Object.values(this.s.meta)) m.owned = m.owned.filter(id => !drop.has(id));
+        for (const id of drop) { delete this.s.triggers[id]; delete this.s.review_only[id]; }
+        return [...drop];
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
     iso() { return new Date(this.now).toISOString(); }
@@ -118,6 +167,7 @@ class Engine {
                 assert(typeof s.enabled === 'boolean', 'Source needs enabled flag');
             }
             this.s.sources = copy(sources);
+            this.dropLapsedReview();
         }
         if (!next) return this.s.policy;
         const old = this.s.policy, p = policy(next);
@@ -145,6 +195,9 @@ class Engine {
         if (!source || !source.enabled || !source.scopes.includes(t.source_scope) || t.actor.id === source.self) return { status: 'filtered' };
         if (Object.hasOwn(this.s.triggers, t.id)) return { status: 'duplicate' };
         this.s.triggers[t.id] = copy(t);
+        // The Feed grants no authority: its Triggers are marked for the owner's review for as long as they are kept.
+        const held = source.kind === 'feed';
+        if (held) this.s.review_only[t.id] = source.kind;
         const reached = new Map();
         for (const key of t.threads) {
             const th = this.thread(key);
@@ -155,7 +208,8 @@ class Engine {
             // Correlation is recorded for reads only; it is never traversed by fan-out.
             th.correlated = [...new Set([...(th.correlated || []), ...t.threads.filter(x => x !== key)])];
         }
-        for (const [id, own] of reached) {
+        // A review-only Trigger never reaches a worker: nothing it says is passed to running work.
+        for (const [id, own] of held ? [] : reached) {
             const k = this.s.tickets[id], m = this.s.meta[id];
             if (m.stopped || m.revoked) continue;
             if (k.state === 'ended') {
@@ -197,6 +251,8 @@ class Engine {
             });
             return null;
         }
+        // A Feed request waits for the owner before any model reads it: no assessment, no routing.
+        if (this.reviewOnly(ids).length) { this.holdForReview(th, thread); return null; }
         const e = copy(th.evaluation);
         // Explicit candidates go to the deterministic routing port, never the assessor.
         this.enqueue(e.strength === 'explicit' ? 'route' : 'assess', `candidate:${e.id}`, { evaluation: e, triggers: ids.map(id => this.s.triggers[id]), tickets: Object.values(this.s.tickets).filter(k => k.threads.includes(thread)), policy: this.s.policy, handbacks: Object.values(this.s.meta).flatMap(m => m.handbacks).filter(h => ids.includes(h.trigger_id)) }, `router:${thread}`);
@@ -214,6 +270,8 @@ class Engine {
         const th = Object.values(this.s.threads).find(t => t.evaluation?.id === evaluation);
         assert(th, 'Evaluation is no longer current');
         const e = th.evaluation;
+        // An evaluation that holds a Feed request is never decided by an assessment, whatever the answer says.
+        if (this.reviewOnly(e.ids).length) return this.holdForReview(th, Object.keys(this.s.threads).find(key => this.s.threads[key] === th) || null);
         assert(e.policy_version === this.s.policy.version, 'Policy changed');
         assert(['accept', 'ignore', 'unavailable'].includes(decision), 'Invalid routing decision');
         let matched = [], audit = { reason: reason || decision };
@@ -229,10 +287,8 @@ class Engine {
         } else assert(!a, 'Explicit candidates do not use assessment');
         const lanes = e.strength === 'inferred' ? matched.map(id => this.lane(id)).filter(Boolean) : [];
         const anyObserve = lanes.some(r => laneMode(r) !== 'auto');
-        // A request from the Feed waits for the owner whatever the lanes say: the Feed has no authority to start work.
-        const feed = e.ids.map(id => this.s.triggers[id]).filter(t => this.s.sources[t.source]?.kind === 'feed');
         const preDecision = decision;
-        if (decision === 'accept' && e.strength === 'inferred' && (this.s.policy.mode !== 'auto' || anyObserve || feed.length)) {
+        if (decision === 'accept' && e.strength === 'inferred' && (this.s.policy.mode !== 'auto' || anyObserve)) {
             decision = 'ignore'; audit.would_accept = true;
         }
         let observe = null;
@@ -248,14 +304,13 @@ class Engine {
             const estimate = observing || accepted
                 ? this.estimateFor(lanes, e.ids.map(id => this.s.triggers[id]), scopeText)
                 : { ...NOTHING_RUNS };
-            const why = observing && feed.length ? FEED_REVIEW
-                : observing ? 'Observe: nothing was launched. Promote this lane to auto to let it act.'
+            const why = observing ? 'Observe: nothing was launched. Promote this lane to auto to let it act.'
                 : accepted ? 'Auto: the work was launched.'
                     : decision === 'unavailable' ? clip(audit.reason || 'The gate could not decide, so nothing ran.', 400)
                         : clip(audit.reason || 'No enabled rule matched, so nothing would run.', 400);
             observe = this.recordObserve({
                 thread: Object.keys(this.s.threads).find(key => this.s.threads[key] === th) || null,
-                mode: !feed.length && this.s.policy.mode === 'auto' && lanes.length && lanes.every(r => laneMode(r) === 'auto') ? 'auto' : 'observe',
+                mode: this.s.policy.mode === 'auto' && lanes.length && lanes.every(r => laneMode(r) === 'auto') ? 'auto' : 'observe',
                 trigger_ids: e.ids,
                 rule_ids: lanes.map(r => r.id),
                 gate: { admitted: true, strength: e.strength, basis: e.basis || null, decision: preDecision },
@@ -266,7 +321,6 @@ class Engine {
                     : accepted ? { action: 'launch', summary: `Started work: ${clip(scopeText || 'the matched work', 300)}` }
                         : { action: 'ignore', summary: why },
                 estimate, demoted_rules: [], reason: why,
-                ...(feed.length ? { review: { source: 'feed', links: [...new Set(feed.map(t => t.read_pointer).filter(Boolean))] } } : {}),
             });
             observe.demote = demote;
         }
@@ -429,6 +483,13 @@ class Engine {
         const pending = this.s.work.filter(w => !['done', 'dropped'].includes(w.state));
         for (const w of pending) {
             if (!kinds.includes(w.kind) || w.due > this.now || (w.state === 'running' && w.lease_until > this.now)) continue;
+            // Work that would hand a Feed request to the assessor or the router is never handed out: it is held.
+            if (['assess', 'route'].includes(w.kind) && this.reviewOnly((w.payload.triggers || []).map(t => t.id)).length) {
+                const key = Object.keys(this.s.threads).find(k => this.s.threads[k].evaluation?.id === w.payload.evaluation?.id);
+                if (key) this.holdForReview(this.s.threads[key], key);
+                w.state = 'dropped'; w.reason = 'review_required'; w.finished_at = this.now;
+                continue;
+            }
             if (pending.some(earlier => earlier.conversation === w.conversation && this.s.work.indexOf(earlier) < this.s.work.indexOf(w))) continue;
             if (w.kind === 'reply') {
                 const source = this.s.sources[w.payload.source];

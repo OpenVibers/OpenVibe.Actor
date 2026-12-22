@@ -121,9 +121,10 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
                         source.owner_subject = owner.replace(/^user:/, '');
                         delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
-                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; source.since = old.since; }
-                        // A Feed Source takes in what is posted after it was set up, never the backlog.
-                        if (source.kind === 'feed' && !source.since) source.since = s.iso();
+                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source takes in only what is posted while it is on: each site's time restarts whenever
+                        // the owner turns it on again, so a post from a time it was off is never taken in.
+                        if (source.kind === 'feed') source.since = sources.feedSince(old, source, s.iso());
                     }
                 }
                 return engine[name](args);
