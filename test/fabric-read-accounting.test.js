@@ -3,7 +3,8 @@
  * S6 session-level read accounting on a real (PGlite) database: when a worker reads the
  * input it owns, the read is mirrored to actor_fabric_reads in the same transaction, and
  * GET /:agent/read-accounting reports per-Ticket read events and messages read. Reading
- * the same input twice records only the newly read messages; another person's agent
+ * the same input twice records only the newly read messages; a start that was refused
+ * (or never claimed) has no task, so its input is never counted; another person's agent
  * answers 404.
  */
 const assert = require('node:assert/strict');
@@ -51,19 +52,41 @@ const event = (id, text) => ({ event_id: `ev${id}`, event_type: 'chat.message.cr
             assert.ok(ticketId);
             // Ownership lands with the next input on the subscribed thread.
             await fabric.onEvent({ ...event(2, 'With the stack trace attached'), payload: { ...event(2, 'With the stack trace attached').payload, reply_to_id: 1 } });
-            const meta = (await fabric.snapshot(owner, agent)).state.meta[ticketId];
-            assert.ok(meta.owned.length >= 1, 'ticket owns its input');
-            triggerId = meta.owned[0];
+            const state2 = (await fabric.snapshot(owner, agent)).state;
+            const input = state2.work.find((w) => w.kind === 'input' && w.payload.ticket_id === ticketId && !w.payload.context_only);
+            assert.ok(input, 'the follow-up is assigned to the ticket');
+            triggerId = input.payload.trigger.id;
+            assert.ok(state2.meta[ticketId].owned.includes(triggerId), 'ticket owns its follow-up');
         });
 
-        await check('worker read: mirrored once, re-reading the same input records nothing new', async () => {
-            const reads = await fabric.readAccounting(owner, agent);
-            assert.equal(reads.totals.read_events, 0, 'nothing read yet');
+        let originId = null;
+        await check('a refused start leaves the read count at zero', async () => {
+            const state = (await fabric.snapshot(owner, agent)).state;
+            originId = state.tickets[ticketId].trigger_id;
             const worker = fabric.worker(owner, agent, ticketId);
-            await worker.command('read', { trigger_ids: [triggerId] });
-            await worker.command('read', { trigger_ids: [triggerId] });
+            await assert.rejects(() => worker.command('read', { trigger_ids: [originId] }), /did not own/, 'a queued launch has no task, so nothing was read');
+            const refusal = { ticket_id: ticketId, assignment_id: ticketId, state: 'failed', summary: 'The agent could not start', pr: null, tests_run: [], risks: ['The agent could not start'] };
+            let scoped = null;
+            assert.equal(await fabric.drain(owner, agent, { launch: async (_payload, opts) => { scoped = opts.worker; return { assignment_failure: refusal }; } }), true);
+            await assert.rejects(() => scoped.command('read', { trigger_ids: [originId] }), /did not own/, 'the refused launch scope cannot claim it');
+            await assert.rejects(() => worker.command('read', { trigger_ids: [originId] }), /did not own/, 'nor any other scope');
+            const after = (await fabric.snapshot(owner, agent)).state;
+            assert.equal(after.tickets[ticketId].state, 'open', 'the follow-up is still queued');
+            assert.equal(await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1', [agent]), 0);
+            assert.equal((await fabric.readAccounting(owner, agent)).totals.read_events, 0);
+        });
+
+        await check('worker read: a bound start is mirrored once, re-reading the same input records nothing new', async () => {
+            const handlers = { input: async (payload, { work_id: workId, worker }) => {
+                await fabric.command(owner, agent, 'bind', { ticket_id: ticketId, task_id: 'tsk_s6_follow', work_id: workId });
+                await worker.command('read', { trigger_ids: [triggerId] });
+                await worker.command('read', { trigger_ids: [triggerId] });
+                await assert.rejects(() => worker.command('read', { trigger_ids: [originId] }), /did not own/, 'the bound input only');
+            } };
+            assert.equal(await fabric.drain(owner, agent, handlers), true);
             const mirrored = await t.ctx.s.db.value('SELECT count(*)::int FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent, ticketId]);
             assert.equal(mirrored, 1, 'one durable read row');
+            assert.deepEqual(await t.ctx.s.db.value('SELECT trigger_ids FROM actor_fabric_reads WHERE agent_id = $1 AND ticket_id = $2', [agent, ticketId]), [triggerId]);
             const after = await fabric.readAccounting(owner, agent);
             assert.equal(after.tickets.length, 1);
             assert.equal(after.tickets[0].ticket_id, ticketId);

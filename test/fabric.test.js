@@ -8,6 +8,8 @@ const trigger = (id, extra = {}) => ({ id, source: 'chat', actor: { source: 'cha
 const good = () => ({ decision: 'accept', scope: 'Fix the broken test', direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: [{ trigger_id: 'a', quote: 'broken test' }] }, rule_assessments: [{ rule_id: 'fix', matched: true, reason: 'Requested defect fix' }] });
 const engine = () => { const e = new Engine(initial(), { now: 1000 }); e.configure(cfg()); return e; };
 const accept = (e, t = trigger('a')) => { e.receive(t); const ev = e.start({ thread: t.threads[0] }); return e.decide({ evaluation: ev.id, decision: 'accept', scope: t.text }).ticket; };
+// A worker reads only what a started task was handed: bind a task to the input's open assignment first.
+const started = (e, k, id, task = 'tsk_' + id) => { const w = e.s.work.find(x => e.assignmentInput(k.id, x) === id && !['done', 'dropped'].includes(x.state)); e.bind({ ticket_id: k.id, task_id: task, work_id: w.id }); return w; };
 let count = 0;
 function test(name, fn) { fn(); count++; console.log(`ok ${name}`); }
 test('001 Trigger: immutable idempotent intake and one acceptance for the whole batch', () => {
@@ -135,7 +137,7 @@ test('002 Resume: person resumes same immutable Mandate, bots cannot; revoked po
     e.end({ ticket_id: k.id });
     e.receive(trigger('bot', { actor: { source: 'chat', id: 'ci', kind: 'bot' } })); assert.equal(k.state, 'ended');
     e.receive(trigger('person')); assert.equal(k.state, 'open'); assert.deepEqual(k.mandate, mandate);
-    e.read({ ticket_id: k.id, trigger_ids: ['person'] }); e.end({ ticket_id: k.id });
+    started(e, k, 'person'); e.read({ ticket_id: k.id, trigger_ids: ['person'] }); e.end({ ticket_id: k.id });
     const c = cfg(); c.policy.sources.chat.allowed = []; c.policy.sources.chat.admission.room.unlisted_addressed = 'ignore'; e.configure(c);
     e.receive(trigger('again')); assert.equal(k.state, 'ended'); assert.deepEqual(e.owners('again'), []); assert(e.s.threads.room.pending.includes('again'));
 });
@@ -147,10 +149,12 @@ test('002 Stop: only explicit human stop withdraws; stopped Ticket receives noth
 });
 test('002 Release unread: read input stays accounted for; unread returns to routing on end', () => {
     const e = engine(), k = accept(e); e.receive(trigger('read')); e.receive(trigger('unread'));
-    e.read({ ticket_id: k.id, trigger_ids: ['read'] }); e.end({ ticket_id: k.id }); assert.deepEqual(e.s.threads.room.pending, ['unread']);
+    started(e, k, 'read'); e.read({ ticket_id: k.id, trigger_ids: ['read'] }); e.end({ ticket_id: k.id }); assert.deepEqual(e.s.threads.room.pending, ['unread']);
 });
 test('002 A successful report atomically claims only inputs assigned to its run', () => {
     const e = engine(), k = accept(e); e.receive(trigger('read')); e.receive(trigger('unread'));
+    assert.throws(() => e.report({ ticket_id: k.id, task_id: 'tsk_0', read_trigger_ids: ['read'], report: { ticket_id: k.id, assignment_id: 'asg_0', state: 'progress', summary: 'Early', pr: null, tests_run: [], risks: [] } }), /did not own/, 'no task was started for it yet');
+    started(e, k, 'read', 'tsk_1');
     e.report({ ticket_id: k.id, task_id: 'tsk_1', read_trigger_ids: ['read'], end: true,
         report: { ticket_id: k.id, assignment_id: 'asg_1', state: 'ready', summary: 'Done', pr: null, tests_run: [], risks: [] } });
     assert(e.s.meta[k.id].read.includes('read'));
@@ -179,6 +183,8 @@ test('003 Channel: Source off waits; permanent drop records when and why and nev
 test('003 Stored work: a read claims by acceptance when the owned list was cleared', () => {
     const e = engine(), k = accept(e);
     e.s.meta[k.id].owned = [];
+    assert.throws(() => e.read({ ticket_id: k.id, trigger_ids: [k.trigger_id] }), /did not own/, 'no task has started for the launch');
+    started(e, k, k.trigger_id);
     e.read({ ticket_id: k.id, trigger_ids: [k.trigger_id] });
     assert.equal(e.s.reads.length, 1, 'the origin read records');
     assert.throws(() => e.read({ ticket_id: k.id, trigger_ids: ['never-accepted'] }), /did not own/, 'a trigger nobody accepted still refuses');

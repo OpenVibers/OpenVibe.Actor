@@ -374,9 +374,11 @@ class Engine {
         if (!m.tasks.includes(task_id)) {
             m.tasks.push(task_id);
             const current = work ? this.inCurrentRound(m, work) && work.state !== 'dropped' : !work_id && !m.resume_seq;
-            if (k.state === 'open' && current && !(m.spent_tasks || []).includes(task_id)) {
+            if (k.state === 'open' && current) {
+                // The newest task is the next input's parent, even when its completion arrived first:
+                // a follow-up must continue from the answer that task already gave.
                 m.task_id = task_id;
-                if (!active.includes(task_id)) active.push(task_id);
+                if (!(m.spent_tasks || []).includes(task_id) && !active.includes(task_id)) active.push(task_id);
             }
         }
         return k;
@@ -456,6 +458,9 @@ class Engine {
         const m = own(this.s.meta, ticket_id);
         assert(m && text(reason), 'Hand-back needs a Ticket and reason');
         if (m.handbacks.some(h => h.trigger_id === trigger_id) || !m.owned.includes(trigger_id)) return false;
+        // An accepted request is this Ticket's decision, not an open input: queue() would never route it
+        // again, so handing it back would report success while nothing reassesses it. End the Ticket instead.
+        if (Object.hasOwn(this.s.accepted, trigger_id)) return false;
         m.handbacks.push({ ticket_id, trigger_id, reason, at: this.now });
         m.owned = m.owned.filter(id => id !== trigger_id);
         this.queue(own(this.s.triggers, trigger_id));
@@ -466,8 +471,10 @@ class Engine {
     }
     checkRead(ticket_id, m, ids, work_id) {
         assert(Array.isArray(ids), 'Read needs trigger ids');
+        // Only an input whose start produced a task was handed to the worker: a queued or refused
+        // start has no task, so it can never be claimed as read.
         const assigned = new Set(this.assignmentWork(ticket_id)
-            .filter(w => !work_id || w.id === work_id)
+            .filter(w => (!work_id || w.id === work_id) && (w.task_id || w.completed_task))
             .map(w => this.assignmentInput(ticket_id, w)));
         for (const id of ids) assert(assigned.has(id) && this.canRead(m, id), 'Worker did not own input');
     }

@@ -1206,7 +1206,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const rows = await store.openTasks(s);
         if (!checkpoints || !checkpoints.enabled) {
             const failed = await store.failInterrupted(s);
-            for (const id of failed) await enqueueFailed(id);
+            for (const id of failed) await interrupted(id);
             return { resumed: [], failed, requeued: [] };
         }
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
@@ -1240,8 +1240,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
         const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
         const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
-        for (const id of [...gone, ...lost]) await enqueueFailed(id);
+        for (const id of [...gone, ...lost]) await interrupted(id);
         return { resumed, failed: [...gone, ...lost], requeued };
+    }
+
+    /**
+     * A task failed at boot ends like any other: its webhooks hear it and, when the work fabric started it, its
+     * Ticket gets the failed report. Without that report the task stays active on the Ticket and holds it open.
+     */
+    async function interrupted(id) {
+        await enqueueFailed(id);
+        if (!fabric) return;
+        const row = await store.getTask(s, id).catch(() => null);
+        if (row) await fabric(row).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
     }
 
     async function enqueueFailed(id) {

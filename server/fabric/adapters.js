@@ -180,9 +180,15 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         const idempotencyKey = workKey ? assignmentKey(agentId, workKey) : null;
         const existing = async () => idempotencyKey ? s.db.maybe(`SELECT t.* FROM tasks t JOIN actor_fabric_tasks ft ON ft.task_id = t.id
             WHERE t.requester = $1 AND t.idem_key = $2 AND ft.agent_id = $3 AND ft.ticket_id = $4`, [owner, idempotencyKey, agentId, ticket.id]) : null;
+        // An unbound task runs untracked: its claim must not settle, or a sibling could close the Ticket under
+        // it. The failure is never permanent, so the claim retries and the replay above binds the same task.
         const bind = async (task) => {
-            await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id, ...(workId ? { work_id: workId } : {}) })
-                .catch((err) => log.warn && log.warn('[Actor] fabric bind:', ticket.id, (err && err.message) || err));
+            try {
+                await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id, ...(workId ? { work_id: workId } : {}) });
+            } catch (err) {
+                log.warn && log.warn('[Actor] fabric bind:', ticket.id, (err && err.message) || err);
+                throw new Error('The task started but is not yet bound to its Ticket');
+            }
             return task;
         };
         const prior = await existing();

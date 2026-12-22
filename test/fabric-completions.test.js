@@ -14,7 +14,7 @@ const trigger = (id, text = 'Organize the sample labels') => ({
     source_scope: 'room', threads: ['room'], occurred_at: new Date(NOW).toISOString(), text, addresses_agent: 'mention',
 });
 const bindKey = (w) => 'fabric:' + createHash('sha256').update(AGENT + '\0' + w.key).digest('hex');
-function fixture() {
+function fixture({ runAgent = null, failBind = 0 } = {}) {
     let engine = new Engine(initial(), { now: NOW });
     engine.configure({
         sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['room'], receive_all: ['room'] } },
@@ -27,19 +27,33 @@ function fixture() {
     const ticket = engine.decide({ evaluation: ev.id, decision: 'accept', scope: 'Organize the sample labels' }).ticket.id;
     const tasks = new Map();
     const links = new Map();
+    const committed = new Map(); // idempotency key -> the task row a run committed
     const checkActor = (owner, agent) => assert.deepEqual([owner, agent], [OWNER, AGENT]);
     const fabric = {
         enabled: true,
-        command: async (o, a, name, args) => { checkActor(o, a); return engine[name](args); },
+        command: async (o, a, name, args) => {
+            checkActor(o, a);
+            if (name === 'bind' && failBind > 0) { failBind--; throw Error('Fixture lost the bind'); }
+            return engine[name](args);
+        },
         completeTask: async (o, a, args) => { checkActor(o, a); return engine.taskCompleted(args); },
+        snapshot: async (o, a) => { checkActor(o, a); return { state: structuredClone(engine.s) }; },
     };
     const s = { db: { maybe: async (sql, args) => {
+        if (sql.includes('t.idem_key = $2')) return committed.get(args[1]) || null;
         if (sql.includes('FROM actor_fabric_tasks')) return links.get(args[0]) || null;
         if (sql.includes('FROM actor_work_fabric')) { assert.deepEqual(args, [AGENT, OWNER]); return { state: structuredClone(engine.s) }; }
         throw Error('unexpected store read');
     } } };
     const adapter = createFabricAdapters({ s, config: {}, fabric, models: {}, log: { warn() {} },
-        runAgent: async () => { throw Error('no task dispatch is part of this test'); } });
+        agentFor: async () => ({ id: AGENT, owner: OWNER }),
+        runAgent: runAgent ? async (ctx, agent, input, options) => {
+            const out = await runAgent(options);
+            if (out?.task) committed.set(options.idempotencyKey, out.task);
+            return out;
+        } : async () => { throw Error('no task dispatch is part of this test'); } });
+    // The drain's own hand-off: the claimed work's payload and its key, as service.drain passes them.
+    const handle = (w) => adapter.handlers(OWNER, AGENT)[w.kind](w.payload, { idempotency_key: w.key, work_id: w.id });
     const settle = (w, refused = false) => engine.settle({ id: w.id, claim: w.claim, ok: true,
         ...(refused ? { assignment_failure: { ticket_id: ticket, assignment_id: ticket, state: 'failed', summary: 'Fixture refused', pr: null, tests_run: [], risks: [] } } : {}) });
     function bind(id, w, { linked = true, ids, key = true, bound = true, settleWork = true } = {}) {
@@ -54,7 +68,7 @@ function fixture() {
         assignment_id: 'asg_' + id, result: { answer: 'Fixture complete' }, error_detail: 'Synthetic interruption', cost_usd: 0.02,
     });
     return {
-        ticket, bind, complete, settle,
+        ticket, bind, complete, settle, handle,
         get engine() { return engine; },
         restart() { engine = new Engine(structuredClone(engine.s), { now: NOW }); },
         meta: () => engine.s.meta[ticket],
@@ -125,12 +139,75 @@ test('verified legacy and early assignments count the actual input, not every ac
 
 test('a handed-back or unrelated input is not consumed by a task receipt', async () => {
     const f = fixture();
-    f.bind('tsk_init', f.claim('launch'), { ids: ['origin', 'unrelated'] });
-    assert.ok(f.engine.handBack({ ticket_id: f.ticket, trigger_id: 'origin', reason: 'A person took this back' }));
-    await f.complete('tsk_init');
+    f.bind('tsk_init', f.claim('launch'));
+    f.engine.receive(trigger('follow'));
+    f.bind('tsk_follow', f.claim('input'), { ids: ['follow', 'unrelated'] });
+    assert.ok(f.engine.handBack({ ticket_id: f.ticket, trigger_id: 'follow', reason: 'A person took this back' }));
+    assert.deepEqual(f.engine.s.threads.room.pending, ['follow'], 'the router reassesses it');
+    await f.complete('tsk_follow');
     assert.deepEqual(f.reads(), []);
     assert.equal(f.meta().spent_usd, 0.02);
-    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'] }), /did not own/);
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['follow'] }), /did not own/);
+});
+
+test('the accepted originating request cannot be handed back as if the router would reassess it', async () => {
+    const f = fixture();
+    f.bind('tsk_init', f.claim('launch'), { settleWork: false });
+    const pending = structuredClone(f.engine.s.threads.room.pending);
+    assert.equal(f.engine.handBack({ ticket_id: f.ticket, trigger_id: 'origin', reason: 'Not mine' }), false);
+    assert.deepEqual(f.engine.s.threads.room.pending, pending, 'nothing was queued for the router');
+    assert.deepEqual(f.meta().owned, ['origin'], 'the Ticket still owns its request');
+    assert.deepEqual(f.meta().handbacks, []);
+    f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'] });
+    assert.deepEqual(f.reads(), ['origin'], 'and its started task can still read it');
+});
+
+test('an explicit read needs a started task: a queued or refused start is never counted', async () => {
+    const f = fixture();
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'] }), /did not own/, 'unclaimed launch');
+    const launch = f.claim('launch');
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'], work_id: launch.id }), /did not own/, 'claimed, not started');
+    f.engine.receive(trigger('follow'));
+    f.settle(launch, true);
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'], work_id: launch.id }), /did not own/, 'refused start');
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'] }), /did not own/, 'refused start, unscoped');
+    assert.deepEqual(f.reads(), []);
+    const input = f.claim('input');
+    f.bind('tsk_follow', input, { settleWork: false });
+    f.engine.read({ ticket_id: f.ticket, trigger_ids: ['follow'], work_id: input.id });
+    assert.deepEqual(f.reads(), ['follow'], 'the bound start reads its own input');
+    f.settle(input);
+    await f.complete('tsk_follow');
+    assert.equal(f.state(), 'ended');
+    assert.deepEqual(f.reads(), ['follow'], 'the refused origin is never counted');
+});
+
+test('a task that committed but could not be bound keeps its claim open and is bound on retry', async () => {
+    const runs = [];
+    const f = fixture({ failBind: 1, runAgent: async (opts) => { runs.push(opts); return { status: 201, task: { id: 'tsk_' + runs.length } }; } });
+    f.engine.receive(trigger('follow'));
+    const launch = f.claim('launch');
+    await assert.rejects(() => f.handle(launch), /not yet bound/, 'an unbound task never settles its claim as done');
+    f.engine.settle({ id: launch.id, claim: launch.claim, ok: false });
+    assert.equal(f.claim('input'), null, 'the sibling waits behind the unbound launch');
+    f.engine.now += 60000;
+    const retry = f.claim('launch');
+    assert.equal(retry.id, launch.id);
+    await f.handle(retry);
+    assert.equal(runs.length, 1, 'the retry binds the committed task, it does not start another');
+    f.settle(retry);
+    assert.deepEqual(f.meta().active_tasks, ['tsk_1']);
+    const input = f.claim('input');
+    await f.handle(input);
+    f.settle(input);
+    f.bind('tsk_1', retry, { bound: false, settleWork: false });
+    f.bind('tsk_2', input, { bound: false, settleWork: false });
+    await f.complete('tsk_2');
+    assert.equal(f.state(), 'open', 'the sibling cannot close the Ticket while the launch task runs');
+    await f.complete('tsk_1');
+    assert.equal(f.state(), 'ended');
+    assert.equal(f.replies(), 1);
+    assert.deepEqual(f.reads(), ['follow', 'origin']);
 });
 
 test('a completion before a sibling is bound does not drop an admitted follow-up', async () => {
@@ -147,6 +224,26 @@ test('a completion before a sibling is bound does not drop an admitted follow-up
     assert.equal(f.state(), 'ended');
     assert.deepEqual(f.reads(), ['follow', 'origin']);
     assert.equal(f.meta().spent_usd, 0.04);
+});
+
+test('a completion before its bind still makes that task the next input\'s parent', async () => {
+    const parents = [];
+    const f = fixture({ runAgent: async (opts) => { parents.push(opts.parentId); return { status: 201, task: { id: 'tsk_follow' } }; } });
+    const launch = f.claim('launch');
+    f.bind('tsk_launch', launch, { bound: false, settleWork: false });
+    f.engine.receive(trigger('follow'));
+    await f.complete('tsk_launch');
+    f.engine.bind({ ticket_id: f.ticket, task_id: 'tsk_launch', work_id: launch.id });
+    assert.equal(f.meta().task_id, 'tsk_launch');
+    assert.deepEqual(f.meta().active_tasks, [], 'the completed task is not active again');
+    f.settle(launch);
+    const input = f.claim('input');
+    await f.handle(input);
+    assert.deepEqual(parents, ['tsk_launch'], 'the follow-up continues from the answer already given');
+    f.settle(input);
+    f.bind('tsk_follow', input, { bound: false, settleWork: false });
+    await f.complete('tsk_follow');
+    assert.equal(f.state(), 'ended');
 });
 
 test('late initial work records only its receipt and cannot close a newer round', async () => {
