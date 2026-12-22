@@ -1,0 +1,176 @@
+'use strict';
+/**
+ * A Codes task Actor handed on but did not see end (plan card 17, AW-05; tasks/handoff.js): past Actor's own time the
+ * machine is still on it, or Codes' state is not known. Actor's run ends, but the work is not finished, so the task's
+ * result says so (result.unfinished, result.handoff with the follow link), the chat turn and the task page show "Not
+ * finished" with that link, the sidebar marks the chat, no "done" notice goes out, and the router path never checks a
+ * follow link or hands the same task to another agent. A Codes task that did end is shown as before.
+ *   node test/codes-unfinished.test.js
+ */
+const assert = require('assert');
+const { boot, check, done } = require('./helpers/boot');
+const { createCodes } = require('../server/agents/codes');
+const handoffs = require('../server/tasks/handoff');
+
+const SAME = { 'sec-fetch-site': 'same-origin' };
+const CODES_TASK = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
+
+(async () => {
+    await check('the Codes adapter, past Actor\'s time, answers the live page with the hand-off it did not see end', async () => {
+        let clock = 0;
+        const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+        const fetchImpl = async (url, init = {}) => {
+            const u = new URL(url);
+            if (u.pathname === '/api/v1/tasks' && init.method === 'POST') return reply(201, { task: { id: CODES_TASK, state: 'queued', url: PAGE }, created: true });
+            if (u.pathname === `/api/v1/tasks/${CODES_TASK}`) { clock = 1e9; return reply(200, { id: CODES_TASK, state: 'running', url: PAGE }); }
+            return reply(404, {});
+        };
+        const codes = createCodes({
+            config: { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test' } },
+            fetchImpl, tokens: { authHeaders: async () => ({}) }, sleep: async () => {}, pollMs: 0, now: () => clock,
+        });
+        const out = await codes.adapter({ task: 'In https://github.com/octocat/Hello-World, fix the README.', requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'act_1', emit: async () => {} });
+        assert.match(out.text, /not done yet/);
+        assert.deepStrictEqual(out.handoff, { state: 'running', task_id: CODES_TASK, url: PAGE });
+        assert.deepStrictEqual(handoffs.unfinishedOf(out), { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE });
+        assert.strictEqual(handoffs.unfinishedOf({ handoff: { state: 'succeeded', task_id: CODES_TASK, url: PAGE } }), null, 'an ended task is not unfinished');
+        assert.strictEqual(handoffs.unfinishedOf({ handoff: { state: 'running', url: 'javascript:alert(1)' } }), null, 'no follow link but a web address');
+        assert.strictEqual(handoffs.unfinishedOf({ handoff: { state: 'weird', url: PAGE } }).state, 'unknown', 'a state Actor does not know is unknown');
+    });
+
+    // The one loop (production: ACTOR_UNIFIED_CODE_RUNS on): codes_task's data.handoff in the run's ledger.
+    let handoff = null;
+    const notices = [];
+    const loop = {
+        async run() {
+            const items = handoff ? [{ id: 'E1', tool: 'codes_task', text: 'Your machine is working on it.', data: { sources: [PAGE], model: 'openvibe-codes', handoff } }] : [];
+            return {
+                text: handoff ? 'I handed it to your machine. [E1]' : 'Done on your machine.',
+                evidence: [], sources: [], family: 'deepseek',
+                brain: { steps: [{ tool: 'codes_task', ok: true }] },
+                state: { ledger: { items } },
+            };
+        },
+        async close() {},
+    };
+    const t = await boot({ loop, notifier: { taskEnded: async (n) => { notices.push(n); }, needsYou: async () => {} } });
+    try {
+        const person = t.network.addUser('coder');
+        t.providers.state.cls = 'code';
+        const start = async (task) => {
+            const r = await t.get('/api/v1/tasks', { as: person, headers: SAME, json: { task, level: 'full' } });
+            assert.strictEqual(r.status, 201, r.text);
+            return t.waitFor(r.json().id);
+        };
+
+        await check('a hand-off still running when Actor\'s time ran out is not finished: result, chat turn, sidebar, task page', async () => {
+            handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+            const row = await start('Fix the README in https://github.com/octocat/Hello-World');
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+            assert.strictEqual(row.result.unfinished, true);
+            assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE });
+            const api = (await t.get(`/api/v1/tasks/${row.id}`, { as: person })).json();
+            assert.strictEqual(api.result.unfinished, true, 'the task API says so too');
+            const chat = await t.get(`/chat/${row.id}`, { as: person });
+            assert.strictEqual(chat.status, 200);
+            assert.match(chat.text, /<b>Not finished\.<\/b> Your machine is still working on it\./);
+            assert.ok(chat.text.includes(`<a class="ct-follow" href="${PAGE}"`), 'the turn links the Codes task to follow');
+            assert.match(chat.text, /<span class="ovk-sidebar-m">Not finished<\/span>/, 'the sidebar marks the chat');
+            const page = await t.get(`/tasks/${row.id}`, { as: person });
+            assert.match(page.text, /<span class="pill pill-unfinished">Not finished<\/span>/);
+            assert.ok(!page.text.includes('<span class="pill pill-succeeded">Done</span>'), 'never "Done"');
+            assert.ok(!notices.some((n) => n.taskId === row.id), 'no "done" notice for work that is not done');
+        });
+
+        await check('a hand-off whose state is not known says so', async () => {
+            handoff = { state: 'unknown', task_id: CODES_TASK, url: PAGE };
+            const row = await start('Fix the docs in https://github.com/octocat/Hello-World');
+            assert.deepStrictEqual([row.result.unfinished, row.result.handoff.state], [true, 'unknown']);
+            const chat = await t.get(`/chat/${row.id}`, { as: person });
+            assert.match(chat.text, /It is not known right now whether your machine finished it\./);
+        });
+
+        await check('a Codes task that ended is shown as before', async () => {
+            handoff = { state: 'succeeded', task_id: CODES_TASK, url: PAGE };
+            let row = await start('Fix the tests in https://github.com/octocat/Hello-World');
+            assert.strictEqual(row.result.unfinished, undefined);
+            handoff = null;
+            row = await start('Fix the lint in https://github.com/octocat/Hello-World');
+            assert.strictEqual(row.result.unfinished, undefined);
+            const chat = await t.get(`/chat/${row.id}`, { as: person });
+            assert.ok(!chat.text.includes('ct-unfinished'));
+            assert.ok(notices.some((n) => n.taskId === row.id && n.state === 'succeeded'), 'done work is still announced');
+        });
+
+        // Your tasks and the follow-ups list read the same result: a run Actor did not see end is never "Done" there.
+        const rowOf = (text, id) => { const m = new RegExp(`<li class="tk-row"><a href="/tasks/${id}">[\\s\\S]*?</li>`).exec(text); return m ? m[0] : null; };
+        handoff = null;
+        const finished = await start('Fix the typo in https://github.com/octocat/Hello-World');
+        handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+        const open = await start('Fix the CI in https://github.com/octocat/Hello-World');
+        assert.deepStrictEqual([finished.result.unfinished, open.result.unfinished], [undefined, true]);
+
+        await check('all-row-unfinished: Your tasks (All) says "Not finished" for it, "Done" for work that ended', async () => {
+            const list = (await t.get('/tasks', { as: person })).text;
+            const row = rowOf(list, open.id);
+            assert.ok(row, 'the task is listed');
+            assert.ok(row.includes('<span class="tk-state tk-unfinished"><i aria-hidden="true"></i>Not finished</span>'), row);
+            assert.ok(!row.includes('Done'), 'never "Done"');
+            assert.ok(rowOf(list, finished.id).includes('<span class="tk-state tk-ok"><i aria-hidden="true"></i>Done</span>'), 'ended work is still Done');
+        });
+
+        await check('done-filter-excludes-unfinished: Your tasks (Done) leaves it out and keeps work that ended', async () => {
+            const list = (await t.get('/tasks?show=done', { as: person })).text;
+            assert.strictEqual(rowOf(list, open.id), null, 'not under Done');
+            assert.ok(rowOf(list, finished.id), 'ended work is under Done');
+        });
+
+        await check('follow-up-status: the follow-ups under an answer say "Not finished" for it', async () => {
+            const r = await t.get(`/tasks/${finished.id}/follow-up`, { as: person, headers: SAME, form: { task: 'And fix the CI too.' } });
+            assert.strictEqual(r.status, 303, r.text);
+            const kid = await t.waitFor(/tsk_\w+/.exec(r.headers.get('location'))[0]);
+            assert.deepStrictEqual([kid.state, kid.result.unfinished], ['succeeded', true], kid.error_detail || kid.error_code);
+            const page = (await t.get(`/tasks/${finished.id}`, { as: person })).text;
+            const item = new RegExp(`<a href="/tasks/${kid.id}">And fix the CI too\\.</a> <span class="pill pill-(\\w+)">([^<]*)</span>`).exec(page);
+            assert.ok(item, 'the follow-up is listed');
+            assert.deepStrictEqual([item[1], item[2]], ['unfinished', 'Not finished']);
+        });
+    } finally {
+        await t.close();
+    }
+
+    // The router path (ACTOR_UNIFIED_CODE_RUNS off): the codes agent's own answer.
+    let codesCalls = 0, checks = 0;
+    const r = await boot({
+        env: { ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
+        adapters: {
+            checkers: {
+                openai: async () => { checks++; return { text: '{"ok":false,"reason":"a link is not the change"}', cost_usd: 0 }; },
+                deepseek: async () => { checks++; return { text: '{"ok":false,"reason":"a link is not the change"}', cost_usd: 0 }; },
+            },
+            run: {
+                codes: async () => {
+                    codesCalls++;
+                    return { text: `Your machine is working on it, and it is not done yet. [the task on OpenVibe.Codes](${PAGE})`, sources: [PAGE], model: 'openvibe-codes', handoff: { state: 'running', task_id: CODES_TASK, url: PAGE } };
+                },
+            },
+        },
+    });
+    try {
+        const person = r.network.addUser('router-coder');
+        r.providers.state.cls = 'code';
+        await check('on the router path the follow link is not checked, not handed on, and the task is not finished', async () => {
+            const res = await r.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the README in https://github.com/octocat/Hello-World', agent: 'codes', level: 'full' } });
+            assert.strictEqual(res.status, 201, res.text);
+            const row = await r.waitFor(res.json().id);
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+            assert.deepStrictEqual([row.result.agent, row.result.unfinished, row.result.handoff.url], ['codes', true, PAGE]);
+            assert.strictEqual(row.result.checked, false, 'said as not checked');
+            assert.deepStrictEqual([codesCalls, checks], [1, 0], 'one hand-off, no checker, no second agent');
+        });
+    } finally {
+        await r.close();
+    }
+    done();
+})();

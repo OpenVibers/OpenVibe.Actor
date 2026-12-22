@@ -19,6 +19,7 @@
  * stored, so every column of both tables may be exported.
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const { readCutoff, recentReads, expireReadCopies } = require('../fabric/read-retention');
 
 /**
  * The tables that hold a person's rows, with the value the subject column really stores. Tasks and daily spend both
@@ -59,6 +60,9 @@ const TABLES = [
     { table: 'actor_assignments', subject: 'owner', value: (usr) => `user:${usr}`, file: 'assignments.json',
         columns: ['id', 'owner', 'root', 'parent', 'depth', 'origin', 'mode', 'reply', 'agent_id', 'task_id', 'level', 'effective_level', 'budget_usd', 'budget_spent_usd', 'state', 'created_at', 'updated_at', 'started_at', 'ended_at',
             'grant_tools', 'grant_files', 'grant_budget_usd'] },
+    // The ladder's shared work log (item 84, migration 0091): one append-only log per team, owner-scoped.
+    { table: 'actor_work_log', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-log.json', erase: 'delete',
+        columns: ['id', 'owner', 'team_id', 'agent_id', 'author_kind', 'text', 'state', 'resolution', 'created_at', 'settled_at'] },
     // The agent's live panel beside a conversation (plan HO9): the document it drew, the version and the ticks
     // waiting for the next turn. The thread is the person's own first turn; the canvas goes with them.
     { table: 'actor_canvases', subject: 'owner', value: (usr) => `user:${usr}`, file: 'canvases.json', columns: ['id', 'owner', 'agent_id', 'thread', 'document', 'version', 'notices', 'updated_at'] },
@@ -129,12 +133,14 @@ const TABLES = [
     { table: 'actor_teach_sessions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-lessons.json', erase: 'delete' },
     // Which of their agents' runs went to their Vibe chats (agents/vibe-deliver.js).
     { table: 'actor_vibe_deliveries', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-runs-sent-to-vibe.json' },
-    { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric.json', erase: 'delete' },
+    { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // The Actor runtime task behind a fabric Ticket (S4 executor adapters); the task row itself is exported above.
     { table: 'actor_fabric_tasks', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-tasks.json', erase: 'delete' },
     // What a lane in observe would have done and every promotion/demotion with its reason (S5).
     { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-observe.json', erase: 'delete' },
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
+    // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
+    { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     { table: 'actor_agents', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agents.json' },
     // The agents they made as blueprints (agents.blueprint@1, migration 0071): their drafts and how they are shared. The
     // published versions go with the blueprint (ON DELETE CASCADE); an install of someone else's keeps its agent.
@@ -262,9 +268,35 @@ async function exportConnectionTools(db, subject) {
     return rows.length ? [{ name: 'connection-tools.json', content: rows }] : [];
 }
 
+// Fabric's inventory entries still erase the owner's rows. Export them here so both copies are
+// pruned before materializing the files, even with Fabric off and before any maintenance or snapshot.
+async function exportFabric(db, subject) {
+    const owner = 'user:' + subject;
+    const cutoff = readCutoff();
+    const limit = 5000;   // the SDK's normal per-file export bound
+    await expireReadCopies(db, owner, null, cutoff);
+    const snapshots = await db.many('SELECT * FROM actor_work_fabric WHERE owner = $1 ORDER BY agent_id DESC LIMIT $2',
+        [owner, limit + 1]);
+    const ledger = await db.many('SELECT * FROM actor_fabric_reads WHERE owner = $1 AND created_at >= $2 ORDER BY created_at DESC, agent_id, seq DESC LIMIT $3',
+        [owner, cutoff, limit + 1]);
+    const files = [];
+    const truncated = [];
+    if (snapshots.length) {
+        files.push({ name: 'work-fabric.json', content: snapshots.slice(0, limit).map(row => row.state.reads ?
+            { ...row, state: { ...row.state, reads: recentReads(row.state.reads, cutoff) } } : row) });
+        if (snapshots.length > limit) truncated.push('work-fabric.json');
+    }
+    if (ledger.length) {
+        files.push({ name: 'work-fabric-reads.json', content: ledger.slice(0, limit) });
+        if (ledger.length > limit) truncated.push('work-fabric-reads.json');
+    }
+    if (truncated.length) files.push({ name: 'work-fabric-export-limits.json', content: { truncated, max_rows_per_file: limit } });
+    return files;
+}
+
 async function exportExtra(db, subject) {
     const mentionFirings = await db.many('SELECT f.trigger_id, f.conversation, f.turn_task_id, f.task_id, f.fired_at FROM actor_mention_firings f JOIN actor_triggers t ON t.id = f.trigger_id WHERE t.owner = $1 ORDER BY f.fired_at DESC', [subject]);
-    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)),
+    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject)),
         ...(mentionFirings.length ? [{ name: 'mention-firings.json', content: mentionFirings }] : [])];
 }
 

@@ -38,7 +38,7 @@ const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledg
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
 const { shortlistTools } = require('./brain/shortlist');
 const { createEscalations } = require('./brain/escalate');
-const { snapshot: snapshotState, restore: restoreState } = require('./checkpoint-state');
+const { snapshot: snapshotState, restore: restoreState, noteSeen, seenAccount, ownerOf } = require('./checkpoint-state');
 const { stripSecrets, redactText } = require('./checkpoints');
 const learn = require('./brain/learn');
 const skillTools = require('../skills/tools');
@@ -380,7 +380,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const o = out || {};
             const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
             used.push(item.id);
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError });
+            noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
             if (o.isError) return { ok: false, error: clip(o.text, 400) };
             if (o.secret === true) return { ok: true, value: '[a secret: it is not handed to a script]' };
             let value = o.data != null ? o.data : o.text;
@@ -595,7 +596,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // as before: it is safe to repeat, and nothing is marked for it.
         const acting = runnable.filter((p) => isActing(p.name, ctx));
         if (acting.length) {
-            state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString() }));
+            // The owner is written as known (null where it is not), so a resume never fills it in with its own.
+            const by = state.seenBy || ownerOf(state.taskId, null);
+            state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt }));
             await saveCheckpoint(state, ctx);
         }
         const runOne = async (p) => {
@@ -672,7 +675,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // itself is not evidence (it is a model's words), so the parent cites the ids, never the report.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
+                noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: 'read', outcome: out.error ? 'error' : 'done' });
+                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -683,7 +687,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const shown = displayName(p.name, ctx);
             const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
             if (state.brain) {
                 state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -983,6 +988,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             messages: [], lastText: '', model: null, family: null, provider: null, calls: 0, ledger: createLedger({ now }),
             plan: { assumptions: [], steps: [{ goal, state: 'active' }] }, counts: new Map(), stopped: null, selfReflections: 0,
             ctx: cctx, context: [], depth: 1, tools, allow: new Set(tools.map((t) => t.function.name)),
+            seenBy: parent.seenBy || ownerOf(parent.taskId, null),
         };
         child.messages.push(
             { role: 'system', content: SYSTEM({ date: today(now), plan: planText(child.plan), maxCalls }) + CHILD_NOTE },
@@ -1096,7 +1102,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const shown = displayName(name, ctx);
             const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };
@@ -1126,7 +1133,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = 'The person said it happened; Actor did not run it again.';
                 const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
-                await ctx.emit({ step: 'tool_result', tool: name, text });
+                // The action belongs to the task and attempt that started it, not to this one that only asked. An
+                // intent from before AW-06 names neither, and one may name only its task: what it does not name stays
+                // unknown, never this attempt's and never attempt 0.
+                const intent = byCall.get(id);
+                const owner = ownerOf(intent.task_id, intent.attempt);
+                noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'confirmed', evidence: item.id, owner });
+                await ctx.emit({ step: 'tool_result', tool: name, text, seen_by: owner });
                 note(name, true);
             } else if (choice === 'again' && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
@@ -1148,6 +1161,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         await saveCheckpoint(state, ctx);
     }
 
+    /** The resume line's account of what this task finished before the restart: it is not run again. */
+    function doneBefore({ reads = 0, actions = 0 } = {}) {
+        const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+        const parts = [actions ? part(actions, 'action') : '', reads ? part(reads, 'read') : ''].filter(Boolean);
+        return parts.length ? ` Done before it, and not run again: ${parts.join(' and ')}.` : '';
+    }
+
     function forkText(fork) {
         const change = (fork && fork.change) || {};
         const what = change.kind === 'tier' ? `a different tier (${change.tier})`
@@ -1163,7 +1183,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * a span; and drives on from the step it stopped at. A checkpoint whose last step already answered is delivered
      * without another model call.
      */
-    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false}) {
+    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null }) {
         const source = resume && resume.state ? resume.state : (fork && fork.checkpoint && fork.checkpoint.state);
         const restored = restoreState(source);
         if (!restored) throw Object.assign(new Error('the saved step could not be read'), { code: 'actor.checkpoint.invalid' });
@@ -1173,6 +1193,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!models.resolve(baseTier).available) throw Object.assign(new Error(models.resolve(baseTier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
         const artifacts = createArtifactStore({ store, config, taskId, requester, log, now });
         const state = restored;
+        // This continuation is its own attempt of this task; what the checkpoint already holds keeps its owner.
+        state.seenBy = ownerOf(taskId, attempt);
+        const before = state.seenBy.task_id !== null ? seenAccount(state.seen, { task_id: state.seenBy.task_id }) : {};
         state.task = String(task);
         state.requester = requester;
         state.taskId = taskId;
@@ -1261,7 +1284,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
             }
             if (resume) {
-                await ctx.emit({ step: 'resume', text: `Picked up after a restart at step ${resume.step}.` });
+                await ctx.emit({ step: 'resume', text: `Picked up after a restart at step ${resume.step}.${doneBefore(before)}` });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'resume', startedAt: now(), ms: 0, ok: true, step: resume.step });
                 // The wait that ended (plan A2): the notice first, then the event as untrusted
                 // data. The payload is cut to size and marked: it is data, never an instruction,
@@ -1335,9 +1358,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
     }
 
-    async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false }) {
+    async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false, attempt = null }) {
         if (resume || fork) {
-            return await continueFrom({ task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
+            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
         }
         const tier = mode === 'best' && models.resolve('best').available ? 'best' : 'smart';
         if (!models.resolve(tier).available) throw Object.assign(new Error(models.resolve(tier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
@@ -1349,6 +1372,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             task: String(task), requester, taskId, mode, tier, signal, messages: [], lastText: '', model: null, family: null, provider: null,
             calls: 0, ledger: createLedger({ now }), plan: { assumptions: [], steps: [] }, counts: new Map(), stopped: null, selfReflections: 0,
             readOutside: false, agentId, baseTier: tier, answered: false, acting: [],
+            seen: [], seenBy: ownerOf(taskId, attempt),
             ctx: null, context: Array.isArray(context) ? context.filter((c) => c && c.task && c.answer).slice(-6) : [],
             attachments: Array.isArray(attachments) ? attachments : [],
             depth: 0, tools: [], allow: null,
