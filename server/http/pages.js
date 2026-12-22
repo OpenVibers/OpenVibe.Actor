@@ -1294,8 +1294,9 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     /** What went wrong, for a person; the code stays visible underneath for anyone who needs it. */
     function friendlyError(err) {
         if (!err) return 'It stopped without saying why.';
-        // The resume cap has its own words (stage V2-9): a generic "Actor restarted" would hide why it stopped.
-        if (err.code === 'actor.task.interrupted' && /interrupted twice/.test(String(err.detail || ''))) return err.detail;
+        // A stopped task says why it was not continued (stage V2-9, plan AW-06): no saved step, one that does not open,
+        // the resume cap, or an action whose result was never recorded. Actor writes these words itself (engine.js).
+        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, 600);
         // An agent that stopped before answering is named with its reason (engine.js): the check sentence would be untrue.
         if (err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail))) return String(err.detail).slice(0, 600);
         const plain = {

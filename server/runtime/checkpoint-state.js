@@ -191,4 +191,24 @@ function restore(snap) {
     return state;
 }
 
-module.exports = { snapshot, restore, VERSION, MAX_MESSAGES };
+/**
+ * Why a stopped task was not continued, in the person's words (plan AW-06). `reason` is 'absent' (no step was saved),
+ * 'unreadable' (a saved step exists but does not open), 'fork' (a fork's starting step is gone) or 'capped' (the resume
+ * cap). `state` is the newest readable checkpoint, when there is one: an action it had started without a recorded
+ * result is named, so "ask again" is never offered as if the action surely did not happen.
+ */
+const RECOVERY = {
+    absent: 'Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart; ask again.',
+    unreadable: 'Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened; check that before you ask again.',
+    fork: 'The step this fork starts from is no longer saved, so it was not started. Fork it again.',
+    capped: 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.',
+};
+function recoveryDetail(reason, state = null) {
+    const base = RECOVERY[reason] || RECOVERY.absent;
+    const open = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && a.tool) : [];
+    if (!open.length) return base;
+    const names = [...new Set(open.map((a) => String(a.tool).replace(/[^\w.-]/g, '').slice(0, 60)))].join(', ');
+    return `${base.replace(/ ?(?:Nothing was charged after the restart; )?ask again\.$/i, '')} An action had started and its result was never recorded (${names}). It may or may not have happened, so it was not run again; check it before you ask again.`;
+}
+
+module.exports = { snapshot, restore, recoveryDetail, RECOVERY, VERSION, MAX_MESSAGES };

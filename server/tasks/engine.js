@@ -43,6 +43,7 @@ const assignments = require('../agents/assignments');
 const runTokens = require('../triggers/tokens');
 const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
+const { recoveryDetail } = require('../runtime/checkpoint-state');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
 const memory = require('../memory');
@@ -367,6 +368,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
+    /** Why a task has no checkpoint to continue from (plan AW-06): a fork's start is gone, none saved, or one that does not open. */
+    async function checkpointGap(row) {
+        if (row.fork_of_step != null) return 'fork';
+        let saved = 0;
+        try { saved = await checkpoints.count(row.id); } catch { saved = 0; }
+        return saved ? 'unreadable' : 'absent';
+    }
+
     async function execute(id, signal) {
         const row = await store.getTask(s, id);
         if (!row || row.state !== 'queued') return;
@@ -600,9 +609,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // A resume keeps what the run already spent; a fresh task starts its counter at zero.
             await setState(id, 'running', resume ? {} : { cost_usd: 0, free_usd: 0 });
             if (unrecoverable) {
-                const why = row.fork_of_step != null
-                    ? 'The step this fork starts from is no longer saved, so it was not started. Fork it again.'
-                    : 'The saved step of this task could not be read, so it was not re-run from the beginning. Ask again.';
+                const why = recoveryDetail(checkpoints && checkpoints.enabled ? await checkpointGap(row) : 'absent');
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
             }
             // A task with no budget spends nothing: not even a classification call. A resumed task whose saved step is
@@ -1212,7 +1219,6 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
         const resumed = [];
         const requeued = [];
-        const capped = [];
         const failed = [];
         for (const row of rows) {
             // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
@@ -1223,13 +1229,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     requeued.push(row.id);
                     submit(row.id);
                 } else {
-                    failed.push(row.id);
+                    failed.push({ id: row.id, detail: recoveryDetail(await checkpointGap(row)) });
                 }
                 continue;
             }
             const resumes = Number(row.resumes) || 0;
             if (resumes >= max) {
-                capped.push(row.id);
+                // An action the saved step had started without a recorded result is named, never re-run (plan AW-06).
+                failed.push({ id: row.id, detail: recoveryDetail('capped', start.checkpoint && start.checkpoint.state) });
                 continue;
             }
             await store.updateTask(s, row.id, { state: 'queued', resumes: resumes + 1, finished_at: null });
@@ -1237,11 +1244,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             resumed.push(row.id);
             submit(row.id);
         }
-        const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
-        const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
-        const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
-        for (const id of [...gone, ...lost]) await enqueueFailed(id);
-        return { resumed, failed: [...gone, ...lost], requeued };
+        const lost = [];
+        for (const f of failed) lost.push(...await store.failInterrupted(s, { ids: [f.id], detail: f.detail }));
+        for (const id of lost) await enqueueFailed(id);
+        return { resumed, failed: lost, requeued };
     }
 
     async function enqueueFailed(id) {
