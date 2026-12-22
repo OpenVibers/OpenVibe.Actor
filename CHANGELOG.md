@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
+
+- **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
+  turn had picked a model, run in mode best, had its own budget, and asked to approve an action. After a new process
+  resumes the task, the test checks that:
+  - every model call still asks for that model at the best tier;
+  - the budget is the one the person set, and the spend from before the restart is kept;
+  - the same single approval is still pending, was not asked again, and its action has not run;
+  - the model is still told that the action waits for the person.
+  Test only: no change to the runtime, settings or prices.
+
 
 ## Unreleased — room for the answer after the reasoning (plan 258)
 
