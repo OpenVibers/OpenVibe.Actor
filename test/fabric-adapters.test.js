@@ -38,6 +38,10 @@ function fakeFabric(state) {
         commands,
         async snapshot() { return { state }; },
         async command(owner, agent, name, args) { commands.push({ owner, agent, name, args }); return null; },
+        async completeTask(owner, agent, args) {
+            commands.push({ owner, agent, name: 'completeTask', args });
+            return new Engine(state, { now: 1000 }).taskCompleted(args);
+        },
         async drain() { return false; },
     };
 }
@@ -262,17 +266,58 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
     await test('task end: ready becomes an agent.report@1 on the Ticket, ends it and queues one reply', async () => {
         const state = fabricState({ ticket: ticket() }); state.meta.ticket_1.task_id = 'tsk_1';
         state.meta.ticket_1.owned = ['follow_1'];
+        state.triggers.follow_1 = { ...state.triggers.trigger_a, id: 'follow_1' };
         const fabric = fakeFabric(state);
         const s = { db: { maybe: async (sql) => sql.includes('actor_fabric_tasks')
             ? { agent_id: AGENT, owner: OWNER, ticket_id: 'ticket_1', trigger_ids: ['follow_1'] }
             : { state } } };
         const a = createFabricAdapters({ s, config: {}, fabric, models: {} });
         await a.onTaskState({ id: 'tsk_1', via: `agent:${AGENT}`, requester: OWNER, state: 'succeeded', assignment_id: 'asg_1', result: { answer: 'The test is fixed.' } });
-        const report = fabric.commands.find((c) => c.name === 'report');
-        assert.equal(report.args.report.state, 'ready'); assert.equal(report.args.report.summary, 'The test is fixed.'); assert.equal(report.args.end, true);
-        assert.deepEqual(report.args.read_trigger_ids, ['follow_1']);
-        const reply = fabric.commands.find((c) => c.name === 'reply');
-        assert.match(reply.args.text, /The test is fixed/); assert.equal(reply.args.key, 'report:tsk_1');
+        const receipt = fabric.commands.find((c) => c.name === 'completeTask');
+        assert.deepEqual(receipt.args.trigger_ids, ['follow_1']);
+        assert.equal(receipt.args.report.state, 'ready');
+        assert.equal(receipt.args.report.summary, 'The test is fixed.');
+        assert.deepEqual(state.reads[0].trigger_ids, ['follow_1']);
+        assert.equal(state.tickets.ticket_1.state, 'ended');
+        const reply = state.work.find(w => w.kind === 'reply');
+        assert.match(reply.payload.text, /The test is fixed/); assert.equal(reply.payload.key, 'report:tsk_1');
+    });
+
+    await test('task end: initial and recovery runs claim the bound origin trigger as read', async () => {
+        const accepted = () => {
+            const e = new Engine(initial(), { now: 1000 });
+            e.configure({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['global'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix defects' }], sources: { chat: { allowed: ['alice'], bots: [], admission: {} } } } });
+            const t = { id: 'a', source: 'chat', actor: { source: 'chat', id: 'alice', kind: 'person' }, source_scope: 'global', threads: ['global'], occurred_at: '2026-11-09T12:00:00.000Z', text: 'Fix it', addresses_agent: 'mention' };
+            e.receive(t); const ev = e.start({ thread: 'global' });
+            const k = e.decide({ evaluation: ev.id, decision: 'accept', scope: 'Fix it' }).ticket;
+            const launch = e.claim({ kinds: ['launch'] });
+            e.settle({ id: launch.id, claim: launch.claim, ok: true });
+            return { e, k };
+        };
+        const endWith = async (state, ticketId, taskId, rowState) => {
+            const fabric = fakeFabric(state);
+            const s = { db: { maybe: async (sql) => sql.includes('actor_fabric_tasks')
+                ? { agent_id: AGENT, owner: OWNER, ticket_id: ticketId, trigger_ids: ['a'] }
+                : { state } } };
+            const a = createFabricAdapters({ s, config: {}, fabric, models: {} });
+            await a.onTaskState({ id: taskId, via: `agent:${AGENT}`, requester: OWNER, state: rowState, assignment_id: 'asg_1', result: { answer: 'Done' }, error_detail: 'boom', cost_usd: 0 });
+            return state.reads.flatMap(r => r.trigger_ids);
+        };
+        const firstRun = accepted();
+        assert.deepEqual(firstRun.e.s.meta[firstRun.k.id].owned, ['a'], 'accepting the ticket owns its originating trigger');
+        assert.deepEqual(await endWith(firstRun.e.s, firstRun.k.id, 'tsk_1', 'succeeded'), ['a'], 'initial run reads the origin');
+        const recovery = accepted();
+        assert.deepEqual(await endWith(recovery.e.s, recovery.k.id, 'tsk_1', 'failed'), [], 'a failed run claims no read');
+        recovery.e.receive({ ...recovery.e.s.triggers.a, id: 'next', text: 'One more detail' });
+        const ended = recovery.e.claim({ kinds: ['end'] });
+        recovery.e.settle({ id: ended.id, claim: ended.claim, ok: true });
+        const launch = recovery.e.claim({ kinds: ['launch'] });
+        recovery.e.bind({ ticket_id: recovery.k.id, task_id: 'tsk_2', work_id: launch.id });
+        recovery.e.settle({ id: launch.id, claim: launch.claim, ok: true });
+        assert.deepEqual(await endWith(recovery.e.s, recovery.k.id, 'tsk_2', 'succeeded'), ['a'], 'recovery reads the bound origin');
+        const legacy = accepted();
+        legacy.e.s.meta[legacy.k.id].owned = [];
+        assert.deepEqual(await endWith(legacy.e.s, legacy.k.id, 'tsk_1', 'succeeded'), ['a'], 'a pre-upgrade ticket claims its origin by acceptance');
     });
 
     await test('reportFor: failed and dropped are the executor\'s remaining report states', () => {
