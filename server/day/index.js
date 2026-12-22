@@ -71,7 +71,7 @@ function createDay(ctx) {
         const keeps = wornFace(next.avatar) && JSON.stringify(next.avatar) === JSON.stringify(a.avatar);
         if (next.avatar !== null && !drawn && !keeps && (!object(next.avatar) || Object.keys(next.avatar).join() !== 'media_id' || !/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(next.avatar.media_id))) fail('Choose a Media picture, or use your own picture.');
         if (typeof next.adult_opt_in !== 'boolean') fail('Choose whether to show adult models.');
-        if (!['auto', 'openvibe', 'own:node', ...require('../runtime/model-prefs').KEY_PROVIDERS.map(p => 'own:' + p)].includes(next.brain)) {
+        if (!['auto', 'openvibe', 'own:node', ...require('../runtime/model-prefs').OWN_PROVIDERS.map(p => 'own:' + p)].includes(next.brain)) {
             const entries = models.aiCatalog ? await models.aiCatalog() : null;
             if (!entries || !entries.some((m) => m.id === next.brain && m.availability !== 'unavailable' && (next.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))))) fail('Choose an available model from the catalogue.');
         }
@@ -111,7 +111,7 @@ function createDay(ctx) {
         if (typeof v.enabled !== 'boolean' || !Number.isInteger(v.every_minutes) || v.every_minutes < 5 || v.every_minutes > 525600 || !Number.isFinite(Date.parse(v.next_due_at))) fail('Choose a valid schedule, at least five minutes apart.');
         if (!require('./schedule').valid(v.schedule)) fail('Choose valid days, hours and a time zone.');
         if (v.brain_override != null && typeof v.brain_override !== 'string') fail('Choose a model.');
-        if (v.brain_override && !['auto', 'openvibe', ...require('../runtime/model-prefs').OWN_PROVIDERS.map(p => 'own:' + p)].includes(v.brain_override)) {
+        if (v.brain_override && !['auto', 'openvibe', 'own:node', ...require('../runtime/model-prefs').OWN_PROVIDERS.map(p => 'own:' + p)].includes(v.brain_override)) {
             const choices = models.aiCatalog ? await models.aiCatalog() || [] : [];
             if (!choices.some(m => m.id === v.brain_override && m.availability !== 'unavailable' && (a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))))) fail('Choose an available model.');
         }
@@ -137,8 +137,10 @@ function createDay(ctx) {
         if (!runRow) fail('That run is no longer active.', 409);
         let selected = value;
         let unavailable = false;
+        // Both Link labels are accepted at every entry point; active steps dispatch under AI's own label.
         if (selected === 'own:node') selected = 'own:link';
-        if (selected !== 'auto' && selected !== 'openvibe' && !/^own:(openai|anthropic|deepseek|google|openrouter|mistral|link)$/.test(selected)) {
+        const known = ['auto', 'openvibe', ...require('../runtime/model-prefs').OWN_PROVIDERS.map(p => 'own:' + p)];
+        if (!known.includes(selected)) {
             const entries = models.aiCatalog ? await models.aiCatalog() || [] : [];
             const entry = entries.find(m => m.id === selected && m.availability !== 'unavailable' && (runRow.adult_opt_in || !/uncensored|18\\+/i.test(JSON.stringify(m))));
             if (!entry) unavailable = true;
