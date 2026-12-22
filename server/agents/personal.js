@@ -129,24 +129,26 @@ async function create(s, config, owner, input) {
     });
 }
 
+// A rename of your first agent renames your Actor too, with a canonical (trimmed) name and no stale read: see
+// contacts.lockActor/renameActor. Settings (agent-pages.js) and PATCH /api/v1/me/agents/:id both come here.
 async function update(s, config, owner, id, patch) {
-    const row = await get(s, owner, id);
-    if (!row) return null;
-    const invalid = validate(patch, config, row);
-    if (invalid) return { error: invalid };
-    const a = { ...row, ...patch };
-    const at = ['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(patch, k)) ? nextRun(a, s.iso()) : row.next_run_at;
-    // An absent soul (undefined) is no soul edit; a written one is the validated object, and only null clears.
-    const cols = Object.keys(patch).filter((k) => !(k === 'soul' && patch.soul === undefined));
-    const args = cols.map((k) => (k === 'soul' ? (patch.soul === null ? null : JSON.stringify(soulForWrite(patch.soul).soul)) : patch[k]));
-    args.push(at, s.iso(), id, owner);
+    if (!ID.test(id)) return null;
+    const named = patch && typeof patch === 'object' && !Array.isArray(patch) && typeof patch.name === 'string';
+    const input = named ? { ...patch, name: patch.name.trim() } : patch;
     return s.tx(async () => {
+        if (named) await contacts.lockActor(s, owner);
+        const row = await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [id, owner]);
+        if (!row) return null;
+        const invalid = validate(input, config, row);
+        if (invalid) return { error: invalid };
+        const a = { ...row, ...input };
+        const at = ['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(input, k)) ? nextRun(a, s.iso()) : row.next_run_at;
+        // An absent soul (undefined) is no soul edit; a written one is the validated object, and only null clears.
+        const cols = Object.keys(input).filter((k) => !(k === 'soul' && input.soul === undefined));
+        const args = cols.map((k) => (k === 'soul' ? (input.soul === null ? null : JSON.stringify(soulForWrite(input.soul).soul)) : input[k]));
+        args.push(at, s.iso(), id, owner);
         const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
-        // Your first agent is your Actor (the owner, 11-15): a rename here (this API or Settings) renames the
-        // Actor too, as the contacts API and the Actor's own settings already keep the two names in sync.
-        if (updated && row.is_vibe && Object.hasOwn(patch, 'name') && patch.name !== row.name && patch.name.trim()) {
-            await s.db.query('UPDATE actors SET name=$2, updated_at=$3 WHERE owner=$1', [owner, patch.name.trim(), s.iso()]);
-        }
+        if (updated && updated.is_vibe && named) await contacts.renameActor(s, owner, updated.name);
         return { row: withSoulState(updated) };
     });
 }

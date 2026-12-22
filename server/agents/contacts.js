@@ -187,11 +187,33 @@ async function create(s, config, owner, input, extra = null) {
     return { row };
 }
 
+/**
+ * Your first agent is your Actor (the owner, 11-15): a new name for one is the other's name too. Both edit paths of an
+ * agent (this API and personal.update, behind /me/agents and Settings) store the canonical (trimmed) name and sync it
+ * inside one transaction that locks the Actor row first (the order the Actor's own settings take, day/index.js), then
+ * the agent row: overlapping renames commit one after the other, and the Actor ends with the name the agent committed,
+ * never one compared against a stale read.
+ */
+const lockActor = (s, owner) => s.db.query('SELECT id FROM actors WHERE owner = $1 FOR UPDATE', [owner]);
+const renameActor = (s, owner, name) => s.db.query('UPDATE actors SET name = $2, updated_at = $3 WHERE owner = $1 AND name IS DISTINCT FROM $2', [owner, name, s.iso()]);
+
 async function update(s, config, owner, id, patch) {
-    const row = await get(s, owner, id);
-    if (!row) return null;
-    const body = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
-    if (Object.keys(body).some((k) => !ALLOWED.includes(k) || k === 'preset')) return { error: 'Unknown agent setting.' };
+    if (!ID.test(String(id || ''))) return null;
+    const raw = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    if (Object.keys(raw).some((k) => !ALLOWED.includes(k) || k === 'preset')) {
+        return (await get(s, owner, id)) ? { error: 'Unknown agent setting.' } : null;
+    }
+    const named = typeof raw.name === 'string';
+    const body = named ? { ...raw, name: raw.name.trim() } : raw;
+    return s.tx(async () => {
+        if (named) await lockActor(s, owner);
+        const row = await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [id, owner]);
+        if (!row) return null;
+        return write(s, owner, id, row, body, named);
+    });
+}
+
+async function write(s, owner, id, row, body, named) {
     const next = {
         name: body.name !== undefined ? body.name : row.name,
         face: body.face !== undefined ? body.face : row.face,
@@ -210,22 +232,20 @@ async function update(s, config, owner, id, patch) {
         if (typeof body.instructions !== 'string' || !body.instructions.trim() || body.instructions.length > 4000) return { error: 'instructions must be 1–4000 characters.' };
         instructions = body.instructions;
     }
-    // Your first agent is your Actor (the owner, 11-15): a new name for one is the other's name too.
-    if (row.is_vibe && next.name !== row.name && typeof next.name === 'string' && next.name.trim()) {
-        await s.db.query('UPDATE actors SET name=$2, updated_at=$3 WHERE owner=$1', [owner, next.name.trim(), s.iso()]);
-    }
     // The soul column is written only when this edit sets it: an unrelated edit (name, level, instructions…)
     // leaves the stored value untouched — no re-serialization/coercion of a legacy value, and an interleaved
-    // repair by the person's own agent edit can never be undone by this stale read-modify-write.
+    // repair by the person's own agent edit can never be undone by this read-modify-write.
     const soulExplicit = body.soul !== undefined;
-    return { row: await s.db.maybe(`UPDATE actor_agents SET name=$3, face=$4, voice=$5, model_engine=$6, model_id=$7,
+    const updated = await s.db.maybe(`UPDATE actor_agents SET name=$3, face=$4, voice=$5, model_engine=$6, model_id=$7,
         computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12,
         soul = CASE WHEN $15 THEN $13::jsonb ELSE soul END, updated_at=$14
         WHERE id=$1 AND owner=$2 RETURNING *`,
     [id, owner, next.name, next.face, next.voice, next.model.engine, next.model.model, next.computer ? JSON.stringify(next.computer) : null,
         JSON.stringify(next.apps), next.memory, next.level, instructions,
         soulExplicit && body.soul !== null ? JSON.stringify(soulForWrite(body.soul).soul) : null,
-        s.iso(), soulExplicit]) };
+        s.iso(), soulExplicit]);
+    if (updated && updated.is_vibe && named) await renameActor(s, owner, updated.name);
+    return { row: updated };
 }
 
 async function remove(s, owner, id) {
@@ -272,4 +292,4 @@ async function effectiveLevelFor(s, task, agent = null) {
     return out;
 }
 
-module.exports = { ID, PRESETS, PRESET_IDS: PRESETS.map((p) => p.id), ensureVibe, list, get, create, update, remove, setLevel, presets, wire, validate, agentForTask, effectiveLevelFor, maxLevel: levels.maxLevel };
+module.exports = { ID, PRESETS, PRESET_IDS: PRESETS.map((p) => p.id), ensureVibe, list, get, create, update, lockActor, renameActor, remove, setLevel, presets, wire, validate, agentForTask, effectiveLevelFor, maxLevel: levels.maxLevel };

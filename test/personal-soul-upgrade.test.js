@@ -228,6 +228,61 @@ const INSTRUCTIONS = 'Always end with the next stream date. Never volunteer pric
             assert.strictEqual(other.status, 200, other.text);
             assert.strictEqual(await actorName(), 'Fern');
         });
+
+        await check('canonical-name-and-overlapping-edit-orders: both records keep the one committed, trimmed name', async () => {
+            const contacts = require('../server/agents/contacts');
+            const { s } = t.ctx;
+            const vibe = await s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND is_vibe', [owner]);
+            const names = async () => ({
+                agent: await s.db.value('SELECT name FROM actor_agents WHERE id = $1', [vibe.id]),
+                actor: await s.db.value('SELECT name FROM actors WHERE owner = $1', [owner]),
+            });
+            const edits = {
+                personal: (name) => personal.update(s, t.config, owner, vibe.id, { name }),
+                contacts: (name) => contacts.update(s, t.config, owner, vibe.id, { name }),
+            };
+
+            // Overlapping Fern→Wren→Fern edits, in both start orders, on each API and across the two: whichever
+            // commits last names both records (the second edit's name equals the name both edits first read).
+            for (const [first, second] of [['personal', 'personal'], ['contacts', 'contacts'], ['personal', 'contacts'], ['contacts', 'personal']]) {
+                for (const [x, y] of [['Wren', 'Fern'], ['Fern', 'Wren']]) {
+                    await s.db.query('UPDATE actor_agents SET name = $2 WHERE id = $1', [vibe.id, 'Fern']);
+                    await s.db.query('UPDATE actors SET name = $2 WHERE owner = $1', [owner, 'Fern']);
+                    const [a, b] = await Promise.all([edits[first](x), edits[second](y)]);
+                    assert.ok(a && a.row && b && b.row, `${first}/${second} Fern→${x}→${y}: both edits succeed`);
+                    const now = await names();
+                    assert.ok([x, y].includes(now.agent), `${first}/${second} Fern→${x}→${y}: the agent has a committed name (${now.agent})`);
+                    assert.strictEqual(now.actor, now.agent, `${first}/${second} Fern→${x}→${y}: the Actor has the agent's committed name`);
+                }
+            }
+
+            // A padded name is stored canonical (trimmed) on the agent and on the Actor, on every path.
+            const me = await t.get(`/api/v1/me/agents/${vibe.id}`, { as: alice, method: 'PATCH', json: { name: '  Wren  ' }, headers: SAME });
+            assert.strictEqual(me.status, 200, me.text);
+            assert.strictEqual(me.json().name, 'Wren', '/me/agents reports the trimmed name');
+            assert.deepEqual(await names(), { agent: 'Wren', actor: 'Wren' }, '/me/agents: padded name canonical in both records');
+            const contact = await t.get(`/api/v1/agents/${vibe.id}`, { as: alice, method: 'PATCH', json: { name: ' Fern ' }, headers: SAME });
+            assert.strictEqual(contact.status, 200, contact.text);
+            assert.strictEqual(contact.json().name, 'Fern', 'the contacts API reports the trimmed name');
+            assert.deepEqual(await names(), { agent: 'Fern', actor: 'Fern' }, 'contacts: padded name canonical in both records');
+            const settings = await t.get(`/me/agents/${vibe.id}/edit`, { as: alice, method: 'POST', headers: SAME, form: {
+                name: ' Wren\t', instructions: vibe.instructions, mode: vibe.mode, budget_per_run_usd: String(vibe.budget_per_run_usd),
+                daily_runs_max: String(vibe.daily_runs_max), schedule: 'off', status: 'active' } });
+            assert.strictEqual(settings.status, 303, settings.text);
+            assert.deepEqual(await names(), { agent: 'Wren', actor: 'Wren' }, 'Settings: padded name canonical in both records');
+            // The same name padded again changes nothing, and an earlier split heals on the next rename.
+            await t.get(`/api/v1/me/agents/${vibe.id}`, { as: alice, method: 'PATCH', json: { name: 'Wren ' }, headers: SAME });
+            assert.deepEqual(await names(), { agent: 'Wren', actor: 'Wren' });
+            await s.db.query('UPDATE actors SET name = $2 WHERE owner = $1', [owner, 'Stale']);
+            await t.get(`/api/v1/agents/${vibe.id}`, { as: alice, method: 'PATCH', json: { name: ' Wren' }, headers: SAME });
+            assert.deepEqual(await names(), { agent: 'Wren', actor: 'Wren' }, 'a rename to the stored name still writes the Actor');
+
+            // Overlapping padded edits converge on one trimmed name too.
+            await Promise.all([edits.personal('  Fern'), edits.contacts('Wren\t')]);
+            const padded = await names();
+            assert.ok(['Fern', 'Wren'].includes(padded.agent), `overlapping padded edits leave a trimmed name (${JSON.stringify(padded.agent)})`);
+            assert.strictEqual(padded.actor, padded.agent, 'overlapping padded edits: the Actor has the agent\'s committed name');
+        });
     } finally {
         await t.close();
     }
