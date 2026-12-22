@@ -180,6 +180,19 @@ function createDay(ctx) {
     // Assignments started today (UTC), finished or not: the count a `caps.runs` limit is checked against.
     const runsToday = async (actorId) => Number((await s.db.maybe('SELECT count(*)::int AS n FROM actor_day_runs WHERE actor_id=$1 AND day=$2',
         [actorId, dayOf(s.now())])).n);
+    // Active minutes today (UTC), as the page shows them: what is booked, plus the open stretch of a run that is working
+    // now (its part since midnight, up to what it reserved), so an open /you is current during a run and after midnight.
+    async function minutesToday(actorId) {
+        const today = dayOf(s.now()), midnight = Date.parse(today);
+        const booked = await s.db.maybe('SELECT COALESCE(sum(active_ms),0) AS ms FROM actor_day_usage WHERE actor_id=$1 AND day=$2', [actorId, today]);
+        const open = await s.db.many('SELECT segment_at,reserved_ms,active_ms FROM actor_day_runs WHERE actor_id=$1 AND finished_at IS NULL AND segment_at IS NOT NULL', [actorId]);
+        const live = open.reduce((n, r) => {
+            const begin = new Date(r.segment_at).getTime();
+            const end = begin + Math.max(0, Math.min(s.now() - begin, Number(r.reserved_ms) - Number(r.active_ms)));
+            return n + Math.max(0, end - Math.max(begin, midnight));
+        }, 0);
+        return (Number(booked.ms) + live) / 60000;
+    }
     async function addUsage(r, day, usd, ms) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms`,
@@ -220,7 +233,7 @@ function createDay(ctx) {
             current_step: pending.length ? pending[0].text : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
             looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
-            cost_today: (await usage(a.id)).cost_usd, runs_today: await runsToday(a.id) }, asks: pending };
+            cost_today: (await usage(a.id)).cost_usd, minutes_today: await minutesToday(a.id), runs_today: await runsToday(a.id) }, asks: pending };
     }
     async function setEnabled(owner, enabled) {
         await ensure(owner);
@@ -255,7 +268,9 @@ function createDay(ctx) {
     async function pick(a) {
         const { usd, minutes, stop } = await room(a);
         if (stop) return null;
-        for (const g of await goals(a.owner)) {
+        // A goal asked for with "Do it now" comes first, so it is the next assignment, as the page says.
+        const list = await goals(a.owner);
+        for (const g of [...list.filter((x) => x.do_now), ...list.filter((x) => !x.do_now)]) {
             if (!g.enabled || g.next_due_at > s.iso() || (!g.do_now && !require('./schedule').open(g.schedule, s.now()))) continue;
             const spent = await usage(a.id, g.id);
             const money = Math.min(usd, g.budget.usd - spent.usd);
@@ -264,7 +279,8 @@ function createDay(ctx) {
         }
         return null;
     }
-    async function startOne(a) {
+    // `why.detail` is set when a refusal from the task layer, not a limit, kept the assignment from starting.
+    async function startOne(a, why = {}) {
         const chosen = await pick(a);
         if (!chosen) return null;
         const g = chosen.goal;
@@ -289,7 +305,21 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id]);
             } });
         if (out.status === 201) { engine.submit(out.task.id); return out.task; }
+        why.detail = out.detail || null;
         return null;
+    }
+    // "Do it now" for one person, without waiting for (or running) everyone's tick: first finish the bookkeeping of a
+    // run that already ended, then start this Actor's next goal. Says { task }, { busy } or why nothing started.
+    async function startNow(owner) {
+        if (config.drill || !checkpoints || !checkpoints.enabled) return { detail: 'Your Actor cannot save its place yet. Ask the site owner to enable saved runs.' };
+        let a = await get(owner);
+        const held = a.active_task ? await tasks.getTask(s, a.active_task) : null;
+        if (held && ['succeeded', 'failed', 'cancelled'].includes(held.state)) { await taskState(held); a = await get(owner); }
+        if (!a.enabled) return { detail: 'Resume your Actor first.' };
+        if (a.active_task) return { busy: a.active_task };
+        const why = {};
+        const task = await startOne(a, why);
+        return task ? { task } : { detail: why.detail || null };
     }
     async function taskState(task) {
         const r = await run(task.id);
@@ -447,7 +477,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (config.drill || config.nodeEnv === 'test') return [];
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage, room, usage });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, startNow, journalPage, room, usage });
     return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }

@@ -5,6 +5,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const { boot, check, done } = require('./helpers/boot');
 const tasks = require('../server/tasks/store');
 const limitsForm = require('../public/js/you.js');
@@ -15,10 +16,36 @@ const fieldsOf = (page) => [...page.slice(page.indexOf('<form id="ay-limits"'), 
     const value = (attrs.match(/ value="([^"]*)"/) || [])[1];
     return { name, attrs, value, defaultValue: value };
 });
+// public/js/you.js as the browser runs it, on a stand-in page: a press on a data-action button goes to the real API as
+// `user`, and #ay-notice keeps its text and whether it is shown as an error.
+function clientPage(user) {
+    const notice = { textContent: '', red: false, classList: { toggle(name, on) { if (name === 'ay-error') notice.red = Boolean(on); } } };
+    const handlers = [];
+    const document = {
+        querySelector: (sel) => sel === '[data-actor-page]' ? {} : sel === '#ay-notice' ? notice : sel === 'dialog[open]' ? {} : null,
+        querySelectorAll: () => [], getElementById: () => null, head: { append() {} },
+        addEventListener: (type, fn) => { if (type === 'click') handlers.push(fn); },
+    };
+    const fetch = async (url, opts = {}) => {
+        const r = await clientPage.t.get(url, { as: user, method: opts.method, json: opts.body ? JSON.parse(opts.body) : undefined, headers: SAME });
+        return { ok: r.status < 400, status: r.status, json: async () => r.json(), text: async () => r.text };
+    };
+    const sandbox = { document, fetch, setInterval: () => 0, clearInterval() {}, console };
+    sandbox.window = sandbox;
+    vm.runInNewContext(YOU_JS, sandbox);
+    return {
+        notice,
+        async click(action) {
+            const button = { dataset: { action }, hasAttribute: () => false, closest: () => ({}) };
+            await Promise.all(handlers.map((h) => h({ target: { id: '', closest: (sel) => sel === 'button' ? button : null } })));
+        },
+    };
+}
 const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/div>/) || [])[1] || '';
 (async () => {
     let clock = Date.parse(new Date().toISOString().slice(0, 10)) + 12 * 3600000;
     const t = await boot({ now: () => clock, env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
+    clientPage.t = t;
     const api = (user, path = '', json, method) => t.get('/api/v1/me/actor' + path, { as: user, json, method, headers: SAME });
     const submit = t.ctx.engine.submit;
     t.ctx.engine.submit = () => {};
@@ -128,41 +155,61 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
         });
 
         // Point 3: an open page shows today's use after a run and after UTC midnight, and keeps a limit being typed.
+        // Review of ae426ddb: the minutes used today were missing; they are shown, live while a run works.
         await check('warm-usage', async () => {
             assert.match(YOU_JS, /'ay-limits-status'/, 'the refresh replaces the limits status');
             assert.match(YOU_JS, /limits\.syncLimits\(form\.querySelectorAll\('input\[name\]'\), fresh\.querySelectorAll\('input\[name\]'\)\)/);
             const dee = t.network.addUser('dee');
             const owner = 'user:' + dee.subject;
+            const page = async () => (await t.get('/you?fragment=1', { as: dee })).text;
+            const run = async (state, cost) => {
+                const id = (await t.ctx.day.get(owner)).active_task;
+                await tasks.updateTask(t.ctx.s, id, { state, ...(cost != null ? { cost_usd: cost } : {}) });
+                if (cost) await t.ctx.day.recordSpend(id, cost);
+                await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+                return id;
+            };
             assert.equal((await api(dee, '', { caps: { usd: 0.5, minutes: 30, runs: 2 } }, 'PATCH')).status, 200);
             await api(dee, '/goals', { text: 'Watch a lamp price', lane: 'watch_deals', every_minutes: 5 });
-            const open = fieldsOf((await t.get('/you?fragment=1', { as: dee })).text);
-            assert.match(statusOf((await t.get('/you?fragment=1', { as: dee })).text), /\$0\.00 of \$0\.50 · 0 of 2 assignments/);
+            const first = await page();
+            const open = fieldsOf(first);
+            assert.match(statusOf(first), /\$0\.00 of \$0\.50 · 0 of 30 minutes · 0 of 2 assignments/);
             open.find((f) => f.name === 'runs').value = '4';
             assert.equal((await api(dee, '/resume', {})).status, 200);
             await t.ctx.day.tick();
-            const id = (await t.ctx.day.get(owner)).active_task;
-            assert.ok(id, 'a run starts');
-            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0.01 });
-            await t.ctx.day.recordSpend(id, 0.01);
-            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            assert.ok((await t.ctx.day.get(owner)).active_task, 'a run starts');
+            await run('running');
+            clock += 3 * 60000;
+            const working = await page();
+            assert.match(statusOf(working), /\$0\.00 of \$0\.50 · 3 of 30 minutes · 1 of 2 assignments/, 'the minutes of a run at work are current');
+            assert.equal((await api(dee)).json().now.minutes_today, 3);
+            limitsForm.syncLimits(open, fieldsOf(working));
+            assert.equal(open.find((f) => f.name === 'runs').value, '4', 'the draft stays while it works');
+            await run('succeeded', 0.01);
             assert.equal((await api(dee, '', { caps: { minutes: 45 } }, 'PATCH')).status, 200, 'another tab changes the minutes');
-            const after = (await t.get('/you?fragment=1', { as: dee })).text;
-            assert.match(statusOf(after), /\$0\.01 of \$0\.50 · 1 of 2 assignments/, 'the refreshed part shows the run');
+            const after = await page();
+            assert.match(statusOf(after), /\$0\.01 of \$0\.50 · 3 of 45 minutes · 1 of 2 assignments/, 'the refreshed part shows the run');
             limitsForm.syncLimits(open, fieldsOf(after));
             assert.equal(open.find((f) => f.name === 'runs').value, '4', 'the draft stays');
             assert.equal(open.find((f) => f.name === 'minutes').value, '45', 'an untouched field takes the saved value');
             assert.deepEqual(limitsForm.changedCaps(open), { runs: 4 }, 'and saving sends only the draft');
-            clock = Date.parse(new Date(clock).toISOString().slice(0, 10)) + 86400000 + 60000;
-            const tomorrow = (await t.get('/you?fragment=1', { as: dee })).text;
-            assert.match(statusOf(tomorrow), /\$0\.00 of \$0\.50 · 0 of 2 assignments/, 'a new UTC day starts at zero');
+            // A run that works across UTC midnight: the new day counts only its minutes since midnight.
+            const midnight = Date.parse(new Date(clock).toISOString().slice(0, 10)) + 86400000;
+            clock = midnight - 2 * 60000;
+            assert.equal((await t.ctx.day.tick()).length, 1, 'a second run starts before midnight');
+            await run('running');
+            clock = midnight + 60000;
+            const tomorrow = await page();
+            assert.match(statusOf(tomorrow), /\$0\.00 of \$0\.50 · 1 of 45 minutes · 0 of 2 assignments/, 'a new UTC day starts at zero, plus the minute worked since');
             limitsForm.syncLimits(open, fieldsOf(tomorrow));
             assert.equal(open.find((f) => f.name === 'runs').value, '4', 'the draft survives the rollover too');
+            await run('succeeded', 0);
+            assert.match(statusOf(await page()), /· 1 of 45 minutes · 0 of 2 assignments/, 'the booked minutes agree with the live ones');
             await api(dee, '/pause', {});
         });
 
         // Point 4: "Do it now" at a zero or used-up limit says so and queues nothing; otherwise it starts, or says it is queued.
         await check('cap-do-now', async () => {
-            assert.match(YOU_JS, /r\.do_now && r\.do_now\.notice\) notice\(r\.do_now\.notice\)/, 'the page shows a queued notice');
             const eve = t.network.addUser('eve');
             const owner = 'user:' + eve.subject;
             const goal = (await api(eve, '/goals', { text: 'Brief me on design tools', lane: 'brief_me', every_minutes: 1440 })).json();
@@ -183,7 +230,7 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             assert.equal((await api(eve, '', { caps: { usd: 0.5, minutes: 30, runs: 1 } }, 'PATCH')).status, 200);
             const first = await api(eve, '/do-now', { goal: goal.id });
             assert.equal(first.status, 200, first.text);
-            assert.deepEqual(first.json().do_now, { goal: goal.id, started: true, notice: null });
+            assert.deepEqual(first.json().do_now, { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' });
             const id = first.json().active_task;
             const again = await api(eve, '/do-now', { goal: goal.id });
             assert.equal(again.status, 409, 'the one assignment of the day is in use');
@@ -202,7 +249,54 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             const queued = await api(eve, '/do-now', { goal: goal.id });
             assert.equal(queued.status, 200, queued.text);
             assert.equal(queued.json().do_now.started, false);
-            assert.match(queued.json().do_now.notice, /^Queued: it starts this goal when the assignment it is on now finishes\.$/);
+            assert.match(queued.json().do_now.notice, /^Queued: it starts this goal when the assignment it is on now finishes, if today’s limits still leave room\.$/);
+            // Review of ae426ddb: and it is: an older overdue goal does not go ahead of the one asked for now.
+            const overdue = (await api(eve, '/goals', { text: 'Brief me on chairs', lane: 'brief_me', every_minutes: 1440, next_due_at: new Date(clock - 3600000).toISOString() })).json();
+            assert.ok(overdue.id);
+            await tasks.updateTask(t.ctx.s, busy.json().active_task, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, busy.json().active_task));
+            clock += 2 * 60000;
+            const [next] = await t.ctx.day.tick();
+            assert.equal((await t.ctx.day.run(next)).goal_id, goal.id, 'the queued goal is the next assignment');
+            await tasks.updateTask(t.ctx.s, next, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, next));
+
+            // Review of ae426ddb: idle, and nothing could start for a reason that is not a limit (here saved runs are off):
+            // it no longer claims a start "within about a minute"; it says why, and leaves nothing queued.
+            const due = (await t.ctx.s.db.maybe('SELECT next_due_at FROM actor_day_goals WHERE id=$1', [overdue.id])).next_due_at;
+            t.ctx.checkpoints.enabled = false;
+            let stuck;
+            try { stuck = await api(eve, '/do-now', { goal: overdue.id }); } finally { t.ctx.checkpoints.enabled = true; }
+            assert.equal(stuck.status, 409, stuck.text);
+            assert.equal(stuck.json().code, 'actor.day.not_started');
+            assert.match(stuck.json().detail, /^It could not start this goal now: Your Actor cannot save its place yet\. .* Nothing is queued/);
+            assert.doesNotMatch(stuck.text, /within about a minute/);
+            const left = await t.ctx.s.db.maybe('SELECT do_now,next_due_at FROM actor_day_goals WHERE id=$1', [overdue.id]);
+            assert.deepEqual([left.do_now, String(left.next_due_at)], [false, String(due)], 'nothing is queued and the goal keeps its time');
+            assert.equal((await t.ctx.day.get(owner)).active_task, null);
+            await api(eve, '/pause', {});
+
+            // The page: a refusal is red; a later start replaces it with what happened, not red.
+            const fay = t.network.addUser('fay');
+            await api(fay, '/goals', { text: 'Brief me on lamps', lane: 'brief_me', every_minutes: 1440 });
+            assert.equal((await api(fay, '/resume', {})).status, 200);
+            const page = clientPage(fay);
+            assert.equal((await api(fay, '', { caps: { runs: 0 } }, 'PATCH')).status, 200);
+            await page.click('do-now');
+            assert.match(page.notice.textContent, /0 assignments a day/);
+            assert.equal(page.notice.red, true, 'the refusal is shown as an error');
+            assert.equal((await api(fay, '', { caps: { runs: 1 } }, 'PATCH')).status, 200);
+            await page.click('do-now');
+            assert.equal(page.notice.textContent, 'Started: it is working on this goal now.');
+            assert.equal(page.notice.red, false, 'the earlier refusal no longer shows');
+            const ran = (await t.ctx.day.get('user:' + fay.subject)).active_task;
+            await tasks.updateTask(t.ctx.s, ran, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, ran));
+            await page.click('do-now');
+            assert.match(page.notice.textContent, /assignments are used \(1 of 1\)/);
+            assert.equal(page.notice.red, true);
+            await page.click('pause');
+            assert.deepEqual([page.notice.textContent, page.notice.red], ['', false], 'any later action clears a stale refusal');
         });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();

@@ -79,9 +79,10 @@ function render(data, viewer = {}) {
     // The fields show exactly what was saved (any precision the server accepts, so $0.016 or 1.5 minutes is not rounded
     // or refused by the browser), and only the fields you change are sent (you.js), so two open tabs keep each other's
     // edits. The page's refresh replaces #ay-limits-status (today's use) and leaves an unsaved draft in the fields.
-    const caps = a.caps || {}, runsToday = Number(now.runs_today || 0);
+    // Minutes are active minutes, live while a run works (day.now), shown to a tenth and never rounded up past the limit.
+    const caps = a.caps || {}, runsToday = Number(now.runs_today || 0), minutesToday = Math.floor(Number(now.minutes_today || 0) * 10) / 10;
     const limitsHtml = '<form id="ay-limits" class="ay-limits"><h3>Daily limits</h3><div id="ay-limits-status"><p class="ay-muted">Today: ' + money(now.cost_today) + ' of ' + capMoney(caps.usd)
-        + ' · ' + runsToday + (caps.runs != null ? ' of ' + caps.runs : '') + (runsToday === 1 && caps.runs == null ? ' assignment' : ' assignments') + '. It stops for the day at the first limit it reaches.</p>'
+        + ' · ' + minutesToday + ' of ' + Number(caps.minutes || 0) + ' minutes · ' + runsToday + (caps.runs != null ? ' of ' + caps.runs : '') + (runsToday === 1 && caps.runs == null ? ' assignment' : ' assignments') + '. It stops for the day at the first limit it reaches.</p>'
         + (a.active_task ? '<p class="ay-muted">Pause it to change limits while it works.</p>' : '') + '</div><div class="ay-form-grid">'
         + input('usd', 'Money a day (USD)', 'type="number" min="0" max="1000" step="any" required inputmode="decimal" value="' + e(String(Number(caps.usd || 0))) + '"')
         + input('minutes', 'Minutes of work a day', 'type="number" min="0" max="1440" step="any" required inputmode="decimal" value="' + e(String(caps.minutes ?? '')) + '"')

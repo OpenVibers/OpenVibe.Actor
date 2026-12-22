@@ -104,7 +104,8 @@
     }
     document.addEventListener('click', handle(async ev => {
         const b = ev.target.closest('button'); if (!b || !b.closest('[data-actor-page]')) return;
-        if (b.dataset.action) { const r = await request('/' + b.dataset.action, {}); if (r.do_now && r.do_now.notice) notice(r.do_now.notice); await refresh(); }
+        // A done action replaces the last notice, so an earlier refusal never stays red over what happened since.
+        if (b.dataset.action) { const r = await request('/' + b.dataset.action, {}); notice(r.do_now ? r.do_now.notice : ''); await refresh(); }
         else if (b.hasAttribute('data-rename')) { const name = window.prompt('Your Actor’s name', $('.ay-name-button').textContent); if (name) { await request('', { name }, 'PATCH'); await refresh(); } }
         else if (b.dataset.jump) document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior:'smooth' });
         else if (b.dataset.answer || b.dataset.decline) { controlling = false; await request('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); await refresh(); }

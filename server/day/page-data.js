@@ -83,14 +83,21 @@ function createPageData(ctx, day) {
             : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');
         const busy = a.active_task;
         await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, s.iso()]);
-        await s.db.query('UPDATE actors SET next_due_at=$2 WHERE id=$1', [a.id, s.iso()]);
-        await day.tick();
+        // This person's Actor starts here and now; the answer is what happened, never a guess about the next check.
+        const out = await day.startNow(owner);
         const after = await day.now(owner);
-        const started = Boolean(after.active_task && after.active_task !== busy && (await day.run(after.active_task) || {}).goal_id === goal.id);
-        // Not started here means queued, and the person is told so.
-        return { ...after, do_now: { goal: goal.id, started, notice: started ? null : after.active_task
-            ? 'Queued: it starts this goal when the assignment it is on now finishes.'
-            : 'Queued: it starts this goal at its next check, within about a minute.' } };
+        const current = after.active_task ? await day.run(after.active_task) : null;
+        const started = Boolean(current && after.active_task !== busy && current.goal_id === goal.id);
+        if (started) return { ...after, do_now: { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' } };
+        // Busy with another assignment: this goal is the next one it takes (it comes first in pick), limits permitting.
+        if (after.active_task) return { ...after, do_now: { goal: goal.id, started: false,
+            notice: 'Queued: it starts this goal when the assignment it is on now finishes, if today’s limits still leave room.' } };
+        // Idle and it did not start: nothing is left queued, and the reason is said.
+        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [goal.id, goal.next_due_at]);
+        const fresh = await day.get(owner);
+        const limit = fresh.enabled && limitReason(fresh.caps, await day.room(fresh));
+        if (limit) fail(limit, 409, 'actor.day.limit_reached');
+        fail('It could not start this goal now' + (out.detail ? ': ' + String(out.detail).replace(/\.?$/, '.') : '.') + ' Nothing is queued; try again in a moment.', 409, 'actor.day.not_started');
     }
     async function earn(owner, body) {
         const a = await day.ensure(owner);
