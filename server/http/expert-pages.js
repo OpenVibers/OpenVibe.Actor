@@ -35,6 +35,8 @@ const { isExpertRequest, expertHostOf } = require('./expert-host');
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
 const pinOf = (v) => (/^[1-9][0-9]{0,5}$/.test(String(v == null ? '' : v)) ? Number(v) : null);
+/** PATH naming version V when V is one: a sign-in, a refusal or Back returns to the version the person was reading. */
+const pinned = (path, v) => (pinOf(v) == null ? path : `${path}?version=${pinOf(v)}`);
 const PUBLIC_CACHE = 'public, max-age=60';
 // The common tools and starts, said the way a person would (the SDK's own words are the fallback).
 const TOOL_WORDS = {
@@ -208,7 +210,8 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
         const asks = bp.asks(doc);
         const body = html`<header class="ex-head ex-head--small">${face(doc, 56)}<div class="ex-head-t"><h1>Install ${doc.name}</h1>
 <p class="ex-sum">It becomes your own agent. You can change its rules, pause it or remove it any time.</p>
-<p class="ex-meta">Version ${String(doc.version)}</p></div></header>
+<p class="ex-meta">Version ${String(doc.version)}</p>
+${Number(doc.version) < Number(row.latest) ? html`<p class="ex-note">Version ${String(row.latest)} is newer. This installs version ${String(doc.version)} and only what it may do below; version ${String(row.latest)} waits on your agent as an update until you say yes to it.</p>` : ''}</div></header>
 ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
 <form class="ex-form" method="post" action="/experts/${row.id}/install">${pinField(doc)}
 ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || i.id}${i.required ? '' : ' (optional)'}</span>
@@ -218,9 +221,9 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
-<a class="ex-btn" href="${here(req, `/experts/${row.id}`)}">Back</a></p>
+<a class="ex-btn" href="${here(req, pinned(`/experts/${row.id}`, doc.version))}">Back</a></p>
 </form>`;
-        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name, href: here(req, `/experts/${row.id}`) }, { label: 'Install' }], body }, status);
+        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name, href: here(req, pinned(`/experts/${row.id}`, doc.version)) }, { label: 'Install' }], body }, status);
     }
 
     r.get('/experts/:id/install', async (req, res) => {
@@ -233,17 +236,18 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     // Try it (plan §AD.28 item 9): a chat with a trial of this Expert (its persona, nothing it may do granted, sample
     // details for its inputs; blueprints.trial), its first message one of its starters. Nothing is installed.
     r.post('/experts/:id/try', async (req, res) => {
-        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/experts/${req.params.id}`)}`);
-        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A try must come from openvibe.actor itself.');
         const version = pinOf(req.body && req.body.version);
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(pinned(`/experts/${req.params.id}`, version))}`);
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A try must come from openvibe.actor itself.');
         const got = await load(req.params.id, version);
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const starters = Array.isArray(got.doc.starters) ? got.doc.starters : [];
         const i = Number.parseInt(String((req.body && req.body.starter) || '0'), 10);
         const start = starters[Number.isInteger(i) && i >= 0 && i < starters.length ? i : 0];
         const text = (start && start.text) || 'Hello. What can you do for me?';
-        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: got.doc.name, href: here(req, `/experts/${got.row.id}`) }],
-            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="/experts/${got.row.id}/install">Install it</a> <a class="ex-btn" href="${here(req, `/experts/${got.row.id}`)}">Back</a></p>` }, status);
+        const back = here(req, pinned(`/experts/${got.row.id}`, got.doc.version));
+        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: got.doc.name, href: back }],
+            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="${pinned(`/experts/${got.row.id}/install`, got.doc.version)}">Install it</a> <a class="ex-btn" href="${back}">Back</a></p>` }, status);
         let tried;
         try {
             tried = await blueprints.trial(s, config, owner(req), got.row.id, { username: req.viewer.username || null, version: got.doc.version });
@@ -260,16 +264,25 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     });
 
     r.post('/experts/:id/install', async (req, res) => {
-        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/experts/${req.params.id}/install`)}`);
+        const pin = pinOf(req.body && req.body.version);
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(pinned(`/experts/${req.params.id}/install`, pin))}`);
         if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('An install must come from openvibe.actor itself.');
         // The version the screen showed: its asks are the ones the person said yes to.
-        const got = await load(req.params.id, pinOf(req.body && req.body.version));
+        const got = await load(req.params.id, pin);
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const body = req.body || {};
         const inputs = {};
         for (const i of got.doc.inputs || []) {
             const v = String(body[`input_${i.id}`] || '').trim().slice(0, 200);
             if (v) inputs[i.id] = v;
+        }
+        // A yes counts only for the version its screen named. A form that names none (a page from before versions were
+        // carried) or a version that takes no new installs agrees to nothing: the newest is shown for a fresh yes.
+        if (pin == null || got.state === 'retired') {
+            const fresh = pin == null ? got : await load(req.params.id);
+            if (!fresh || fresh.doc.state === 'draft') return notFound(req, res);
+            const why = pin == null ? 'Read what it may do, then say yes.' : `Version ${pin} takes no new installs. This is version ${fresh.doc.version}: read what it may do, then say yes.`;
+            return installForm(req, res, fresh.row, fresh.doc, { error: why, inputs }, 409);
         }
         if (body.agreed !== 'all') return installForm(req, res, got.row, got.doc, { error: 'Say yes to what it may do first.', inputs }, 422);
         try {
@@ -284,4 +297,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned };

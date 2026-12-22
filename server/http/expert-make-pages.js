@@ -19,7 +19,7 @@ const { sameOrigin } = require('./principal');
 const { html, raw } = require('../render/html');
 const { send } = require('../render/layout');
 const blueprints = require('../agents/blueprints');
-const { pinOf } = require('./expert-pages');
+const { pinOf, pinned } = require('./expert-pages');
 const soulSdk = require('openvibe-sdk/agents/soul');
 const glyphs = require('openvibe-shared/glyphs');
 
@@ -181,17 +181,19 @@ ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}${said ? html
     });
 
     r.post('/experts/:id/remix', async (req, res) => {
-        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/experts/${req.params.id}`)}`);
+        // The version its page showed (plan 254), so the copy credits and holds what the person read; a sign-in or a
+        // refusal returns to that version's page.
+        const version = pinOf(req.body && req.body.version);
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(pinned(`/experts/${req.params.id}`, version))}`);
         if (refuseCross(req, res)) return;
         if (!ID.test(String(req.params.id || ''))) return page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1>` }, 404);
         try {
-            // The version its page showed (plan 254), so the copy credits and holds what the person read.
-            const made = await blueprints.remix(s, owner(req), req.params.id, { version: pinOf(req.body && req.body.version) });
+            const made = await blueprints.remix(s, owner(req), req.params.id, { version });
             if (!made) return page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1><p><a href="/experts">See all the Experts</a></p>` }, 404);
             return res.redirect(303, `/experts/${made.id || (made.row && made.row.id)}/edit?remixed=1`);
         } catch (e) {
             const said = errorOf(e);
-            if (said) return page(req, res, { title: 'Remix', body: html`<h1>Remix</h1><p class="ex-error" role="alert">${said}</p><p><a class="ex-btn" href="/experts/${req.params.id}">Back</a></p>` }, e.status >= 400 && e.status < 500 ? e.status : 422);
+            if (said) return page(req, res, { title: 'Remix', body: html`<h1>Remix</h1><p class="ex-error" role="alert">${said}</p><p><a class="ex-btn" href="${pinned(`/experts/${req.params.id}`, version)}">Back</a></p>` }, e.status >= 400 && e.status < 500 ? e.status : 422);
             throw e;
         }
     });

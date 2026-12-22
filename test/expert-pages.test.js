@@ -62,10 +62,10 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
         });
 
         await check('install: without the yes it says so and keeps the channel; with it, the person\'s own agent', async () => {
-            const no = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { input_channel: 'ada' } });
+            const no = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'ada' } });
             assert.strictEqual(no.status, 422);
             assert.ok(no.text.includes('Say yes to what it may do first.') && no.text.includes('value="ada"'));
-            const yes = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { input_channel: 'ada', agreed: 'all' } });
+            const yes = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'ada', agreed: 'all' } });
             assert.strictEqual(yes.status, 303, yes.text.slice(0, 400));
             assert.match(yes.headers.get('location'), /^\/me\/agents\/agt_[A-Za-z0-9]+\?installed=1$/);
             const row = await t.ctx.s.db.one("SELECT blueprint_id, version FROM agent_installs WHERE owner = $1", [`user:${ada.subject}`]);

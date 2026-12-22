@@ -257,6 +257,11 @@ async function install(s, config, owner, id, body = {}) {
     await s.db.query(`INSERT INTO agent_installs (agent_id, owner, blueprint_id, version, inputs, agreed, places, updates, pending, installed_at, updated_at)
         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, NULL, $9, $9)`,
     [made.row.id, owner, id, got.doc.version, JSON.stringify(inputs), JSON.stringify(keys), JSON.stringify(places), updates, now]);
+    // An install of an older version (plan 254: the one its screen showed) knows of the newer one, as an install made
+    // before it was published does: pending, never applied here, so no ask the person did not see is taken. Read after
+    // the row exists, so a publish on either side of this install leaves it pending.
+    await s.db.query(`UPDATE agent_installs SET pending = b.latest FROM agent_blueprints b
+        WHERE agent_installs.agent_id = $1 AND b.id = agent_installs.blueprint_id AND b.latest > agent_installs.version`, [made.row.id]);
     if (!got.own) await s.db.query('UPDATE agent_blueprints SET installs = installs + 1 WHERE id = $1', [id]);
     return { agent: made.row, install: await installOf(s, owner, made.row.id) };
 }
