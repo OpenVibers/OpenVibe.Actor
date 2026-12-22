@@ -79,6 +79,21 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         await t.ctx.s.db.query('UPDATE actor_day_goals SET schedule=$2::jsonb WHERE id=$1',[g.id,JSON.stringify({days:[tomorrow],start:0,end:24,zone:'UTC'})]);
         const immediate=await api('/do-now',{goal:g.id});assert.equal(immediate.status,200,immediate.text);
         const ids=[immediate.json().active_task];assert.ok(ids[0],'Do it now runs outside the usual hours');
+        // The /you Share control names the live run; the sharing API independently enforces who may read or change its audience.
+        const youLive=await t.get('/you',{as:user});
+        assert.equal(youLive.status,200,youLive.text);
+        assert.match(youLive.text,new RegExp('data-ov-share-sheet[^>]*data-kind="run"[^>]*data-id="'+ids[0]+'"'));
+        const shareUrl='/api/v1/run/'+encodeURIComponent(ids[0])+'/share';
+        const shareHdr={'x-requested-with':'ov-share'};
+        const ownerShare=await t.get(shareUrl,{as:user,headers:shareHdr});
+        assert.equal(ownerShare.status,200,ownerShare.text);
+        assert.equal(ownerShare.json().audience,'private','a new run is Only me');
+        const shareEtag=ownerShare.headers.get('etag'); assert.ok(shareEtag);
+        const outsiderShare=await t.get(shareUrl,{as:other,headers:shareHdr});
+        assert.ok(outsiderShare.status>=400,'a non-owner cannot read the share controls');
+        const outsiderPut=await t.get(shareUrl,{as:other,method:'PUT',json:{audience:'public'},headers:{...shareHdr,'if-match':shareEtag}});
+        assert.ok(outsiderPut.status>=400,'a non-owner cannot change the audience');
+        assert.equal((await t.get(shareUrl,{as:user,headers:shareHdr})).json().audience,'private','the outsider attempt left the audience private');
         const until=Date.now()+15000;let q;
         while(Date.now()<until){q=(await t.ctx.day.asks('user:'+user.subject))[0];if(q)break;await new Promise(r=>setTimeout(r,25));}
         assert.ok(q);
