@@ -91,14 +91,18 @@ function renderPage(o) {
         ? html`<nav class="crumbs" aria-label="Breadcrumbs">${o.crumbs.map((c, i) => html`${i ? ' / ' : ''}${c.href ? html`<a href="${c.href}">${c.label}</a>` : c.label}`)}</nav>`
         : '';
     const scripts = (o.sharedScripts || []).map((name) => html`<script src="${ovServe.url(name)}" defer></script>`).concat((o.scripts || []).map((rel) => html`<script src="${asset(rel)}" defer></script>`));
+    // A delayed, grid-sized Desk aside can attach its first rail before Shared's dynamic CSS arrives.
+    // Put the CSS in the head before the deferred script, using Shared's id so it is not loaded twice.
+    const styles = [...new Set(['showcase.css', ...(o.styles || [])])].map((name) =>
+        `<link${name === 'ov-scroll.css' ? ' id="ov-scroll-css"' : ''} rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n');
     return shell.page({
         name: NAME,
         lang: 'en',
-        title: o.title || `${NAME}: your agent for everything`,
+        title: o.title || `${NAME}: AI Agents That Do Your Tasks`,
         titleSuffix: o.title ? ` · ${NAME}` : '',
         siteName: NAME,
         // At most 160 characters, so search results show it whole.
-        description: o.description || 'Give a task in plain words. Actor picks the best agent for it, ours or another platform\'s, checks the answer and shows the cost and why.',
+        description: o.description || 'An AI agent that does your tasks: give work in plain words, Actor picks the best agent for it, checks the answer and shows the cost and why.',
         canonical,
         robots: o.index ? 'index, follow' : 'noindex, nofollow',
         // A page with a Markdown twin (o.agent) advertises it in the head and the Link header; the twin itself
@@ -114,7 +118,7 @@ function renderPage(o) {
 ${appIcon.headTags({ site: 'actor' })}
 <link rel="stylesheet" href="${asset('css/actor.css')}">
 <!-- The shared showcase stylesheet on every page, not only the home: inner pages use its buttons (sc-btn), and without it a sign-in button drew as a bare link (phone sweep, 2026-11-01). It is scoped to its own sc- classes. -->
-${[...new Set(['showcase.css', ...(o.styles || [])])].map((name) => `<link rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n')}
+${styles}
 ${(o.css || []).map((rel) => `<link rel="stylesheet" href="${asset(rel)}">`).join('\n')}
 ${render(scripts)}
 <meta name="ov-boost" content="actor@${esc(RELEASE)}">
