@@ -132,6 +132,23 @@
     }));
     document.addEventListener('change', handle(async ev => {
         const n = ev.target;
+        if (n.id === 'ay-brain-goal') {
+            // The Brain sheet shows the selected goal's own override, or the Actor's saved choice when "Your Actor"
+            // is picked (and the goal has no override). Both Link labels are the same choice.
+            const option = n.options[n.selectedIndex];
+            const target = (option && option.dataset.brainOverride) || n.dataset.actorBrain || 'auto';
+            const same = (a, b) => a === b || (a === 'own:link' && b === 'own:node') || (a === 'own:node' && b === 'own:link');
+            for (const b of document.querySelectorAll('#ay-brain [data-brain]')) {
+                b.querySelector('[aria-label="Selected"]')?.remove();
+                if (same(b.dataset.brain, target)) {
+                    const mark = document.createElement('span');
+                    mark.setAttribute('aria-label', 'Selected');
+                    mark.textContent = '✓';
+                    b.append(mark);
+                }
+            }
+            return;
+        }
         if (n.dataset.goalToggle) { await request('/goals/' + n.dataset.goalToggle, { enabled:n.checked }, 'PATCH'); await refresh(); }
         if (n.hasAttribute('data-adult')) { await request('', { adult_opt_in:n.checked }, 'PATCH'); $('#ay-brain').close(); await refresh(); }
     }));
