@@ -7,6 +7,25 @@ const emptyDirection = () => ({ implementation_requested: false, target_basis: '
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
 const FEED_REVIEW = 'A request from the Feed waits for your review: nothing was started and no model has read it. Feed requests never start work on their own.';
+// A Feed request waits for review this long at most; then its text, its link and its Thread go, as when the owner
+// stops taking that site in. What stays is a minimal audit row: when a request was held and why it was removed.
+const FEED_REVIEW_RETENTION_DAYS = 14;
+const FEED_REVIEW_RETENTION_MS = FEED_REVIEW_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const FEED_REMOVED = Object.freeze({
+    source_turned_off: 'A request from the Feed was removed unread: you stopped taking that site in.',
+    expired: `A request from the Feed was removed unread after ${FEED_REVIEW_RETENTION_DAYS} days.`,
+});
+/**
+ * The audit row left of a held Feed request once its text is gone: the same shape as any observe record, with no
+ * Thread, no Trigger id, no link and no words from the post, only when it was held, when it went and why.
+ */
+function minimalReview(record, why, at) {
+    const reason = FEED_REMOVED[why] || FEED_REMOVED.source_turned_off;
+    return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
+        gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false, scope: null,
+        direction: emptyDirection(), rule_assessments: [], would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS },
+        demoted_rules: [], reason, review: { source: 'feed', links: [], removed: why in FEED_REMOVED ? why : 'source_turned_off', removed_at: at } };
+}
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
 // a destination that never takes a reply must not be retried on the doubling schedule forever.
@@ -16,9 +35,11 @@ function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
         // S5: what each lane would have done, and every promotion/demotion with its reason (mirrored to SQL by service.js).
         observe: [], observe_seq: 0, lane_changes: [], lane_seq: 0,
+        // S6: session-level read accounting — every read() that consumed new input (mirrored to SQL by service.js).
+        reads: [], read_seq: 0,
         // Triggers whose origin grants no authority (the Feed): kept with the aggregate, so a later Source change
         // never turns them into ordinary requests.
-        review_only: {} };
+        review_only: {}, review_until: {} };
 }
 // All methods are synchronous. The repository loads and locks an agent's aggregate, invokes exactly one command,
 // then commits its state and outbox together. No model, timer, promise or network port is reachable here.
@@ -28,8 +49,13 @@ class Engine {
         this.estimate = typeof estimate === 'function' ? estimate : () => NO_ESTIMATE;
         // Rows written before S5 have no observe state; they gain it on their next command.
         this.s.observe ||= []; this.s.observe_seq ||= 0; this.s.lane_changes ||= []; this.s.lane_seq ||= 0;
-        this.s.review_only ||= {};
+        this.s.reads ||= []; this.s.read_seq ||= 0;
+        this.s.review_only ||= {}; this.s.review_until ||= {};
         for (const [id, t] of Object.entries(this.s.triggers || {})) if (this.s.sources[t.source]?.kind === 'feed') this.s.review_only[id] ||= 'feed';
+        // Every held Feed request has an end; one kept before the bound existed gets the full window from now.
+        for (const id of Object.keys(this.s.review_only)) if (!Number.isFinite(this.s.review_until[id])) this.s.review_until[id] = this.now + FEED_REVIEW_RETENTION_MS;
+        // The held requests this command removed, with why (not stored): service.js trims their SQL audit rows too.
+        this.droppedReview = new Map();
     }
     /** The Trigger ids among these that only the owner may take further (the Feed); no assessor or worker reads them. */
     reviewOnly(ids) {
@@ -54,25 +80,55 @@ class Engine {
         return { decision, observe };
     }
     /**
-     * A Feed request's text is kept only while its Source still takes that site in: when the owner turns the Source
-     * off, removes it or the site, the Triggers go, with their pending places and any work that carries them.
+     * A Feed request's text is kept only while its Source still takes that site in, and never past its review window:
+     * when the owner turns the Source off, removes it or the site, or the request waited FEED_REVIEW_RETENTION_DAYS,
+     * the Trigger goes with its pending places, any work that carries it, its decisions, its Thread and the link in
+     * its observe record. What is left is the minimal audit row (minimalReview).
      */
     dropLapsedReview() {
         const optedIn = (t) => {
             const src = t && this.s.sources[t.source];
             return !!src && src.kind === 'feed' && src.enabled === true && src.scopes.includes(t.source_scope) && (src.receive_all || []).includes(t.source_scope);
         };
-        const drop = new Set(Object.keys(this.s.review_only).filter(id => !optedIn(this.s.triggers[id])));
-        if (!drop.size) return [];
+        const why = new Map();
+        for (const id of Object.keys(this.s.review_only)) {
+            if (!optedIn(this.s.triggers[id])) why.set(id, 'source_turned_off');
+            else if (!(this.now < this.s.review_until[id])) why.set(id, 'expired');
+        }
+        if (!why.size) return [];
+        const drop = new Set(why.keys());
+        const hits = (ids) => (ids || []).some(id => drop.has(id));
         const carries = (w) => [...(Array.isArray(w.payload?.triggers) ? w.payload.triggers : []), w.payload?.trigger].some(t => t && drop.has(t.id));
-        for (const th of Object.values(this.s.threads)) {
-            if (th.evaluation && th.evaluation.ids.some(id => drop.has(id))) this.finish(th, 'ignore', { reason: 'source_turned_off' });
+        const touched = new Set();
+        for (const [key, th] of Object.entries(this.s.threads)) {
+            if (hits(th.pending) || hits(th.triggers) || hits(th.evaluation?.ids)) touched.add(key);
+            if (th.evaluation && hits(th.evaluation.ids)) {
+                const evalId = th.evaluation.id; th.evaluation = null;
+                for (const w of this.s.work) if (w.key === `candidate:${evalId}` && w.state !== 'done') { w.state = 'dropped'; w.reason = 'source_turned_off'; w.finished_at = this.now; }
+            }
             th.pending = th.pending.filter(id => !drop.has(id));
             if (th.triggers) th.triggers = th.triggers.filter(id => !drop.has(id));
         }
         this.s.work = this.s.work.filter(w => !carries(w));
         for (const m of Object.values(this.s.meta)) m.owned = m.owned.filter(id => !drop.has(id));
-        for (const id of drop) { delete this.s.triggers[id]; delete this.s.review_only[id]; }
+        // Decisions name the request; they go with it (deleteTicket in service.js does the same for ended work).
+        this.s.decisions = this.s.decisions.filter(d => !hits(d.trigger_ids));
+        const decisionIds = new Set(this.s.decisions.map(d => d.id));
+        for (const [key, th] of Object.entries(this.s.threads)) {
+            if (!touched.has(key) && !(th.history || []).some(id => !decisionIds.has(id))) continue;
+            touched.add(key);
+            th.history = (th.history || []).filter(id => decisionIds.has(id));
+            if (th.last_trigger_id && drop.has(th.last_trigger_id)) delete th.last_trigger_id;
+            const empty = !th.pending.length && !(th.triggers || []).length && !th.evaluation && !Object.keys(th.subscriptions || {}).length && !th.history.length;
+            if (empty) delete this.s.threads[key];
+        }
+        // The observe record keeps only when it was held and why it went: no Thread, no Trigger id, no link.
+        const at = this.iso();
+        this.s.observe = this.s.observe.map(r => r.review && hits(r.trigger_ids) ? minimalReview(r, why.get(r.trigger_ids.find(id => drop.has(id))), at) : r);
+        for (const id of drop) {
+            delete this.s.triggers[id]; delete this.s.review_only[id]; delete this.s.review_until[id]; delete this.s.accepted[id];
+            this.droppedReview.set(id, why.get(id));
+        }
         return [...drop];
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
@@ -197,7 +253,7 @@ class Engine {
         this.s.triggers[t.id] = copy(t);
         // The Feed grants no authority: its Triggers are marked for the owner's review for as long as they are kept.
         const held = source.kind === 'feed';
-        if (held) this.s.review_only[t.id] = source.kind;
+        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = this.now + FEED_REVIEW_RETENTION_MS; }
         const reached = new Map();
         for (const key of t.threads) {
             const th = this.thread(key);
@@ -215,7 +271,7 @@ class Engine {
             if (k.state === 'ended') {
                 if (t.actor.kind !== 'person' || !own) continue;
                 if (!revalidate(k, m, this.s.triggers[k.trigger_id], this.s.policy, this.s.sources)) { m.revoked = true; continue; }
-                k.state = 'open'; k.stage = 'working/queued';
+                this.reopen(k, m);
                 this.enqueue('launch', `resume:${id}:${t.id}`, { ticket: k, recovery: 'Check existing work before repeating any outside action.' }, `worker:${id}`);
             }
             if (t.actor.kind === 'person' && own) m.owned.push(t.id);
@@ -333,7 +389,7 @@ class Engine {
             this.validate('agent.ticket', ticket);
             this.s.tickets[ticket.id] = ticket;
             for (const id of e.ids) this.s.accepted[id] = ticket.id;
-            this.s.meta[ticket.id] = { basis: e.basis, created_at: this.iso(), owned: [], handbacks: [], read: [], reports: [], tasks: [] };
+            this.s.meta[ticket.id] = { basis: e.basis, created_at: this.iso(), owned: [t.id], handbacks: [], read: [], reports: [], tasks: [] };
             for (const key of t.threads) this.thread(key).subscriptions[ticket.id] = 'origin';
             this.enqueue('launch', `launch:${ticket.id}`, { ticket, triggers: e.ids.map(id => this.s.triggers[id]) }, `worker:${ticket.id}`);
         }
@@ -345,13 +401,98 @@ class Engine {
         }
         return { decision: finished, ...(ticket ? { ticket } : {}), ...(observe ? { observe } : {}) };
     }
-    /** An executor port bound the Ticket to the task that runs it (the last run of a follow-up is the current one). */
-    bind({ ticket_id, task_id }) {
+
+    reopen(k, m) {
+        k.state = 'open';
+        k.stage = 'working/queued';
+        m.active_tasks = [];
+        m.resume_seq = this.s.seq;
+        delete m.round_terminal;
+    }
+
+    activeTasks(m) {
+        return m.active_tasks ||= [...new Set([...(m.tasks || []), m.task_id].filter(id => id && !(m.spent_tasks || []).includes(id)))];
+    }
+
+    assignmentInput(ticketId, work) {
+        if (work?.conversation !== 'worker:' + ticketId) return null;
+        if (work.kind === 'launch' && work.payload.ticket?.id === ticketId) return work.payload.ticket.trigger_id;
+        if (work.kind === 'input' && work.payload.ticket_id === ticketId && !work.payload.context_only) return work.payload.trigger?.id || null;
+        return null;
+    }
+
+    assignmentWork(ticketId) {
+        return this.s.work.filter(w => this.assignmentInput(ticketId, w));
+    }
+
+    inCurrentRound(meta, work) {
+        return !meta.resume_seq || Number(work.id.split('_').at(-1)) > meta.resume_seq;
+    }
+
+    /** Complete the current round after both its assignments and their delivery claims are resolved. */
+    finishRound(k, m, work = this.assignmentWork(k.id)) {
+        if (k.state !== 'open' || !m.round_terminal || this.activeTasks(m).length) return;
+        if (work.some(w => this.inCurrentRound(m, w) && !['done', 'dropped'].includes(w.state))) return;
+        const { key, report_index } = m.round_terminal;
+        const report = m.reports[report_index];
+        if (REPORT_STAGES[report.state]) k.stage = REPORT_STAGES[report.state];
+        this.end({ ticket_id: k.id, reason: 'report:' + report.state });
+        const source = k.mandate.actor.source;
+        if (key && own(this.s.sources, source)) {
+            this.reply({ ticket_id: k.id, source, conversation: k.mandate.source_scope, key,
+                text: report.state === 'ready' ? clip(report.summary, 500) : 'I stopped: ' + clip(report.summary, 500) });
+        }
+    }
+
+    /** Called only by the runtime completion port, under the aggregate lock. */
+    taskCompleted({ ticket_id, task_id, report, spent_usd, trigger_ids, work_id, linked }) {
+        const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
+        if (!k || !m || !text(task_id)) return null;
+        if (!linked && m.task_id !== task_id && !(m.tasks || []).includes(task_id)) return null;
+        if ((m.spent_tasks || []).includes(task_id)) return null;
+
+        // The assignment transaction stores one exact input. Legacy empty bindings need a
+        // matching work key or the sole initial launch; a batch of accepted inputs proves neither.
+        const taskWork = this.assignmentWork(ticket_id);
+        const bound = taskWork.find(w => w.id === work_id) || taskWork.find(w => w.task_id === task_id);
+        const first = !m.resume_seq && taskWork.length === 1 && taskWork[0].kind === 'launch'
+            && new Set([...(m.tasks || []), m.task_id, task_id].filter(Boolean)).size === 1 ? taskWork[0] : null;
+        const work = bound || first;
+        const inputs = Array.isArray(trigger_ids) ? trigger_ids : [];
+        const id = this.assignmentInput(ticket_id, work) || (linked && inputs.length === 1 ? inputs[0] : null);
+        const matchesBinding = !inputs.length || inputs.includes(id);
+        const read = report.state === 'ready' && id && matchesBinding && this.canRead(m, id) ? [id] : [];
+
+        const active = this.activeTasks(m);
+        const current = k.state === 'open' && (work ? this.inCurrentRound(m, work) : active.includes(task_id) || (!m.resume_seq && linked));
+        if (work) work.completed_task = task_id; // a late start refusal cannot contradict a real completion
+        m.active_tasks = active.filter(id => id !== task_id);
+        const out = this.recordReport({ ticket_id, report, spent_usd, task_id }, { end: false, showStage: false, read });
+        if (current) {
+            m.round_terminal = { key: 'report:' + task_id, report_index: m.reports.length - 1 };
+            this.finishRound(k, m, taskWork);
+        }
+        return out;
+    }
+
+    /** Bind only the claim's own round; a delayed adapter never becomes the newer round's active task. */
+    bind({ ticket_id, task_id, work_id }) {
         const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
         assert(k && m && text(task_id), 'Unknown Ticket or task');
-        m.task_id = task_id;
+        const active = this.activeTasks(m);
+        const work = this.s.work.find(w => w.id === work_id && this.assignmentInput(ticket_id, w));
+        if (work && !work.task_id) work.task_id = task_id;
         m.tasks ||= [];
-        if (!m.tasks.includes(task_id)) m.tasks.push(task_id);
+        if (!m.tasks.includes(task_id)) {
+            m.tasks.push(task_id);
+            const current = work ? this.inCurrentRound(m, work) && work.state !== 'dropped' : !work_id && !m.resume_seq;
+            if (k.state === 'open' && current) {
+                // The newest task is the next input's parent, even when its completion arrived first:
+                // a follow-up must continue from the answer that task already gave.
+                m.task_id = task_id;
+                if (!(m.spent_tasks || []).includes(task_id) && !active.includes(task_id)) active.push(task_id);
+            }
+        }
         return k;
     }
     /** Record one agent.report@1 on the Ticket; a terminal report may end it. */
@@ -359,6 +500,11 @@ class Engine {
         const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
         assert(k && m && report && typeof report === 'object' && !Array.isArray(report), 'Report needs an open Ticket');
         assert(k.state === 'open', 'Ticket has ended');
+        if (read_trigger_ids.length) this.checkRead(ticket_id, m, read_trigger_ids);
+        return this.recordReport({ ticket_id, report, spent_usd, task_id }, { end, showStage: true, read: read_trigger_ids });
+    }
+    recordReport({ ticket_id, report, spent_usd, task_id }, { end, showStage, read }) {
+        const k = this.s.tickets[ticket_id], m = this.s.meta[ticket_id];
         assert(Number.isFinite(Number(spent_usd)) && Number(spent_usd) >= 0, 'Invalid spend');
         m.spent_tasks ||= [];
         // A retried task end reports once: the spend stays the task's own, not a second copy.
@@ -369,9 +515,9 @@ class Engine {
         m.reports ||= [];
         m.reports.push(r);
         // A completed executor turn claims only inputs bound to this task, atomically with its report.
-        if (read_trigger_ids.length) this.read({ ticket_id, trigger_ids: read_trigger_ids });
+        if (read.length) this.recordReads(ticket_id, m, read);
         m.spent_usd = round(Number(m.spent_usd || 0) + Number(spent_usd || 0));
-        if (REPORT_STAGES[r.state]) k.stage = REPORT_STAGES[r.state];
+        if (showStage && REPORT_STAGES[r.state]) k.stage = REPORT_STAGES[r.state];
         // The mandate's budget is a cap, not advice: a spent budget puts the lane that produced the Ticket back in
         // observe, with the number said in words, and the owner decides whether to promote it again.
         const budget = Number(k.mandate && k.mandate.budget && k.mandate.budget.usd) || 0;
@@ -399,7 +545,7 @@ class Engine {
         assert(!m.stopped && !m.revoked && !m.handbacks.some(h => h.trigger_id === trigger_id) && !this.owners(trigger_id).length, 'Message cannot be attached');
         assert(k.state === 'open' || revalidate(k, m, this.s.triggers[k.trigger_id], this.s.policy, this.s.sources), 'Mandate no longer holds');
         for (const key of t.threads) { this.thread(key).subscriptions[ticket_id] = 'attached'; if (!k.threads.includes(key)) k.threads.push(key); }
-        if (k.state === 'ended') { k.state = 'open'; this.enqueue('launch', `resume:${ticket_id}:${trigger_id}`, { ticket: k }, `worker:${ticket_id}`); }
+        if (k.state === 'ended') { this.reopen(k, m); this.enqueue('launch', `resume:${ticket_id}:${trigger_id}`, { ticket: k }, `worker:${ticket_id}`); }
         m.owned.push(trigger_id);
         for (const th of Object.values(this.s.threads)) {
             th.pending = th.pending.filter(id => id !== trigger_id);
@@ -424,16 +570,39 @@ class Engine {
         const m = own(this.s.meta, ticket_id);
         assert(m && text(reason), 'Hand-back needs a Ticket and reason');
         if (m.handbacks.some(h => h.trigger_id === trigger_id) || !m.owned.includes(trigger_id)) return false;
+        // An accepted request is this Ticket's decision, not an open input: queue() would never route it
+        // again, so handing it back would report success while nothing reassesses it. End the Ticket instead.
+        if (Object.hasOwn(this.s.accepted, trigger_id)) return false;
         m.handbacks.push({ ticket_id, trigger_id, reason, at: this.now });
         m.owned = m.owned.filter(id => id !== trigger_id);
         this.queue(own(this.s.triggers, trigger_id));
         return true;
     }
-    read({ ticket_id, trigger_ids }) {
+    canRead(m, id) {
+        return !m.stopped && !m.revoked && own(this.s.triggers, id) && !m.handbacks.some(h => h.trigger_id === id);
+    }
+    checkRead(ticket_id, m, ids, work_id) {
+        assert(Array.isArray(ids), 'Read needs trigger ids');
+        // Only an input whose start produced a task was handed to the worker: a queued or refused
+        // start has no task, so it can never be claimed as read.
+        const assigned = new Set(this.assignmentWork(ticket_id)
+            .filter(w => (!work_id || w.id === work_id) && (w.task_id || w.completed_task))
+            .map(w => this.assignmentInput(ticket_id, w)));
+        for (const id of ids) assert(assigned.has(id) && this.canRead(m, id), 'Worker did not own input');
+    }
+    read({ ticket_id, trigger_ids, work_id }) {
         const m = own(this.s.meta, ticket_id); assert(m, 'Unknown Ticket');
-        assert(Array.isArray(trigger_ids), 'Read needs trigger ids');
-        // Worker calls this after a report/turn end, not merely after transport delivery.
-        for (const id of trigger_ids) { assert(m.owned.includes(id), 'Worker did not own input'); if (!m.read.includes(id)) m.read.push(id); }
+        this.checkRead(ticket_id, m, trigger_ids, work_id);
+        return this.recordReads(ticket_id, m, trigger_ids);
+    }
+    recordReads(ticket_id, m, trigger_ids) {
+        const newly = [];
+        for (const id of trigger_ids) if (!m.read.includes(id)) { m.read.push(id); newly.push(id); }
+        if (newly.length) {
+            const seq = ++this.s.read_seq;
+            this.s.reads.push({ id: `read_${seq}`, seq, at: this.iso(), ticket_id, trigger_ids: newly });
+            if (this.s.reads.length > 500) this.s.reads.splice(0, this.s.reads.length - 500);
+        }
         return true;
     }
     end({ ticket_id, reason = 'completed', person = false }) {
@@ -512,20 +681,24 @@ class Engine {
         }
         return null;
     }
-    settle({ id, claim, ok, permanent_reason }) {
+    settle({ id, claim, ok, permanent_reason, assignment_failure }) {
         const w = this.s.work.find(x => x.id === id);
         assert(w && w.claim === claim, 'Stale work claim');
         if (w.state === 'dropped') return w;
         assert(w.state === 'running', 'Stale work claim');
-        if (ok) {
+        if (ok || w.completed_task) {
             w.state = 'done'; w.finished_at = this.now; delete w.last_error;
-            if (w.kind === 'input') {
-                const k = this.s.tickets[w.payload.ticket_id];
-                if (k?.state === 'open' && k.stage === 'person/delivery') k.stage = 'working';
-            }
-            if (w.kind === 'launch') {
-                const k = this.s.tickets[w.payload.ticket.id];
-                if (k?.state === 'open') k.stage = 'working';
+            const ticketId = w.payload.ticket?.id || w.payload.ticket_id;
+            const k = own(this.s.tickets, ticketId), m = own(this.s.meta, ticketId);
+            if (k?.state === 'open' && this.assignmentInput(ticketId, w) && this.inCurrentRound(m, w)) {
+                if (assignment_failure && !w.task_id && !w.completed_task) {
+                    this.recordReport({ ticket_id: ticketId, report: assignment_failure, spent_usd: 0, task_id: null },
+                        { end: false, showStage: false, read: [] });
+                    // Start refusals belong in the owner's report, not in the source conversation.
+                    // A real sibling's result still controls the stage and terminal reply.
+                    if (!m.round_terminal?.key) m.round_terminal = { report_index: m.reports.length - 1 };
+                } else if (w.kind === 'launch' || k.stage === 'person/delivery') k.stage = 'working';
+                this.finishRound(k, m);
             }
             if (['route', 'assess'].includes(w.kind)) this.delivered({ evaluation: w.payload.evaluation.id });
         } else if (permanent_reason) {
@@ -544,7 +717,7 @@ class Engine {
                 w.state = 'pending'; w.last_error = 'delivery_failed';
                 if (w.kind === 'input') {
                     const k = this.s.tickets[w.payload.ticket_id];
-                    if (k?.state === 'open') k.stage = 'person/delivery';
+                    if (k?.state === 'open' && this.assignmentInput(k.id, w) && this.inCurrentRound(this.s.meta[k.id], w)) k.stage = 'person/delivery';
                 }
                 w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
             }
@@ -552,4 +725,4 @@ class Engine {
         return w;
     }
 }
-module.exports = { Engine, initial, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS };
+module.exports = { Engine, initial, minimalReview, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS, FEED_REVIEW_RETENTION_MS };

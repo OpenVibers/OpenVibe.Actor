@@ -108,6 +108,8 @@ function tick(engine) {
         // One occurrence per pass. Catch-up is ordered and bounded; no waiting inside Eval.
         if (s.interval_ms) s.due += s.interval_ms; else s.finished = true;
     }
+    // A held Feed request never outlives its review window (engine.js dropLapsedReview): this pass is its clock.
+    engine.dropLapsedReview();
     engine.expire();
     for (const thread of Object.keys(engine.s.threads)) engine.start({ thread });
 }

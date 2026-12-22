@@ -7,7 +7,7 @@
  */
 const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
-const { Engine, initial } = require('../server/fabric/engine');
+const { Engine, initial, FEED_REVIEW_RETENTION_MS } = require('../server/fabric/engine');
 const { createFabric } = require('../server/fabric/service');
 const { createFabricAdapters } = require('../server/fabric/adapters');
 const { createFeedReader } = require('../server/fabric/feed-read');
@@ -146,15 +146,15 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
     await check('the Feed read goes only to the configured Network, on a fixed path, with no credentials and no redirect', async () => {
         const seen = [];
         const items = Array.from({ length: 70 }, (_, i) => card(`n${i}`));
-        const ok = (body) => ({ ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(body) });
+        const ok = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
         const read = createFeedReader({ networkUrl: 'http://127.0.0.1:4000/', fetchImpl: async (url, init) => { seen.push({ url, init }); return ok({ items }); } });
         const got = await read();
         assert.equal(got.length, 50, 'at most 50 cards');
         assert.equal(seen[0].url, 'http://127.0.0.1:4000/api/v1/feed?kind=post&limit=50');
         assert.equal(seen[0].init.method, 'GET'); assert.equal(seen[0].init.redirect, 'error'); assert.equal(seen[0].init.credentials, 'omit');
         assert.deepEqual(Object.keys(seen[0].init.headers), ['Accept'], 'no Authorization, no cookie');
-        await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => ({ ok: false, status: 503 }) })(), /503/);
-        await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => ({ ok: true, status: 200, headers: new Map([['content-length', String(2 * 1024 * 1024)]]), text: async () => '{}' }) })(), /too much/);
+        await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => new Response('down', { status: 503 }) })(), /503/);
+        await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => new Response('{}', { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } }) })(), /too much/);
         await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => ok({ items, pad: 'x'.repeat(1024 * 1024) }) })(), /too much/);
         for (const bad of ['http://u:p@127.0.0.1:4000', 'http://127.0.0.1:4000/?next=x', 'file:///etc', '']) {
             let called = false;
@@ -162,6 +162,75 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             assert.equal(called, false, `nothing requested for ${bad || 'no base'}`);
         }
         assert.deepEqual(await createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => ok({ nope: 1 }) })(), []);
+    });
+
+    await check('the Feed read is bounded as it streams: an answer without a length is cut off at 1 MB, not read whole', async () => {
+        // 64 KB chunks up to 4 MB, no content-length: the reader must stop pulling once it is past 1 MB.
+        const CHUNK = 64 * 1024, CHUNKS = 64;
+        let pulled = 0, cancelled = false;
+        const stream = () => new ReadableStream({
+            pull(c) { if (pulled >= CHUNKS) { c.close(); return; } pulled++; c.enqueue(new Uint8Array(CHUNK).fill(0x20)); },
+            cancel() { cancelled = true; },
+        }, { highWaterMark: 0 });
+        const body = stream();
+        // A reader that buffered the whole answer (text()) would drain all 64 chunks before refusing it.
+        const res = { ok: true, status: 200, headers: new Headers(), body, text: async () => new Response(body).text() };
+        await assert.rejects(createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => res })(), /too much/);
+        assert(pulled <= Math.ceil((1024 * 1024) / CHUNK) + 2, `stopped after ${pulled} of ${CHUNKS} chunks`);
+        assert.equal(cancelled, true, 'the rest of the answer is cancelled, not read');
+        // An answer of exactly 1 MB, in pieces, is still read.
+        const exact = JSON.stringify({ items: [card('fits')] }).padEnd(1024 * 1024, ' ');
+        const pieces = new ReadableStream({ start(c) { for (let i = 0; i < exact.length; i += 1000) c.enqueue(new TextEncoder().encode(exact.slice(i, i + 1000))); c.close(); } });
+        const got = await createFeedReader({ networkUrl: 'http://127.0.0.1:4000', fetchImpl: async () => new Response(pieces, { status: 200 }) })();
+        assert.deepEqual(got.map(c => c.id), ['f:community:post:fits']);
+    });
+    await check('fabric-feed::retention-and-revocation: a held Feed request has a finite life, and opting out leaves only a minimal audit row', async () => {
+        const DAY = 24 * 60 * 60 * 1000;
+        assert(FEED_REVIEW_RETENTION_MS > 0 && FEED_REVIEW_RETENTION_MS <= 30 * DAY, 'a finite review window');
+        const gone = (e, id) => {
+            const all = JSON.stringify(e.s);
+            assert(!all.includes('dark mode toggle'), 'no words from the post are left');
+            assert(!all.includes('openvibe.community/p/'), 'no link to the post is left');
+            assert(!all.includes(id), 'no Trigger id is left');
+            assert.deepEqual(e.s.review_only, {}); assert.deepEqual(e.s.review_until, {});
+            assert.deepEqual(e.s.threads, {}, 'the Thread goes with it');
+            assert(!e.s.decisions.length, 'no decision names it');
+        };
+        const held = () => {
+            const e = engine();
+            sources.receiveEvent(e, feedEvent(card('kept')));
+            const t = Object.values(e.s.triggers)[0];
+            e.start({ thread: t.threads[0] });
+            assert.deepEqual(e.s.observe.at(-1).review.links, ['https://openvibe.community/p/kept']);
+            return { e, t };
+        };
+        // Retention: kept while the window runs, gone at its end, by the fabric's own tick.
+        {
+            const { e, t } = held();
+            e.now += FEED_REVIEW_RETENTION_MS - 1000; sources.tick(e);
+            assert(e.s.triggers[t.id], 'still waiting for review inside the window');
+            e.now += 1000; sources.tick(e);
+            gone(e, t.id);
+            const o = e.s.observe.at(-1);
+            assert.equal(o.review.removed, 'expired'); assert.deepEqual(o.review.links, []); assert.equal(o.thread, null);
+            assert.deepEqual(o.trigger_ids, []); assert.match(o.reason, /removed unread after \d+ days/);
+        }
+        // Revocation: turning the Source off drops the linked content of the observe record too.
+        {
+            const { e, t } = held();
+            const c = cfg(); c.sources.feed.enabled = false;
+            e.configure({ sources: c.sources });
+            gone(e, t.id);
+            assert.equal(e.s.observe.at(-1).review.removed, 'source_turned_off');
+            assert.equal(e.droppedReview.get(t.id), 'source_turned_off', 'the SQL copy is trimmed in the same command');
+        }
+        // A request kept before the window existed gets the full window from the first command that loads it.
+        {
+            const { e, t } = held();
+            delete e.s.review_until[t.id];
+            const later = new Engine(e.s, { now: e.now + DAY });
+            assert.equal(later.s.review_until[t.id], e.now + DAY + FEED_REVIEW_RETENTION_MS);
+        }
     });
 
     const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' } });
@@ -227,6 +296,42 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             assert.deepEqual(out.map(r => r.status), ['stored']);
             snap = await g.snapshot(owner, agent);
             assert.deepEqual(Object.values(snap.state.triggers).filter(x => x.source === 'feed').map(x => x.read_pointer), ['https://openvibe.community/p/after']);
+        });
+        await check('fabric-feed::retention-and-revocation in SQL: the stored observe rows lose the post\'s link at the window\'s end and on opt-out', async () => {
+            let clock = Date.parse('2027-02-01T10:00:00.000Z');
+            const timed = { ...s, now: () => clock, iso: () => new Date(clock).toISOString() };
+            const g = createFabric({ s: timed, enabled: true, readFeed: async () => [] });
+            const owner = `user:${A}`;
+            const c = cfg(); delete c.sources.feed.since;
+            await g.command(owner, agent, 'configure', { sources: { feed: { ...c.sources.feed, enabled: false } } });
+            await g.command(owner, agent, 'configure', c);
+            const rowsFor = async (link) => (await s.db.many('SELECT thread, record FROM actor_fabric_observe WHERE agent_id = $1 AND owner = $2', [agent, owner]))
+                .filter(r => JSON.stringify(r.record).includes(link));
+            const audit = async (why) => (await g.observe(owner, agent, { limit: 200 })).filter(o => o.review?.removed === why);
+            // Held at 10:30, still kept inside the window, removed at its end by the tick.
+            assert.deepEqual((await g.onFeedItems([card('aged', { at: '2027-02-01T10:30:00.000Z' })])).map(r => r.status), ['stored']);
+            await g.tick();
+            assert.equal((await rowsFor('https://openvibe.community/p/aged')).length, 1, 'the held request is in the owner\'s observe list');
+            clock += FEED_REVIEW_RETENTION_MS - 60_000; await g.tick();
+            assert.equal((await rowsFor('https://openvibe.community/p/aged')).length, 1);
+            clock += 60_000; await g.tick();
+            assert.deepEqual(await rowsFor('https://openvibe.community/p/aged'), [], 'the stored link is gone');
+            let snap = await g.snapshot(owner, agent);
+            assert(!JSON.stringify(snap.state).includes('openvibe.community/p/aged'));
+            const expired = await audit('expired');
+            assert.equal(expired.length, 1); assert.equal(expired[0].thread, null); assert.deepEqual(expired[0].trigger_ids, []);
+            // Opting out trims the stored row of a request still waiting.
+            assert.deepEqual((await g.onFeedItems([card('revoked', { at: new Date(clock + 60_000).toISOString() })])).map(r => r.status), ['stored']);
+            await g.tick();
+            assert.equal((await rowsFor('https://openvibe.community/p/revoked')).length, 1);
+            const offBefore = (await audit('source_turned_off')).length;
+            await g.command(owner, agent, 'configure', { sources: { feed: { ...c.sources.feed, enabled: false } } });
+            assert.deepEqual(await rowsFor('https://openvibe.community/p/revoked'), [], 'opting out leaves no link in SQL');
+            const thread = await s.db.many('SELECT thread FROM actor_fabric_observe WHERE agent_id = $1 AND jsonb_exists(record, \'review\') AND thread IS NOT NULL', [agent]);
+            assert.deepEqual(thread, [], 'no stored row keeps the Feed Thread');
+            assert.equal((await audit('source_turned_off')).length, offBefore + 1, 'one minimal audit row for the request removed');
+            snap = await g.snapshot(owner, agent);
+            assert(!JSON.stringify(snap.state).includes('dark mode toggle'));
         });
     } finally { await t.close(); }
     done();
