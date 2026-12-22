@@ -7,7 +7,7 @@
  *   getAnswering({ person, agentId })           → mail.inbox-answering@1 (the switch, off by default)
  *   setAnswering({ person, agentId, enabled })  → mail.inbox-answering@1 after the person's decision
  *   getMessage({ person, agentId, messageId })  → mail.agent-inbox-message@1 | null
- *   reply({ person, agentId, messageId, body }) → mail.agent-reply-result@1 (+ a code on the closed case)
+ *   reply({ person, agentId, messageId, body, idempotencyKey? }) → mail.agent-reply-result@1 (+ a code on the closed case)
  *   canSendOutside()                            → whether Mail may send outside OpenVibe at all
  *
  * All are loopback calls under Actor's own service token (audience openvibe.mail, the capabilities
@@ -68,7 +68,7 @@ function createMailClient({ config, fetchImpl = globalThis.fetch, tokens: tokens
         ownsSender: (args) => call('GET', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/own-sender?address=${encodeURIComponent(args.address)}`, { person: args.person }),
         reply: (args) => call('POST', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/reply`, {
             person: args.person,
-            body: { message_id: args.messageId, body: args.body, ...(args.to ? { to: args.to } : {}) },
+            body: { message_id: args.messageId, body: args.body, ...(args.to ? { to: args.to } : {}), ...(args.idempotencyKey ? { idempotency_key: args.idempotencyKey } : {}) },
         }),
         /** Make the agent's inbox (idempotent) and answer { agent_inbox } — the address the page shows. */
         ensureInbox: (args) => call('POST', `/internal/mail/agents/${encodeURIComponent(args.agentId)}/inbox`, { person: args.person }),
