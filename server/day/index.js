@@ -150,6 +150,7 @@ function createDay(ctx) {
             const history = Array.isArray(switches.model_switches) ? switches.model_switches : [];
             const record = { model: selected, at: s.iso(), effective: 'next_step' };
             await s.db.query('UPDATE actor_day_runs SET model_override=$2,model_switches=$3::jsonb WHERE task_id=$1', [taskId, selected, JSON.stringify([...history, record].slice(-100))]);
+            await addUsage(runRow, dayOf(Date.parse(record.at)), 0, 0, { switches: 1 });
             return { task_id: taskId, model: selected, effective: 'next_step', switched_at: record.at };
         });
     }
@@ -172,10 +173,13 @@ function createDay(ctx) {
             minutes: v.minutes + Math.max(0, Number(r.reserved_ms) - Number(r.active_ms)) / 60000,
             cost_usd: v.cost_usd }), { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
     }
-    async function addUsage(r, day, usd, ms) {
-        await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms`,
-        [r.actor_id, r.goal_id, r.owner, day, usd, ms]);
+    // The daily ledger: spend and active time on the UTC day they happened, and (0090) each run's start and each
+    // model switch on its own day, kept when the task is pruned so the scorecard's counts stay with its spend.
+    async function addUsage(r, day, usd, ms, { runs = 0, switches = 0 } = {}) {
+        await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms,runs,model_switches) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+            ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms,
+                runs=actor_day_usage.runs+EXCLUDED.runs,model_switches=actor_day_usage.model_switches+EXCLUDED.model_switches`,
+        [r.actor_id, r.goal_id, r.owner, day, usd, ms, runs, switches]);
     }
     async function recordSpend(taskId, usd) {
         const r = await run(taskId);
@@ -220,21 +224,22 @@ function createDay(ctx) {
         FROM actor_day_journal j WHERE j.owner=$1 AND j.task_id IS NOT NULL AND ($2='' OR j.task_id<$2)
         GROUP BY j.task_id ORDER BY j.task_id DESC LIMIT $3`,
         [owner, before, pageLimit(limit)]);
-    // Scorecard (A8): the owner's rollup over the last `days` days of journal rows.
+    // Scorecard (A8): the owner's rollup over the last `days` UTC days, today included. Money, runs and switches come
+    // from the daily ledger (actor_day_usage): spend is on the UTC day it was charged (recordSpend), never the day a
+    // later journal row happened to carry it, and pruning a task keeps its run and switches counted beside its spend.
+    // The journal (kept too: pruning only clears its task_id) gives the row count; an active day is one with a charge,
+    // active time, a run, a switch or a journal row.
     async function scorecard(owner, days = 30) {
-        const span = Math.min(365, Math.max(1, Number(days) || 30));
-        const since = new Date(s.now() - span * 86400000).toISOString();
-        // The UTC day is the ISO date the row was stamped with (left 10), never a ::date cast in the
-        // session timezone: a step journalled late near UTC midnight must not move to another day.
-        const row = await s.db.maybe(`SELECT count(DISTINCT j.task_id) AS tasks, count(*) AS journal_rows,
-            COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(DISTINCT left(j.created_at,10)) AS active_days
-            FROM actor_day_journal j WHERE j.owner=$1 AND j.created_at>=$2`, [owner, since]);
-        const switches = await s.db.maybe(`SELECT COALESCE(sum(n),0) AS switches
-            FROM actor_day_runs r, LATERAL (SELECT count(*) AS n FROM jsonb_array_elements(COALESCE(r.model_switches,'[]'::jsonb)) e WHERE e->>'at' >= $2) s
-            WHERE r.owner=$1`, [owner, since]);
-        return { owner, days: span, tasks: Number(row.tasks || 0), journal_rows: Number(row.journal_rows || 0),
-            recorded_usd: Number(row.recorded_usd || 0), model_switches: Number((switches && switches.switches) || 0),
-            active_days: Number(row.active_days || 0) };
+        const span = Math.min(365, Math.max(1, Math.trunc(Number(days)) || 30));
+        const from = dayOf(s.now() - (span - 1) * 86400000);
+        const ledger = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd, COALESCE(sum(runs),0) AS runs,
+            COALESCE(sum(model_switches),0) AS switches FROM actor_day_usage WHERE owner=$1 AND day>=$2`, [owner, from]);
+        const rows = await s.db.maybe(`SELECT count(*) AS n FROM actor_day_journal WHERE owner=$1 AND created_at>=$2`, [owner, from + 'T00:00:00.000Z']);
+        const active = await s.db.maybe(`SELECT count(*) AS n FROM (
+            SELECT day FROM actor_day_usage WHERE owner=$1 AND day>=$2 AND (usd>0 OR active_ms>0 OR runs>0 OR model_switches>0)
+            UNION SELECT left(created_at,10) FROM actor_day_journal WHERE owner=$1 AND created_at>=$3) d`, [owner, from, from + 'T00:00:00.000Z']);
+        return { owner, days: span, from, tasks: Number(ledger.runs || 0), journal_rows: Number(rows.n || 0),
+            recorded_usd: Number(ledger.usd || 0), model_switches: Number(ledger.switches || 0), active_days: Number(active.n || 0) };
     }
     async function now(owner) {
         const a = await ensure(owner);
@@ -304,6 +309,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 await s.db.query('UPDATE tasks SET timeout_ms=$2 WHERE id=$1', [task.id, chosen.ms]);
                 await s.db.query(`INSERT INTO actor_day_runs (task_id,actor_id,goal_id,owner,day,reserved_usd,reserved_ms,created_at)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso()]);
+                await addUsage({ actor_id: a.id, goal_id: g.id, owner: a.owner }, dayOf(s.now()), 0, 0, { runs: 1 });
                 await s.db.query("UPDATE actors SET active_task=$2,status='working',updated_at=$3 WHERE id=$1", [a.id, task.id, s.iso()]);
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
                 if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id]);
@@ -407,9 +413,11 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         await resumeAnswers();
         return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));
     }
-    async function resumeAnswers() {
+    // Wakes every parked run whose ask was answered, or only `taskId`'s (the engine, right after that run parked).
+    async function resumeAnswers(taskId = null) {
         const pending = await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
-            WHERE q.answered IS NOT NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND a.enabled AND w.deadline_at > $1 LIMIT 50`, [s.iso()]);
+            WHERE q.answered IS NOT NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND a.enabled AND w.deadline_at > $1
+            AND ($2::text IS NULL OR q.task_id=$2) LIMIT 50`, [s.iso(), taskId]);
         for (const q of pending) {
             const queued = await s.tx(async () => {
                 const a = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
