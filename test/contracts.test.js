@@ -79,6 +79,11 @@ const ROUTE_EXTENSIONS = new Map([
     ['GET /api/v1/skills/:id', null],
     ['POST /api/v1/me/agents/:id/skills', 'actor.agent.manage'],
     ['DELETE /api/v1/me/agents/:id/skills/:listingId', 'actor.agent.manage'],
+    // The agent sheet's Memory and Access (plan 57): edit or forget one of the agent's notes, take back one standing
+    // permission. The person's own agent, so the agent capability they already hold guards them.
+    ['PATCH /api/v1/me/agents/:id/memory/:mem', 'actor.agent.manage'],
+    ['DELETE /api/v1/me/agents/:id/memory/:mem', 'actor.agent.manage'],
+    ['DELETE /api/v1/me/agents/:id/access/:allowId', 'actor.agent.manage'],
     // HO12: the person's own device answer and Link heartbeat use the existing approval grant. Contracts 0.345.0
     // defines the answer shape; a later capability manifest can list these routes directly.
     ['POST /api/v1/me/devices/presence', 'actor.approval.decide'],

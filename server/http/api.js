@@ -44,6 +44,8 @@ const blueprints = require('../agents/blueprints');
 const voice = require('../agents/voice');
 const memoryStore = require('../memory');
 const approvals = require('../agents/approvals');
+const allows = require('../agents/allows');
+const kinds = require('../agents/kinds');
 const items = require('../actions/items');
 const timeline = require('../agents/timeline');
 const assignments = require('../agents/assignments');
@@ -533,12 +535,13 @@ function createApi(ctx) {
     });
     // One owner-scoped read for the agent sheet. Keep each section sourced from Actor's existing records.
     const agentSheet = async (req, res, agent) => {
-        const [tasks, asks, schedules, memory, timelineData] = await Promise.all([
+        const [tasks, asks, schedules, memory, timelineData, rules] = await Promise.all([
             store.listTasks(s, agent.owner, { limit: 100, via: `agent:${agent.id}` }),
             s.db.many("SELECT id, kind, summary, payload, state, created_at, expires_at FROM actor_approvals WHERE owner = $1 AND agent_id = $2 ORDER BY (state = 'pending') DESC, created_at DESC LIMIT 50", [agent.owner, agent.id]),
             s.db.many('SELECT id, task, kind, schedule, state, last_run_at, last_state FROM actor_triggers WHERE owner = $1 AND agent_id = $2 AND deleted_at IS NULL ORDER BY created_at DESC', [agent.owner, agent.id]),
             personal.memory(s, agent.owner, agent.id),
             timeline.list(s, agent.owner, { limit: 100 }),
+            allows.list(s, agent.owner, agent.id),
         ]);
         const runs = await Promise.all(tasks.rows.map(async (task) => ({ id: task.id, task: task.task, state: task.state,
             created_at: task.created_at, finished_at: task.finished_at, result: task.result || null, cost_usd: Number(task.cost_usd) || 0,
@@ -553,7 +556,9 @@ function createApi(ctx) {
         res.set('Cache-Control', 'no-store').json({
             agent: { id: agent.id, name: agent.name, face: agent.face || null,
                 state: agent.status === 'paused' ? 'paused' : (runs[0] && ['running', 'verifying'].includes(runs[0].state) ? 'working' : 'idle'),
-                instructions: agent.instructions, voice: agent.voice || null },
+                instructions: agent.instructions, voice: agent.voice || null,
+                // Its Access: each step the person said it may always take, in plain words, so the sheet can take one back.
+                access: rules.map((rule) => ({ id: rule.id, kind: rule.kind, what: kinds.phrase(rule.kind, rule.target), since: rule.created_at })) },
             now: runs.find((run) => ['running', 'verifying'].includes(run.state)) || null,
             work: runs, asks: approvalsForAgent,
             asks_empty: approvalsForAgent.some((ask) => ask.state === 'pending') ? null : 'Requests to approve or decline will appear here.',
@@ -570,6 +575,36 @@ function createApi(ctx) {
         const row = await loadAgent(req, res); if (!row) return;
         if (req.query.view === 'sheet') return agentSheet(req, res, row);
         res.json(row);
+    });
+    // The sheet's Memory and Access, changed where they are read (plan 57): rewrite or forget one of this agent's notes,
+    // and take back one step it may always take (the next identical step asks again). Another person's agent, or a
+    // note or a rule of another agent, is the same 404 as one that does not exist.
+    const agentNote = async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return null;
+        const note = await s.db.maybe('SELECT id FROM actor_agent_memory WHERE id = $1 AND agent_id = $2 AND owner = $3', [String(req.params.mem || ''), row.id, row.owner]);
+        if (!note) { problem(req, res, 404, 'actor.memory.not_found', 'No such note.'); return null; }
+        return { row, note };
+    };
+    r.patch('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const text = (req.body || {}).text;
+        if (typeof text !== 'string') return problem(req, res, 422, 'actor.memory.invalid', 'text must be the note in words.');
+        const found = await agentNote(req, res); if (!found) return;
+        const out = await memoryStore.edit(s, found.row.owner, found.note.id, { text });
+        if (!out) return problem(req, res, 404, 'actor.memory.not_found', 'No such note.');
+        if (out.error) return problem(req, res, 422, 'actor.memory.invalid', out.error);
+        res.json(out.row);
+    });
+    r.delete('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const found = await agentNote(req, res); if (!found) return;
+        await memoryStore.remove(s, found.row.owner, found.note.id);
+        res.status(204).end();
+    });
+    r.delete('/me/agents/:id/access/:allowId', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const rule = await allows.get(s, row.owner, req.params.allowId);
+        if (!rule || rule.agent_id !== row.id || rule.revoked_at) return problem(req, res, 404, 'actor.access.not_found', 'No such permission.');
+        await allows.revoke(s, row.owner, rule.id);
+        res.status(204).end();
     });
     // The agent's voice as a file (actor.voice@1). Another person's agent is the same 404 as one that does not exist.
     r.get('/me/agents/:id/voice', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
