@@ -310,7 +310,9 @@ const run = (codes, extra = {}) => {
         const refused = await stopDuringStart({ fail: () => Response.json({ code: 'codes.no_project' }, { status: 409 }) });
         assert.match(refused.said, /did not take the task, so nothing ran/);
         const lost = await stopDuringStart({ fail: () => new Response('', { status: 503 }) });
-        assert.strictEqual(lost.codes.calls.filter((c) => c.path === '/api/v1/tasks').length, 2, 'the same key is asked again to find the task to stop');
+        // Codes cannot find a task by its key to stop it, so a second ask after the Stop could only start new work.
+        assert.strictEqual(lost.codes.calls.filter((c) => c.path === '/api/v1/tasks').length, 1, 'after an accepted Stop the start is never asked again');
+        assert.strictEqual(lost.cancels, 0);
         assert.match(lost.said, /not known whether your machine got the task, so the stop could not be passed on/);
         assert.strictEqual(lost.err.handoff.state, 'unknown');
         // A Stop before anything was sent: nothing reaches Codes.
@@ -323,6 +325,46 @@ const run = (codes, extra = {}) => {
         (e) => e.code === 'actor.task.cancelled' && e.handoff.state === 'cancelled');
         assert.ok(!early.calls.some((c) => c.path === '/api/v1/tasks'));
         assert.ok(events.some((e) => e.text === 'Stopped before anything was sent to your machine.'));
+    });
+
+    await check('a Stop accepted during the second ask of a lost start still reaches the task Codes answers', async () => {
+        const codes = fakeCodes({ states: ['running'] });
+        const ac = new AbortController();
+        let starts = 0;
+        const fetchImpl = async (url, init = {}) => {
+            const path = new URL(url).pathname;
+            if (path === '/api/v1/tasks' && init.method === 'POST') {
+                starts += 1;
+                if (starts === 1) { codes.calls.push({ path, body: JSON.parse(init.body) }); return new Response('', { status: 503 }); }
+                ac.abort('cancelled');
+                return codes.fetchImpl(url, init);
+            }
+            return codes.fetchImpl(url, init);
+        };
+        const events = [];
+        const err = await createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) })
+            .catch((e) => e);
+        assert.strictEqual(err.code, 'actor.task.cancelled');
+        assert.strictEqual(starts, 2);
+        assert.ok(codes.calls.some((c) => c.path === `/api/v1/tasks/${TASK}/cancel`), 'the Stop reached the task');
+        assert.strictEqual(err.handoff.task_id, TASK);
+    });
+
+    await check('static trace: every call the adapter makes is a route of the Codes contract, and the key and cancel are its own', async () => {
+        const api = require('openvibe-contracts/generated/openapi/codes.json');
+        const request = require('openvibe-contracts/contracts/codes/task-start-request.v1.json');
+        assert.ok(api.paths['/api/v1/tasks'].post, 'POST /api/v1/tasks starts a task');
+        assert.ok(api.paths['/api/v1/tasks/{id}'].get, 'GET /api/v1/tasks/:id reads it');
+        assert.ok(api.paths['/api/v1/tasks/{id}/cancel'].post, 'POST /api/v1/tasks/:id/cancel stops it');
+        assert.ok(request.properties.idempotency_key, 'the start takes the key a retry replays');
+        // And the adapter only ever asks those: a Stop plus a lost start makes one start and no cancel (no task to name).
+        const codes = fakeCodes({ start: 503 });
+        const ac = new AbortController();
+        ac.abort('cancelled');
+        await createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async () => {} }).catch(() => null);
+        assert.deepStrictEqual(codes.calls.filter((c) => c.path.startsWith('/api/v1/')), [], 'a Stop before the start sends nothing');
     });
 
     await check('codes_task keeps a hand-off Codes never confirmed open and linked, never closed as succeeded or failed', async () => {

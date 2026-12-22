@@ -194,7 +194,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // Asked again with the same key, Codes answers the task it already has (200), so this never starts a second one.
         // After a lost reply only the task itself settles it: a throttle, a refusal or another lost reply on the second
         // ask does not prove the first never landed. Without a key there is no second ask at all.
-        if (unknown && taskId) {
+        // Once a Stop is accepted there is no second ask: Codes cannot find a task by its key to stop it, so asking again
+        // could only start a task that never existed, after the person said stop. Recovery must not create new work.
+        if (unknown && taskId && !stopAsked(signal)) {
             await emit({ step: 'text', text: 'OpenVibe.Codes did not answer. Asking again for the same task (this never starts a second one).' });
             started = await start();
             unknown = !took(started);
