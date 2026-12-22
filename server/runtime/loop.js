@@ -1113,6 +1113,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
             if (!args) {
+                // The call is journaled before its refusal, as on a regular turn, so the result never stands alone.
+                await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: {}, input: summarize({}) });
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }

@@ -216,6 +216,41 @@ async function resume(t, registry, models) {
             } finally { await stopProcess(built); }
         });
 
+        await check('a malformed call sharing the interrupted turn is journaled before its refusal on resume, so no result stands alone', async () => {
+            calls.robot_steps = 0;
+            const malformed = { id: 'bad1', type: 'function', function: { name: 'read_probe', arguments: '{not json' } };
+            const { id } = await startAndCrash(t, {
+                registry, models, task: 'Move my rover forward one step.',
+                script: [{ content: 'Moving the rover.', tool_calls: [robotCall('r1'), malformed] }],
+                waitFor: async (taskId) => {
+                    const cp = await t.ctx.checkpoints.last(taskId);
+                    return cp && cp.state.acting && cp.state.acting.length && calls.robot_steps >= 1 ? cp : null;
+                },
+            });
+            const { built } = await resume(t, registry, models);
+            try {
+                await waitFor(async () => (await store.getTask(t.ctx.s, id)).state === 'needs_you');
+                assert.strictEqual(await built.ctx.engine.answer(id, 'It happened, go on'), true);
+                const ended = await waitFor(async () => {
+                    const r = await store.getTask(t.ctx.s, id);
+                    return ['succeeded', 'failed', 'cancelled'].includes(r.state) ? r : null;
+                });
+                assert.strictEqual(ended.state, 'succeeded', ended.error_detail || '');
+                const events = await store.eventsDetailed(t.ctx.s, id, 0);
+                const seen = new Set();
+                for (const e of events) {
+                    if (e.step === 'tool_call' && e.call_id) seen.add(String(e.call_id));
+                    if (e.step === 'tool_result' && e.call_id) assert.ok(seen.has(String(e.call_id)), `result ${e.call_id} follows its call`);
+                }
+                assert.ok(events.some((e) => e.step === 'tool_result' && e.call_id === 'bad1' && e.is_error), 'the malformed call is refused');
+                const traj = (await t.get(`/api/v1/tasks/${id}/atif`, { as: t.user })).json();
+                const bad = traj.steps.find((s) => s.tool_calls && s.tool_calls[0].tool_call_id === 'bad1');
+                assert.ok(bad, 'the malformed call is a step of the export');
+                assert.deepStrictEqual(bad.tool_calls[0].arguments, {});
+                assert.match(bad.observation.results[0].content, /valid JSON object/, 'its refusal is its observation, not an orphan');
+            } finally { await stopProcess(built); }
+        });
+
         await check('"Stop the task" ends it cancelled and runs nothing more', async () => {
             calls.robot_steps = 0;
             const { id } = await startAndCrash(t, {

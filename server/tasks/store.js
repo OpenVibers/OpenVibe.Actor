@@ -222,14 +222,21 @@ async function eventsAfter(s, taskId, after = 0) {
 /**
  * The events with the detail a replay needs (See it work, W1): the tool args that appendEvent keeps out of the public
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
- * the replay blanks typed text again. Only the task's own replay reads this.
+ * the replay blanks typed text again. Only the task's own replay reads this. `observations: true` also returns a
+ * result's stored safe observation (full_output: the whole cleaned output, '[redacted]' for a secret result) instead
+ * of leaving only the 600-character preview; the ATIF export asks for it.
  */
-async function eventsDetailed(s, taskId, after = 0) {
+async function eventsDetailed(s, taskId, after = 0, { observations = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}) };
+        return {
+            ...body,
+            ...(detail.args !== undefined ? { args: detail.args } : {}),
+            ...(detail.call_id ? { call_id: detail.call_id } : {}),
+            ...(observations && typeof detail.full_output === 'string' ? { full_output: detail.full_output } : {}),
+        };
     });
 }
 

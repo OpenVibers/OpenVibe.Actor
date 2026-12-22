@@ -938,16 +938,17 @@ function createApi(ctx) {
     });
 
     // The task's journal as an ATIF trajectory (item 90): owner-only in the strict sense — the person
-    // themselves (a user/dock principal whose requester is the task's requester). Project and delegated
-    // readers who may read the task itself are refused here: an export is a training handoff, not a read.
-    // Reads the detailed journal (call ids + args) like replay.
+    // themselves (a user principal whose requester is the task's requester). A Dock sign-in never reaches the
+    // handler: requireCapability refuses it (403 scope.denied), as on every capability-guarded route. Project
+    // and delegated readers who may read the task itself are refused here: an export is a training handoff,
+    // not a read. Reads the detailed journal (call ids, args and the stored safe observations).
     r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
         if (!TASK_ID.test(req.params.id)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
         const row = await store.getTask(s, req.params.id);
         const p = req.principal;
-        if (!row || !p || (p.kind !== 'user' && p.kind !== 'dock') || p.requester !== row.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        if (!row || !p || p.kind !== 'user' || p.requester !== row.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
         res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
-        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0), { agentVersion: require('../../package.json').version }));
+        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0, { observations: true }), { agentVersion: require('../../package.json').version }));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.
