@@ -30,7 +30,7 @@
     "iovalkey": "^0.4.0",
     "openvibe-contracts": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.contracts/archive/v0.484.0.tar.gz",
     "openvibe-sdk": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.sdk/archive/v0.227.0.tar.gz",
-    "openvibe-shared": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.shared/archive/v4.481.0.tar.gz",
+    "openvibe-shared": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.shared/archive/v4.486.0.tar.gz",
     "pg": "^8.23.0",
     "sharp": "^0.35.6"
   },
@@ -38,6 +38,7 @@
     "node": ">=22.0.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.8"
+    "@electric-sql/pglite": "^0.5.8",
+    "playwright-core": "1.62.1"
   }
 }
