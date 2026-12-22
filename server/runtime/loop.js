@@ -45,6 +45,7 @@ const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
+const levels = require('../agents/levels');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
 const MAX_ANSWER_TOKENS = 5000;
@@ -112,6 +113,22 @@ function workOf(args) {
 function workText(work) {
     const mark = { open: '·', done: '✓', dropped: '✗', waiting: '…' };
     return (work || []).map((it) => `${mark[it.state] || '·'} ${it.text}${it.why ? ` (${it.why})` : ''}`).join('\n');
+}
+
+/**
+ * What the assignment tree issued a sub-agent (plan 246), read strictly: the node's id, its tool names, a concrete
+ * budget and a level. Anything missing or malformed is { error }, and the child does not start: a hand-off runs on
+ * authority the tree verified, never on what it merely asked for.
+ */
+function issuedAuthority(node) {
+    if (!node || typeof node !== 'object' || typeof node.id !== 'string' || !node.id) return { error: 'the hand-off was not recorded on the assignment tree' };
+    let tools = node.grant_tools;
+    if (typeof tools === 'string') { try { tools = JSON.parse(tools); } catch { tools = null; } }
+    if (!Array.isArray(tools) || tools.some((t) => typeof t !== 'string')) return { error: 'the assignment tree did not say which tools the sub-agent holds' };
+    const usd = node.grant_budget_usd == null || node.grant_budget_usd === '' ? NaN : Number(node.grant_budget_usd);
+    if (!Number.isFinite(usd) || usd < 0) return { error: 'the assignment tree did not give the sub-agent a budget' };
+    if (!levels.LEVELS.includes(node.effective_level)) return { error: 'the assignment tree did not say at which level the sub-agent runs' };
+    return { tools: new Set(tools), budgetUsd: usd, level: node.effective_level };
 }
 
 const CHILD_NOTE = '\n\nYou are a sub-agent working on one part of a bigger task. Do only your part, briefly, and cite [E#] for every fact. You cannot hand work to anyone else.';
@@ -967,19 +984,52 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             && !isActing(t.function.name, ctx));
         const share = config.loop && config.loop.subAgentShare != null ? config.loop.subAgentShare : 0.25;
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
-        const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
+        let slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
         // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
         // decides whether it may start at all, and the node records the tools and budget slice the child holds,
-        // checked as a subset of its parent's (plan 246).
+        // checked as a subset of its parent's (plan 246). The child then runs on what the node issued, not on what
+        // was asked: its tools, its budget and its level. A tree that cannot say what it issued starts nothing.
         const grant = { tools: tools.map((t) => t.function.name), budget_usd: Number.isFinite(slice) ? Math.floor(slice * 1e6) / 1e6 : null };
-        const node = typeof ctx.assign === 'function' ? await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running', grant }) : null;
-        if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
+        let node = null;
+        let issued = null;
+        if (typeof ctx.assign === 'function') {
+            try {
+                node = await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running', grant });
+            } catch (err) {
+                return { delegate: true, error: `not started: the hand-off could not be recorded (${clip(String((err && err.message) || err), 200)})` };
+            }
+            if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
+            issued = issuedAuthority(node);
+            if (issued.error) {
+                if (node && typeof node.id === 'string' && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed', { spentUsd: 0 });
+                return { delegate: true, error: `not started: ${issued.error}` };
+            }
+        }
+        const close = async (state, spentUsd) => {
+            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, state, { spentUsd });
+        };
+        // A Stop that came while the node was being opened: the child never starts, and the node ends as cancelled.
+        if (parent.signal && parent.signal.aborted) {
+            await close('cancelled', 0);
+            throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        }
+        let childTools = tools;
+        let childLevel = ctx.level;
+        let childApproval = ctx.requestApproval;
+        if (issued) {
+            childTools = tools.filter((t) => issued.tools.has(t.function.name));
+            slice = Math.min(slice, issued.budgetUsd);
+            childLevel = levels.LEVELS.includes(ctx.level) ? levels.minLevel(ctx.level, issued.level) : issued.level;
+            childApproval = typeof ctx.requestApproval === 'function' ? (step) => ctx.requestApproval({ ...step, level: childLevel }) : ctx.requestApproval;
+        }
         let spent = 0;
         const cctx = {
             ...ctx,
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
             meter: async (usd) => { spent += Number(usd) || 0; await ctx.meter(usd); },
             budgetLeft: () => Math.min(ctx.budgetLeft ? ctx.budgetLeft() : Infinity, slice - spent),
+            level: childLevel,
+            requestApproval: childApproval,
             // A child's steps are its parent's one `delegate` step on the page; the report says what it did.
             emit: async () => {},
         };
@@ -987,7 +1037,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
             messages: [], lastText: '', model: null, family: null, provider: null, calls: 0, ledger: createLedger({ now }),
             plan: { assumptions: [], steps: [{ goal, state: 'active' }] }, counts: new Map(), stopped: null, selfReflections: 0,
-            ctx: cctx, context: [], depth: 1, tools, allow: new Set(tools.map((t) => t.function.name)),
+            ctx: cctx, context: [], depth: 1, tools: childTools, allow: new Set(childTools.map((t) => t.function.name)),
             seenBy: parent.seenBy || ownerOf(parent.taskId, null),
         };
         child.messages.push(
@@ -995,13 +1045,16 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             { role: 'user', content: `${goal}\n\n(One part of a bigger task: ${clip(parent.task, 300)})` },
         );
         const maxModelCalls = config.loop && config.loop.subAgentCalls != null ? config.loop.subAgentCalls : 8;
+        // The node ends once, with what the child really spent: cancelled when the Stop is there by the time it settles
+        // (whichever came first), else how it went. A Stop written on the tree first stays (closeChild keeps the first end).
+        const stopped = (err = null) => Boolean((parent.signal && parent.signal.aborted) || (err && err.code === 'actor.task.cancelled'));
         try {
             await drive(child, cctx, { reflections: 0, maxModelCalls });
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
         } catch (err) {
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
+            await close(stopped(err) ? 'cancelled' : 'failed', spent);
             throw err;
         }
+        await close(stopped() ? 'cancelled' : 'succeeded', spent);
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
