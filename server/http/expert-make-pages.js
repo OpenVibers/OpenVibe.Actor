@@ -19,6 +19,7 @@ const { sameOrigin } = require('./principal');
 const { html, raw } = require('../render/html');
 const { send } = require('../render/layout');
 const blueprints = require('../agents/blueprints');
+const { pinOf } = require('./expert-pages');
 const soulSdk = require('openvibe-sdk/agents/soul');
 const glyphs = require('openvibe-shared/glyphs');
 
@@ -184,7 +185,8 @@ ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}${said ? html
         if (refuseCross(req, res)) return;
         if (!ID.test(String(req.params.id || ''))) return page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1>` }, 404);
         try {
-            const made = await blueprints.remix(s, owner(req), req.params.id);
+            // The version its page showed (plan 254), so the copy credits and holds what the person read.
+            const made = await blueprints.remix(s, owner(req), req.params.id, { version: pinOf(req.body && req.body.version) });
             if (!made) return page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1><p><a href="/experts">See all the Experts</a></p>` }, 404);
             return res.redirect(303, `/experts/${made.id || (made.row && made.row.id)}/edit?remixed=1`);
         } catch (e) {

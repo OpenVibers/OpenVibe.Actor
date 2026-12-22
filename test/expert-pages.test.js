@@ -45,7 +45,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             // Every thing it asks about is a thing done (UI note #1304: "before spending money, a password or key, …").
             assert.match(r.text, /asks you before spending money, using a password or key, deleting something, messaging someone new, or posting as you\./);
             assert.ok(r.text.includes('Starts when you go live'));
-            assert.ok(r.text.includes('href="/experts/bp_stream_producer/install"'));
+            assert.ok(r.text.includes('href="/experts/bp_stream_producer/install?version=1"'));
             assert.strictEqual((await t.get('/experts/bp_nope_nope')).status, 404);
             assert.strictEqual((await t.get('/experts/not-an-id')).status, 404);
         });
