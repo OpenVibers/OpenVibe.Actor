@@ -9,29 +9,57 @@
         document.head.append(picker);
     }
     const api = '/api/v1/me/actor';
-    let controlling = false, refreshing = false, oldFrame = null, cursor = null;
+    // latest: the number of the last page read asked for, or of the last change asked for. A reply to an older read is dropped,
+    // whichever order the replies come back in: a 15 s poll that left before you answered an Ask, and came back after the
+    // answer's own refresh, put "Waiting for you" and the old spend back on the page.
+    let controlling = false, polling = false, latest = 0, oldFrame = null, cursor = null;
     function notice(text, error) { const n = $('#ay-notice'); if (n) { n.textContent = text; n.classList.toggle('ay-error', !!error); } }
     async function request(path, body, method) {
+        if (body !== undefined || (method && method !== 'GET')) latest++;
         const r = await fetch(api + path, { method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
         const value = await r.json();
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
         return value;
     }
-    async function refresh() {
-        if (refreshing || document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
-        refreshing = true;
+    // Where the keyboard is inside a card, as a selector the new card answers too (the same Ask's same button, the same field).
+    const KEYS = ['id','data-answer-form','data-answer','data-decline','data-text','data-action','data-jump','data-edit-goal','data-goal-toggle','data-lane','data-brain','name'];
+    const quote = v => '"' + String(v).replace(/["\\]/g, '\\$&') + '"';
+    function placeOf(card, el) {
+        if (!el || el === card || !card.contains(el)) return null;
+        const parts = [];
+        for (let n = el; n && n !== card; n = n.parentElement) {
+            const own = KEYS.filter(k => n.hasAttribute(k)).map(k => '[' + k + '=' + quote(n.getAttribute(k)) + ']').join('');
+            if (own) parts.unshift(own);
+        }
+        return { selector: parts.join(' '), typed: 'value' in el && !/^(checkbox|radio|button|submit)$/i.test(el.type || '') ? el.value : null };
+    }
+    function keepFocus(next, place) {
+        let again = place.selector ? next.querySelector(place.selector) : null;
+        if (again && place.typed != null && 'value' in again && !again.value) again.value = place.typed;
+        // What had the keyboard is gone (the Ask was answered): the card that held it takes it, so it does not fall to the page.
+        if (!again) { next.setAttribute('tabindex', '-1'); again = next; }
+        again.focus({ preventScroll: true });
+    }
+    async function refresh(poll) {
+        if (document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
+        if (poll && polling) return;
+        const mine = ++latest;
+        if (poll) polling = true;
         try {
             const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
             if (!r.ok) return;
-            const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+            const html = await r.text();
+            if (mine !== latest || controlling || document.querySelector('dialog[open]')) return;
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            const active = document.activeElement;
             for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-review','ay-goals','ay-replies','ay-brain']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
-                if (current && next) current.replaceWith(next);
+                if (current && next) { const place = placeOf(current, active); current.replaceWith(next); if (place) keepFocus(next, place); }
             }
             window.OpenVibeKitWeb?.enhance(document);
-        } finally { refreshing = false; }
+        } finally { if (poll) polling = false; }
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { notice(err.message, true); } };
     async function take() {
@@ -139,7 +167,7 @@
         ev.preventDefault();
         input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>notice(err.message,true));
     },{passive:false});
-    const poll=setInterval(() => { if (!document.querySelector('[data-actor-page]')) return clearInterval(poll); if (!document.hidden) refresh().catch(()=>{}); },15000);
+    const poll=setInterval(() => { if (!document.querySelector('[data-actor-page]')) return clearInterval(poll); if (!document.hidden) refresh(true).catch(()=>{}); },15000);
     const frames=setInterval(async () => {
         const img=$('#ay-screen'); if (!document.querySelector('[data-actor-page]')) return clearInterval(frames); if (!img || document.hidden) return;
         try { const r=await fetch(api+'/computer/still',{credentials:'same-origin'}); if(!r.ok)return; const next=URL.createObjectURL(await r.blob()); img.src=next; if(oldFrame)URL.revokeObjectURL(oldFrame); oldFrame=next; } catch {}
