@@ -120,6 +120,9 @@ const SHAPE_SYSTEM = `Turn a task into ONE closed question for a decisions model
 - none: anything that needs writing, research, steps or open-ended answers.
 Never invent options the task does not name, except the levels of a score.`;
 
+// The stored call id of the one Decisions call a task makes, so its result pairs with it in the journal (ATIF export).
+const DECISIONS_CALL_ID = 'decisions';
+
 // How long one outside agent's turn may take (its card, message/send, and tasks/get while it works).
 const A2A_ENGINE_TIMEOUT_MS = 180_000;
 
@@ -164,7 +167,7 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
         const spec = q.type === 'noul' ? { type: 'noul', instructions: question }
             : q.type === 'choice' ? { type: 'choice', instructions: question, criteria: Object.fromEntries(options.map((o) => [o, o])) }
                 : { type: 'score', instructions: question, criteria: options };
-        await emit({ step: 'tool_call', tool: 'decisions', input: question.slice(0, 300) });
+        await emit({ step: 'tool_call', tool: 'decisions', call_id: DECISIONS_CALL_ID, args: { question: question.slice(0, 300) }, input: question.slice(0, 300) });
         const d = await models.decide({ input: String(q.input || '').trim() || task, questions: { q: spec }, model: id || 'auto', kind: 'other' }, { signal, subject });
         await meter(Number(d.receipt && d.receipt.cost_usd) || 0);
         const a = d.answers && d.answers.q;
@@ -182,7 +185,7 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
             text = `**${legend[String(level)] || level}** (${Number(a.score).toFixed(2)} on 0 to ${options.length - 1}): ${question}\n\n${Object.entries(a.probabilities || {}).map(([k, p]) => `- ${legend[k] || k}: ${pct(p)}`).join('\n')}`;
         }
         const r = d.receipt || {};
-        await emit({ step: 'tool_result', tool: 'decisions', text: `${r.provider || 'decisions'} ${r.model || ''}${d.calibrated ? ', calibrated' : ', estimated'}`.trim() });
+        await emit({ step: 'tool_result', tool: 'decisions', call_id: DECISIONS_CALL_ID, text: `${r.provider || 'decisions'} ${r.model || ''}${d.calibrated ? ', calibrated' : ', estimated'}`.trim() });
         return { text, sources: [], model: r.model ? `${r.provider ? `${r.provider}/` : ''}${r.model}` : 'decisions', decision: { type: a.type, answer: a, calibrated: Boolean(d.calibrated), question } };
     }
 

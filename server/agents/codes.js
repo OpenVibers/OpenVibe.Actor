@@ -164,7 +164,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!repo) throw new ProviderError('Name the repository to work on, as its https address (for example https://github.com/you/project), and say what to change.', { code: 'actor.task.no_repo' });
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
-        await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
+        // A stored call id on the call and its result, so the journal (and the ATIF export) pairs them.
+        const startCallId = `codes.task.start:${taskId || 'task'}`;
+        await emit({ step: 'tool_call', tool: 'codes.task.start', call_id: startCallId, args: { repo }, input: repo });
         const started = await call('POST', '/tasks', subject, { body: { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
@@ -175,7 +177,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!started.ok || !started.data || !started.data.task) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         if (!TASK_ID.test(String(started.data.task.id))) throw new ProviderError('OpenVibe.Codes answered with no task id', { code: 'actor.agent.failed' });
         let t = started.data.task;
-        await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        await emit({ step: 'tool_result', tool: 'codes.task.start', call_id: startCallId, text: `${LABEL[t.state] || t.state}: ${t.url}` });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
@@ -215,7 +217,21 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (config.codesSessionBridge === true) {
             const page = await sessionPage(t.id, subject, signal).catch(() => null);
             const lines = sessionEventsOf(page, t.id);
-            for (const line of lines) await emit({ step: 'tool_result', tool: `codes.session.${line.kind}`, text: JSON.stringify(line.body).slice(0, 3000) });
+            for (const line of lines) {
+                // A session tool call and its result share the Codes body id: it becomes the stored call id, so the
+                // journal pairs them. Lines that are not a call's result (narration, the end) are not results at all.
+                const id = typeof line.body.id === 'string' && line.body.id && line.body.id.length <= 200 ? line.body.id : null;
+                const shown = JSON.stringify(line.body).slice(0, 3000);
+                if (line.kind === 'tool') {
+                    const args = line.body.input && typeof line.body.input === 'object' && !Array.isArray(line.body.input) ? line.body.input : {};
+                    await emit({ step: 'tool_call', tool: `codes.session.${line.kind}`, ...(id ? { call_id: id } : {}), args, input: shown });
+                } else if (line.kind === 'tool_result') {
+                    await emit({ step: 'tool_result', tool: `codes.session.${line.kind}`, ...(id ? { call_id: id } : {}), text: shown, ...(line.body.ok === false ? { is_error: true } : {}) });
+                } else {
+                    // A status line, not an answer (a text step would stand in for the answer).
+                    await emit({ step: 'plan', text: typeof line.body.text === 'string' && line.body.text.trim() ? line.body.text.trim().slice(0, 3000) : shown });
+                }
+            }
             const done = [...lines].reverse().find(line => line.kind === 'done' && line.body.ok === true);
             if (done && typeof done.body.text === 'string' && done.body.text.trim()) text += `\n\nCodes session result: ${done.body.text.trim().slice(0, 4000)}`;
         }

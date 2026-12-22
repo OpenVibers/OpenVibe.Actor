@@ -313,6 +313,60 @@ const store = require('../server/tasks/store');
             for (const lost of ['no call journaled', 'unidentified', 'a second answer to one call']) assert.ok(!all.includes(lost), `${lost}: left out`);
         });
 
+        await check('a Codes coding task and a Decisions task export every start, session step and result, paired by stored call ids', async () => {
+            const { createCodes } = require('../server/agents/codes');
+            const { createEngines } = require('../server/engines');
+            const CT = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+            const codesTask = (state) => ({ id: CT, state, repo: 'https://github.com/octocat/Hello-World', url: `https://openvibe.codes/run/tasks/${CT}`,
+                ...(state === 'succeeded' ? { result: { ok: true, agents: ['deepseek'], summary: 'Appended the line.', files: [], patch: '', duration_ms: 1 } } : {}) });
+            const fetchImpl = async (url, init = {}) => {
+                const u = new URL(url);
+                if (u.pathname === '/api/v1/tasks' && init.method === 'POST') return reply(201, { task: codesTask('succeeded'), created: true });
+                if (u.pathname === `/api/v1/tasks/${CT}`) return reply(200, codesTask('succeeded'));
+                if (u.pathname === `/run/tasks/${CT}/session.json`) return reply(200, { task_id: CT, source: 'session', after: 0, next_after: 4, has_more: false, complete: true, lines: [
+                    { seq: 1, kind: 'step', body: { t: 'step', text: 'Reading README' } },
+                    { seq: 2, kind: 'tool', body: { t: 'tool', id: 'tool-1', name: 'Read', input: { file_path: 'README' } } },
+                    { seq: 3, kind: 'tool_result', body: { t: 'tool_result', id: 'tool-1', ok: true, output: 'README contents' } },
+                    { seq: 4, kind: 'done', body: { t: 'done', ok: true, text: 'Finished the README edit.' } },
+                ] });
+                return reply(404, {});
+            };
+            const codes = createCodes({ config: { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, codesSessionBridge: true,
+                services: { codesUrl: 'http://codes.test', codesPublicUrl: 'https://openvibe.codes' } }, fetchImpl, tokens: { authHeaders: async () => ({ Authorization: 'Bearer t' }) }, sleep: async () => {}, pollMs: 0 });
+            const models = {
+                chat: async () => ({ text: JSON.stringify({ type: 'choice', question: 'Which framework?', options: ['Flutter', 'Kotlin'], input: '' }), cost_usd: 0 }),
+                decide: async () => ({ answers: { q: { type: 'choice', choice: 'Flutter', probabilities: { Flutter: 0.7, Kotlin: 0.3 } } }, calibrated: true, receipt: { provider: 'gemini', model: 'g1', cost_usd: 0 } }),
+            };
+            const engines = createEngines({ models });
+            const cid = t.ctx.s.newId('tsk'), did = t.ctx.s.newId('tsk');
+            for (const [tid, text] of [[cid, 'Fix the README in https://github.com/octocat/Hello-World'], [did, 'Flutter or Kotlin?']]) {
+                await store.insertTask(t.ctx.s, { id: tid, requester: who, task: text, mode: 'balanced', budget_task: 0.05, budget_day: 1, created_at: t.ctx.s.iso(), agent: 'x' });
+            }
+            const emitTo = (tid) => async (e) => { await store.appendEvent(t.ctx.s, tid, { at: t.ctx.s.iso(), kind: 'output', ...e }); };
+            const codesOut = await codes.adapter({ task: 'Fix the README in https://github.com/octocat/Hello-World', requester: who, taskId: cid, emit: emitTo(cid) });
+            await store.updateTask(t.ctx.s, cid, { state: 'succeeded', result: { answer: codesOut.text } });
+            const decOut = await engines.decisions({ task: 'Flutter or Kotlin?', subject: ada.subject, signal: null, meter: async () => {}, budgetLeft: () => 1, emit: emitTo(did) });
+            await store.updateTask(t.ctx.s, did, { state: 'succeeded', result: { answer: decOut.text } });
+
+            const exported = async (tid) => { const r = await t.get(`/api/v1/tasks/${tid}/atif`, { as: ada }); assert.strictEqual(r.status, 200, r.text); return r.json(); };
+            const pairs = (traj) => traj.steps.filter((s) => s.tool_calls).map((s) => ({ name: s.tool_calls[0].function_name, id: s.tool_calls[0].tool_call_id, results: s.observation ? s.observation.results : undefined }));
+            const c = await exported(cid);
+            const cp = pairs(c);
+            const start = cp.find((p) => p.name === 'codes.task.start');
+            assert.ok(start && start.results && start.results.length === 1 && start.results[0].source_call_id === start.id, 'the start result is paired with its call');
+            assert.match(start.results[0].content, /openvibe\.codes\/run\/tasks/);
+            const tool = cp.find((p) => p.name === 'codes.session.tool');
+            assert.strictEqual(tool.id, 'tool-1', 'the session call id is the Codes body id');
+            assert.strictEqual(tool.results.length, 1, 'the session result pairs with its call');
+            assert.match(tool.results[0].content, /README contents/);
+            assert.ok(c.steps.some((s) => s.source === 'agent' && s.message === 'Reading README'), 'session narration is kept as an agent step');
+            assert.ok(c.steps.some((s) => s.source === 'agent' && s.message === 'Finished the README edit.'), 'the session end is kept');
+            const dp = pairs(await exported(did)).find((p) => p.name === 'decisions');
+            assert.ok(dp && dp.results && dp.results.length === 1 && dp.results[0].source_call_id === dp.id, 'the decisions result is paired with its call');
+            assert.match(dp.results[0].content, /gemini g1/);
+        });
+
         await check('nobody else can export it, and an unknown task is a 404', async () => {
             assert.strictEqual((await t.get(`/api/v1/tasks/${id}/atif`, { as: bo })).status, 404);
             assert.strictEqual((await t.get(`/api/v1/tasks/${t.ctx.s.newId('tsk')}/atif`, { as: ada })).status, 404);
