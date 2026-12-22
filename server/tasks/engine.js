@@ -43,6 +43,7 @@ const assignments = require('../agents/assignments');
 const runTokens = require('../triggers/tokens');
 const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
+const handoff = require('../runtime/handoff');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
 const memory = require('../memory');
@@ -532,6 +533,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
          * such road (a public chat, private mode, a service's run, no computer online, Codes off) or it failed too;
          * the task then fails with the allowance's own words and the menu's setup card.
          */
+        async function handoffNote(taskId, because) {
+            if (config.handoffNotes !== true || !checkpoints || !checkpoints.enabled) return null;
+            try {
+                const cp = await checkpoints.last(taskId);
+                return cp ? handoff.fromCheckpoint(cp.state, { because }) : null;
+            } catch (e) {
+                log.warn && log.warn('[Actor] hand-off note not read (the task goes on without it):', taskId, (e && e.message) || e);
+                return null;
+            }
+        }
         async function ownComputerRoad(err, { cls, fromChat }) {
             if (fromChat || row.mode === 'private' || !String(row.requester || '').startsWith('user:')) return null;
             if (!adapters.run || typeof adapters.run.codes !== 'function') return null;
@@ -544,12 +555,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const where = String(online[0].name || 'your computer').slice(0, 60);
             const paused = await askBeforeCodesTask('codes', cls);
             if (paused) return paused;
-            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.` });
-            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`], candidates: [], decided_at: iso() });
+            // What the stopped run leaves for the next engine (plan 249, off unless ACTOR_HANDOFF_NOTES=1): from its newest
+            // checkpoint, the plan, the next step and the public results it checked; private results stay here.
+            const note = await handoffNote(id, 'OpenVibe\'s free AI for today was used up');
+            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${note ? ` ${handoff.summary(note)}` : ''}` });
+            const ranOn = note && note.from.calls ? ` after ${note.from.calls} model call${note.from.calls === 1 ? '' : 's'}${note.from.model ? ` on ${note.from.model}` : ''}` : '';
+            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)})${ranOn}, and ${where} is online`], candidates: [], decided_at: iso() });
             await store.updateTask(s, id, { explanation });
             let got;
             try {
-                got = await adapters.run.codes({ task: row.task, requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
+                got = await adapters.run.codes({ task: row.task, ...(note ? { handoff: handoff.text(note) } : {}), requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
             } catch (e2) {
                 if (signal.aborted) throw e2;
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
