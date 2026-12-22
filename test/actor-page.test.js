@@ -41,7 +41,14 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         assert.match(render({...base, actor:{...a, active_task:'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2A'}, active_run:{brain:'openvibe'}, model_switch_enabled:true}),/option value="openvibe" selected/);
         assert.match(render({...base,actor:{...a,adult_opt_in:true}}),/Uncensored/);
         assert.match(render({...base,actor:{...a,asks:[{id:'ask',kind:'sign_in',text:'Sign in to the site',options:['Sign in on its screen','Done']} ]}}),/Waiting for you/);
-        const page=await t.get('/you',{as:user});assert.equal(page.status,200,page.text);assert.match(page.text,/ovt-composer/);
+        const shared=render({...base,actor:{...a,active_task:'tsk_share_1',now:{...a.now,current_step:'Checking the listings'}}});
+        assert.match(shared,/data-ov-share-sheet[^>]*data-kind="run"[^>]*data-id="tsk_share_1"/);
+        assert.match(shared,/Share this run/);
+        assert.match(shared,/Only me/);
+        const noRun=render({...base,actor:{...a,active_task:null}});
+        assert.doesNotMatch(noRun,/data-ov-share-sheet/);
+
+        const page=await t.get('/you',{as:user});assert.equal(page.status,200,page.text);assert.match(page.text,/ovt-composer/);assert.match(page.text,/ov-share\.js/);assert.match(page.text,/ov-share\.css/);
         // 11-15 (the owner's shot: "No computer" twice, a plain select, two Adds): where it works is three cards, the computers
         // only for "Your computer", one Save.
         assert.equal((page.text.match(/<label class="ay-place"><input type="radio" name="kind"/g)||[]).length,3,'three places');

@@ -54,7 +54,8 @@ function render(data, viewer = {}) {
         + '<optgroup label="Your own machines">' + runOption('own:link','Your computer') + '</optgroup>'
         + '</select><button class="ovk-btn ovk-btn--quiet">Switch</button></div>'
         + '<p class="ay-run-model-note">Steps already run keep the model and cost they used. A tool the new model cannot use stays off.</p></form>' : '';
-    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
+    const runShare = a.active_task ? '<p class="ay-share-run"><button type="button" class="ovk-btn ovk-btn--quiet ay-share" data-ov-share-sheet data-kind="run" data-id="' + e(a.active_task) + '" data-title="' + e((now.current_step || a.name || 'Agent run').slice(0, 90)) + '">Share this run</button><span class="ay-muted"> Only me until you change who can open it in the Share sheet.</span></p>' : '';
+    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + runShare + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
     const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
     // The composer is docked at the bottom of the screen, above the app's bar: it was a card half way down the page, and
     // its note was drawn over the page under it. What the person said, and what came back, is a section of its own.
@@ -103,7 +104,7 @@ function router(ctx) {
         res.set('Cache-Control','private, no-store');
         const body = render(data,{ ...req.viewer, machine: req.query.machine });
         if(req.query.fragment==='1') return res.type('html').send(body);
-        send(res,200,{title:'Your Actor',viewer:req.viewer,config:ctx.config,path:'/you',body:raw(body),styles:['kit.css','thread.css'],css:['css/you.css'],sharedScripts:['kit-web.js','ov-thread.js'],scripts:['js/you.js']});
+        send(res,200,{title:'Your Actor',viewer:req.viewer,config:ctx.config,path:'/you',body:raw(body),styles:['kit.css','thread.css','ov-share.css'],css:['css/you.css'],sharedScripts:['kit-web.js','ov-thread.js','ov-share.js'],scripts:['js/you.js']});
     });
     return r;
 }
