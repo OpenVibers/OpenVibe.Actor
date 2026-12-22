@@ -97,3 +97,4 @@
 html[data-ov-motion=off] .ay-bar{transition:none}
 .ay-page [id]{scroll-margin-top:calc(var(--ovnav-h,56px) + 84px)}
 /* Task 168 (12-17): the section rail wraps at every width, so Computer is never clipped in a scroll rail (#1920/#512). */
+.ay-limits{margin-bottom:18px}.ay-limits h3{margin-top:0}.ay-limits .ay-form-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr));align-items:end}

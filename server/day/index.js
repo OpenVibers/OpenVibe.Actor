@@ -15,8 +15,11 @@ function budget(v, fallback, floor = false) {
     if (!object(v)) fail('Choose a daily money and minutes limit.');
     const out = { ...fallback, ...v };
     const keys = floor ? ['usd', 'minutes', 'balance_floor_usd'] : ['usd', 'minutes'];
-    if (Object.keys(v).some((k) => !keys.includes(k))) fail('Unknown budget field.');
+    // The Actor's own limits may also cap how many assignments it starts a day; null (the default) sets no count.
+    if (Object.keys(v).some((k) => !keys.includes(k) && !(floor && k === 'runs'))) fail('Unknown budget field.');
     for (const k of keys) if (!Number.isFinite(out[k]) || out[k] < 0 || out[k] > (k === 'minutes' ? 1440 : 1000)) fail('Use non-negative money and minutes limits.');
+    if (floor && out.runs != null && (!Number.isInteger(out.runs) || out.runs < 0 || out.runs > 500)) fail('Use a whole number of assignments a day, up to 500, or no limit.');
+    if (floor && out.runs == null) delete out.runs;
     return out;
 }
 function askView(r) {
@@ -172,6 +175,9 @@ function createDay(ctx) {
             minutes: v.minutes + Math.max(0, Number(r.reserved_ms) - Number(r.active_ms)) / 60000,
             cost_usd: v.cost_usd }), { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
     }
+    // Assignments started today (UTC), finished or not: the count a `caps.runs` limit is checked against.
+    const runsToday = async (actorId) => Number((await s.db.maybe('SELECT count(*)::int AS n FROM actor_day_runs WHERE actor_id=$1 AND day=$2',
+        [actorId, dayOf(s.now())])).n);
     async function addUsage(r, day, usd, ms) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms`,
@@ -212,7 +218,7 @@ function createDay(ctx) {
             current_step: pending.length ? pending[0].text : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
             looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
-            cost_today: (await usage(a.id)).cost_usd }, asks: pending };
+            cost_today: (await usage(a.id)).cost_usd, runs_today: await runsToday(a.id) }, asks: pending };
     }
     async function setEnabled(owner, enabled) {
         await ensure(owner);
@@ -237,6 +243,8 @@ function createDay(ctx) {
         const usd = Math.min(a.caps.usd - used.usd, available, config.allowance.perTaskUsd);
         const minutes = a.caps.minutes - used.minutes;
         if (usd <= 0.000001 || minutes < 1 / 6) return null;
+        // Rechecked under the Actor's lock before the task is written, so two ticks cannot both take the last one.
+        if (a.caps.runs != null && await runsToday(a.id) >= a.caps.runs) return null;
         for (const g of await goals(a.owner)) {
             if (!g.enabled || g.next_due_at > s.iso() || (!g.do_now && !require('./schedule').open(g.schedule, s.now()))) continue;
             const spent = await usage(a.id, g.id);
