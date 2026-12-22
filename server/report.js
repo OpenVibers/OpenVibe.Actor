@@ -19,6 +19,11 @@ const REPORT_SKIPPED = Symbol('report sharing no longer allows delivery');
  *
  * Reportable tasks must have current public/link sharing. Pending deliveries carry no content or
  * cached sharing decision; Report deduplicates retries by (source, task ref).
+ *
+ * Report's write is first-come: a repeat answers the copy it already holds, with that copy's audience. So
+ * a POST whose answer was lost may have left a copy, and narrowing, removing the share or erasing the task
+ * afterwards must withdraw it (POST /internal/session-reports/withdraw) before anything narrower is sent or
+ * the delivery is dropped. Only an answer that names `withdrawn` true or false confirms a withdrawal.
  */
 function createReportClient({ config = {}, fetchImpl = globalThis.fetch, retryDelayMs = null } = {}) {
     const base = String(config.reportInternalUrl || process.env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080').replace(/\/+$/, '');
@@ -83,7 +88,30 @@ function createReportClient({ config = {}, fetchImpl = globalThis.fetch, retryDe
         throw lastErr || new Error('OpenVibe.Report did not answer');
     }
 
-    return { send, token, baseUrl: base };
+    /**
+     * Ask Report to withdraw the copy it may hold of one Actor task. True only when Report answers with a
+     * boolean `withdrawn` (false: it held none); anything else, a missing route included, throws so the
+     * caller keeps the copy on its books and retries.
+     */
+    async function withdraw(taskRef) {
+        const post = async () => fetchImpl(base + '/internal/session-reports/withdraw', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + await token() },
+            body: JSON.stringify({ source: 'actor', task_ref: String(taskRef) }),
+            signal: AbortSignal.timeout(15_000),
+        });
+        let res = await post();
+        if (res.status === 401) { tokens.invalidate(); res = await post(); }
+        const doc = await res.json().catch(() => null);
+        if (!res.ok || !doc || typeof doc.withdrawn !== 'boolean') {
+            const err = new Error(`OpenVibe.Report did not confirm the withdrawal (${res.status})`);
+            err.status = res.status;
+            throw err;
+        }
+        return true;
+    }
+
+    return { send, withdraw, token, baseUrl: base };
 }
 
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
@@ -159,10 +187,11 @@ function buildActorReport(row, nowIso, audience) {
     const ended = (row && row.finished_at) || nowIso || null;
     const worked = started && ended ? Math.max(0, Math.round((Date.parse(ended) - Date.parse(started)) / 1000)) : 0;
     const modelEntry = modelOf(receipt.model) || modelOf(result.model) || modelOf(row.model);
-    // The saved cost first (the task row's cost_usd is what Actor metered), then the receipt's total.
+    // The saved cost first (the task row's cost_usd is what Actor metered), then the receipt's total. A metered
+    // $0 is a known cost and is sent as 0; only a missing figure is null (Report shows it as unknown).
     const rawCost = parseMoney(row.cost_usd) ?? parseMoney(receipt.cost && receipt.cost.usd)
         ?? parseMoney(result.cost_usd) ?? parseMoney(result.cost && typeof result.cost === 'object' ? result.cost.usd : result.cost);
-    const cost = rawCost != null && rawCost > 0 ? rawCost : null;
+    const cost = rawCost != null && rawCost >= 0 ? rawCost : null;
     return {
         owner,
         source: 'actor',
@@ -171,7 +200,8 @@ function buildActorReport(row, nowIso, audience) {
         ended_at: ended,
         worked_seconds: Number.isFinite(worked) ? worked : 0,
         outcome,
-        stopped_because: outcome === 'failed' ? clip(row && row.error_detail, 300) || null : null,
+        // Optional in report.session-write-request@1 and a string when present: left out unless the task failed.
+        ...(outcome === 'failed' && clip(row && row.error_detail, 300) ? { stopped_because: clip(row.error_detail, 300) } : {}),
         summary,
         timeline: [{
             at: ended,
@@ -184,7 +214,8 @@ function buildActorReport(row, nowIso, audience) {
         outputs: [],
         proof: { tests: result.tests || null, screenshots: [], review: null },
         cost_usd: cost,
-        models: modelEntry ? [modelEntry] : [],
+        // report.session-write-request@1: models are model ids as strings (Report stores String(each)).
+        models: modelEntry ? [modelEntry.id.slice(0, 120)] : [],
         highlights: [],
         // The current sharing audience: public or unlisted, always named —
         // omitting it would let Report widen the report to the owner's Report-side default.

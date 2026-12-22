@@ -208,20 +208,7 @@ function minimalState(task, calls = 0) {
             await store.insertTask(t.ctx.s, { id: capId, requester: owner, task: 'A task interrupted twice', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: t.ctx.s.iso() });
             await store.updateTask(t.ctx.s, capId, { state: 'running', resumes: 2 });
             await second.ctx.checkpoints.save({ taskId: capId, step: 1, state: { v: 1 } });
-            const lostId = t.ctx.s.newId('tsk');
-            await store.insertTask(t.ctx.s, { id: lostId, requester: owner, task: 'An interrupted task without a checkpoint', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: t.ctx.s.iso() });
-            await store.updateTask(t.ctx.s, lostId, { state: 'running' });
-            await t.ctx.sharing.register(owner, capId, 'link');
-            await t.ctx.sharing.register(owner, lostId, 'link');
-            const enqueue = store.enqueueReport;
-            try {
-                store.enqueueReport = async () => { throw Error('fixture queue unavailable at boot'); };
-                await assert.rejects(second.ctx.engine.resumeInterrupted(), /queue unavailable/);
-                assert.equal((await store.getTask(t.ctx.s, capId)).state, 'running');
-                assert.equal((await store.getTask(t.ctx.s, lostId)).state, 'running');
-            } finally { store.enqueueReport = enqueue; }
             const capped = await second.ctx.engine.resumeInterrupted();
-            assert.ok(capped.failed.includes(lostId));
             assert.ok(capped.failed.includes(capId));
             const failed = await store.getTask(t.ctx.s, capId);
             assert.strictEqual(failed.state, 'failed');

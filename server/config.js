@@ -97,6 +97,9 @@ function load(env = process.env) {
         networkInternalUrl: trim(env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000'),
         // OpenVibe.Report's internal base (server/report.js): loopback in production, where Report runs beside Actor.
         reportInternalUrl: trim(env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080'),
+        // Session reports for ended tasks (server/report.js), off by default: turn on only once Report answers
+        // POST /internal/session-reports/withdraw, or a copy left by a lost answer could not be taken back.
+        sessionReports: env.ACTOR_SESSION_REPORTS === '1' || env.ACTOR_SESSION_REPORTS === 'true',
         networkIssuer: trim(env.OV_NETWORK_ISSUER || networkUrl),
         // The audience app, agent and service tokens for Actor's API carry (actor.task.* capabilities).
         audience: env.ACTOR_AUDIENCE || 'openvibe.actor',

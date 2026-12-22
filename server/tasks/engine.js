@@ -237,23 +237,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         return saved;
     }
-    /**
-     * A task's state, and everything that hangs off it.
-     *
-     * The task's own row is the signal everyone waits for: the Dock, the chat, the person's notification.
-     * So everything a reader of that signal needs is written, and awaited, first — the event, the
-     * assignment tree, the trigger's card and its answer in the thread, the notification — and the row
-     * flips last. The PostgreSQL pool hands out its connections as they come, so a task that read
-     * "succeeded" while its trigger's card still said "0 runs" would be a state that never existed;
-     * PGlite, which keeps every statement in order, would never have shown it.
-     */
-    // One pending reference commits with the terminal task. Only a currently shared task gets a
+    // Session reports (server/report.js). The pending delivery is a mark on the task row, written by the same UPDATE
+    // that ends the task, so it cannot fail after the task's effects went out. Only a currently shared task gets a
     // wire payload, and the client repeats this check just before every POST, including retries.
     let sharing = null;
     const setSharing = (next) => { sharing = next || null; };
-    const enqueueReport = async (task) => {
-        if (reportClient && task && hasReportOwner(task)) await store.enqueueReport(s, task.id);
-    };
+    const RANK = { link: 1, public: 2 };
+    const AUDIENCE_OF = { public: 'public', unlisted: 'link' };
     async function currentReport(taskId) {
         if (stopped) throw new Error('Actor is stopping');
         if (!sharing) throw new Error('Actor sharing is not ready');
@@ -267,6 +257,47 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (audience == null || audience === 'private' || audience === 'people') return null;
         if (audience !== 'public' && audience !== 'link') throw new Error('Actor report audience unresolved');
         return buildActorReport(task, s.iso(), audience);
+    }
+    /** A copy at Report wider than what may be shown now (or anything, when nothing may be) must go first. */
+    const tooWide = (copy, payload) => Boolean(copy) && (!payload || RANK[copy.audience] > RANK[AUDIENCE_OF[payload.visibility]]);
+
+    async function withdrawCopy(taskId) {
+        await reportClient.withdraw(taskId);
+        await store.dropReportCopy(s, taskId);
+    }
+
+    async function deliver(row) {
+        const id = row.task_id;
+        const payload = await currentReport(id);
+        // Report answers a repeat with the copy it already holds: a copy left by a lost answer is withdrawn
+        // before a narrower one is sent, and before a delivery that may no longer send is dropped.
+        if (tooWide(await store.reportCopy(s, id), payload)) await withdrawCopy(id);
+        if (payload) {
+            const ack = await reportClient.send(payload, { authorize: async () => {
+                const current = await currentReport(id);
+                if (!current || tooWide(await store.reportCopy(s, id), current)) return null;
+                // Written before the POST: from here a lost answer still leaves the copy on the books.
+                await store.recordReportCopy(s, id, AUDIENCE_OF[current.visibility]);
+                return current;
+            } });
+            if (ack === REPORT_SKIPPED) {
+                if (await store.reportCopy(s, id)) throw new Error('a report copy must be withdrawn first');
+            } else if (!isReportAck(ack)) {
+                throw new Error('Report answered without a confirmed report id');
+            }
+        }
+        // Settle under the task's row lock, so an erasure either waits for this or leaves the copy to withdraw.
+        const settled = await s.tx(async () => {
+            const locked = await s.db.maybe('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [String(id)]);
+            const copy = await store.reportCopy(s, id);
+            if (copy) {
+                if (!locked || tooWide(copy, await currentReport(id))) return false;
+                await store.dropReportCopy(s, id);
+            }
+            await store.ackReport(s, id);
+            return true;
+        });
+        if (!settled) throw new Error('the report audience narrowed during delivery');
     }
 
     let draining = null;
@@ -287,17 +318,26 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     for (const row of rows) {
                         if (stopped) return;
                         try {
-                            const authorize = () => currentReport(row.task_id);
-                            const payload = await authorize();
-                            if (payload) {
-                                const ack = await reportClient.send(payload, { authorize });
-                                if (ack !== REPORT_SKIPPED && !isReportAck(ack)) throw new Error('Report answered without a confirmed report id');
-                            }
-                            await store.ackReport(s, row.task_id);
+                            await deliver(row);
                         } catch {
                             // Persist scheduling only, not raw errors that might contain task data.
                             await store.bumpReportAttempt(s, row);
                             log.warn && log.warn('[Actor] session report deferred:', row.task_id);
+                        }
+                    }
+                }
+                // Copies no delivery will settle (an erased task, a share removed): withdraw each.
+                for (;;) {
+                    if (stopped) return;
+                    const copies = await store.orphanReportCopies(s, 50, due);
+                    if (!copies.length) break;
+                    for (const copy of copies) {
+                        if (stopped) return;
+                        try {
+                            await withdrawCopy(copy.task_id);
+                        } catch {
+                            await store.bumpReportCopy(s, copy);
+                            log.warn && log.warn('[Actor] session report withdrawal deferred:', copy.task_id);
                         }
                     }
                 }
@@ -311,17 +351,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         ? require('../utils/jobs').every('actor-report-delivery', intervalMs, flushReports, { log })
         : () => {};
 
-    // Boot recovery also commits failure and intent as one unit; no sharing or network lookup
-    // is in this transaction. On insertion failure, boot can still retry the open tasks.
-    async function failInterrupted(options) {
-        if (!reportClient) return store.failInterrupted(s, options);
-        return s.tx(async () => {
-            const ids = await store.failInterrupted(s, options);
-            for (const id of ids) await enqueueReport(await store.getTask(s, id));
-            return ids;
-        });
-    }
+    // Boot recovery marks the report due in the same statement that fails the task.
+    const failInterrupted = (options = {}) => store.failInterrupted(s, { ...options, report: Boolean(reportClient) });
 
+    /**
+     * A task's state, and everything that hangs off it.
+     *
+     * The task's own row is the signal everyone waits for: the Dock, the chat, the person's notification.
+     * So everything a reader of that signal needs is written, and awaited, first — the event, the
+     * assignment tree, the trigger's card and its answer in the thread, the notification — and the row
+     * flips last. The PostgreSQL pool hands out its connections as they come, so a task that read
+     * "succeeded" while its trigger's card still said "0 runs" would be a state that never existed;
+     * PGlite, which keeps every statement in order, would never have shown it.
+     */
     // The receipt calls of each task in flight (execute's receiptCalls): the turn's end writes its receipt with its state.
     const turnReceipts = new Map();
     async function setState(id, state, { agentForEvent, ...patch } = {}) {
@@ -349,13 +391,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
         }
         if (day && row) await day.taskState(row);
-        const writeState = async () => {
-            const updated = await store.updateTask(s, id, { state, ...patch });
-            if (ended) await enqueueReport(updated);
-            return updated;
-        };
-        // A queue insertion failure must not commit an untracked terminal state.
-        const saved = ended && reportClient ? await s.tx(writeState) : await writeState();
+        // The report's pending mark rides on the same UPDATE as the state: no separate write that could fail after
+        // the effects above went out and leave them describing a state that was never saved.
+        const reportDue = ended && reportClient && row && hasReportOwner(row) ? { report_due_at: iso(), report_attempts: 0 } : {};
+        const saved = await store.updateTask(s, id, { state, ...patch, ...reportDue });
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
         if (ended && saved) kickReports();
         if (ended) runTokens.drop(id);
