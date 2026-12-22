@@ -543,45 +543,17 @@
                         syncSend();
                         refreshNow();
                         refreshWaiting();
-                        if (text && fine) text.focus();
+                        if (text && fine && !chat.querySelector('[data-ct-panels]:focus-within')) text.focus();
                     }
                     if (stay) toBottom(true);
                     if (done && finished) done();
                 })
                 .catch(function () {});
         }
-        // The "Now" strip (the Console's Now card, in the chat): refreshed from GET /chat/now while something runs.
-        var nowTimer = 0;
-        function paintNow() {
-            return fetch('/chat/now', { credentials: 'same-origin' })
-                .then(function (r) { return r.ok ? r.text() : null; })
-                .then(function (h) {
-                    if (h == null) return;
-                    var box = chat.querySelector('[data-ct-now]');
-                    if (!box) return;
-                    var tmp = document.createElement('div'); tmp.innerHTML = h;
-                    var fresh = tmp.firstElementChild;
-                    if (fresh) box.replaceWith(fresh);
-                })
-                .catch(function () {});
-        }
+        var nowTimer = 0, waitingTimer = 0;
+        function paintNow() { if (window.ActorChatPanels) return window.ActorChatPanels.refresh(chat, 'now'); }
+        function paintWaiting() { if (window.ActorChatPanels) return window.ActorChatPanels.refresh(chat, 'queue'); }
         function refreshNow() { if (nowTimer) return; nowTimer = setTimeout(function () { nowTimer = 0; paintNow(); }, 350); }
-        // The "Waiting for you" strip (approvals + suggestions): refreshed like Now, and on the same tick
-        // even while idle, so a new ask lands in the count without a reload.
-        var waitingTimer = 0;
-        function paintWaiting() {
-            return fetch('/chat/waiting', { credentials: 'same-origin' })
-                .then(function (r) { return r.ok ? r.text() : null; })
-                .then(function (h) {
-                    if (h == null) return;
-                    var box = chat.querySelector('[data-ct-queue]');
-                    if (!box) return;
-                    var tmp = document.createElement('div'); tmp.innerHTML = h;
-                    var fresh = tmp.firstElementChild;
-                    if (fresh) box.replaceWith(fresh);
-                })
-                .catch(function () {});
-        }
         function refreshWaiting() { if (waitingTimer) return; waitingTimer = setTimeout(function () { waitingTimer = 0; paintWaiting(); }, 350); }
         setInterval(function () {
             if (document.hidden) return;

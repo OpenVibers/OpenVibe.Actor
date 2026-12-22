@@ -12,7 +12,8 @@ jobs:
       contracts-service: actor
       # ADR-035: PostgreSQL 18 + PgBouncer (transaction mode) + Valkey 9 containers (openvibe-sdk
       # scripts/test-services.sh). npm test runs every file on PGlite; test:pg runs them all through PgBouncer.
-      test: 'OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm test'
+      # The mounted Actor panels matrix runs 48 cases; allow up to 120s per file under CI load.
+      test: 'OV_TEST_TIMEOUT_SCALE=2 OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm test'
   # The same files through PostgreSQL + PgBouncer + Valkey, on a runner of its own so the two passes run at once
   # (plan §AD.13 (3): both in one job, one file at a time, made CI slow).
   test-pg:
@@ -20,7 +21,7 @@ jobs:
     with:
       syntax-dirs: ''
       pin-drift: false
-      test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm run test:pg'
+      test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && OV_TEST_TIMEOUT_SCALE=2 OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm run test:pg'
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda

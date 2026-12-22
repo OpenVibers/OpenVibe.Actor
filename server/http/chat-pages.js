@@ -425,7 +425,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
-<ul class="ct-now-list">${live.map(({ row, event }) => html`<li class="ct-now-item">
+<ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
 <span class="ct-now-step">${stepOf(row, event)}</span>
@@ -454,8 +454,8 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         // same), so the strip can say the amount, the recipient and what is left before anyone taps Pay.
         for (const a of approvalRows) {
             try { a._payload = typeof a.payload === 'string' ? JSON.parse(a.payload || '{}') : (a.payload || {}); } catch { a._payload = {}; }
-            if (a.kind === 'money' && a._payload.spend === 'tip' && a.agent_id) {
-                a._allowance = await spend.allowance(s, requester, a.agent_id).catch(() => null);
+            if (a.kind === 'money' && a._payload?.spend === 'tip' && a.agent_id) {
+                a._allowance = await spend.check(s, { owner: requester, agentId: a.agent_id, amount: a._payload.amount }).catch(() => null);
             }
         }
         return { nApprovals, nProposals, approvalRows, proposalRows: props };
@@ -472,16 +472,23 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         const decline = html`<button type="submit" name="decision" value="decline">Decline</button>`;
         if (a.kind === 'device.camera' || a.kind === 'device.location') {
             const answer = a.kind === 'device.camera' ? 'Answer with a photo' : 'Share location';
-            return html`<li class="ct-waiting-item">${link}<span class="ct-waiting-meta">${answer}</span>${form(decline)}</li>`;
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta">${answer}</span>${form(decline)}</li>`;
         }
-        if (a.kind === 'money' && a._payload && a._payload.spend === 'tip') {
-            const amount = Number(a._payload.amount) || 0;
-            const to = clip(a._payload.to_label || a._payload.to || 'the creator', 60);
-            const left = a._allowance ? html`<span class="ct-waiting-meta">${String(a._allowance.left)} of ${String(a._allowance.weekly)} Vibes left this week</span>` : '';
-            return html`<li class="ct-waiting-item">${link}<span class="ct-waiting-meta">Pay ${String(amount)} Vibes to ${to}</span>${left}${form(html`<button type="submit" name="decision" value="approve">Pay</button>${decline}`)}</li>`;
+        if (a.kind === 'money' && a._payload && a._payload?.spend === 'tip') {
+            const amount = Number(a._payload.amount);
+            const amountKnown = Number.isInteger(amount) && amount > 0;
+            const to = clip(a._payload.to_label || a._payload.to || '', 60);
+            const recipientKnown = typeof a._payload.to === 'string' && Boolean(a._payload.to.trim());
+            const allowance = a._allowance;
+            const pay = amountKnown && recipientKnown && allowance?.ok;
+            const details = amountKnown && recipientKnown ? html`<span>Pay ${String(amount)} Vibes to ${to}</span>` : html`<span>Tip details are unavailable.</span>`;
+            const left = allowance
+                ? html`<span>${String(allowance.left)} of ${String(allowance.weekly)} Vibes left this week</span>${amountKnown && recipientKnown && !allowance.ok ? html`<span>Not enough allowance to pay this tip.</span>` : ''}`
+                : html`<span>Allowance unavailable. Pay is not available.</span>`;
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-tip">${details}${left}</span>${form(html`${pay ? html`<button type="submit" name="decision" value="approve">Pay</button>` : ''}${decline}`)}</li>`;
         }
         const label = a.kind === 'money' ? 'Approve for a retry' : 'Approve';
-        return html`<li class="ct-waiting-item">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
+        return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
     }
     function waitingStrip(w) {
         const total = w.nApprovals + w.nProposals;
@@ -489,8 +496,8 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         const parts = [];
         if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
         if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
-        return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h">Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
-<ul class="ct-waiting-list">${w.approvalRows.map(waitingApprovalItem)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
+        return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
+<ul class="ct-waiting-list">${w.approvalRows.map(waitingApprovalItem)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item" data-ct-panel-row="${p.id}"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
 ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
 
@@ -906,12 +913,12 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // v2 draws the box (ov-composer.js, 4.215.0).
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
-            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
+            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', ...(!shared ? ['js/chat-panels.js'] : []), 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
-                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live, nLive)) + (waiting ? String(waitingStrip(waiting)) : '')),
+                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(html`<div class="ct-panels" data-ct-panels tabindex="0" role="region" aria-label="Current work and approvals">${nowStrip(live, nLive)}${waitingStrip(waiting || { nApprovals: 0, nProposals: 0 })}</div>`)),
                 turns: turnHtmls.map(String),
                 empty: first ? '' : String(html`<div class="ct-hello"><span class="ct-hello-mark" aria-hidden="true"></span><h2>What should Actor do?</h2><p>It browses, clicks and types for you. Watch it work, steer it, or go do something else.</p>
 <ul class="ct-suggest">${STARTERS.slice(0, 4).map(([icon, k, v]) => html`<li><button type="button" class="ct-suggest-chip" data-ovt-starter="${v}">${raw(glyphs.svg(icon, { size: 16 }))}<span>${k}</span></button></li>`)}</ul></div>`),
