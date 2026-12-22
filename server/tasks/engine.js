@@ -614,9 +614,43 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (budget <= 0 && !ownWork && !(resume && resume.state && resume.state.answered)) {
                 return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: 'This task has a $0 budget, so nothing ran. Give it a budget above $0.', finished_at: iso() });
             }
-            // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
-            // chose its route, so it does not pay to classify again.
+            // Resolve the model route (a goal's brain, a task override or the person's own choice) before any model call.
+            // An explicit key, Link or pinned model is never classified on the Auto route or billed to Auto's meter; Auto
+            // still classifies, on the selected Auto route, as before.
             const chosenEngine = engineOf(row);
+            const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
+            const canFallback = (choice) => row.mode !== 'private' && row.agent !== 'open-model'
+                && autoRoute(tier, choice, config.ai?.models?.[tier]);
+            // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
+            // nothing of the person's own — never their computers, robots or code on their machine.
+            const chatContext = await s.db.maybe('SELECT * FROM actor_chat_tasks WHERE task_id = $1', [id]);
+            const chatPolicy = chatContext ? chatContext.policy : null;
+            const fromChat = row.via === 'chat' || (chatPolicy && chatPolicy !== 'dm');
+            // Where the person's tasks run (plan L55 C3, /chat/model): 'computer' sends every model call of the loop to
+            // the model on their own computer, and a coding task to Codes on their machine. Never in private mode (the
+            // open model on OpenVibe's server is the point) nor for a public chat's ask.
+            const runsOn = row.mode === 'private' || fromChat || !String(row.requester || '').startsWith('user:')
+                ? 'openvibe' : await modelPrefs.runsOnFor(s, row.requester).catch(() => 'openvibe');
+            // The model the loop will actually use, with existing precedence: day brain/override, person's saved choice,
+            // runs-on-computer, task model override, then the content tier. A goal's brain can be pinned even with no row model.
+            const resolveChoice = async () => {
+                let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
+                // Day uses its own brain selector. A chat-level machine preference must not override it.
+                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') chosen = modelPrefs.computerChoice(row.requester);
+                const subject = subjectOf(row.requester);
+                if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
+                if (typeof row.model === 'string' && row.model.trim()) chosen = { ...(chosen || {}), model: row.model.trim().slice(0, 256) };
+                if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
+                return chosen;
+            };
+            let choice = await resolveChoice();
+            // An explicit key, their own computer or a pinned model is not Auto: the classifier must not send the task
+            // to another provider or funding source (nor charge Auto when that credential is missing or denied).
+            const explicitRoute = Boolean(choice && (choice.provider || !autoModel(choice.model)));
+
+            // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
+            // chose its route, so it does not pay to classify again. An explicit route uses the free heuristic and
+            // dispatches directly under that route.
             let cls;
             if (resume || fork) {
                 cls = 'answer';
@@ -624,40 +658,25 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             } else if (ownWork) {
                 // Pinned to Codes: a coding task, without paying a model to say so.
                 cls = 'code';
-            } else if (chosenEngine?.kind === 'a2a' || row.mode === 'private' || (!adapters.checkers.deepseek && !decisionsHere())) {
+            } else if (chosenEngine?.kind === 'a2a' || row.mode === 'private' || explicitRoute || (!adapters.checkers.deepseek && !decisionsHere())) {
                 // An outside agent answers on its own; no model call just to classify its text.
                 cls = heuristic(row.task);
             } else {
                 // The Decisions API first (plan §AD.27 item 6), then the cheap model, then the heuristic. With OpenVibe.AI on,
                 // the cheap model is its fast tier (any maker), not a provider key of Actor's own (11-21: model-agnostic).
                 const quick = decisionsHere() && typeof models.chat === 'function' ? (args) => models.chat({ tier: 'fast', ...args }) : (adapters.checkers.deepseek || null);
-                const c = await classify(row.task, { chat: quick, decide: decisionsHere() ? models.decide : null, signal });
+                const c = await withChoice(models, choice, () => classify(row.task, { chat: quick, decide: decisionsHere() ? models.decide : null, signal }));
                 await meter(c.cost_usd);
                 cls = c.class;
             }
             // The engine the person chose (server/engines; the owner, 11-16: "use an agent or harness or model system or a
             // decisions API or swap between and benchmark"). A harness is a coding run whatever the class says.
-            // Apply the same route constraint before a turn and after a refusal. A refused pin is
-            // not permission to replace the requested model with a key or a Codes harness.
-            const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
-            const canFallback = (choice) => row.mode !== 'private' && row.agent !== 'open-model'
-                && autoRoute(tier, choice, config.ai?.models?.[tier]);
             if (chosenEngine && chosenEngine.kind === 'harness') cls = 'code';
             if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', text: `This is a "${cls}" task.` });
-            // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
-            // nothing of the person's own — never their computers, robots or code on their machine.
-            const chatContext = await s.db.maybe('SELECT * FROM actor_chat_tasks WHERE task_id = $1', [id]);
-            const chatPolicy = chatContext ? chatContext.policy : null;
-            const fromChat = row.via === 'chat' || (chatPolicy && chatPolicy !== 'dm');
             if (chatPolicy && (!loop || !models)) return await setState(id, 'failed', { error_code: 'actor.chat.unavailable', error_detail: 'The chat agent is unavailable.', finished_at: iso() });
             if (fromChat && !chatPolicy && !PUBLIC_CLASSES.includes(cls)) {
                 return await setState(id, 'failed', { error_code: 'actor.task.not_public', error_detail: 'Asked in a public chat, Actor uses public tools only: ask on openvibe.actor to use your own computers, robots or code.', finished_at: iso() });
             }
-            // Where the person's tasks run (plan L55 C3, /chat/model): 'computer' sends every model call of the loop to
-            // the model on their own computer, and a coding task to Codes on their machine. Never in private mode (the
-            // open model on OpenVibe's server is the point) nor for a public chat's ask.
-            const runsOn = row.mode === 'private' || fromChat || !String(row.requester || '').startsWith('user:')
-                ? 'openvibe' : await modelPrefs.runsOnFor(s, row.requester).catch(() => 'openvibe');
 
             // A product conversation turn (one-engine slice): the registry tool names the run may call, stored at
             // creation. A turn always runs in the loop below, the path that honors the list — a code-classified
@@ -671,20 +690,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 && !(ownWork && budget <= 1e-9);
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
                 && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode);
-            // Resolve the model the loop will actually use before considering the allowance road. A goal's brain or
-            // override can be pinned even when the task row has no model. Keep the existing choice precedence.
+            // Resolve the model the loop will actually use before considering the allowance road.
+            if (!useLoop) choice = null;
             let preflightKey = null;
-            const resolveChoice = async () => {
-                let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
-                // Day uses its own brain selector. A chat-level machine preference must not override it.
-                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') chosen = modelPrefs.computerChoice(row.requester);
-                const subject = subjectOf(row.requester);
-                if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
-                if (typeof row.model === 'string' && row.model.trim()) chosen = { ...(chosen || {}), model: row.model.trim().slice(0, 256) };
-                if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
-                return chosen;
-            };
-            let choice = useLoop ? await resolveChoice() : null;
             const usePreflightKey = (chosen) => preflightKey && canFallback(chosen)
                 ? { ...chosen, provider: preflightKey.provider, subject: preflightKey.subject, model: null } : chosen;
             const stillAuto = async () => {
@@ -920,6 +928,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     }
                     const detail = (err && err.message) || String(err);
                     const code = err && err.code === 'actor.model.unavailable' ? 'actor.model.unavailable'
+                        // An explicit key/Link the person chose explains itself; never rewritten as another route's failure.
+                        : err && (err.code === 'actor.model.no_own_key' || err.code === 'actor.model.not_allowed') ? err.code
                         : err && err.code === 'actor.budget.exceeded' ? 'actor.budget.exceeded'
                             : err && err.code === 'actor.checkpoint.invalid' ? 'actor.checkpoint.invalid'
                                 : err && err.code === 'actor.acting.unresolved' ? 'actor.acting.unresolved'
