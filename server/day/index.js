@@ -363,11 +363,28 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (q.wait_status !== 'waiting' || q.deadline_at <= s.iso()) fail('This ask has ended.', 409);
         const text = plain(body && body.text, 4000);
         if (!decline && q.kind === 'answer_question' && !text) fail('Write your answer.');
-        const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}) };
-        if (q.session_id && !decline) { await ctx.computers.personSession(owner.slice(5), q.session_id, 'save'); await ctx.computers.personSession(owner.slice(5), q.session_id, 'back'); }
+        const screen = q.session_id && !decline ? await handBack(owner, q) : null;
+        const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}),
+            ...(screen === 'closed' ? { screen, note: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.' } : {}) };
         const row = await s.db.maybe('UPDATE actor_day_asks SET answered=$3::jsonb WHERE id=$1 AND owner=$2 AND answered IS NULL RETURNING *', [id, owner, JSON.stringify(answered)]);
         await resumeAnswers();
         return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));
+    }
+    // A sign-in Ask gives its screen back to the Actor only while that screen is still open and is this task's own, and
+    // the task is still the Actor's current one (AW-02). A closed, missing or other screen is neither saved to the Actor's
+    // sign-ins nor taken back: the answer is kept and says so. When the screen cannot be reached, nothing is kept and the
+    // person is told to try again.
+    async function handBack(owner, q) {
+        const subject = owner.slice(5);
+        const retry = () => fail('Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502);
+        const seen = await ctx.computers.sessionOf(subject, q.session_id).catch(retry);
+        const a = await s.db.maybe('SELECT active_task FROM actors WHERE id=$1', [q.actor_id]);
+        if (!seen || seen.state !== 'running' || seen.task_id !== q.task_id || !a || a.active_task !== q.task_id) return 'closed';
+        try {
+            await ctx.computers.personSession(subject, q.session_id, 'save');
+            await ctx.computers.personSession(subject, q.session_id, 'back');
+        } catch { retry(); }
+        return 'returned';
     }
     async function resumeAnswers() {
         const pending = await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
