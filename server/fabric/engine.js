@@ -7,6 +7,9 @@ const emptyDirection = () => ({ implementation_requested: false, target_basis: '
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
+// Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
+// a destination that never takes a reply must not be retried on the doubling schedule forever.
+const MAX_DELIVERY_ATTEMPTS = 8;
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
@@ -421,9 +424,11 @@ class Engine {
     }
     reply({ ticket_id, conversation, key, text: body, source }) {
         assert(own(this.s.tickets, ticket_id) && this.s.sources[source] && text(body) && text(conversation) && text(key), 'Invalid reply');
-        return this.enqueue('reply', `reply:${ticket_id}:${key}`, { ticket_id, text: body, source, source_scope: conversation }, `reply:${ticket_id}:${conversation}`);
+        // The payload carries its key: receivers (Chat) require it on the send itself, and a queued reply must
+        // not depend on the caller remembering a side channel. The work key stays the drain's fallback.
+        return this.enqueue('reply', `reply:${ticket_id}:${key}`, { ticket_id, text: body, source, source_scope: conversation, key }, `reply:${ticket_id}:${conversation}`);
     }
-    claim({ kinds, lease_ms = 30000 }) {
+    claim({ kinds, lease_ms = 30000 }, prepareReply = null) {
         assert(Array.isArray(kinds) && Number.isFinite(lease_ms) && lease_ms >= 1000 && lease_ms <= 300000, 'Invalid work claim');
         const pending = this.s.work.filter(w => !['done', 'dropped'].includes(w.state));
         for (const w of pending) {
@@ -433,6 +438,17 @@ class Engine {
                 const source = this.s.sources[w.payload.source];
                 if (!source || !source.scopes.includes(w.payload.source_scope)) { w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue; }
                 if (!source.enabled) continue;
+                // Reclaiming an expired lease accounts that dispatch now: it happened (a crash after
+                // send, before settle, still sent) even though no settle counted it. Rows stored by
+                // the older counting (settled failures only) carry their in-flight attempt uncounted,
+                // so an expired legacy eighth attempt lands on the cap here and drops below instead
+                // of being dispatched a ninth time.
+                if (w.state === 'running') w.attempts = (w.attempts || 0) + 1;
+                // Already-exhausted work (stored at or past the cap) is dropped here, never dispatched again.
+                if ((w.attempts || 0) >= MAX_DELIVERY_ATTEMPTS) { w.state = 'dropped'; w.reason = 'delivery_failed'; w.finished_at = this.now; delete w.last_error; continue; }
+                // Persist the exact capped text before the first external send. The next claim can be on
+                // another process or under different settings; Chat compares body bytes for the same key.
+                if (prepareReply && !w.reply_delivery) w.reply_delivery = { kind: source.kind, text: prepareReply(source.kind, w.payload.text) };
             }
             w.state = 'running'; w.claim = this.id('claim'); w.lease_until = this.now + lease_ms;
             return copy(w);
@@ -459,14 +475,24 @@ class Engine {
             assert(w.kind === 'reply' && ['source_no_longer_listens', 'destination_cannot_receive'].includes(permanent_reason), 'Invalid permanent drop');
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
         } else {
-            w.attempts++; w.state = 'pending'; w.last_error = 'delivery_failed';
-            if (w.kind === 'input') {
-                const k = this.s.tickets[w.payload.ticket_id];
-                if (k?.state === 'open') k.stage = 'person/delivery';
+            // A failed settle counts the attempt (an expired lease's attempt is counted when it is
+            // reclaimed in claim(), so no dispatch is counted twice for one send).
+            w.attempts = (w.attempts || 0) + 1;
+            // The cap bounds deliveries to outside destinations (replies). Launch/input work is
+            // retained for recovery instead: dropping it would strand its Ticket open forever,
+            // and permanent launch failures already end the Ticket via a failed report.
+            if (w.kind === 'reply' && w.attempts >= MAX_DELIVERY_ATTEMPTS) {
+                w.state = 'dropped'; w.reason = 'delivery_failed'; delete w.last_error; w.finished_at = this.now;
+            } else {
+                w.state = 'pending'; w.last_error = 'delivery_failed';
+                if (w.kind === 'input') {
+                    const k = this.s.tickets[w.payload.ticket_id];
+                    if (k?.state === 'open') k.stage = 'person/delivery';
+                }
+                w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
             }
-            w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
         }
         return w;
     }
 }
-module.exports = { Engine, initial, REPORT_STAGES };
+module.exports = { Engine, initial, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS };

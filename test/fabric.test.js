@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { Engine, initial } = require('../server/fabric/engine');
+const { Engine, initial, MAX_DELIVERY_ATTEMPTS } = require('../server/fabric/engine');
 const { gate, policy } = require('../server/fabric/policy');
 const { translate, receiveEvent, schedule, tick } = require('../server/fabric/sources');
 const cfg = () => ({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['room'], receive_all: ['room'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix requested defects', mode: 'auto' }], sources: { chat: { allowed: ['alice'], bots: ['ci'], admission: { room: { unlisted_addressed: 'inferred', unlisted_unaddressed: 'inferred' } } } }, budget: { usd: 1, tokens: 1000, wall_minutes: 10 } } });
@@ -182,6 +182,66 @@ test('003 Stored work: a read claims by acceptance when the owned list was clear
     e.read({ ticket_id: k.id, trigger_ids: [k.trigger_id] });
     assert.equal(e.s.reads.length, 1, 'the origin read records');
     assert.throws(() => e.read({ ticket_id: k.id, trigger_ids: ['never-accepted'] }), /did not own/, 'a trigger nobody accepted still refuses');
+});
+test('003 Stored work: delivery retries stop at the cap and drop honestly', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS; i++) {
+        const w = e.claim({ kinds: ['reply'] });
+        assert.ok(w, `attempt ${i} claims`);
+        e.settle({ id: w.id, claim: w.claim, ok: false });
+        const row = e.s.work.find(x => x.id === w.id);
+        assert.equal(row.attempts, i);
+        if (i < MAX_DELIVERY_ATTEMPTS) { assert.equal(row.state, 'pending'); e.now = row.due; }
+        else { assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.finished_at, e.now); }
+    }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply never claims again');
+});
+test('003 Stored work: the attempt cap retains launch work for recovery instead of dropping its Ticket', () => {
+    const e = engine(); accept(e);
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS + 2; i++) {
+        const w = e.claim({ kinds: ['launch'] });
+        assert.ok(w, `launch attempt ${i} claims`);
+        e.settle({ id: w.id, claim: w.claim, ok: false });
+        const row = e.s.work.find(x => x.id === w.id);
+        assert.equal(row.state, 'pending', 'launch work is retained past the reply cap');
+        assert.equal(row.attempts, i);
+        e.now = row.due;
+    }
+});
+test('003 Stored work: expired reply claims count toward the cap; exhausted work never dispatches again', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS; i++) {
+        const w = e.claim({ kinds: ['reply'] });
+        assert.ok(w, `dispatch ${i} claims`);
+        e.now += 30001; // let the lease expire unsettled (crash after send, before settle)
+    }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'no ninth dispatch: reclaiming the expired eighth drops it instead');
+    const row = e.s.work.find(x => x.kind === 'reply');
+    assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.attempts, MAX_DELIVERY_ATTEMPTS);
+});
+test('003 Stored work: an expired legacy eighth attempt drops at reclaim, never a ninth dispatch', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    const w = e.claim({ kinds: ['reply'] });
+    assert.ok(w);
+    // As stored by the older counting (settled failures only): seven counted, the eighth in flight.
+    const row = e.s.work.find(x => x.id === w.id);
+    row.attempts = MAX_DELIVERY_ATTEMPTS - 1; row.lease_until = e.now - 1; e.now += 2;
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the expired eighth is accounted and dropped, not resent');
+    assert.equal(row.state, 'dropped'); assert.equal(row.reason, 'delivery_failed'); assert.equal(row.attempts, MAX_DELIVERY_ATTEMPTS);
+});
+test('003 Stored work: a reply stored already-exhausted is dropped at claim, launch work is not', () => {
+    const e = engine(), k = accept(e);
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    const reply = e.s.work.find(x => x.kind === 'reply');
+    reply.attempts = MAX_DELIVERY_ATTEMPTS + 5; reply.state = 'pending'; reply.due = e.now;
+    const launch = e.s.work.find(x => x.kind === 'launch');
+    if (launch) { launch.attempts = MAX_DELIVERY_ATTEMPTS + 5; launch.state = 'pending'; launch.due = e.now; }
+    assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply is never dispatched');
+    assert.equal(reply.state, 'dropped'); assert.equal(reply.reason, 'delivery_failed');
+    if (launch) assert.ok(e.claim({ kinds: ['launch'] }), 'launch work past the reply cap still claims for recovery');
 });
 test('001 Source plugins: Chat mention/DM and Mail bind scope and owner; cursor shares intake', () => {
     const e = engine(); e.s.sources.chat.scopes = ['global', 'dm:2']; e.s.sources.chat.mentions = ['actor']; e.s.sources.chat.owner_subject = 'alice';

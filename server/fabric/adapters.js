@@ -39,6 +39,77 @@ quote that is not in the text invalidates the assessment. Return:
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
 const stripFences = (text) => String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
 
+/** Message discipline (plan W10, item 83): a hard cap on every outgoing fabric reply, enforced at the one
+ *  transport exit (handlers.reply) so Chat and Mail inherit it alike. The word cap alone is not enough: the
+ *  receivers reject by characters (chat.send-request@1 message ≤ 2000; mail.agent-reply-request@1 body ≤ 10000),
+ *  and a whitespace word count never sees CJK text. So each transport also gets its character cap. Over-cap text
+ *  is cut with an attached ellipsis; under-cap text is untouched (formatting preserved). */
+const REPLY_MAX_WORDS = 500;
+const CHAT_REPLY_MAX_CHARS = 2000;
+const MAIL_REPLY_MAX_CHARS = 10000;
+function capReplyWords(text, maxWords = REPLY_MAX_WORDS) {
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const words = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+    if (words.length <= cap) return String(text == null ? '' : text);
+    return `${words.slice(0, cap).join(' ')}…`;
+}
+const GRAPHEMES = new Intl.Segmenter('und', { granularity: 'grapheme' });
+const WORD_SEGMENTS = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('und', { granularity: 'word' }) : null;
+/** Cut after the cap-th word, where a "word" is a linguistic segment — so spaceless scripts (Japanese,
+ *  Chinese, Thai) count and cut at word boundaries too, instead of sailing past a whitespace count. */
+function capReplyWordsLinguistic(text, maxWords) {
+    const cap = Number.isSafeInteger(maxWords) && maxWords > 0 ? maxWords : REPLY_MAX_WORDS;
+    const s = String(text == null ? '' : text);
+    if (!WORD_SEGMENTS) return capReplyWords(s, cap);
+    let seen = 0;
+    for (const seg of WORD_SEGMENTS.segment(s)) {
+        if (!seg.isWordLike) continue;
+        seen += 1;
+        if (seen > cap) return `${s.slice(0, seg.index).trimEnd()}…`;
+    }
+    return s;
+}
+function capReplyChars(text, maxChars) {
+    const cap = Number.isInteger(maxChars) && maxChars > 1 ? maxChars : CHAT_REPLY_MAX_CHARS;
+    let s = String(text == null ? '' : text);
+    if (s.length <= cap) return s;
+    // Give the content the budget rather than cutting a padded answer down to an ellipsis.
+    // Do not trim a combining or prepend cluster in half, even at the outer edges.
+    const start = s.length - s.trimStart().length;
+    if (start === s.length) return '…';
+    const original = GRAPHEMES.segment(s);
+    const last = original.containing(s.trimEnd().length - 1);
+    s = s.slice(original.containing(start).index, last.index + last.segment.length);
+    if (s.length <= cap) return s;
+    const budget = cap - 1; // leave room for the ellipsis
+    let end = 0, boundary = 0;
+    for (const { segment, index } of GRAPHEMES.segment(s)) {
+        const next = index + segment.length;
+        if (next > budget) break;
+        if (!segment.trim()) {
+            if (end) boundary = end;
+        } else {
+            end = next;
+            if (/^[。！？.!?；;：:、，,]/u.test(segment)) boundary = end;
+        }
+    }
+    // Prefer a readable break when it uses at least half the budget; both paths end on a whole cluster.
+    return `${s.slice(0, boundary && boundary >= Math.floor(budget / 2) ? boundary : end)}…`;
+}
+function capReply(text, { maxWords = REPLY_MAX_WORDS, maxChars = CHAT_REPLY_MAX_CHARS } = {}) {
+    return capReplyChars(capReplyWordsLinguistic(text, maxWords), maxChars);
+}
+
+// Chat namespaces by the Actor service, so keep the agent in the identity. Preserve keys the prior format
+// could send. For other keys use a disjoint namespace (no colon), not a lossy character replacement.
+function replyTransportKey(agentId, rawKey) {
+    if (!rawKey) return '';
+    const scoped = `${agentId}:${rawKey}`;
+    if (scoped.length > 160 && scoped.isWellFormed()) return createHash('sha256').update(scoped).digest('hex');
+    if (scoped.length <= 160 && !/[^A-Za-z0-9:._-]/.test(scoped)) return scoped;
+    return `fabric-reply.${createHash('sha256').update(JSON.stringify([agentId, rawKey])).digest('hex')}`;
+}
+
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
 function inputFor(trigger, ticket, recoveryNote = null) {
     const who = trigger.actor && trigger.actor.kind === 'person' ? 'A person' : trigger.actor && trigger.actor.kind === 'bot' ? 'A bot' : 'A system';
@@ -80,6 +151,11 @@ function reportFor(row, ticket) {
 }
 
 function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, log = console, agentFor = null, runAgent = null, chat = null, mail = null }) {
+    const replyMaxWords = config && config.fabric && Number.isSafeInteger(config.fabric.replyMaxWords) && config.fabric.replyMaxWords > 0
+        ? config.fabric.replyMaxWords : REPLY_MAX_WORDS;
+    const prepareReply = (kind, text) => capReply(text, {
+        maxWords: replyMaxWords, maxChars: kind === 'mail' ? MAIL_REPLY_MAX_CHARS : CHAT_REPLY_MAX_CHARS,
+    });
     const getAgent = agentFor || ((owner, id) => contacts.get(s, owner, id));
     const ctx = taskCtx || { s, config, engine: null, webhooks: null };
     const run = runAgent || ((runCtx, agent, input, options) => personal.run(runCtx, agent, input, options));
@@ -221,36 +297,77 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
 
         async end() { /* the Ticket ended; its task needs no further message */ },
 
-        async reply(payload) {
+        async reply(payload, { idempotency_key: workKey, reply_delivery: delivery } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
-            if (!source) return;
+            if (!source || (delivery && delivery.kind !== source.kind)) return;
+            // Preserve the existing Chat wire key; the same bounded work key also fits Mail.
+            const key = replyTransportKey(agentId, String(workKey || payload.key || ''));
+            const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);
             if (source.kind === 'chat' && chat) {
-                const room = payload.source_scope === 'global' ? { type: 'global' }
-                    : /^channel:/.test(payload.source_scope) ? { type: 'channel', channel_user_id: payload.source_scope.slice(8) }
-                        : null;
+                // Chat's channel_user_id is an integer (chat.send-request@1); the scope names it as text, so the
+                // number is restored here — only from the canonical decimal form (no leading zeros, signs or
+                // exponent spellings), and a scope that cannot name one is dropped like an unknown room.
+                let room = null;
+                if (payload.source_scope === 'global') room = { type: 'global' };
+                else {
+                    const m = /^channel:(0|[1-9]\d*)$/.exec(String(payload.source_scope || ''));
+                    if (m) {
+                        const channelUserId = Number(m[1]);
+                        if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
+                    }
+                }
                 if (!room) return;
-                const out = await chat.post({ key: payload.key, room, text: payload.text });
-                if (!out || !out.ok) throw new Error((out && out.error) || 'Chat did not accept the reply');
+                const out = await chat.post({ key, room, text: text() });
+                if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply', 'chat');
                 return;
             }
             if (source.kind === 'mail' && mail) {
-                const ticket = (await snapshot(owner, agentId)).tickets[payload.ticket_id];
-                const trigger = ticket && (await snapshot(owner, agentId)).triggers[ticket.trigger_id];
+                const ticket = state.tickets[payload.ticket_id];
+                const trigger = ticket && state.triggers[ticket.trigger_id];
                 const pointer = trigger && trigger.read_pointer;
-                const messageId = pointer ? decodeURIComponent(String(pointer).split('/').pop()) : null;
-                if (!messageId || messageId === 'undefined') return;
-                const out = await mail.reply({ person: String(owner).replace(/^user:/, ''), agentId, messageId, body: payload.text });
-                if (!out || !out.ok) throw new Error((out && (out.error || out.code)) || 'Mail did not accept the reply');
+                const inboxId = typeof payload.source_scope === 'string' && payload.source_scope.startsWith('inbox:')
+                    ? payload.source_scope.slice(6) : null;
+                const peer = trigger?.actor?.id;
+                if (!pointer || !source.mail_agent || !peer || !inboxId) {
+                    throw refusal({ status: 422 }, 'Mail reply is missing its original inbox or recipient', 'mail');
+                }
+                let messageId;
+                try { messageId = decodeURIComponent(String(pointer).split('/').pop()); }
+                catch { throw refusal({ status: 422 }, 'Mail reply has an invalid message id', 'mail'); }
+                if (!messageId || messageId === 'undefined') throw refusal({ status: 422 }, 'Mail reply is missing its message id', 'mail');
+                const gate = taskCtx?.agentMail;
+                if (typeof gate?.fabricReply === 'function') {
+                    const res = await gate.fabricReply({ owner, agentId, agentName: source.mail_agent, peer, messageId,
+                        inboxId, subject: trigger.subject || null, text: text(), key });
+                    if (res?.sent || res?.awaiting) return;
+                    throw refusal(res?.out, 'Mail did not accept the reply', 'mail');
+                }
+                // Without the approval gate there is no permission for any other recipient, even at a local domain.
+                const { ownsReplyRecipient } = require('../mail/service');
+                const person = String(owner).replace(/^user:/, '');
+                const own = await ownsReplyRecipient(mail, config, { person, agentId: source.mail_agent, address: peer });
+                if (own !== true) throw refusal({ status: own === null ? 503 : 403 }, 'Mail reply needs the owner approval gate', 'mail');
+                const out = await mail.reply({ person, agentId: source.mail_agent, messageId, to: peer, body: text(), idempotencyKey: key || null });
+                if (!out?.ok || out.data?.sent !== true) throw refusal(out, 'Mail did not accept the reply', 'mail');
             }
         },
     });
+
+    function refusal(out, fallback, kind) {
+        const err = new Error(out?.error || out?.code || fallback);
+        const st = Number(out?.status) || 0;
+        // A missing acknowledgement, throttling, a closed route and Mail's lookup misses all allow retry.
+        err.permanent = st >= 400 && st < 500 && st !== 408 && st !== 429
+            && !(kind === 'mail' && (st === 404 || out?.code === 'mail.outbound_closed'));
+        return err;
+    }
 
     /** One pump: claim and perform work for one agent until its queue is empty or the budget is used. */
     async function pump(owner, agentId, limit = 10) {
         const h = handlers(owner, agentId);
         for (let i = 0; i < limit; i++) {
-            const did = await fabric.drain(owner, agentId, h).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
+            const did = await fabric.drain(owner, agentId, h, prepareReply).catch((err) => { log.warn && log.warn('[Actor] fabric work failed:', agentId, (err && err.message) || err); return true; });
             if (!did) return i;
         }
         return limit;
@@ -315,4 +432,4 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
 }
 
-module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS };
+module.exports = { createFabricAdapters, inputFor, reportFor, ASSESS_SYSTEM, ROUTER_HANDLERS, REPLY_MAX_WORDS, CHAT_REPLY_MAX_CHARS, MAIL_REPLY_MAX_CHARS, capReplyWords, capReplyChars, capReply };
