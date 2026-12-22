@@ -856,6 +856,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         chatPolicy, approveChatTool: chatPolicy ? (tool, input) => require('../chat-apps/policy').approve(s, { taskId: id, owner: row.requester, tool, input, signal }) : null,
                         personText, agentId: ownAgent, notifyTask,
                         askPerson, control, resume, fork, spent: () => spent,
+                        // Which attempt of this task runs now (plan 18, AW-06): each read and action is noted with it.
+                        attempt: Number(row.resumes) || 0,
                         waits, waitEvent: wakePayload, attachments,
                         // What this agent may spend this week (plan HO7): the spending tool is offered only
                         // when the person set a weekly allowance on the agent's page.
