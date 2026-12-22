@@ -217,7 +217,7 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Mounted ' + width + ' ' + theme + ' ...\n');
                 const [initial] = await Promise.all([
                     page.goto(t.base + '/chat/' + root, { waitUntil: 'domcontentloaded' }),
-                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok()),
+                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: 20000 }),
                 ]);
                 assert.equal(initial.status(), 200);
                 await painted('Canvas');
