@@ -156,6 +156,76 @@ const run = (codes, extra = {}) => {
         assert.ok(codes.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel` && c.subject === ME));
     });
 
+    await check('a stop is said only when Codes confirms it; an Actor restart cancels nothing', async () => {
+        const stopOn = async (cancelState, reason) => {
+            const codes = fakeCodes({ states: ['running'] });
+            const fetchImpl = async (url, init = {}) => {
+                if (new URL(url).pathname.endsWith('/cancel')) {
+                    codes.calls.push({ method: 'POST', path: new URL(url).pathname });
+                    const t = await (await codes.fetchImpl(`http://codes.test/api/v1/tasks/${TASK}`, {})).json();
+                    return Response.json({ ...t, state: cancelState });
+                }
+                return codes.fetchImpl(url, init);
+            };
+            const ac = new AbortController();
+            const events = [];
+            await assert.rejects(createCodes({ config, fetchImpl, tokens, sleep: async () => { ac.abort(reason); }, pollMs: 0 })
+                .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) }), (e) => e.code === 'actor.task.cancelled');
+            return { codes, said: events.filter((e) => e.step === 'text').map((e) => e.text).join(' | ') };
+        };
+        const confirmed = await stopOn('cancelled', 'cancelled');
+        assert.match(confirmed.said, /Stopped on your machine\./);
+        const unconfirmed = await stopOn('running', 'cancelled');
+        assert.match(unconfirmed.said, /has not confirmed it stopped yet: https:\/\/openvibe\.codes\/run\/tasks\//);
+        assert.doesNotMatch(unconfirmed.said, /Stopped on your machine/);
+        const restart = await stopOn('cancelled', 'shutdown');
+        assert.ok(!restart.codes.calls.some((c) => c.path.endsWith('/cancel')), 'a restart leaves the machine working');
+    });
+
+    await check('a start reply lost after Codes took it is asked again with the same key, never a second task', async () => {
+        const codes = fakeCodes();
+        let posts = 0;
+        const fetchImpl = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST' && ++posts === 1) {
+                await codes.fetchImpl(url, init);   // Codes took it, and the reply was lost on the way back
+                throw new TypeError('fetch failed');
+            }
+            return codes.fetchImpl(url, init);
+        };
+        const { out, events } = await run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }));
+        const starts = codes.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks');
+        assert.deepStrictEqual(starts.map((c) => c.body.idempotency_key), ['act_task_01', 'act_task_01']);
+        assert.ok(out.text.includes('Done on your machine'), out.text);
+        assert.ok(events.some((e) => /never starts a second one/.test(e.text || '')));
+        // Lost twice: not known, not "failed", and no third try; without a key there is no second try at all.
+        for (const [taskId, tries] of [['act_task_01', 2], [null, 1]]) {
+            const down = fakeCodes({ start: 503, startBody: { title: 'upstream unavailable' } });
+            await assert.rejects(run(createCodes({ config, fetchImpl: down.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { taskId }),
+                /not known whether your machine got the task.*openvibe\.codes\/run/);
+            assert.strictEqual(down.calls.filter((c) => c.path === '/api/v1/tasks').length, tries);
+        }
+    });
+
+    await check('a dropped read does not end the follow; Codes silent at the deadline is "not known", not "working"', async () => {
+        const blip = fakeCodes({ states: ['running', 'succeeded'] });
+        let gets = 0;
+        const flaky = async (url, init = {}) => {
+            if (new URL(url).pathname === `/api/v1/tasks/${TASK}` && ++gets === 1) throw new TypeError('fetch failed');
+            return blip.fetchImpl(url, init);
+        };
+        const { out } = await run(createCodes({ config, fetchImpl: flaky, tokens, sleep: async () => {}, pollMs: 0 }));
+        assert.ok(out.text.includes('Done on your machine'), out.text);
+        let clock = 0;
+        const gone = fakeCodes({ states: ['running'] });
+        const silent = async (url, init = {}) => {
+            if (new URL(url).pathname === `/api/v1/tasks/${TASK}`) return new Response('bad gateway', { status: 502 });
+            return gone.fetchImpl(url, init);
+        };
+        const late = await run(createCodes({ config, fetchImpl: silent, tokens, sleep: async () => { clock += 10_000; }, pollMs: 0, now: () => clock }));
+        assert.match(late.out.text, /^Not known right now: OpenVibe\.Codes has not answered for the last \d+ checks\. It last said: Waiting for your machine\./);
+        assert.ok(late.out.text.includes(`/run/tasks/${TASK}`) && !late.out.text.includes('working on it'), late.out.text);
+    });
+
     await check('a named harness rides to Codes; a bad name is refused here', async () => {
         const codes = fakeCodes();
         await run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { agent: 'muse' });
