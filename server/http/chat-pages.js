@@ -50,6 +50,7 @@ const modelLabel = (m) => (m && m.provider === 'link' ? 'Your computer' : m && m
 const glyphs = require('openvibe-shared/glyphs');
 // One conversation UI for the network (plan L55 C4): the sidebar, the turns, the work, the answer and the composer.
 const thread = require('openvibe-shared/thread');
+const kit = require('openvibe-shared/kit');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TRIGGER_ID = /^trg_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -67,6 +68,16 @@ const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
+
+/**
+ * Ask your agent about a chat shared with you (plan item 122): the one chip on this object's page (openvibe-shared's
+ * kit.askAgent). A tap puts the words in the reader's own Vibe box in the Dock, unsent, and leaves the agent they chose
+ * there as it is: the words name the chat and its address, never an agent. Only what the reader already sees on the
+ * page's head goes in: the title and the link, not an answer, a step or an attached file.
+ */
+const askAboutShared = (first, baseUrl) => kit.askAgent({
+    text: `About this chat shared with me, "${clip(first.task, 60)}" (${baseUrl || 'https://openvibe.actor'}/chat/${first.id}): `,
+});
 
 /** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open }], newest first. */
 function chatsOf(rows) {
@@ -853,7 +864,7 @@ ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to pro
                 composer: shared ? '' : String(html`${canvasDoc ? canvasPhone(canvasDoc) : ''}${composer({ parent: lastTurn ? lastTurn.id : null, mode: lastTurn ? lastTurn.mode : 'balanced', busy, working: lastTurn && OPEN.includes(lastTurn.state) ? lastTurn.id : null, problem, text, allowance: leftLine(config.allowance, today) })}`),
                 panel: canvasDoc ? String(canvasWide(canvasDoc)) : '',
                 label: first ? 'Conversation' : 'New chat',
-            }))}${shared ? html`<p class="ct-shared-note">This run was shared with you. Only its owner can carry it on.</p>` : ''}</div>`,
+            }))}${shared ? html`<div class="ct-shared-note"><p>This run was shared with you. Only its owner can carry it on.</p>${first ? raw(askAboutShared(first, config.baseUrl)) : ''}</div>` : ''}</div>`,
         });
     }
 

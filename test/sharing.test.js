@@ -5,6 +5,7 @@
  *
  *   - a new run is Only me; the Share button is its owner's;
  *   - Anyone with the link reads the conversation and its Details page, with no composer and no owner moves;
+ *   - a reader gets one Ask your agent chip with the chat's title and link, unsent;
  *   - Specific people shows the gate, never the question or an answer, to somebody not on the list;
  *   - the person's default for new runs, and "apply to all", work.
  */
@@ -75,6 +76,20 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.ok(details.text.includes('What is the cheapest Hetzner VPS?'));
             assert.ok(details.text.includes('This run was shared with you'));
             assert.ok(!details.text.includes('action="/tasks/' + taskId + '/answer"'), 'no answer form for a reader');
+        });
+
+        await check('a reader gets one Ask your agent chip: the chat and its link, unsent, never the answer or an agent', async () => {
+            const guest = await t.get(`/chat/${taskId}`);
+            const asks = [...guest.text.matchAll(/data-ov-ask="([^"]*)"/g)].map((m) => m[1]);
+            assert.strictEqual(asks.length, 1, 'one chip on the shared chat');
+            const words = asks[0].replace(/&quot;/g, '"');
+            assert.ok(words.includes('"What is the cheapest Hetzner VPS?"'), words);
+            assert.ok(words.includes(`/chat/${taskId}`), 'the chat\'s address');
+            assert.ok(!words.includes('Hetzner CX22'), 'never the answer');
+            assert.ok(!/@\w/.test(words), 'it names no agent: the one chosen in the Dock stays');
+            assert.ok(guest.text.includes('Ask your agent'));
+            const mine = await t.get(`/chat/${taskId}`, { as: kim });
+            assert.ok(!mine.text.includes('data-ov-ask'), 'its owner talks to Actor right there');
         });
 
         await check('Specific people: on the list reads it, a stranger gets the gate and no question', async () => {
