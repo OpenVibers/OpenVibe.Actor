@@ -597,8 +597,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         let floor = null;
         const raise = (agent) => { if (agent && agent.quality === 'high') floor = 'high'; else if (agent && agent.quality === 'standard' && floor !== 'high') floor = 'standard'; };
         try {
-            // A resume keeps what the run already spent; a fresh task starts its counter at zero.
-            await setState(id, 'running', resume ? {} : { cost_usd: 0, free_usd: 0 });
+            // A resume keeps what the run already spent; otherwise the row says what the counter starts from: zero for a
+            // fresh task, and what it already spent for one that runs again after a person answered. Zeroing that here
+            // lost the earlier spend whenever the rest cost nothing (a step on the person's own computer meters $0).
+            await setState(id, 'running', resume ? {} : { cost_usd: spent, free_usd: spent });
             if (unrecoverable) {
                 const why = row.fork_of_step != null
                     ? 'The step this fork starts from is no longer saved, so it was not started. Fork it again.'
