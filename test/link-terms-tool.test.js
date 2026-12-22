@@ -24,6 +24,10 @@ function fake(name, response = TERMS) {
     return { calls, ctx: { config: { networkUrl: `https://${name}.test/` }, fetch: fetchImpl } };
 }
 
+function fakeStream(name, makeResponse) {
+    return { ctx: { config: { networkUrl: `https://${name}.test/` }, fetch: async () => makeResponse() } };
+}
+
 (async () => {
     const f = fake('ok');
     const html = '<p>We use Connect here and again Connect.</p><blockquote><p>Connect said the quote</p></blockquote><pre>Connect</pre>';
@@ -63,5 +67,40 @@ function fake(name, response = TERMS) {
     assert.strictEqual(down.isError, true);
     assert.match(down.text, /503/);
 
-    console.log('link-terms-tool: HTML/text linking, DefinedTerm mentions, self skip, registry reuse and clean failures');
+    const declared = await tool.run({ html: '<p>Connect</p>' }, fakeStream('declared', () => ({
+        ok: true, status: 200, headers: new Headers({ 'content-length': String(2 * 1024 * 1024 + 1) }), body: null,
+    })).ctx);
+    assert.strictEqual(declared.isError, true, 'declared content length over the cap is refused');
+    assert.match(declared.text, /more than/);
+
+    let cancelled = false;
+    const chunks = [];
+    for (let i = 0; i < 12; i++) chunks.push(new Uint8Array(200 * 1024).fill(32));
+    const streaming = await tool.run({ html: '<p>Connect</p>' }, fakeStream('stream', () => ({
+        ok: true, status: 200, headers: new Headers(),
+        body: new ReadableStream({
+            pull(controller) { const next = chunks.shift(); if (next) controller.enqueue(next); else controller.close(); },
+            cancel() { cancelled = true; },
+        }),
+    })).ctx);
+    assert.strictEqual(streaming.isError, true, 'a streamed body over the cap is refused');
+    assert.match(streaming.text, /more than/);
+    assert.strictEqual(cancelled, true, 'the oversized stream is cancelled instead of drained');
+
+    const manyTerms = { ...TERMS, terms: Array.from({ length: 10_001 }, (_, i) => ({ id: `t${i}`, label: `T${i}`, aliases: [], url: `https://openvibe.network/${i}` })) };
+    const tooMany = await tool.run({ html: '<p>Connect</p>' }, fake('many', manyTerms).ctx);
+    assert.strictEqual(tooMany.isError, true, 'term count over the cap is refused');
+    assert.match(tooMany.text, /unexpected document/);
+
+    const tooManyAliases = { ...TERMS, terms: [{ ...TERMS.terms[0], aliases: Array.from({ length: 33 }, (_, i) => `A${i}`) }] };
+    const aliasOut = await tool.run({ html: '<p>Connect</p>' }, fake('aliases', tooManyAliases).ctx);
+    assert.strictEqual(aliasOut.isError, true, 'alias count over the cap is refused');
+    assert.match(aliasOut.text, /unexpected document/);
+
+    const hugeLabel = { ...TERMS, terms: [{ ...TERMS.terms[0], label: 'L'.repeat(201) }] };
+    const labelOut = await tool.run({ html: '<p>Connect</p>' }, fake('label', hugeLabel).ctx);
+    assert.strictEqual(labelOut.isError, true, 'overlong term fields are refused before compile');
+    assert.match(labelOut.text, /unexpected document/);
+
+    console.log('link-terms-tool: HTML/text linking, DefinedTerm mentions, self skip, registry reuse, bounded responses and clean failures');
 })().catch((err) => { console.error(err); process.exit(1); });
