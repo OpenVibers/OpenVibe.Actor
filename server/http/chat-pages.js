@@ -35,6 +35,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
 const replay = require('../tasks/replay');
+const { readReport } = require('../runtime/subagent');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
 // Run settings and permission rules (plan 11c): the presets, the files and network defaults, the rule list.
@@ -235,7 +236,11 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             else if (l.t === 'handoff') rows.push({ kind: 'step', text: `Handed to ${l.to || 'another agent'}${l.reason ? `: ${clip(l.reason, 160)}` : ''}` });
             else if (l.t === 'tool') {
                 const res = results.get(l.id);
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                // A sub-agent's own steps (plan 126) follow its row, one each, in words; its row keeps the count and answer.
+                const sub = l.name === 'delegate' && res ? readReport(res.output) : null;
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? (sub ? sub.rest : res.output) : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                for (const st of (sub ? sub.steps : [])) rows.push({ kind: 'tool', icon: 'sub', name: 'Sub-agent', input: st.title, output: null, ok: st.ok, running: false });
+                if (sub && sub.more) rows.push({ kind: 'step', icon: 'sub', text: `And ${sub.more} more step${sub.more === 1 ? '' : 's'} by the sub-agent` });
             }
         }
         return rows;

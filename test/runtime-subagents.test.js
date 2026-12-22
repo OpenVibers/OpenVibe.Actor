@@ -11,6 +11,7 @@
  */
 const assert = require('assert');
 const { createLoop, DELEGATE, MAX_SUB_AGENTS } = require('../server/runtime/loop');
+const { stepRecorder, reportText, readReport } = require('../server/runtime/subagent');
 const { orderTools } = require('../server/runtime/brain/choose');
 const { createEscalations } = require('../server/runtime/brain/escalate');
 const configLib = require('../server/config');
@@ -115,7 +116,34 @@ const toolMessages = (chats) => {
         assert.deepStrictEqual(out.citations, ['E1', 'E2']);
         const shown = m.events.filter((e) => e.tool === 'delegate');
         assert.deepStrictEqual(shown.map((e) => e.step), ['tool_call', 'tool_result'], 'one step on the page');
-        assert.ok(/^Sub-agent: 2 steps, 1 finding\. B is/.test(shown[1].text));
+        assert.ok(/^Sub-agent: 1 step, 1 finding\.\nIts steps:\n\u2713 Used lookup\n\nB is/.test(shown[1].text), shown[1].text);
+    });
+
+    await ok('plan 126: the delegate result lists each of the sub-agent\'s steps in words, failed ones marked, and reads back', async () => {
+        const m = make({
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'B is 42 [E1].' }),
+            child: (goal, n) => (n === 0 ? { tools: [call('lookup', { query: 'B price' }), call('make_payment', { to: 'x' })] } : { text: 'B is **42** [E1].' }),
+        });
+        await m.loop.run(m.args);
+        const text = m.events.filter((e) => e.tool === 'delegate' && e.step === 'tool_result')[0].text;
+        assert.ok(text.includes('Its steps:\n\u2713 Used lookup: B price\n\u2717 Used make payment'), text);
+        assert.ok(!m.events.some((e) => e.tool === 'lookup'), 'the child\'s steps are still not steps of their own on the page');
+        const back = readReport(text);
+        assert.deepStrictEqual(back.steps, [{ title: 'Used lookup: B price', ok: true }, { title: 'Used make payment', ok: false }]);
+        assert.strictEqual(back.rest, 'Sub-agent: 2 steps, 1 finding.\n\nB is **42** [E1].');
+        assert.strictEqual(readReport('Sub-agent: a plain old report. B is 42.'), null, 'an older report is left as it is');
+    });
+
+    await ok('plan 126: a long sub-agent run lists its first steps and counts the rest; no tool output is copied', async () => {
+        const rec = stepRecorder({ max: 2 });
+        for (let i = 1; i <= 4; i++) {
+            await rec.emit({ step: 'tool_call', tool: 'search_web', call_id: `c${i}`, args: { query: `q${i}` } });
+            await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: `c${i}`, text: 'SECRET OUTPUT', is_error: i === 2 });
+        }
+        const text = reportText({ steps: rec.steps(), evidence: ['E1'], answer: 'Done.' });
+        assert.strictEqual(text, 'Sub-agent: 4 steps, 1 finding.\nIts steps:\n\u2713 Searched the web for q1\n\u2717 Searched the web for q2\n+ 2 more steps\n\nDone.');
+        assert.ok(!text.includes('SECRET'), 'only the call is described, never what came back');
+        assert.strictEqual(readReport(text).more, 2);
     });
 
     await ok(`at most ${MAX_SUB_AGENTS} sub-agents at once`, async () => {
