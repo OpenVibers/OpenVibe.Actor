@@ -2,11 +2,12 @@
 /** The ladder's shared work log (plan item 84): peer leads append to one log per team, lines are
  *  append-only, any participant can dispute a line, and only the team owner settles it — with the
  *  resolution kept beside the entries. Another person's log answers like a missing one.
- *  Structure (review rounds 2-3): EVERYTHING that can fail — setup included — runs inside check(),
- *  cleanup runs before done(), and done() is called only after cleanup, so a setup failure exits
- *  nonzero with the server closed instead of being swallowed by done()'s exit code. */
+ *  Structure (review rounds 2-4): EVERYTHING that can fail — setup included — runs inside check(), and
+ *  finish() closes the server as a check of its own before done(): a setup failure or a rejected
+ *  teardown exits nonzero instead of printing success. */
 const assert = require('assert');
-const { boot, check, done } = require('./helpers/boot');
+const { boot, check } = require('./helpers/boot');
+const { finish } = require('./helpers/finish');
 const personal = require('../server/agents/personal');
 const { createWorklog } = require('../server/day/worklog');
 const SAME = { 'sec-fetch-site': 'same-origin' };
@@ -41,22 +42,107 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.equal(listed.next_cursor, null);
         });
 
-        await check('serial transitions: dispute→dispute and settles conflict naming current state; direct settle from open works', async () => {
-            const mine = await log.append(owner, { team_id: 'alpha', text: 'serial entry' });
-            const d1 = await api(bea, `/worklog/${mine.id}/dispute`, { team_id: 'alpha' }, 'POST');
-            assert.equal(d1.status, 200, d1.text);
-            assert.equal(d1.json().state, 'disputed');
-            const d2 = await api(bea, `/worklog/${mine.id}/dispute`, { team_id: 'alpha' }, 'POST');
-            assert.equal(d2.status, 409, 'dispute/dispute conflicts');
-            assert.ok(d2.text.includes('disputed'), 'the conflict names the current state');
-            const s1 = await api(bea, `/worklog/${mine.id}/settle`, { team_id: 'alpha', resolution: 'settled it' }, 'POST');
-            assert.equal(s1.status, 200, s1.text);
-            const s2 = await api(bea, `/worklog/${mine.id}/settle`, { team_id: 'alpha', resolution: 'again' }, 'POST');
-            assert.equal(s2.status, 409, 'settle/settle conflicts');
-            const direct = await log.append(owner, { team_id: 'alpha', text: 'direct settle' });
-            const sd = await api(bea, `/worklog/${direct.id}/settle`, { team_id: 'alpha', resolution: 'straight to settled' }, 'POST');
-            assert.equal(sd.status, 200, sd.text);
-            assert.equal(sd.json().state, 'settled');
+        // Forced races (review round 4): both callers' first reads are held until BOTH have read the line
+        // as open, and their conditional UPDATEs are then released one at a time in a chosen order. So the
+        // loser always took the stale-open path, its UPDATE matches nothing, and the answer comes from the
+        // reread — the lost-update path a serial test never reaches.
+        async function race(first, second, firstOp, secondOp) {
+            const real = t.ctx.s.db;
+            const reads = [], updates = [];
+            let releaseReads, releaseUpdates, finished = 0;
+            const bothRead = new Promise((r) => { releaseReads = r; });
+            const bothUpdating = new Promise((r) => { releaseUpdates = r; });
+            const isEntryRead = (sql) => /^SELECT \* FROM actor_work_log WHERE id = \$1/.test(sql);
+            const db = Object.assign(Object.create(real), {
+                async maybe(sql, args) {
+                    const row = await real.maybe(sql, args);
+                    if (!isEntryRead(sql) || reads.length >= 2) return row;
+                    reads.push(row && row.state);
+                    if (reads.length === 2) releaseReads();
+                    await bothRead;
+                    return row;
+                },
+                async many(sql, args) {
+                    if (!/^UPDATE actor_work_log/.test(sql)) return real.many(sql, args);
+                    const slot = { sql, args };
+                    slot.ran = new Promise((r) => { slot.go = r; });
+                    updates.push(slot);
+                    if (updates.length + finished >= 2) releaseUpdates();
+                    await bothUpdating;
+                    return slot.ran;
+                },
+            });
+            const racing = createWorklog({ ...t.ctx, s: Object.assign(Object.create(t.ctx.s), { db }) });
+            const entry = await log.append(owner, { team_id: 'race', text: `raced ${first}/${second}` });
+            const call = (op) => (op.kind === 'dispute' ? racing.dispute(owner, 'race', entry.id) : racing.settle(owner, 'race', entry.id, op.resolution));
+            const opFor = (slot) => (/SET state = 'disputed'/.test(slot.sql) ? 'dispute' : slot.args[1]);
+            const keyOf = (op) => (op.kind === 'dispute' ? 'dispute' : op.resolution);
+            // A caller that ends before its UPDATE (it saw a non-open line) must not leave the other waiting.
+            const track = (p) => p.finally(() => { finished += 1; if (updates.length + finished >= 2) releaseUpdates(); });
+            const results = Promise.allSettled([track(call(firstOp)), track(call(secondOp))]);
+            await bothUpdating;
+            // Release the UPDATEs strictly one after the other, in the order asked for.
+            for (const op of [firstOp, secondOp]) {
+                const slot = updates.find((u) => !u.done && opFor(u) === keyOf(op));
+                if (!slot) continue;
+                slot.done = true;
+                slot.go(await real.many(slot.sql, slot.args));
+            }
+            const [a, b] = await results;
+            assert.deepEqual(reads, ['open', 'open'], 'both callers read the line as open before either wrote');
+            return { entry, won: a, lost: b, now: await log.detail(owner, 'race', entry.id) };
+        }
+        const D = { kind: 'dispute' };
+        const S = (resolution) => ({ kind: 'settle', resolution });
+
+        await check('forced race dispute/dispute: one wins, the other is a 409 naming disputed', async () => {
+            const r = await race('dispute', 'dispute', D, D);
+            // The two UPDATEs are identical, so either caller may be the one released first.
+            const won = [r.won, r.lost].filter((x) => x.status === 'fulfilled');
+            const lost = [r.won, r.lost].filter((x) => x.status === 'rejected');
+            assert.equal(won.length, 1, 'exactly one dispute lands');
+            assert.equal(won[0].value.state, 'disputed');
+            assert.equal(lost.length, 1);
+            assert.equal(lost[0].reason.status, 409);
+            assert.match(lost[0].reason.message, /^This entry is disputed;/, 'the loser names the current state from the reread');
+            assert.equal(r.now.state, 'disputed');
+            assert.equal(r.now.resolution, null);
+            assert.equal(r.now.text, 'raced dispute/dispute', 'the line is untouched');
+        });
+
+        await check('forced race dispute then settle: both land; the settle stands with its resolution', async () => {
+            const r = await race('dispute', 'settle', D, S('owner: settled after the dispute'));
+            assert.equal(r.won.status, 'fulfilled', r.won.reason && r.won.reason.message);
+            assert.equal(r.won.value.state, 'disputed');
+            assert.equal(r.lost.status, 'fulfilled', r.lost.reason && r.lost.reason.message);
+            assert.equal(r.lost.value.state, 'settled', 'a disputed line can still be settled');
+            assert.equal(r.now.state, 'settled');
+            assert.equal(r.now.resolution, 'owner: settled after the dispute');
+            assert.equal(r.now.text, 'raced dispute/settle');
+        });
+
+        await check('forced race settle then dispute: the settle wins, the dispute is a 409 naming settled', async () => {
+            const r = await race('settle', 'dispute', S('owner: settled first'), D);
+            assert.equal(r.won.status, 'fulfilled', r.won.reason && r.won.reason.message);
+            assert.equal(r.won.value.state, 'settled');
+            assert.equal(r.lost.status, 'rejected');
+            assert.equal(r.lost.reason.status, 409);
+            assert.match(r.lost.reason.message, /^This entry is settled;/, 'never the stale open the dispute first read');
+            assert.equal(r.now.state, 'settled');
+            assert.equal(r.now.resolution, 'owner: settled first', 'the losing dispute leaves the resolution as it was');
+            assert.equal(r.now.text, 'raced settle/dispute');
+        });
+
+        await check('forced race settle/settle: the first resolution stands, the second is a 409 naming settled', async () => {
+            const r = await race('settle', 'settle', S('first ruling'), S('second ruling'));
+            assert.equal(r.won.status, 'fulfilled', r.won.reason && r.won.reason.message);
+            assert.equal(r.won.value.resolution, 'first ruling');
+            assert.equal(r.lost.status, 'rejected');
+            assert.equal(r.lost.reason.status, 409);
+            assert.match(r.lost.reason.message, /^This entry is settled/);
+            assert.equal(r.now.state, 'settled');
+            assert.equal(r.now.resolution, 'first ruling', 'the losing settle never overwrites the winning resolution');
+            assert.equal(r.now.text, 'raced settle/settle');
         });
 
         await check('dispute then settle keeps the resolution beside the untouched line', async () => {
@@ -112,9 +198,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         });
     } catch (err) {
         fatal = err;
-    } finally {
-        if (t) await t.close().catch(() => {});
     }
-    if (fatal) { console.error(fatal); process.exit(1); }
-    done();
+    // Teardown is a check of its own: a rejected close fails the file (exit 1) instead of "all passed".
+    await finish(t, fatal);
 })().catch((err) => { console.error(err); process.exit(1); });
