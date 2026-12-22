@@ -23,6 +23,7 @@ const { foldBlock } = require('../render/short');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const handoffs = require('../tasks/handoff');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -1159,7 +1160,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status"><span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
@@ -1280,6 +1281,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 
     /** The outcome card: the first thing under the task. */
     function outcome(t, row, { acting = false } = {}) {
+        // Work handed to the person's machine that Actor did not see end: its state first, then what Actor answered.
+        if (t.state === 'succeeded' && handoffs.isUnfinished(t.result)) {
+            return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
+        }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
