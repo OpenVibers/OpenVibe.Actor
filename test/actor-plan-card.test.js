@@ -49,6 +49,10 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
         const longHtml = render({ ...data, plan: { task_id: mine, steps: long, assumptions: [] } });
         assert.equal((longHtml.match(/class="ay-plan-step /g) || []).length, 8);
         assert.match(longHtml, /<ol class="ay-plan-steps" start="7">/);
+        // The numbers are shown, not only in the list's start: the window reads 7 to 14, never 1 to 8 (#890 review).
+        assert.deepEqual([...longHtml.matchAll(/<span class="ay-plan-num">(\d+)\.<\/span>/g)].map(m => Number(m[1])), [7, 8, 9, 10, 11, 12, 13, 14]);
+        assert.match(longHtml, /<li class="ay-plan-step is-active" aria-current="step"><span class="ay-plan-num">10\.<\/span>[\s\S]*?Step 10</);
+        assert.deepEqual([...html.matchAll(/<span class="ay-plan-num">(\d+)\.<\/span>/g)].map(m => m[1]), ['1', '2', '3']);
         assert.match(longHtml, /9 of 14 done/);
         assert.match(longHtml, />All 14 steps /);
         assert.doesNotMatch(longHtml, /ay-plan-assume/);
@@ -103,5 +107,35 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
             if (process.env.ACTOR_SCREENSHOT_DIR) await page.locator('#ay-now').screenshot({ path: require('path').join(process.env.ACTOR_SCREENSHOT_DIR, 'plan-' + width + '-' + scheme + '.png') });
             await context.close();
         }
+
+        // A 14-step plan in the browser: its numbers 7 to 14 are on screen; and the page's 15 s refresh, which swaps Now
+        // whole, leaves the keyboard on the task link it was on (#890 review). The clock is driven, not waited for.
+        const longText = Array.from({ length: 14 }, (_, i) => (i < 9 ? '\u2713' : i === 9 ? 'Now' : '\u00b7') + ' ' + (i + 1) + '. Step ' + (i + 1)).join('\n');
+        const longTask = await addTask(a.owner, [{ step: 'plan', text: longText }]);
+        await working(longTask);
+        const context = await browser.newContext({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
+        const [name, ...rest] = t.signIn(lea).split('=');
+        await context.addCookies([{ name, value: rest.join('='), url: t.base }]);
+        const page = await context.newPage(), errors = [];
+        page.setDefaultTimeout(15000);
+        page.on('pageerror', e => errors.push(e.message));
+        await page.clock.install();
+        await page.goto(t.base + '/you', { waitUntil: 'domcontentloaded' });
+        await page.waitForSelector('#ay-now .ay-plan-num');
+        const nums = await page.$$eval('.ay-plan-num', els => els.map(el => { const r = el.getBoundingClientRect(), cs = getComputedStyle(el); return { text: el.textContent, seen: r.width > 0 && r.height > 0 && cs.visibility === 'visible' && Number(cs.opacity) > 0 }; }));
+        assert.deepEqual(nums.map(n => n.text), ['7.', '8.', '9.', '10.', '11.', '12.', '13.', '14.'], 'the plan\u2019s own numbers');
+        assert.ok(nums.every(n => n.seen), 'each number is on screen');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'no sideways scroll with numbers');
+        await page.locator('.ay-plan-link').focus();
+        await page.evaluate(() => { window.__oldLink = document.querySelector('.ay-plan-link'); });
+        assert.ok(await page.evaluate(() => document.activeElement === window.__oldLink));
+        const fragment = page.waitForResponse(r => r.url().includes('/you?fragment=1'));
+        await page.clock.fastForward(15000);
+        await fragment;
+        await page.waitForFunction(() => document.querySelector('.ay-plan-link') !== window.__oldLink);
+        assert.ok(await page.evaluate(() => document.activeElement === document.querySelector('.ay-plan-link')), 'the refreshed link keeps the focus');
+        assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '/tasks/' + longTask);
+        assert.deepEqual(errors, []);
+        await context.close();
     } finally { if (browser) await browser.close(); await t.close(); }
 })().then(() => done()).catch(e => { process.stderr.write((e.stack || String(e)) + '\n'); process.exit(1); });

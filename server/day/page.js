@@ -11,6 +11,7 @@ const time = v => v ? '<time datetime="' + e(v) + '">' + e(new Date(v).toISOStri
 const card = (id, title, body) => '<section id="' + id + '" class="ay-card ovk-answer"><header class="ay-section-head"><h2>' + title + '</h2></header>' + body + '</section>';
 // The plan of the task in hand (page-data.js activePlan): each step a word for where it is, the one in hand first to the eye,
 // at most PLAN_SHOWN steps (the task's own page has the rest). A checklist down the card, not a wizard bar: goals are sentences.
+// Each step shows its own number in the plan, so a window into a long plan (7 to 14 of 14) never reads as steps 1 to 8.
 const PLAN_SHOWN = 8, PLAN_WORD = { done: 'Done', active: 'Now', todo: 'Next' };
 function planCard(plan) {
     if (!plan || !Array.isArray(plan.steps) || !plan.steps.length) return '';
@@ -20,7 +21,7 @@ function planCard(plan) {
     const more = steps.length - shown.length;
     const assuming = taskEvents.assumingLine(plan.assumptions);
     return '<section class="ay-plan" aria-labelledby="ay-plan-h"><header class="ay-plan-head"><h3 id="ay-plan-h">The plan</h3><span class="ay-plan-count">' + done + ' of ' + steps.length + ' done</span></header>'
-        + '<ol class="ay-plan-steps" start="' + (from + 1) + '">' + shown.map(st => { const k = PLAN_WORD[st.state] ? st.state : 'todo'; return '<li class="ay-plan-step is-' + k + '"' + (k === 'active' ? ' aria-current="step"' : '') + '><span class="ay-plan-mark" aria-hidden="true">' + (k === 'done' ? kit.icon('check') : '') + '</span><span class="ay-plan-goal">' + e(st.goal) + '</span><span class="ay-plan-word">' + PLAN_WORD[k] + '</span></li>'; }).join('') + '</ol>'
+        + '<ol class="ay-plan-steps" start="' + (from + 1) + '">' + shown.map((st, i) => { const k = PLAN_WORD[st.state] ? st.state : 'todo'; return '<li class="ay-plan-step is-' + k + '"' + (k === 'active' ? ' aria-current="step"' : '') + '><span class="ay-plan-num">' + (from + i + 1) + '.</span><span class="ay-plan-mark" aria-hidden="true">' + (k === 'done' ? kit.icon('check') : '') + '</span><span class="ay-plan-goal">' + e(st.goal) + '</span><span class="ay-plan-word">' + PLAN_WORD[k] + '</span></li>'; }).join('') + '</ol>'
         + (assuming ? '<p class="ay-plan-assume">' + e(assuming) + '</p>' : '')
         + '<a class="ay-plan-link" href="/tasks/' + e(plan.task_id) + '">' + (more ? 'All ' + steps.length + ' steps' : 'Open the task') + ' ' + kit.icon('open') + '</a></section>';
 }

@@ -17,6 +17,17 @@
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
         return value;
     }
+    // The control in a freshly rendered section that is the one in focus in the old: the same tag and the same id, link,
+    // name or first data- attribute, the nth of its kind (#890 review: the plan's task link lost focus on each refresh).
+    function keyOf(el) {
+        const data = [...el.attributes].find(x => x.name.startsWith('data-'));
+        return el.tagName + '|' + (el.id ? '#' + el.id : el.getAttribute('href') || el.getAttribute('name') || (data ? data.name + '=' + data.value : ''));
+    }
+    function twinOf(el, from, into) {
+        const key = keyOf(el), sel = el.tagName.toLowerCase();
+        const was = [...from.querySelectorAll(sel)].filter(x => keyOf(x) === key), now = [...into.querySelectorAll(sel)].filter(x => keyOf(x) === key);
+        return now[was.indexOf(el)] || null;
+    }
     async function refresh() {
         if (refreshing || document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
         refreshing = true;
@@ -24,11 +35,17 @@
             const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
             if (!r.ok) return;
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+            const focused = document.activeElement;
             for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
-                if (current && next) current.replaceWith(next);
+                if (!current || !next) continue;
+                const twin = focused && focused !== current && current.contains(focused) ? twinOf(focused, current, next) : null;
+                current.replaceWith(next);
+                // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
+                // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes it.
+                if (twin) twin.focus({ preventScroll: true });
             }
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }
