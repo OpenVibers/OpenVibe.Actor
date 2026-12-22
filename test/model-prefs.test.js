@@ -95,7 +95,7 @@ function fakeFetch(calls, chatAnswer) {
                 tools: [{ type: 'function', function: { name: 'noop', parameters: { type: 'object', properties: {} } } }],
             }));
             assert.strictEqual(calls.length, 1);
-            assert.strictEqual(calls[0].headers['x-openvibe-credential'], 'link:' + PERSON, 'AI\'s name for their computer');
+            assert.strictEqual(calls[0].headers['x-openvibe-credential'], 'link:' + PERSON, 'AI\'s name for their computer: link, never node');
             assert.ok(Array.isArray(calls[0].body.tools), 'the loop\'s tools go with it');
             await t.get('/api/v1/me/model', { as: alice, method: 'PUT', json: { choice: 'auto' }, headers: SAME });
         });

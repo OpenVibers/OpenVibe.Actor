@@ -77,6 +77,16 @@ const LATENCY_CLASSES = ['interactive', 'background', 'batch'];
 // ACTOR_AI_ROUTER on it IS the model layer (every tier is a run of ai.complete on AI's router); with it off, it is
 // still reached when a person chooses their own key (sealed in AI's vault).
 const AI_PROVIDER = 'openvibe-ai';
+/**
+ * The credential provider OpenVibe.AI knows for a saved own-key choice. AI calls Google's keys gemini; the person's
+ * own computer is link there (its credentials store and selfForRun name it link, at no cost), so the old own:node
+ * alias goes as link too — AI has no node credential and refuses one. Applied at dispatch only: the saved choice stands.
+ */
+function aiCredentialProvider(provider) {
+    if (provider === 'google') return 'gemini';
+    if (provider === 'node') return 'link';
+    return provider;
+}
 
 /**
  * A model call's connection, tried again when it failed before any answer came (11-21: one dropped connection to
@@ -94,6 +104,54 @@ async function connect(fetchImpl, url, init) {
             await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
         }
     }
+}
+
+// The highest output allowance OpenVibe.AI, Exchange and the router are sent (each clamps to it), which a raise for the
+// answer also stays under, and the room a call whose reasoning ate its allowance gets when it is made again.
+const MAX_ALLOWANCE = 16000;
+const ANSWER_ROOM = 4096;
+
+/** The call stopped at its allowance with no text and no tool call: the reasoning took all of it. */
+function reasoningAteAnswer(r) {
+    if (!r || r.finish !== 'length') return false;
+    if (Array.isArray(r.toolCalls) && r.toolCalls.length) return false;
+    return !String(r.text || '').trim();
+}
+
+/** An answer worth giving: a tool call, or text that is neither blank nor a refusal (nor cut by a content filter). */
+function usableAnswer(r) {
+    if (!r) return false;
+    if (Array.isArray(r.toolCalls) && r.toolCalls.length) return true;
+    if (r.finish === 'content_filter') return false;
+    const refusal = r.message && r.message.refusal;
+    if (typeof refusal === 'string' && refusal.trim()) return false;
+    return Boolean(String(r.text || '').trim());
+}
+
+/**
+ * The allowance a call whose reasoning ate its answer is made again with, or null when there is no real room to give:
+ * the whole ANSWER_ROOM must fit under MAX_ALLOWANCE (a raise cut short by the ceiling buys a second empty call), and
+ * the call must have stopped at the allowance Actor sent (`sent`). A stop below it is the model's own output ceiling,
+ * which no larger allowance moves; a call with no usage at all is not known to have stopped at Actor's allowance.
+ */
+function answerRoomFor(r, { asked, sent }) {
+    if (!reasoningAteAnswer(r)) return null;
+    const raised = asked + ANSWER_ROOM;
+    if (!(asked >= 1) || raised > MAX_ALLOWANCE) return null;
+    const output = Number(r.usage && r.usage.output) || 0;
+    if (output < sent) return null;
+    return raised;
+}
+
+/** A failed retry still names what the first call cost: the caller settles every known cost (plan 258). */
+function withKnownCost(err, first, room) {
+    const e = err instanceof Error ? err : new Error(String(err));
+    try {
+        e.cost_usd = (Number(e.cost_usd) || 0) + (Number(first.cost_usd) || 0);
+        e.usage = first.usage || null;
+        e.answer_room = room;
+    } catch { /* a frozen error keeps its own fields */ }
+    return e;
 }
 
 /** Parse a pinned tier value: "openai:gpt-5.1", or a bare model on the first configured provider. */
@@ -553,15 +611,17 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         let host = base;
         try { host = new URL(base).host; } catch { /* a plain host is fine */ }
         const provider = choice.provider;
+        // AI's name for the provider: google is gemini there, and the person's computer is link under either alias.
+        const dispatchProvider = aiCredentialProvider(provider);
         const body = {
             model: choice.model || 'openvibe',
             messages,
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             // L37: a wish, not a pin. The provider is the one the person's own key is for, so the wish holds.
-            prefer: { provider, ...(choice.model ? { model: choice.model } : {}) },
+            prefer: { provider: dispatchProvider, ...(choice.model ? { model: choice.model } : {}) },
             // The content tier (the Exchange remake's "uncensored"). AI checks the named person's 18+ confirmation
             // before it answers on that tier, and refuses the tier without one.
             ...(policy === 'uncensored' ? { policy: 'uncensored' } : {}),
@@ -582,7 +642,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                     accept: onDelta ? 'text/event-stream' : 'application/json',
                     ...(await tokens.authHeaders()),
                     // The person's own key for this provider, and who the person is (the bare usr_… id).
-                    'x-openvibe-credential': provider + ':' + choice.subject,
+                    'x-openvibe-credential': dispatchProvider + ':' + choice.subject,
                 },
                 body: JSON.stringify(body),
                 signal: sig,
@@ -706,7 +766,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             model: (currentChoice() && currentChoice().model) || routerModel(tier),
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             ...(ai.maxCostUsd != null ? { max_cost_usd: ai.maxCostUsd } : {}),
         };
@@ -781,7 +841,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             messages,
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             ...(ai.maxCostUsd != null ? { max_cost_usd: ai.maxCostUsd } : {}),
             ...(subject ? { on_behalf_of: { type: 'user', id: String(subject) } } : {}),
@@ -859,8 +919,23 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         return run;
     }
 
-    /** One model call. The caller checks the budget first and meters cost_usd after; this layer only prices it. */
-    async function chat({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false } = {}) {
+    /**
+     * One model call. The caller checks the budget first and meters cost_usd after; this layer only prices it.
+     *
+     * A reasoning model can spend its whole allowance thinking and stop (finish "length") with no answer and no tool
+     * call: the person would get nothing for a call they paid for (plan 258). On a call Actor makes straight to a
+     * provider, such a call may be made once more with room for the answer (ANSWER_ROOM tokens more; answerRoomFor
+     * says when there is room). There is one owner of that retry per call:
+     *  - a call OpenVibe.AI serves (a person's own key, the router, Exchange) is never made again here: AI's provider
+     *    already makes an empty reasoning call once more with room to finish, so a retry here would nest on it;
+     *  - the retry is only made when the caller passes `admit` and it says yes. `admit({ cost_usd, usage, raised })`
+     *    is called with the first call's cost once it is paid; the caller counts it and admits the retry against what
+     *    its budget has left. No `admit`, no retry.
+     * The answer returned carries both calls' cost and usage, and `answer_room` says what happened; its text is the
+     * retry's only when that is usable (a blank or a refused retry gives no text). A retry that fails (a refusal, a
+     * timeout, a cancel) is thrown with the first call's cost_usd and usage on the error, so no known cost is lost.
+     */
+    async function chat({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false, admit = null } = {}) {
         // The person's own key (plan L55 C3): every model call of this run goes to OpenVibe.AI with it. That path has
         // no latency class: the classes live on AI's router.
         const choice = currentChoice();
@@ -944,18 +1019,50 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         // The check is a short structured call, so its thinking is off; the loop keeps it on.
         const extraBody = d.provider === 'deepseek' && tier === 'check' ? { thinking: { type: 'disabled' } } : null;
         const client = chatClient({ baseUrl: endpoints[d.provider].baseUrl, apiKey: endpoints[d.provider].apiKey, model: d.model, rates: d.rates, fetchImpl, timeoutMs: 180_000, extraBody });
-        const call = startMetered({ provider: d.provider, model: d.model, place: 'provider', streamed: Boolean(onDelta) });
-        let r;
+        // One call straight to the provider, recorded, priced and put on the receipt on its own.
+        const once = async (allowance, at, end) => {
+            const call = startMetered({ provider: d.provider, model: d.model, place: 'provider', streamed: Boolean(onDelta) });
+            let r;
+            try {
+                r = await client({ messages, tools, json, maxTokens: allowance, signal, onDelta: watchFirstToken(call, onDelta) });
+            } catch (err) {
+                failMetered(call, err, signal);
+                throw err;
+            }
+            endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd: end && !reasoningAteAnswer(r) });
+            const priced = { ...r, cost_usd: r.cost_usd || priceUsage(d.rates, r.usage || {}), tier, provider: d.provider, family: d.family };
+            noteReceipt(priced, 'allowance', d.provider, at);
+            return priced;
+        };
+        const first = await once(maxTokens, callAt, taskEnd);
+        const asked = Math.floor(Number(maxTokens)) || 0;
+        const raised = answerRoomFor(first, { asked, sent: client.allowanceFor(asked) });
+        if (raised == null) return first;
+        const room = { asked, raised, admitted: false, answered: false };
+        if (typeof admit !== 'function' || (signal && signal.aborted)) return { ...first, answer_room: room };
+        let admitted;
         try {
-            r = await client({ messages, tools, json, maxTokens, signal, onDelta: watchFirstToken(call, onDelta) });
+            admitted = (await admit({ cost_usd: first.cost_usd, usage: first.usage, raised })) === true;
         } catch (err) {
-            failMetered(call, err, signal);
-            throw err;
+            throw withKnownCost(err, first, room);
         }
-        endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
-        const priced = { ...r, cost_usd: r.cost_usd || priceUsage(d.rates, r.usage || {}), tier, provider: d.provider, family: d.family };
-        noteReceipt(priced, 'allowance', d.provider, callAt);
-        return priced;
+        if (!admitted || (signal && signal.aborted)) return { ...first, answer_room: room };
+        let second;
+        try {
+            second = await once(raised, now(), taskEnd);
+        } catch (err) {
+            throw withKnownCost(err, first, { ...room, admitted: true });
+        }
+        const answered = usableAnswer(second);
+        const a = first.usage || {}, b = second.usage || {};
+        return {
+            ...second,
+            // A blank or refused retry is no answer: nothing of it is given as one.
+            ...(answered ? {} : { text: '', message: { ...(second.message || { role: 'assistant' }), content: '' } }),
+            usage: { input: (a.input || 0) + (b.input || 0), cached: (a.cached || 0) + (b.cached || 0), output: (a.output || 0) + (b.output || 0) },
+            cost_usd: (Number(first.cost_usd) || 0) + (Number(second.cost_usd) || 0),
+            answer_room: { asked, raised, admitted: true, answered },
+        };
     }
 
     // ── Budget admission (item 98): every route a call is actually sent on is priced and admitted first ────────
@@ -1065,4 +1172,4 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     };
 }
 
-module.exports = { connect, createModels, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
+module.exports = { connect, createModels, reasoningAteAnswer, usableAnswer, answerRoomFor, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
