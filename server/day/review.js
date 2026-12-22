@@ -15,10 +15,17 @@ function createReview(ctx, day) {
     return async function review(owner, requested) {
         const today = new Date(s.now()).toISOString().slice(0, 10);
         const date = requested == null || requested === '' ? today : String(requested);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) !== date) fail('Choose a day as YYYY-MM-DD.');
+        // A day that is not a calendar day (2026-13-45, 2026-02-30) is a 422, never a thrown RangeError.
+        const at = /^\d{4}-\d{2}-\d{2}$/.test(date) ? Date.parse(date + 'T00:00:00Z') : NaN;
+        if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== date) fail('Choose a day as YYYY-MM-DD.');
         if (date > today) fail('Choose today or an earlier day.');
-        const a = await day.ensure(owner);
-        const rows = await s.db.many(`SELECT r.task_id,r.goal_id,r.created_at,r.finished_at,r.active_ms,g.lane,g.text AS goal,t.state,
+        // Reading never creates the person's Actor: someone who never had one gets an empty day.
+        day.signedIn(owner);
+        const a = await day.get(owner);
+        if (!a) return { day: date, today: date === today, runs: [], lanes: [], money: { recorded_usd: 0, spent_usd: 0, cap_usd: null, balance_floor_usd: null },
+            minutes: { used: 0, cap: null }, decisions: { waiting: [], decided: [], lapsed: [] } };
+        // A run's lane and goal text are what it worked on (kept on the run); a later edit of the goal changes neither.
+        const rows = await s.db.many(`SELECT r.task_id,r.goal_id,r.created_at,r.finished_at,r.active_ms,COALESCE(r.lane,g.lane) AS lane,COALESCE(r.goal_text,g.text) AS goal,t.state,
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner) AS recorded_usd,
                 (SELECT count(*)::int FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner) AS steps,
                 (SELECT j.text FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner ORDER BY j.id DESC LIMIT 1) AS last_step
@@ -37,13 +44,16 @@ function createReview(ctx, day) {
         }
         const spent = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd,COALESCE(sum(active_ms),0) AS ms
             FROM actor_day_usage WHERE owner=$1 AND actor_id=$2 AND day=$3`, [owner, a.id, date]);
-        const asks = await s.db.many(`SELECT q.*,t.state AS task_state FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id
+        const asks = await s.db.many(`SELECT q.*,t.state AS task_state,w.status AS wait_status,w.deadline_at FROM actor_day_asks q
+            JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id
             WHERE q.owner=$1 AND q.actor_id=$2 AND substr(q.created_at,1,10)=$3 ORDER BY q.created_at,q.id`, [owner, a.id, date]);
         const decisions = { waiting: [], decided: [], lapsed: [] };
+        const nowIso = new Date(s.now()).toISOString();
         for (const q of asks) {
             const view = day.askView(q);
             if (q.answered) decisions.decided.push({ ...view, decision: q.answered.decision === 'decline' ? 'declined' : q.kind === 'approve_action' ? 'approved' : 'answered' });
-            else if (LIVE.includes(q.task_state)) decisions.waiting.push(view);
+            // Waiting only while it can still be answered: the run is open and its wait has neither ended nor expired.
+            else if (LIVE.includes(q.task_state) && q.wait_status === 'waiting' && q.deadline_at > nowIso) decisions.waiting.push(view);
             else decisions.lapsed.push(view);
         }
         const recorded = usd(runs.reduce((n, r) => n + r.recorded_usd, 0));

@@ -24,7 +24,7 @@
             const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
             if (!r.ok) return;
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
+            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-review','ay-goals','ay-replies','ay-brain']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
