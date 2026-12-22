@@ -85,8 +85,9 @@ function createPageData(ctx, day) {
         if (!r) return null;
         const subject = r.owner.slice(5);
         const brain = r.model_override || r.brain;
-        if (brain === 'auto') return require('../runtime/model-prefs').choiceFor(s, r.owner);
-        if (brain.startsWith('own:')) return { subject, provider: brain.slice(4), model: null };
+        const prefs = require('../runtime/model-prefs');
+        if (brain === 'auto') return prefs.choiceFor(s, r.owner);
+        if (brain.startsWith('own:')) return { subject, provider: prefs.credentialProvider(brain.slice(4)), model: null };
         return { subject, model: brain === 'openvibe' ? null : brain };
     }
     const retainDesk = async taskId => Boolean(await s.db.maybe('SELECT id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL AND answered IS NULL', [taskId]));
