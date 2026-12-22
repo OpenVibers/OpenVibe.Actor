@@ -74,6 +74,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         workHeld: clone(state.workHeld || null),
         context: clone(Array.isArray(state.context) ? state.context : []),
         plan: clone(state.plan || { assumptions: [], steps: [] }),
+        // A step edit the run acknowledged but has not said to the model yet (plan 247): a resume says it first.
+        planNote: typeof state.planNote === 'string' && state.planNote ? state.planNote : null,
         messages: (() => {
             const all = Array.isArray(state.messages) ? state.messages : [];
             // Keep the system prompt at the head even on a very long run; the newest messages are what continue.
@@ -132,6 +134,7 @@ function restore(snap) {
         calls: Number(snap.calls) || 0,
         ledger: createLedger(),
         plan: clone(snap.plan || { assumptions: [], steps: [] }),
+        ...(typeof snap.planNote === 'string' && snap.planNote ? { planNote: snap.planNote } : {}),
         counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,

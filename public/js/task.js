@@ -105,9 +105,15 @@
     // A live plan's assumptions are an editable form; do not overwrite what the person is typing.
     var box = document.getElementById('assume-text');
     if (box && document.activeElement !== box) box.value = p.assumptions.join('\n');
-    // The same for the steps still to do (plan 247): done steps are not the person's to change.
+    // The same for the steps still to do (plan 247): done steps are not the person's to change. A box the person changed
+    // stays theirs after it loses focus too: it follows the plan only while it still holds what the page last put there.
     var stepsBox = document.getElementById('steps-text');
-    if (stepsBox && document.activeElement !== stepsBox) stepsBox.value = p.steps.filter(function (st) { return st.state !== 'done'; }).map(function (st) { return st.goal; }).join('\n');
+    if (stepsBox) {
+      if (stepsBox.dataset.synced == null) stepsBox.dataset.synced = stepsBox.defaultValue;
+      if (document.activeElement !== stepsBox && stepsBox.value === stepsBox.dataset.synced) {
+        stepsBox.value = stepsBox.dataset.synced = p.steps.filter(function (st) { return st.state !== 'done'; }).map(function (st) { return st.goal; }).join('\n');
+      }
+    }
     // The brain's ledgers ride in the plan event too (stage V2-8), so the live card keeps them current.
     var ledger = document.getElementById('plan-ledger');
     if (ledger) {

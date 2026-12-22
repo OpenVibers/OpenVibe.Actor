@@ -36,6 +36,7 @@ const { classify, heuristic } = require('../agents/classify');
 const { route, whyNone } = require('../agents/router');
 const { check } = require('../agents/check');
 const { check: checkClaims } = require('../runtime/check');
+const { queueEdit } = require('../runtime/loop');
 const approvals = require('../agents/approvals');
 const allows = require('../agents/allows');
 const contacts = require('../agents/contacts');
@@ -796,17 +797,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await store.updateTask(s, id, { explanation });
                 // The plan event makes the assumptions form visible. Install its control first so an edit sent
                 // immediately after the page appears is queued even while the loop is still being prepared.
+                // An empty edit is refused here too, and a newer edit replaces an older queued one of its kind
+                // (runtime/loop.js queueEdit), so the run applies the person's latest intent.
                 const control = { pending: [] };
-                control.assume = async (text) => {
-                    control.pending.push(String(text == null ? '' : text).slice(0, 2000));
-                    if (control.pending.length > 5) control.pending.shift();
-                    return { ok: true, queued: true };
-                };
-                control.editSteps = async (text) => {
-                    control.pending.push({ steps: String(text == null ? '' : text).slice(0, 2000) });
-                    if (control.pending.length > 5) control.pending.shift();
-                    return { ok: true, queued: true };
-                };
+                control.assume = async (text) => queueEdit(control.pending, text);
+                control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
