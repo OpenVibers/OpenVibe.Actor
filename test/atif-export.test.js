@@ -32,7 +32,7 @@ const store = require('../server/tasks/store');
             { at: '2026-12-20T00:00:03.500Z', kind: 'output', step: 'tool_result', call_id: 'c1', tool: 'run_tool', text: 'mailserver.example.com' },
             { at: '2026-12-20T00:00:04.000Z', kind: 'output', step: 'tool_result', tool: 'run_tool', text: 'legacy result with no recorded call' },
             { at: '2026-12-20T00:00:04.750Z', kind: 'output', step: 'answer', text: 'Use the north gate.' },
-            { at: '2026-12-20T00:00:04.500Z', kind: 'output', step: 'text', text: 'You: also check DMARC' },
+            { at: '2026-12-20T00:00:04.500Z', kind: 'output', step: 'text', text: 'You: also check DMARC', trajectory: { role: 'steer', text: 'also check DMARC' } },
             { at: '2026-12-20T00:00:05.000Z', kind: 'output', step: 'text', text: 'Draft: the mail is handled by mailserver (unverified).' },
             { at: '2026-12-20T00:00:06.000Z', kind: 'output', step: 'text', text: 'The mail is handled by mailserver.example.com.' },
         ]) await store.appendEvent(t.ctx.s, id, body);
@@ -64,7 +64,8 @@ const store = require('../server/tasks/store');
             assert.ok(!traj.steps.some((s) => s.message === 'legacy result with no recorded call'), 'an unidentifiable legacy result stays out of agent speech');
             assert.ok(!traj.steps.some((s) => s.observation && s.observation.results.some((x) => x.content === 'legacy result with no recorded call')), 'the legacy result is not guessed onto a call');
             assert.ok(traj.steps.some((s) => s.source === 'user' && s.message === 'also check DMARC'), 'the human steer is a user step without its You: prefix');
-            assert.ok(!traj.steps.some((s) => typeof s.message === 'string' && s.message.startsWith('You:')), 'no human answer wears agent output');
+            assert.ok(!traj.steps.some((s) => s.message === 'You: also check DMARC'), 'no proven human steer wears agent output');
+            assert.ok(!(await store.eventsAfter(t.ctx.s, id)).some((e) => 'trajectory' in e), 'private speech provenance is not added to the ordinary event feed');
             assert.ok(traj.steps.some((s) => s.source === 'agent' && typeof s.message === 'string' && s.message.includes('Draft:')), 'the superseded draft is preserved as its own agent step');
             assert.ok(traj.steps.some((s) => s.source === 'user' && s.message === 'Use the north gate.'), 'the human answer is preserved as a user step');
             assert.ok(!traj.steps.some((s) => s.source === 'agent' && s.message === 'Use the north gate.'), 'the human answer never becomes agent output');
@@ -159,6 +160,121 @@ const store = require('../server/tasks/store');
             assert.deepStrictEqual(clipped.steps.map((s) => s.message), ['q', long], 'a clipped journal copy folds into the exact final');
         });
 
+        await check('legacy near-matches, rejected drafts, reported human steers and model quotes have distinct provenance', async () => {
+            const { buildTrajectory } = require('../server/agents/atif');
+            const prefix = 'An ordinary complete sentence in the working draft. '.repeat(6).trim();
+            const final = `${prefix} One more supported detail [E2].`;
+            const r = buildTrajectory({ id: 'tsk_provenance', task: 'Inspect the fixture.', result: { answer: final } }, [
+                { step: 'text', text: 'You: an agent is quoting a line in a file.' },
+                { step: 'text', text: 'You: short preview', trajectory: { role: 'steer', text: 'The complete owner steer.' } },
+                { step: 'check', text: 'Check failed: insufficient evidence', is_error: true },
+                { step: 'text', text: final, is_error: true },
+                { step: 'handoff', text: 'Another agent checks the same fixture.' },
+                { step: 'text', text: prefix },
+                { step: 'text', text: `${prefix}…` },
+                { step: 'text', text: final.replace('[E2]', '[E1]') },
+                { step: 'text', text: final, trajectory: { role: 'draft' } },
+                { step: 'text', text: final }, { step: 'text', text: final },
+                { step: 'check', text: 'Checked: the evidence now supports it' },
+                { step: 'plan', text: 'Work complete.' },
+            ]);
+            assert.deepStrictEqual(r.steps.map(({ source, message }) => [source, message]), [
+                ['user', 'Inspect the fixture.'],
+                ['agent', 'You: an agent is quoting a line in a file.'],
+                ['user', 'The complete owner steer.'],
+                ['system', 'Check failed: insufficient evidence'],
+                ['agent', final],
+                ['agent', 'Another agent checks the same fixture.'],
+                ['agent', prefix], ['agent', `${prefix}…`], ['agent', final.replace('[E2]', '[E1]')], ['agent', final],
+                ['system', 'Checked: the evidence now supports it'], ['agent', 'Work complete.'], ['agent', final],
+            ]);
+        });
+
+        await check('real fallback and hosted adapters write safe observations into the owner export', async () => {
+            const { createAdapters } = require('../server/agents/adapters');
+            const long = 'A line of public synthetic fixture data. '.repeat(42) + 'End of safe observation.';
+            const privateFixtureText = 'whole-result content kept out of storage';
+            const shapedFixtureText = 'credential-shaped field is kept out';
+            const config = { providers: {
+                openai: { apiKey: 'inert-fixture', baseUrl: 'http://fixture.invalid/v1', model: 'fixture' },
+                deepseek: { apiKey: 'inert-fixture', baseUrl: 'http://fixture.invalid/v1', model: 'fixture' },
+                local: {},
+            } };
+            const call = (id, name) => ({ id, type: 'function', function: { name, arguments: '{"query":"inert sample"}' } });
+            let turns = 0;
+            const dispatched = [];
+            const { run } = createAdapters({
+                config, rates: {},
+                fetchImpl: async (url) => {
+                    const u = new URL(url);
+                    assert.strictEqual(u.hostname, 'fixture.invalid', 'never leaves the fixture');
+                    if (u.pathname.endsWith('/responses')) return Response.json({ status: 'completed', output: [
+                        { type: 'web_search_call', id: 'ws_public_fixture', status: 'completed', action: { type: 'search', query: 'public example' } },
+                        { type: 'web_search_call', id: 'ws_public_fixture', status: 'completed', action: { type: 'open_page', url: 'https://example.org/second' } },
+                        { type: 'web_search_call', status: 'failed', action: { type: 'search', query: 'fixture refusal' } },
+                        { type: 'message', content: [{ text: 'The public answer.', annotations: [
+                            { type: 'url_citation', url: 'https://example.org/reference', title: 'Synthetic source' },
+                        ] }] },
+                    ] });
+                    assert.ok(u.pathname.endsWith('/chat/completions'));
+                    const message = turns++ === 0 ? { role: 'assistant', content: 'You: a quotation, not a human steer.',
+                        tool_calls: [call('regular', 'public_probe'), call('masked', 'protected_probe'), call('shaped', 'shaped_probe')] }
+                        : { role: 'assistant', content: 'The fallback answer.' };
+                    return Response.json({ choices: [{ message }] });
+                },
+                tools: { definitions: async () => [], call: async (name) => {
+                    dispatched.push(name);
+                    if (name === 'public_probe') return long;
+                    if (name === 'protected_probe') return JSON.stringify({ sensitive: true, content: privateFixtureText });
+                    return JSON.stringify({ transcript: long, nested: { password: shapedFixtureText } });
+                } },
+                codes: { adapter() { throw new Error('there is no real destination'); } },
+            });
+            const withAdapter = async (agent) => {
+                const task = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id: task, requester: who, task: 'Inspect a public fixture.', mode: 'balanced',
+                    budget_task: 0.05, budget_day: 1, created_at: t.ctx.s.iso(), agent });
+                const out = await run[agent]({ task: 'Inspect a public fixture.', taskId: task,
+                    emit: (e) => store.appendEvent(t.ctx.s, task, { kind: 'output', at: t.ctx.s.iso(), ...e }),
+                    meter: async () => {}, budgetLeft: () => 1 });
+                await store.updateTask(t.ctx.s, task, { state: 'succeeded', result: { answer: out.text }, finished_at: t.ctx.s.iso() });
+                const getAtif = () => t.get(`/api/v1/tasks/${task}/atif`, { as: ada });
+                const res = await getAtif();
+                assert.strictEqual(res.status, 200, res.text);
+                assert.strictEqual(res.headers.get('cache-control'), 'no-store');
+                const results = new Map(res.json().steps.filter((e) => e.tool_calls).map((e) => [e.tool_calls[0].tool_call_id, e.observation?.results[0].content]));
+                const journal = await store.eventsDetailed(t.ctx.s, task, 0, { observations: true });
+                const raw = await store.eventsAfter(t.ctx.s, task);
+                assert.ok(raw.every((e) => !('full_output' in e) && !('trajectory' in e) && !('call_id' in e)));
+                return { res, results, journal, raw, getAtif };
+            };
+
+            const fallback = await withAdapter('openvibe-runtime');
+            assert.deepStrictEqual(dispatched, ['public_probe', 'protected_probe', 'shaped_probe']);
+            assert.strictEqual(fallback.results.get('regular'), long);
+            assert.strictEqual(fallback.results.get('masked'), '[redacted]');
+            assert.strictEqual(fallback.raw.find((e) => e.tool === 'protected_probe' && e.step === 'tool_result').text, '[redacted]');
+            assert.deepStrictEqual(JSON.parse(fallback.results.get('shaped')), { transcript: long, nested: { password: '[redacted]' } });
+            for (const absent of [privateFixtureText, shapedFixtureText]) {
+                assert.ok(!fallback.res.text.includes(absent) && !JSON.stringify(fallback.journal).includes(absent), 'the secret was absent before export too');
+            }
+            assert.ok(fallback.res.json().steps.some((e) => e.source === 'agent' && e.message === 'You: a quotation, not a human steer.'));
+
+            const hosted = await withAdapter('openai-agent');
+            const ids = [...hosted.results.keys()];
+            assert.strictEqual(ids.length, 3);
+            assert.strictEqual(new Set(ids).size, 3);
+            assert.ok(ids[0].includes('ws_public_fixture') && ids[1].includes('ws_public_fixture'));
+            assert.deepStrictEqual(hosted.journal.filter((e) => e.step === 'tool_call').map((e) => e.call_id), ids);
+            assert.deepStrictEqual(hosted.journal.filter((e) => e.step === 'tool_result').map((e) => e.call_id), ids);
+            assert.match(hosted.results.get(ids[0]), /public example/);
+            assert.match(hosted.results.get(ids[1]), /second/);
+            assert.match(hosted.results.get(ids[0]), /The answer cites.*https:\/\/example.org\/reference/s);
+            assert.match(hosted.results.get(ids[2]), /did not complete/);
+            assert.strictEqual(hosted.journal.find((e) => e.call_id === ids[2] && e.step === 'tool_result').is_error, true);
+            assert.deepStrictEqual((await hosted.getAtif()).json(), hosted.res.json(), 'both real exports retain the same stored call IDs');
+        });
+
         await check('call ids stay unique and results land on their own call: interleaved, refused, interrupted, retried, unidentified', async () => {
             const { buildTrajectory } = require('../server/agents/atif');
             const ev = (seq, body) => ({ seq, kind: 'output', ...body });
@@ -177,7 +293,7 @@ const store = require('../server/tasks/store');
                 ev(12, { step: 'tool_result', call_id: 'a', text: 'A again' }),
                 ev(13, { step: 'tool_result', call_id: 'a', text: 'a second answer to one call' }),
                 ev(14, { step: 'tool_result', call_id: 'ghost', text: 'no call journaled' }),
-                ev(15, { step: 'tool_call', tool: 'web' }),
+                ev(15, { step: 'tool_call', tool: 'web', input: ['malformed recorded args'] }),
                 ev(16, { step: 'tool_result', tool: 'web', text: 'unidentified' }),
             ]);
             const calls = traj.steps.filter((s) => s.tool_calls);
@@ -192,6 +308,7 @@ const store = require('../server/tasks/store');
             assert.deepStrictEqual(obs('i#2'), [{ source_call_id: 'i#2', content: 'moved after the restart' }], 'the re-journaled call takes its own result');
             assert.deepStrictEqual(obs('a#2'), [{ source_call_id: 'a#2', content: 'A again' }], 'a retried id gets its own result, once');
             assert.strictEqual(obs('seq_15'), undefined, 'an unidentified result is never guessed onto an unidentified call');
+            assert.deepStrictEqual(calls.at(-1).tool_calls[0].arguments, {}, 'malformed legacy arrays never become ATIF arguments');
             const all = JSON.stringify(traj);
             for (const lost of ['no call journaled', 'unidentified', 'a second answer to one call']) assert.ok(!all.includes(lost), `${lost}: left out`);
         });

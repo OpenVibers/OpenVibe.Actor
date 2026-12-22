@@ -126,8 +126,8 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
-        const { args, call_id, full_output, ui_sources, ui_approval, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval };
+        const { args, call_id, full_output, ui_sources, ui_approval, trajectory, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, trajectory };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -224,7 +224,7 @@ async function eventsAfter(s, taskId, after = 0) {
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
  * the replay blanks typed text again. Only the task's own replay reads this. `observations: true` also returns a
  * result's stored safe observation (full_output: the whole cleaned output, '[redacted]' for a secret result) instead
- * of leaving only the 600-character preview; the ATIF export asks for it.
+ * of leaving only the 600-character preview, plus server-written speech provenance; only ATIF asks for those.
  */
 async function eventsDetailed(s, taskId, after = 0, { observations = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
@@ -236,6 +236,7 @@ async function eventsDetailed(s, taskId, after = 0, { observations = false } = {
             ...(detail.args !== undefined ? { args: detail.args } : {}),
             ...(detail.call_id ? { call_id: detail.call_id } : {}),
             ...(observations && typeof detail.full_output === 'string' ? { full_output: detail.full_output } : {}),
+            ...(observations && detail.trajectory ? { trajectory: detail.trajectory } : {}),
         };
     });
 }

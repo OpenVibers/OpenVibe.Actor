@@ -8,7 +8,7 @@
  *
  * Mapping rules, honestly bounded by what the journal holds:
  *   - the task text is the opening user step; 'person' steps (teach recorder), the engine's 'answer' steps
- *     (a human answer to an ask) and the loop's `You: …` steer echoes are user steps, never agent output;
+ *     (a human answer to an ask) and the loop's recorded human steers are user steps. Unmarked legacy `You: …` text does not prove authorship;
  *   - 'text' steps are agent messages, drafts included; the checker's 'check' and 'challenge' lines are system
  *     steps. Exactly one accepted final answer — the exact stored task.result.answer, citations included —
  *     closes the trajectory: the journal's copies of it after the last piece of work fold into that closing
@@ -26,15 +26,11 @@
  *   - control steps without text are not trajectory steps; timestamps ride from each event's `at`.
  */
 
-const stripCit = (s) => String(s).replace(/\s*\[E\d{1,3}(?:\s*,\s*E\d{1,3})*\]/g, '').trim();
-// The journal clips what it shows (clip() ends a cut text with '…'); a clipped copy of the final is still the final.
-const unclip = (s) => stripCit(s).replace(/…$/, '');
+// Only an exact legacy duplicate or the runtime's actual 2,000-character clipping shape is a copy.
 function sameAsFinal(message, finalText) {
-    const a = stripCit(message);
-    const b = stripCit(finalText);
-    if (a === b) return true;
-    const cut = unclip(message);
-    return cut.length >= 200 && cut.length < b.length && b.startsWith(cut);
+    if (message === finalText) return true;
+    return finalText.length > 2000 && message.length === 2000
+        && message === `${finalText.slice(0, 1999)}…`;
 }
 
 // Engine steps that are not the agent's speech: the checker's verdict and a counter-evidence challenge.
@@ -46,7 +42,7 @@ function argsObject(e) {
         try { const p = JSON.parse(e.input); if (p && typeof p === 'object' && !Array.isArray(p)) return p; } catch { /* summarized text */ }
         return { _input: e.input };
     }
-    if (e.input && typeof e.input === 'object') return e.input;
+    if (e.input && typeof e.input === 'object' && !Array.isArray(e.input)) return e.input;
     return {};
 }
 
@@ -84,7 +80,7 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
                 (target.step.observation = target.step.observation || { results: [] }).results.push({ source_call_id: target.exportId, content: resultContent(e) });
                 pending.delete(key);
             }
-            // No recorded call (legacy journal, hosted web search) or no call waiting for it: unidentifiable. Left
+            // No recorded call (legacy journal) or no call waiting for it: unidentifiable. Left
             // out entirely — never guessed onto a call and never presented as something the agent said.
         } else if (e.step === 'tool_call') {
             const key = e.call_id != null && e.call_id !== '' ? String(e.call_id) : null;
@@ -99,10 +95,11 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
         } else if (e.step === 'person' || e.step === 'answer') {
             // The teach recorder's person steps and the engine's human answers to an ask: the person's words.
             if (e.text) push({ ...at, source: 'user', message: String(e.text), kind: e.step });
+        } else if (e.step === 'text' && e.trajectory?.role === 'steer' && typeof e.trajectory.text === 'string' && e.trajectory.text) {
+            push({ ...at, source: 'user', message: e.trajectory.text, kind: 'steer' });
         } else if (typeof e.text === 'string' && e.text) {
-            if (e.text.startsWith('You: ')) push({ ...at, source: 'user', message: e.text.slice(5), kind: 'steer' });
-            else if (SYSTEM_STEPS.has(e.step)) push({ ...at, source: 'system', message: e.text, kind: e.step });
-            else push({ ...at, source: 'agent', message: e.text, kind: e.step });
+            if (SYSTEM_STEPS.has(e.step)) push({ ...at, source: 'system', message: e.text, kind: e.step, rejected: e.step === 'check' && (e.is_error === true || /^Check failed/.test(e.text)) });
+            else push({ ...at, source: 'agent', message: e.text, kind: e.step, draft: e.is_error === true || e.trajectory?.role === 'draft' });
         }
     }
 
@@ -113,23 +110,21 @@ function buildTrajectory(task, events, { agentVersion } = {}) {
         // that closing step; checker verdicts and status lines after it never end the trajectory. Everything before
         // the last piece of work stays as it was — human answers and rejected drafts included, even when a draft's
         // words match the final — and a draft a failed check rejected is work, so it is never folded.
-        const isCopy = (s) => s.source === 'agent' && !s.tool_calls && sameAsFinal(s.message, finalText);
+        const isCopy = (s) => s.source === 'agent' && s.kind === 'text' && !s.draft && sameAsFinal(s.message, finalText);
         let lastWork = 0;
         for (let i = 1; i < steps.length; i++) {
             const s = steps[i];
             if (isCopy(s)) continue;
-            if (s.source === 'system' && !/^Check failed/.test(s.message)) continue;
+            if (s.source === 'system' && !s.rejected) continue;
             if (s.source === 'agent' && !s.tool_calls && s.kind !== 'text') continue;
             lastWork = i;
         }
         for (let i = steps.length - 1; i > lastWork; i--) {
-            const next = steps[i + 1];
-            const rejected = next && next.source === 'system' && /^Check failed/.test(next.message);
-            if (isCopy(steps[i]) && !rejected) steps.splice(i, 1);
+            if (isCopy(steps[i])) steps.splice(i, 1);
         }
         push({ ...(task.finished_at ? { timestamp: task.finished_at } : {}), source: 'agent', message: finalText });
     }
-    for (const s of steps) delete s.kind;
+    for (const s of steps) { delete s.kind; delete s.draft; delete s.rejected; }
     steps.forEach((s, i) => { s.step_id = i + 1; });
     const finalMetrics = { total_steps: steps.length };
     if (task.cost_usd != null) finalMetrics.total_cost_usd = Number(task.cost_usd);
