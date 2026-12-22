@@ -132,8 +132,9 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
-        const { args, call_id, full_output, ui_sources, ui_approval, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval };
+        // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
+        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -235,7 +236,7 @@ async function eventsDetailed(s, taskId, after = 0) {
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}) };
+        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}), ...(detail.seen_by ? { seen_by: detail.seen_by } : {}) };
     });
 }
 
