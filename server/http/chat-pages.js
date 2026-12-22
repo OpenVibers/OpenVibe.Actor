@@ -900,7 +900,7 @@ ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to pro
         ? html`<div class="cn-conn-row cn-conn-off"><div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
 <span class="cn-conn-meta">Off for everyone — the owner of this Actor turned it off</span></div></div>`
         : html`<div class="cn-conn-row"><div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
-<span class="cn-conn-meta">${connectors.RISK_WORDS[row.risk] || row.risk}${row.cap != null ? ` · ${row.calls} of ${row.cap} calls used today` : ''}</span></div>
+<span class="cn-conn-meta">${connectors.RISK_WORDS[row.risk] || row.risk}${row.cap != null ? ` · ${row.calls} of ${row.cap} calls used today` : ' · no daily limit'}</span></div>
 <label class="cn-conn-switch cn-conn-hit"><input type="hidden" name="c_${row.id}" value="0">
 <span class="cn-conn-state">${row.enabled ? 'On' : 'Off'}</span>
 <input class="ovk-switch" type="checkbox" role="switch" name="c_${row.id}" value="1"${row.enabled ? raw(' checked') : ''} aria-label="${row.name}"></label></div>`;

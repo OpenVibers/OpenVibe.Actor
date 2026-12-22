@@ -859,9 +859,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (!resume && !fork) context.push(...await canvases.takeNoticesForTask(s, row));
                     // The connectors of this run (plan §Z.6): the owner's switch for the site and this person's own.
                     // A task with no signed-in requester (a chat ask, a watch) uses the site switches and the defaults.
-                    const switches = await connectors.load(s, { requester: fromChat ? null : row.requester }).catch((err) => {
-                        log.warn('[Actor] the connector switches could not be read:', (err && err.message) || err);
-                        return null;
+                    // Switches that cannot be read turn every connector off for this run: no connector runs on a guess
+                    // (the owner may have turned it off; spending, saved logins and email wait for the person).
+                    const switchesFor = fromChat ? null : row.requester;
+                    const switches = await connectors.load(s, { requester: switchesFor }).catch((err) => {
+                        log.warn('[Actor] the connector switches could not be read; every connector is off for this run:', (err && err.message) || err);
+                        return connectors.unknown({ requester: switchesFor });
                     });
                     out = await metered(() => withChoice(models, choice, async () => loop.run({
                         task: row.task, requester: fromChat ? null : row.requester, taskId: id, mode: row.mode, signal,
