@@ -11,6 +11,8 @@ const kinds = require('../agents/kinds');
 // The shared code map (Contracts' ai.run-error@1): the words, next step and action every product shows for a code.
 const RUN_ERRORS = require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes;
 const OPEN = ['queued', 'running', 'verifying'];
+// A task that can still wait on its person: the open states and needs_you (tasks/store.js failInterrupted's list).
+const LIVE = [...OPEN, 'needs_you'];
 
 // Actor's own word → the Action Center bucket. A task whose newest event is a "Needs you:" line is waiting, though
 // its state is still running; the route passes needsYou for that.
@@ -100,13 +102,18 @@ function runErrorFor(code) {
 }
 
 function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () => Date.now() } = {}) {
-    const needs = needsYou(lastEvent);
+    // A "Needs you:" line or an open wait counts only while the task can still go on. A finished task keeps its own
+    // ending: a restart that failed a task waiting on its person (store.failInterrupted takes needs_you too) leaves
+    // that last event and may leave the wait row open, and neither may hide why the task stopped.
+    const live = LIVE.includes(row.state);
+    const needs = live ? needsYou(lastEvent) : null;
     const interrupted = row.state === 'failed' && row.error_code === 'actor.task.interrupted';
     const state = needs ? 'needs_you' : (interrupted ? 'interrupted' : row.state);
     const bucket = bucketFor(row.state, { needsYou: Boolean(needs) });
     const updated = row.finished_at || (lastEvent && lastEvent.at) || row.created_at;
-    const last = lastEvent && (lastEvent.text || (lastEvent.tool ? `Using ${lastEvent.tool}` : ''));
-    const waiting = waitLineOf(wait, now);
+    const stale = !live && Boolean(needsYou(lastEvent));
+    const last = lastEvent && !stale && (lastEvent.text || (lastEvent.tool ? `Using ${lastEvent.tool}` : ''));
+    const waiting = live ? waitLineOf(wait, now) : null;
     // A task a restart or a deploy stopped is its own state, not a failure like any other: the person sees that
     // Actor stopped (not the task), and why it was not continued. Its error_detail is always a sentence Actor wrote
     // itself (tasks/store.js failInterrupted, tasks/engine.js), never a provider's text, so it is safe to show;

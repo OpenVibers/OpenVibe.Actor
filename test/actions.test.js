@@ -153,6 +153,44 @@ const DAY = 86_400_000;
             assert.strictEqual(byId.get(agent).href, `https://openvibe.actor/me/agents/${agent}`);
         });
 
+        await check('terminal-over-stale-wait: a finished task keeps its ending; only a live task shows its wait', async () => {
+            // A restart failed a task that was waiting on its person (store.failInterrupted takes needs_you too): its
+            // last event is still the "Needs you:" line and its wait row was never closed. A running task beside it
+            // waits for real.
+            const cy = t.network.addUser('cy');
+            const stale = ids.newId('task');
+            const live = ids.newId('task');
+            const reason = 'Actor restarted while this task was running. Nothing was charged after the restart; ask again.';
+            await addTask({ id: stale, requester: `user:${cy.subject}`, state: 'failed', text: 'Sign in and book', created: now - 3 * 3600_000, finished: now - 3600_000, errorCode: 'actor.task.interrupted', error: reason, events: [{ at: iso(now - 2 * 3600_000), step: 'text', text: 'Needs you: sign in to GitHub' }] });
+            await addTask({ id: live, requester: `user:${cy.subject}`, state: 'running', text: 'Wait for the build', created: now - 600_000 });
+            const wait = async (taskId, line) => db.query(
+                "INSERT INTO actor_waits (id, task_id, requester, kind, until, filter, deadline_at, on_timeout, line, status, created_at, updated_at) VALUES ($1, $2, $3, 'event', $4::jsonb, '{}'::jsonb, $5, 'ask', $6, 'waiting', $7, $7)",
+                [`wai_${ids.ulid()}`, taskId, `user:${cy.subject}`, JSON.stringify({ topic: 'codes.task.*' }), iso(now + 3600_000), line, iso(now - 600_000)]);
+            await wait(stale, 'waiting for you to sign in');
+            await wait(live, 'waiting for the build to finish');
+
+            const res = await t.get(`/api/v1/actions?subject=${cy.subject}`, { bearer: reader });
+            assert.strictEqual(res.status, 200, res.text);
+            const byId = new Map(res.json().items.map((i) => [i.id, i]));
+            const ended = byId.get(stale);
+            assert.deepStrictEqual([ended.bucket, ended.state, ended.actions, ended.run_error.code], ['failed', 'interrupted', ['open', 'retry'], 'run.interrupted']);
+            assert.strictEqual(ended.summary, reason, 'the terminal reason, not the stale wait or "Needs you" line');
+            const waiting = byId.get(live);
+            assert.deepStrictEqual([waiting.bucket, waiting.state], ['running', 'running']);
+            assert.match(waiting.summary, /^waiting for the build to finish · \d+ min$/, 'the live wait still shows');
+
+            // The same at the mapping itself, for every ending: an old "Needs you" event never turns it back into one.
+            const needsEvent = { seq: 3, step: 'text', text: 'Needs you: sign in to GitHub' };
+            const openWait = { line: 'waiting for you', created_at: iso(now - 60_000) };
+            for (const ending of ['succeeded', 'failed', 'cancelled']) {
+                const it = items.taskItem({ id: 'tsk_x', task: 'x', state: ending, created_at: iso(now - 60_000), finished_at: iso(now) }, { lastEvent: needsEvent, wait: openWait });
+                assert.strictEqual(it.state, ending, ending);
+                assert.ok(!/sign in|waiting for you/.test(String(it.summary)), `${ending}: ${it.summary}`);
+            }
+            const parked = items.taskItem({ id: 'tsk_y', task: 'y', state: 'needs_you', created_at: iso(now) }, { lastEvent: needsEvent });
+            assert.deepStrictEqual([parked.state, parked.bucket, parked.summary], ['needs_you', 'waiting', 'sign in to GitHub']);
+        });
+
         await check('at most 50 items, newest first', async () => {
             const mara = t.network.addUser('mara');
             const first = ids.newId('task');
