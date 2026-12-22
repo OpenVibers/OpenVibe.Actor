@@ -9,6 +9,8 @@ const sharp = require('sharp');
 const { lookAtScreen } = require('../server/runtime/tools/_person');
 const { normalize } = require('../server/runtime/tools');
 const { createArtifactStore, journalThumbnailPath } = require('../server/runtime/artifacts');
+const { WATCHING } = require('../server/runtime/watching');
+const store = require('../server/tasks/store');
 const { boot, done } = require('./helpers/boot');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 async function until(fn) {
@@ -47,7 +49,7 @@ async function until(fn) {
         assert.equal(await rows(), 0);
 
         const pageResult = { kind: 'output', step: 'tool_result', tool: 'computer_browser',
-            watching: { surface: 'page', label: 'My Post', detail: 'blog.example' } };
+            [WATCHING]: { surface: 'page', label: 'My Post', detail: 'blog.example' } };
         await t.ctx.day.event(id, pageResult);
         assert.equal(await looking(), 'My Post', 'the Now card names the post, not the tool input');
         assert.equal(await rows(), 1, 'the named result is the one journal step');
@@ -72,7 +74,7 @@ async function until(fn) {
 
         // A file result names the file by name only (no machine path is stored).
         await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_read',
-            watching: { surface: 'file', label: 'notes.txt', detail: '' } });
+            [WATCHING]: { surface: 'file', label: 'notes.txt', detail: '' } });
         assert.equal(await looking(), 'notes.txt');
         assert.equal(await rows(), 3);
 
@@ -92,16 +94,18 @@ async function until(fn) {
         const initialUsage = (await t.ctx.day.now(owner)).now.cost_today;
         const capture = async (label, { reply = answer, store = artifactStore, shotError, bytes = png } = {}) => {
             const shot = { format: 'png', width: 32, height: 32, content_b64: bytes.toString('base64'),
-                ...(label == null ? {} : { watching: { surface: 'window', label, detail: 'Fixture detail must not be journaled' } }) };
+                ...(label == null ? {} : { [WATCHING]: { surface: 'window', label, detail: 'Fixture detail must not be journaled' } }) };
             const result = await lookAtScreen(bea.subject, { machine: 'fixture', question: 'Fixture question must not be the label' }, {
                 taskId: id, day: t.ctx.day, artifacts: store, meter, budgetLeft: () => 1, models: { chat: async () => {
                     if (reply instanceof Error) throw reply;
                     return { text: reply, cost_usd: 0.004 };
                 } },
             }, { pcs: { screen: async () => shotError ? { error: shotError } : shot } });
-            const out = normalize({ data: result, watching: result.watching, artifacts: result.artifacts, sources: [] });
+            // As computer_screen hands it on: the window's name never in the JSON (text, event, script value).
+            if (label) assert.ok(!JSON.stringify(result).includes(label), 'the screen result\'s JSON names no window');
+            const out = normalize({ data: result, watching: result[WATCHING], artifacts: result.artifacts, sources: [] });
             await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
-                artifacts: out.artifacts, watching: out.watching, ui_sources: out.sources, is_error: out.isError });
+                artifacts: out.artifacts, ...(out.watching ? { [WATCHING]: out.watching } : {}), ui_sources: out.sources, is_error: out.isError });
             return out;
         };
         const first = await capture(editor);
@@ -193,9 +197,33 @@ async function until(fn) {
             assert.equal(failed.artifacts.length, 0);
             assert.equal(await looking(), 'Preview unavailable');
             const recovered = await capture('Preview unavailable');
-            assert.equal(recovered.artifacts.length, 1, 'a new successful save fills the same journal row');
-            assert.equal((await screenSteps()).filter(j => j.looking_at === 'Preview unavailable').length, 1);
+            assert.equal(recovered.artifacts.length, 1, 'a different picture of the same window is kept');
+            assert.equal((await screenSteps()).filter(j => j.looking_at === 'Preview unavailable').length, 2, 'as a step of its own');
         } finally { t.ctx.s.now = wallClock; t.ctx.s.newId = newId; }
+
+        // Unnamed identical captures are one step and one file, one after another or overlapping; a different picture
+        // is a step of its own, and an unnamed repeat of a named picture never brings that name back.
+        const otherPng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#a63179' } }).png().toBuffer();
+        const filesAt = (await artifactStore.used()).files;
+        const stepsAt = (await screenSteps()).length;
+        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 1);
+        assert.equal(await looking(), null);
+        const unnamedAgain = [await capture(null, { bytes: otherPng }), ...(await Promise.all([capture(null, { bytes: otherPng }), capture(null, { bytes: otherPng })]))];
+        assert.ok(unnamedAgain.every(o => o.data.answer === answer && o.artifacts.length === 0), 'a genuine unnamed repeat saves no file');
+        assert.equal((await screenSteps()).length, stepsAt + 1, 'nor adds a row');
+        assert.equal((await artifactStore.used()).files, filesAt + 1);
+        assert.equal((await capture(null)).artifacts.length, 1, 'a different unnamed picture is kept');
+        assert.equal((await screenSteps()).length, stepsAt + 2);
+        assert.equal((await capture('Same Window')).artifacts.length, 1);
+        assert.equal((await capture('Same Window', { bytes: otherPng })).artifacts.length, 1, 'a new picture of the same window is kept');
+        assert.equal((await screenSteps()).filter(j => j.looking_at === 'Same Window').length, 2);
+        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 1, 'the same picture, now unnamed, is its own step');
+        assert.equal(await looking(), null, 'and does not revive the window\'s name');
+        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 0);
+        assert.equal(await looking(), null);
+        assert.equal((await screenSteps()).length, stepsAt + 5);
+        assert.equal((await artifactStore.used()).files, filesAt + 5);
+        assert.ok((await t.ctx.day.journalPage(owner, '', 100)).every(j => !j.thumbnail || !('capture' in j.thumbnail)), 'a reader never gets the capture hash');
 
         const failedStore = { available: true, save: async input => {
             await artifactStore.save(input);
@@ -207,6 +235,9 @@ async function until(fn) {
         assert.equal(interrupted.artifacts.length, 0);
         assert.deepEqual(await artifactStore.used(), usedBefore, 'failed optional write rolls back instead of keeping an orphan');
         assert.equal(await looking(), 'Interrupted Preview');
+        const refilled = await capture('Interrupted Preview');
+        assert.equal(refilled.artifacts.length, 1, 'a genuine repeat fills the picture its row could not keep');
+        assert.equal((await screenSteps()).filter(j => j.looking_at === 'Interrupted Preview').length, 1, 'in the same row');
 
         const smallStore = createArtifactStore({ store: t.ctx.s, config: { ...t.config, artifacts: { maxFileBytes: 1024, maxTaskBytes: 1024 } }, taskId: id, requester: owner });
         const left = 1024 - (await smallStore.used()).bytes;
@@ -225,12 +256,30 @@ async function until(fn) {
         assert.equal(quota.artifacts.length, 0);
         assert.equal((await artifactStore.used()).files, 20);
         assert.equal(await looking(), 'File Limit');
-        assert.equal(meters.length, 13, 'every usable or blank paid answer is metered exactly once');
-        assert.ok(Math.abs((await t.ctx.day.now(owner)).now.cost_today - initialUsage - 0.052) < 0.000001);
+        assert.equal(meters.length, 23, 'every usable or blank paid answer is metered exactly once');
+        assert.ok(Math.abs((await t.ctx.day.now(owner)).now.cost_today - initialUsage - 0.092) < 0.000001);
+
+        // A result event as the run emits it: the window's name reaches the owner's journal, never the stored event,
+        // its detail, the stream or a shared run's page; a plain field is dropped by the store too.
+        const privateWindow = 'Payroll — private window';
+        const runEvent = { kind: 'output', at: t.ctx.s.iso(), step: 'tool_result', tool: 'computer_browser', text: '{"done":true}', full_output: '{"done":true}',
+            ui_sources: [], [WATCHING]: { surface: 'window', label: privateWindow, detail: '' }, watching: { surface: 'window', label: privateWindow, detail: '' } };
+        const streamed = await store.appendEvent(t.ctx.s, id, runEvent);
+        await t.ctx.day.event(id, runEvent);
+        assert.equal(await looking(), privateWindow, 'the owner journal keeps the name');
+        assert.ok(!JSON.stringify(streamed).includes(privateWindow), 'the streamed event names nothing');
+        const stored = await t.ctx.s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id=$1', [id]);
+        assert.ok(!JSON.stringify(stored).includes(privateWindow), 'nor the stored event or its detail');
+        assert.ok(!JSON.stringify(await store.eventsAfter(t.ctx.s, id, 0)).includes(privateWindow));
+        await t.ctx.sharing.shares.setAudience({ subject: { type: 'user', id: bea.subject } }, { service: 'actor', kind: 'run', id }, 'link');
+        const sharedRun = await t.get('/tasks/' + id, { as: other });
+        assert.equal(sharedRun.status, 200, 'the shared run opens for another person');
+        assert.ok(sharedRun.text.includes('task-events'));
+        assert.ok(!sharedRun.text.includes(privateWindow), 'a shared run\'s page names no window');
 
         // End by pausing (cancels the parked run): the named steps stay in the owner's journal.
         await api(bea, '/pause', {});
-        const kept = (await t.ctx.day.journalPage(owner, '', 10)).find((j) => j.looking_at === editor);
+        const kept = (await t.ctx.day.journalPage(owner, '', 100)).find((j) => j.looking_at === editor);
         assert.ok(kept, 'the named step is kept after pause');
         console.log('watching now: named page, file, window, dedup, stripped address, privacy');
     } finally { await t.close(); }

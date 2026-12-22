@@ -1,6 +1,7 @@
 'use strict';
 
 const { serviceFor, json, personOf } = require('./_openvibe');
+const { WATCHING } = require('../watching');
 const { prepareDesk, lookAtScreen } = require('./_person');
 
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
@@ -43,6 +44,6 @@ module.exports = {
             }
         }
         const data = await lookAtScreen(person, a, ctx, core);
-        return { text: json(data), data, sources: [], watching: (data && data.watching) || null, artifacts: Array.isArray(data && data.artifacts) ? data.artifacts : [] };
+        return { text: json(data), data, sources: [], watching: (data && data[WATCHING]) || null, artifacts: Array.isArray(data && data.artifacts) ? data.artifacts : [] };
     },
 };

@@ -57,6 +57,7 @@ const path = require('path');
 const { stepFor } = require('../../agents/actions');
 const connectors = require('../connectors');
 const runPolicy = require('../run-policy');
+const { watchingOf } = require('../watching');
 
 const SCOPES = ['public', 'person', 'private-ok'];
 const NAME = /^[a-z][a-z0-9_]{1,63}$/;
@@ -325,13 +326,10 @@ function normalize(out) {
     const computer = out.computer === null ? null : out.computer && typeof out.computer === 'object' && !Array.isArray(out.computer)
         ? Object.fromEntries(['session_id', 'machine', 'where', 'cost_hint'].filter((k) => out.computer[k] != null).map((k) => [k, String(out.computer[k]).slice(0, 200)]))
         : undefined;
-    // What the result was looking at, by name (item 16): carried apart from sources, which are URL citations
-    // only — a file or window name has no URL and must not be dropped (or dressed up as a citation). A result
-    // that failed (data.error) names nothing. Only the display fields are kept, clipped.
-    const watchingRaw = data && typeof data === 'object' && data.error ? null : (out.watching && typeof out.watching === 'object' ? out.watching : (data && typeof data === 'object' ? data.watching : null));
-    const watching = watchingRaw && typeof watchingRaw.label === 'string' && watchingRaw.label.trim()
-        ? { surface: String(watchingRaw.surface || '').slice(0, 20), label: watchingRaw.label.slice(0, 200), detail: String(watchingRaw.detail || '').slice(0, 300) }
-        : null;
+    // What the result was looking at, by name (item 16): carried apart from sources (URL citations only) and never
+    // inside data or text, which events, scripts and shared pages carry. Only the tool's own `watching` counts, and a
+    // result that failed (data.error) names nothing. The loop hands it on to the owner's journal only.
+    const watching = data && typeof data === 'object' && data.error ? null : watchingOf(out.watching);
     return { text, data, sources, artifacts, refs, isError: out.isError === true, secret: out.secret === true, park, watching, ...(computer !== undefined ? { computer } : {}) };
 }
 

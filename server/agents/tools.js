@@ -307,8 +307,7 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
             maxTokens: 900, signal,
         });
         if (meter) await meter(r.cost_usd);
-        return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height,
-            ...(shot.watching ? { watching: shot.watching } : {}), answer: (r.text || '').trim() || 'The vision model gave no answer.' };
+        return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height, answer: (r.text || '').trim() || 'The vision model gave no answer.' };
     }
 
     /**

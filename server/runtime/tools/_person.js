@@ -10,6 +10,7 @@
 
 const crypto = require('crypto');
 const looks = require('../../agents/looks');
+const { WATCHING, withWatching } = require('../watching');
 const { personOf } = require('./_openvibe');
 
 // hand_to_person: how long one hand-off waits for the person, how often it looks, and how long they must be still.
@@ -136,15 +137,19 @@ async function lookAtScreen(person, a, ctx, core) {
     if (!answer) return { ...result, answer: 'The vision model gave no answer.' };
     // The paid answer is independent of optional storage. Day decides whether this look needs a picture before
     // invoking the saver, and journals the label (or clears an old one) even when no picture can be stored.
+    // The capture is named by its bytes: a genuine repeat (the same picture under the same name) folds into its row,
+    // a different picture of the same window does not.
     const artifact = ctx.day && await ctx.day.screen(ctx.taskId, {
-        label: shot.watching?.label,
+        label: shot[WATCHING]?.label,
+        capture: crypto.createHash('sha256').update(String(shot.content_b64 || '')).digest('hex'),
         saveThumbnail: ctx.artifacts?.available ? async () => {
             const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
                 .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
             return ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
         } : null,
     });
-    return { ...result, ...(shot.watching ? { watching: shot.watching } : {}), ...(artifact ? { artifacts: [artifact] } : {}), answer };
+    // The window's name stays under its symbol: the tool hands it to the owner's journal, never to the JSON.
+    return withWatching({ ...result, ...(artifact ? { artifacts: [artifact] } : {}), answer }, shot[WATCHING]);
 }
 
 /**

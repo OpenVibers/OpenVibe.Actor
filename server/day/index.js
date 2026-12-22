@@ -6,13 +6,16 @@ const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
+const { WATCHING } = require('../runtime/watching');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
 // What a result was looking at, by name: the page title (a post names itself), the file, the window. The sources
 // ride the output event (ui_sources); only the name is kept, as display text for the owner's own Now card.
 const namedLooking = (e) => {
     // The result's own watching name first (file, window, page): it rides apart from URL citations, which a
     // file or window name is not. A citation title is the fallback; a bare address is stripped to origin+path.
-    const wl = e && e.watching && typeof e.watching.label === 'string' ? plain(e.watching.label, 300) : '';
+    // It rides the run's own event under a symbol key only (runtime/watching.js), so it never comes from a stored event.
+    const w = e && e[WATCHING];
+    const wl = w && typeof w.label === 'string' ? plain(w.label, 300) : '';
     if (wl) return wl;
     const s = e && Array.isArray(e.ui_sources) ? e.ui_sources[0] : null;
     if (!s) return '';
@@ -38,6 +41,8 @@ function journalId(id, previous) {
 const LOOKING_TEXT = { read_page: 'Reading a page.', search_web: 'Looking for useful information.',
     search_openvibe: 'Looking for useful information.', computer_read: 'Reading a file.',
     computer_browser: 'Looking at the browser.', computer_screen: 'Looked at the screen.' };
+// A stored journal thumbnail that is a picture (an artifact), not only a capture's hash.
+const pictured = (t) => Boolean(t && typeof t === 'object' && (t.media_id || t.url));
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const date = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => date(ms).slice(0, 10);
@@ -223,30 +228,43 @@ function createDay(ctx) {
             if (!totals) return null;
             const cost = Math.max(0, Number(extra.cost_usd == null ? totals.cost_usd : extra.cost_usd) - Number(totals.recorded));
             const label = extra.looking_at ?? null; // empty is a successful unnamed screen, not an unrelated step
-            const latest = label ? await s.db.maybe('SELECT id,text,looking_at,thumbnail FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]) : null;
-            const repeated = latest && latest.text === text && latest.looking_at === label;
+            // A screen capture is known by its bytes' hash (kept beside its picture). A genuine repeat is the latest look
+            // again: the same step, the same name (or the same lack of one) and, for a capture, the same picture. An
+            // unnamed capture never folds into a named row (that would bring the old name back), and a capture without
+            // a hash, or a different picture of the same window, is a step of its own.
+            const capture = typeof extra.capture === 'string' && extra.capture ? extra.capture.slice(0, 64) : null;
+            const latest = label !== null ? await s.db.maybe('SELECT id,text,looking_at,thumbnail FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]) : null;
+            const latestCapture = latest && latest.thumbnail && typeof latest.thumbnail === 'object' ? latest.thumbnail.capture || null : null;
+            const repeated = Boolean(latest && latest.text === plain(text) && latest.looking_at === label
+                && latestCapture === capture && (label !== '' || capture));
             let thumbnail = null;
             // Reuse the row, not an old picture as a result of this capture. If the last save failed, a repeat can fill it.
-            if (extra.saveThumbnail && (!repeated || !latest.thumbnail)) {
+            if (extra.saveThumbnail && (!repeated || !pictured(latest.thumbnail))) {
                 // An insert that fails must not abort the journal transaction or discard the metered answer.
                 thumbnail = await s.tx(extra.saveThumbnail).catch(() => null);
             }
+            const kept = capture ? { ...(thumbnail || {}), capture } : thumbnail;
             if (repeated) {
                 if (thumbnail || cost) await s.db.query(
                     'UPDATE actor_day_journal SET thumbnail=COALESCE($2::jsonb,thumbnail),cost_usd=cost_usd+$3 WHERE id=$1',
-                    [latest.id, thumbnail ? JSON.stringify(thumbnail) : null, cost]);
+                    [latest.id, thumbnail ? JSON.stringify(kept) : null, cost]);
                 return thumbnail;
             }
             const prior = await s.db.maybe('SELECT id FROM actor_day_journal WHERE task_id=$1 ORDER BY id DESC LIMIT 1', [r.task_id]);
             await s.db.query(`INSERT INTO actor_day_journal (id,actor_id,goal_id,owner,task_id,text,looking_at,thumbnail,cost_usd,created_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [journalId(s.newId('ajr'), prior?.id), r.actor_id, r.goal_id, r.owner, r.task_id,
-                plain(text), label, JSON.stringify(thumbnail), cost, s.iso()]);
+                plain(text), label, JSON.stringify(kept), cost, s.iso()]);
             return thumbnail;
         });
     }
-    const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
+    // A row's capture hash is for dedupe only: a reader gets the picture, or no thumbnail at all.
+    const journalPage = async (owner, before = '', limit = 30) => (await s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
-        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))])).map((j) => {
+        if (!j.thumbnail || typeof j.thumbnail !== 'object' || !('capture' in j.thumbnail)) return j;
+        const { capture, ...picture } = j.thumbnail;
+        return { ...j, thumbnail: pictured(picture) ? picture : null };
+    });
     async function now(owner) {
         const a = await ensure(owner);
         const recent = await journalPage(owner, '', 3);
@@ -370,10 +388,10 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             await journal(r, LOOKING_TEXT[e.tool], { looking_at: named || null });
         }
     }
-    async function screen(taskId, { label, saveThumbnail }) {
+    async function screen(taskId, { label, capture, saveThumbnail }) {
         try {
             const r = await run(taskId);
-            if (r) return await journal(r, LOOKING_TEXT.computer_screen, { looking_at: plain(label, 300), saveThumbnail });
+            if (r) return await journal(r, LOOKING_TEXT.computer_screen, { looking_at: plain(label, 300), capture, saveThumbnail });
         } catch {
             ctx.log.warn('[Actor] could not journal a screen look');
         }

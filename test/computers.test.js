@@ -93,11 +93,17 @@ const as = { requester: `user:${ME}` };
         assert.deepStrictEqual(ls, { path: '/home/me', entries: [{ name: 'notes.md', type: 'file', size: 12 }], truncated: false });
         const file = JSON.parse(await t.call('computer_read', { machine: PC, path: '/home/me/notes.md' }, as));
         assert.strictEqual(file.text, 'hello notes\n');
-        assert.deepStrictEqual(file.watching, { surface: 'file', label: 'notes.md', detail: '/home/me/notes.md' }, 'the file\'s watching name passes through');
+        // The file's watching name is the owner's journal's alone: never in the tool's text (the event, a shared page),
+        // only under its symbol on what the machine answered.
+        assert.strictEqual(file.watching, undefined, 'the text carries no watching name');
+        const { WATCHING } = require('../server/runtime/watching');
+        const read = await createComputers({ config, fetchImpl: bot.fetchImpl, tokens }).read(ME, PC, '/home/me/notes.md');
+        assert.deepStrictEqual(read[WATCHING], { surface: 'file', label: 'notes.md', detail: '/home/me/notes.md' }, 'the file\'s watching name passes through, under its symbol');
+        assert.ok(!JSON.stringify(read).includes('watching'));
         // Through the real registry normalizer (round 3): watching rides apart from URL citations, a title-only
         // source never becomes a citation, and a failed result names nothing.
         const { normalize } = require('../server/runtime/tools');
-        assert.deepStrictEqual(normalize({ data: { path: '/x/notes.md', watching: { surface: 'file', label: 'notes.md', detail: '/x/notes.md' } } }).watching,
+        assert.deepStrictEqual(normalize({ data: { path: '/x/notes.md' }, watching: { surface: 'file', label: 'notes.md', detail: '/x/notes.md' } }).watching,
             { surface: 'file', label: 'notes.md', detail: '/x/notes.md' });
         assert.equal(normalize({ data: { error: 'no such file' }, watching: { surface: 'file', label: 'notes.md' } }).watching, null, 'a failed read records no name');
         assert.deepStrictEqual(normalize({ data: {}, sources: [{ title: 'No URL' }] }).sources, [], 'a name without a URL is not a citation');
@@ -172,7 +178,7 @@ const as = { requester: `user:${ME}` };
         assert.ok(!(await offered(tools(bot))).includes('computer_screen'), 'no vision model, no screen tool');
         const metered = [];
         const out = JSON.parse(await withVision.call('computer_screen', { machine: PC, question: 'What error is on screen?' }, { ...as, meter: async (usd) => metered.push(usd), budgetLeft: () => 1 }));
-        assert.deepStrictEqual(out, { machine: PC, width: 1280, height: 720, watching: { surface: 'window', label: 'Terminal — npm', detail: '' }, answer: 'A terminal shows: "npm ERR! missing script: start".' });
+        assert.deepStrictEqual(out, { machine: PC, width: 1280, height: 720, answer: 'A terminal shows: "npm ERR! missing script: start".' }, 'the window\'s name is not in the text');
         assert.deepStrictEqual(metered, [0.004], 'the look is charged to the task');
         const sent = bot.calls.find((c) => c.body && c.body.kind === 'screen');
         assert.deepStrictEqual([sent.subject, sent.body.value], [ME, { max_width: 1280 }], 'asked of Bot as the person');
@@ -215,7 +221,7 @@ const as = { requester: `user:${ME}` };
         assert.ok((await t.definitions(as)).map((d) => d.function.name).includes('computer_browser'), 'pages answer as text: no vision needed');
         const page = JSON.parse(await t.call('computer_browser', { machine: PC, action: 'open', url: 'https://example.org/' }, as));
         assert.deepStrictEqual([page.title, page.text.length, page.truncated, page.links.length], ['Example', 3500, true, 25], 'sized to fit one tool result whole');
-        assert.deepStrictEqual(page.watching, { surface: 'page', label: 'Example', detail: 'example.org' }, 'the page\'s watching name passes through');
+        assert.strictEqual(page.watching, undefined, 'the text carries no watching name');
         const sent = bot.calls.filter((c) => c.body && c.body.kind === 'browser');
         assert.deepStrictEqual([sent[0].subject, sent[0].body.value, sent[0].body.ms], [ME, { action: 'open', url: 'https://example.org/' }, 120000]);
         assert.deepStrictEqual(JSON.parse(await t.call('computer_browser', { machine: PC, action: 'fill', selector: '#q', text: 'hello' }, as)), { done: true, chars: 5 });
