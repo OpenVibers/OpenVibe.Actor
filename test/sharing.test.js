@@ -6,7 +6,8 @@
  *   - a new run is Only me; the Share button is its owner's;
  *   - Anyone with the link reads the conversation and its Details page, with no composer and no owner moves;
  *   - a reader gets one Ask your agent chip with the chat's clipped heading and the link they read it at, unsent,
- *     also on a follow-up shared on its own while the chat's first turn stays Only me;
+ *     also on a follow-up shared on its own while the chat's first turn stays Only me, and the page loads the script
+ *     that keeps an unsent draft in the reader's box (js/ask-keep-draft.js);
  *   - Specific people shows the gate, never the question or an answer, to somebody not on the list;
  *   - the person's default for new runs, and "apply to all", work.
  */
@@ -89,8 +90,10 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.ok(!words.includes('Hetzner CX22'), 'never the answer');
             assert.ok(!/@\w/.test(words), 'it names no agent: the one chosen in the Dock stays');
             assert.ok(guest.text.includes('Ask your agent'));
+            assert.match(guest.text, /<script src="\/js\/ask-keep-draft\.js\?v=[^"]+" defer><\/script>/, 'an unsent draft in the reader\'s box is kept (test/ask-keep-draft.test.js)');
             const mine = await t.get(`/chat/${taskId}`, { as: kim });
             assert.ok(!mine.text.includes('data-ov-ask'), 'its owner talks to Actor right there');
+            assert.ok(!mine.text.includes('ask-keep-draft.js'), 'no chip, no script');
         });
 
         await check('on a follow-up shared on its own, the chip links that turn, never the private first one, under the clipped heading', async () => {

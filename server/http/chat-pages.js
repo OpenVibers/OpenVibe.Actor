@@ -75,7 +75,8 @@ const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
  * there as it is: the words name the chat and its address, never an agent. Only what the reader already sees on the
  * page's head goes in: the title and the link, not an answer, a step or an attached file. The title is the page's own
  * clipped heading; the link is the turn being read, the one whose share let this reader in (each turn is shared on its
- * own, so the chat's first turn may be Only me and would be a dead link that names a private run).
+ * own, so the chat's first turn may be Only me and would be a dead link that names a private run). js/ask-keep-draft.js
+ * keeps an unsent draft already in that box: the context goes after it, never over it.
  */
 const askAboutShared = (title, viewedId, baseUrl) => kit.askAgent({
     text: `About this chat shared with me, "${title}" (${baseUrl || 'https://openvibe.actor'}/chat/${viewedId}): `,
@@ -854,7 +855,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // v2 draws the box (ov-composer.js, 4.215.0).
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
-            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
+            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : []), ...(shared && first && row ? ['js/ask-keep-draft.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
