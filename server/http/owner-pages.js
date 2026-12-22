@@ -76,13 +76,18 @@ function createOwnerPages(ctx) {
     const rowHtml = (row, draft, bad) => {
         const on = draft ? draft.enabled : row.enabled;
         const capText = draft ? draft.cap : (row.daily_cap == null ? '' : String(row.daily_cap));
+        // A refused limit comes back in a text box: a number box drops a value that is not a number ('ten' shows as
+        // blank), so the owner would no longer see what they typed and what the error is about.
+        const capBox = bad
+            ? raw('type="text" inputmode="numeric" autocomplete="off"')
+            : raw(`type="number" min="1" max="${MAX_CAP}" step="1" inputmode="numeric"`);
         return html`<div class="cn-conn-row">
 <div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
 <span class="cn-conn-meta">${row.service} · ${connectors.RISK_WORDS[row.risk] || row.risk} · ${row.tools.length ? row.tools.join(', ') : 'no tools yet'}${row.enabled ? (row.default ? '' : ' · off for each person until they turn it on') : ' · off for everyone'}</span>
 <span class="cn-conn-meta cn-conn-limit">${limitWords(row.daily_cap)}</span>
 ${bad ? html`<span class="cn-conn-bad" id="cap_err_${row.id}">${bad}</span>` : ''}</div>
 <div class="cn-conn-switch">
-<label class="cn-conn-cap" for="cap_${row.id}">Calls a day <input type="number" id="cap_${row.id}" name="cap_${row.id}" min="1" max="${String(MAX_CAP)}" step="1" inputmode="numeric" value="${capText}" placeholder="no limit" aria-label="Calls a day for ${row.name}"${bad ? raw(` aria-invalid="true" aria-describedby="cap_err_${row.id}"`) : ''}></label>
+<label class="cn-conn-cap" for="cap_${row.id}">Calls a day <input id="cap_${row.id}" name="cap_${row.id}" ${capBox} value="${capText}" placeholder="no limit" aria-label="Calls a day for ${row.name}"${bad ? raw(` aria-invalid="true" aria-describedby="cap_err_${row.id}"`) : ''}></label>
 <input type="hidden" name="o_${row.id}" value="0">
 <input class="ovk-switch" type="checkbox" role="switch" name="o_${row.id}" value="1"${on ? raw(' checked') : ''} aria-label="${row.name} for everyone">
 <span class="cn-conn-state">${on ? 'On' : 'Off'}</span>

@@ -323,6 +323,16 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.match(page, /name="cap_openvibe"[^>]*value="7"/, 'the good limit is still typed');
         assert.match(page, /name="cap_tools"[^>]*value="0"[^>]*aria-invalid="true" aria-describedby="cap_err_tools"/);
         assert.match(page, /name="cap_files"[^>]*value="ten"[^>]*aria-invalid="true" aria-describedby="cap_err_files"/);
+        // A browser empties a number box whose value is not a number, so 'ten' would show as blank there: a refused
+        // limit comes back in a text box, which shows it as typed. A box that was not refused stays a number box.
+        const box = (id) => (page.match(new RegExp(`<input id="cap_${id}"[^>]*>`)) || [''])[0];
+        assert.match(box('files'), /type="text"/, `the refused 'ten' is shown as typed, not blanked: ${box('files')}`);
+        assert.ok(!/type="number"/.test(box('files')), box('files'));
+        assert.match(box('files'), /inputmode="numeric"/);
+        assert.match(box('tools'), /type="text"[^>]*value="0"/);
+        assert.match(box('openvibe'), /type="number" min="1" max="100000"[^>]*value="7"/, 'a good limit keeps the number box');
+        assert.match(page, /<label class="cn-conn-cap" for="cap_files">/, 'the box keeps its label');
+        assert.match(page, /id="cap_err_files"[^>]*>Type a whole number/, 'the box has its own message');
         assert.ok(!/name="cap_openvibe"[^>]*aria-invalid/.test(page), 'a good limit is not marked');
         // The error: an alert at the top that names each wrong limit and links to its box; each box has its own message.
         assert.match(page, /role="alert"/);
