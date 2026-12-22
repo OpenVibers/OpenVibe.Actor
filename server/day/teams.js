@@ -7,7 +7,9 @@
  * is owner-scoped: another person's team answers exactly like a missing one.
  */
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
-const SUBJECT = /^user:[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// The canonical account id only (`user:usr_<ULID>`, as Network issues it and account erasure matches it): a handle or
+// any other `user:` form would be a row no deletion of that person could ever find.
+const SUBJECT = /^user:usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function createTeams(ctx) {
     const s = ctx.s;
@@ -43,10 +45,10 @@ function createTeams(ctx) {
 
     async function addMember(owner, teamId, subject) {
         const team = await ownTeam(owner, teamId);
-        if (typeof subject !== 'string' || !SUBJECT.test(subject)) fail('Enroll a person by their account subject (user:<subject>).');
+        if (typeof subject !== 'string' || !SUBJECT.test(subject)) fail('Enroll a person by their account id (user:usr_…).');
         if (subject === owner) fail('You already own this team; enroll someone else.');
-        await s.db.query('INSERT INTO actor_day_team_members (team_id, subject, added_at) VALUES ($1,$2,$3) ON CONFLICT (team_id, subject) DO NOTHING',
-            [team.id, subject, s.iso()]);
+        await s.db.query('INSERT INTO actor_day_team_members (team_id, team_owner, subject, added_at) VALUES ($1,$2,$3,$4) ON CONFLICT (team_id, subject) DO NOTHING',
+            [team.id, team.owner, subject, s.iso()]);
         return members(owner, teamId);
     }
 
