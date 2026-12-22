@@ -17,7 +17,7 @@ const DESCRIPTION = 'OpenVibe.Actor is your own AI that works for you: it finds 
 const DISALLOW = ['/auth/', '/api/', '/tasks'];
 
 const PAGE_TEXT = {
-    '/': ['OpenVibe.Actor home', 'Your agents: make one, share it, install others, each doing only what you allow. They work for you while you watch: jobs, a gig, your channel, a morning brief, deals and builds. It asks before it acts and runs on the model you pick.'],
+    '/': ['OpenVibe.Actor: AI Agents That Do Your Tasks', 'Your agents: make one, share it, install others, each doing only what you allow. They work for you while you watch: jobs, a gig, your channel, a morning brief, deals and builds. It asks before it acts and runs on the model you pick.'],
     '/agents': ['The agents', 'Every agent system Actor routes to, with what it can do, its trust class, its price per million tokens and whether it works now; the modes and the check.'],
     '/docs': ['The Actor API', 'Create a task, watch it over server-sent events, read the result with its cost and explanation, cancel; list the agents and dry-run the router.'],
     '/updates': ['What shipped on OpenVibe.Actor', 'This site\'s update log, from the network changelog feed.'],
@@ -92,8 +92,18 @@ function createDiscoveryRoutes(ctx) {
             + seo.robotsTxt({ sitemaps: [abs('/sitemap.xml')], disallow: DISALLOW }));
     });
 
+    const commandLine = () => `## Command line
+
+Public Actor JSON and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${abs('/api/v1/agent-systems')}" | jq '.agents | map(.id)'
+curl -fsS "${abs('/limits.json')}" | jq '.'
+curl -fsS "${abs('/docs.md')}" | head -20
+\`\`\`
+`;
     r.get('/llms.txt', (_req, res) => {
-        res.type('text/plain').set('Cache-Control', TEXT).send(llmsTxt({
+        const llms = llmsTxt({
             name: SITE_NAME,
             base: site,
             summary: 'OpenVibe.Actor: an AI agent router and OpenVibe\'s own agent. A task in plain words goes to the best agent system for it, by what the task needs and the caller\'s mode (cheapest, balanced, best, fastest, private); a second model family checks the answer; the task records its cost to a fraction of a cent and why that agent was picked.',
@@ -125,7 +135,9 @@ function createDiscoveryRoutes(ctx) {
                 { title: 'OpenVibe.Tools', url: 'https://openvibe.tools', note: 'the tools the OpenVibe runtime uses' },
                 { title: 'OpenVibe.Services', url: 'https://openvibe.services', note: 'apps, keys and actor.task.* grants' },
             ],
-        }));
+        });
+        const body = llms.includes('\n## Optional\n') ? llms.replace('\n## Optional\n', `\n${commandLine()}\n## Optional\n`) : `${llms}\n${commandLine()}`;
+        res.type('text/plain').set('Cache-Control', TEXT).send(body);
     });
 
     r.get('/llms-full.txt', (_req, res) => {
