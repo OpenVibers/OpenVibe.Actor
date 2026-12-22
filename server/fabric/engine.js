@@ -163,7 +163,7 @@ class Engine {
             if (k.state === 'ended') {
                 if (t.actor.kind !== 'person' || !own) continue;
                 if (!revalidate(k, m, this.s.triggers[k.trigger_id], this.s.policy, this.s.sources)) { m.revoked = true; continue; }
-                k.state = 'open'; k.stage = 'working/queued';
+                this.reopen(k, m);
                 this.enqueue('launch', `resume:${id}:${t.id}`, { ticket: k, recovery: 'Check existing work before repeating any outside action.' }, `worker:${id}`);
             }
             if (t.actor.kind === 'person' && own) m.owned.push(t.id);
@@ -289,13 +289,72 @@ class Engine {
         }
         return { decision: finished, ...(ticket ? { ticket } : {}), ...(observe ? { observe } : {}) };
     }
+
+    reopen(k, m) {
+        k.state = 'open';
+        k.stage = 'working/queued';
+        m.active_tasks = [];
+        m.resume_seq = this.s.seq;
+    }
+
+    activeTasks(m) {
+        return m.active_tasks ||= [...new Set([...(m.tasks || []), m.task_id].filter(id => id && !(m.spent_tasks || []).includes(id)))];
+    }
+
+    /** Called only by the runtime completion port, under the aggregate lock. */
+    taskCompleted({ ticket_id, task_id, report, spent_usd, trigger_ids, work_id, linked }) {
+        const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
+        if (!k || !m || !text(task_id)) return null;
+        if (!linked && m.task_id !== task_id && !(m.tasks || []).includes(task_id)) return null;
+        if ((m.spent_tasks || []).includes(task_id)) return null;
+
+        // A pre-0064 task had no trigger list. Recover only the work item proved by the task's idempotency key,
+        // or the one possible initial assignment on a pre-key Ticket. Never assume all accepted inputs were sent.
+        const taskWork = this.s.work.filter(w => w.conversation === 'worker:' + ticket_id && (
+            (w.kind === 'launch' && w.payload.ticket?.id === ticket_id)
+            || (w.kind === 'input' && w.payload.ticket_id === ticket_id && w.payload.trigger && !w.payload.context_only)));
+        const bound = taskWork.find(w => w.id === work_id);
+        const first = !m.resume_seq && taskWork.length === 1 && taskWork[0].kind === 'launch'
+            && new Set([...(m.tasks || []), m.task_id, task_id].filter(Boolean)).size === 1 ? taskWork[0] : null;
+        const work = bound || first;
+        const workTrigger = work ? (work.kind === 'launch' ? work.payload.ticket.trigger_id : work.payload.trigger.id) : null;
+        const inputs = Array.isArray(trigger_ids) && trigger_ids.length ? trigger_ids : workTrigger ? [workTrigger] : [];
+        const read = report.state === 'ready' && !m.stopped && !m.revoked ? inputs.filter(id =>
+            own(this.s.triggers, id) && !m.handbacks.some(h => h.trigger_id === id)
+            && (this.canRead(ticket_id, m, id) || id === workTrigger)) : [];
+
+        const inCurrentRound = w => !m.resume_seq || Number(w.id.split('_').at(-1)) > m.resume_seq;
+        const active = this.activeTasks(m);
+        const current = k.state === 'open' && (active.includes(task_id)
+            || (work && inCurrentRound(work)) || (!m.resume_seq && linked));
+        m.active_tasks = active.filter(id => id !== task_id);
+        const pending = taskWork.some(w => w !== work && inCurrentRound(w) && !['done', 'dropped'].includes(w.state));
+        const finish = current && !m.active_tasks.length && !pending;
+        const out = this.recordReport({ ticket_id, report, spent_usd, task_id }, {
+            end: finish, showStage: finish, read,
+        });
+        // One terminal notification for this round, queued with the exact same transaction as the receipt.
+        const source = k.mandate.actor.source;
+        if (finish && own(this.s.sources, source)) {
+            this.reply({ ticket_id, source, conversation: k.mandate.source_scope, key: 'report:' + task_id,
+                text: report.state === 'ready' ? clip(report.summary, 500) : 'I stopped: ' + clip(report.summary, 500) });
+        }
+        return out;
+    }
+
     /** An executor port bound the Ticket to the task that runs it (the last run of a follow-up is the current one). */
     bind({ ticket_id, task_id }) {
         const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
         assert(k && m && text(task_id), 'Unknown Ticket or task');
-        m.task_id = task_id;
+        const active = this.activeTasks(m);
         m.tasks ||= [];
-        if (!m.tasks.includes(task_id)) m.tasks.push(task_id);
+        if (!m.tasks.includes(task_id)) {
+            m.tasks.push(task_id);
+            if (k.state === 'open') {
+                m.task_id = task_id;
+                if (!active.includes(task_id) && !(m.spent_tasks || []).includes(task_id)) active.push(task_id);
+            }
+        }
         return k;
     }
     /** Record one agent.report@1 on the Ticket; a terminal report may end it. */
@@ -303,6 +362,11 @@ class Engine {
         const k = own(this.s.tickets, ticket_id), m = own(this.s.meta, ticket_id);
         assert(k && m && report && typeof report === 'object' && !Array.isArray(report), 'Report needs an open Ticket');
         assert(k.state === 'open', 'Ticket has ended');
+        if (read_trigger_ids.length) this.checkRead(ticket_id, m, read_trigger_ids);
+        return this.recordReport({ ticket_id, report, spent_usd, task_id }, { end, showStage: true, read: read_trigger_ids });
+    }
+    recordReport({ ticket_id, report, spent_usd, task_id }, { end, showStage, read }) {
+        const k = this.s.tickets[ticket_id], m = this.s.meta[ticket_id];
         assert(Number.isFinite(Number(spent_usd)) && Number(spent_usd) >= 0, 'Invalid spend');
         m.spent_tasks ||= [];
         // A retried task end reports once: the spend stays the task's own, not a second copy.
@@ -313,9 +377,9 @@ class Engine {
         m.reports ||= [];
         m.reports.push(r);
         // A completed executor turn claims only inputs bound to this task, atomically with its report.
-        if (read_trigger_ids.length) this.read({ ticket_id, trigger_ids: read_trigger_ids });
+        if (read.length) this.recordReads(ticket_id, m, read);
         m.spent_usd = round(Number(m.spent_usd || 0) + Number(spent_usd || 0));
-        if (REPORT_STAGES[r.state]) k.stage = REPORT_STAGES[r.state];
+        if (showStage && REPORT_STAGES[r.state]) k.stage = REPORT_STAGES[r.state];
         // The mandate's budget is a cap, not advice: a spent budget puts the lane that produced the Ticket back in
         // observe, with the number said in words, and the owner decides whether to promote it again.
         const budget = Number(k.mandate && k.mandate.budget && k.mandate.budget.usd) || 0;
@@ -343,7 +407,7 @@ class Engine {
         assert(!m.stopped && !m.revoked && !m.handbacks.some(h => h.trigger_id === trigger_id) && !this.owners(trigger_id).length, 'Message cannot be attached');
         assert(k.state === 'open' || revalidate(k, m, this.s.triggers[k.trigger_id], this.s.policy, this.s.sources), 'Mandate no longer holds');
         for (const key of t.threads) { this.thread(key).subscriptions[ticket_id] = 'attached'; if (!k.threads.includes(key)) k.threads.push(key); }
-        if (k.state === 'ended') { k.state = 'open'; this.enqueue('launch', `resume:${ticket_id}:${trigger_id}`, { ticket: k }, `worker:${ticket_id}`); }
+        if (k.state === 'ended') { this.reopen(k, m); this.enqueue('launch', `resume:${ticket_id}:${trigger_id}`, { ticket: k }, `worker:${ticket_id}`); }
         m.owned.push(trigger_id);
         for (const th of Object.values(this.s.threads)) {
             th.pending = th.pending.filter(id => id !== trigger_id);
@@ -373,12 +437,21 @@ class Engine {
         this.queue(own(this.s.triggers, trigger_id));
         return true;
     }
+    canRead(ticket_id, m, id) {
+        return !m.handbacks.some(h => h.trigger_id === id) && (m.owned.includes(id) || this.s.accepted[id] === ticket_id);
+    }
+    checkRead(ticket_id, m, ids) {
+        assert(Array.isArray(ids), 'Read needs trigger ids');
+        for (const id of ids) assert(this.canRead(ticket_id, m, id), 'Worker did not own input');
+    }
     read({ ticket_id, trigger_ids }) {
         const m = own(this.s.meta, ticket_id); assert(m, 'Unknown Ticket');
-        assert(Array.isArray(trigger_ids), 'Read needs trigger ids');
-        // Worker calls this after a report/turn end, not merely after transport delivery.
+        this.checkRead(ticket_id, m, trigger_ids);
+        return this.recordReads(ticket_id, m, trigger_ids);
+    }
+    recordReads(ticket_id, m, trigger_ids) {
         const newly = [];
-        for (const id of trigger_ids) { assert(m.owned.includes(id) || this.s.accepted[id] === ticket_id, 'Worker did not own input'); if (!m.read.includes(id)) { m.read.push(id); newly.push(id); } }
+        for (const id of trigger_ids) if (!m.read.includes(id)) { m.read.push(id); newly.push(id); }
         if (newly.length) {
             const seq = ++this.s.read_seq;
             this.s.reads.push({ id: `read_${seq}`, seq, at: this.iso(), ticket_id, trigger_ids: newly });

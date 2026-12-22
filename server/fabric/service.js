@@ -7,7 +7,7 @@ const COMMANDS = new Set(['configure', 'start', 'decide', 'subscribe', 'attach',
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // The first promotion review needs a little history; a single run is not a basis for an estimate.
 const ESTIMATE_RUNS = 3;
-const WORK_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const { WORK_RETENTION_MS, readCutoff, recentReads, expireReadCopies } = require('./read-retention');
 function createFabric({ s, enabled = false, readMail, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
@@ -36,7 +36,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             [r.id, agent, owner, Number(r.seq), r.thread || null, r.rule_ids || [], JSON.stringify(r), r.at || s.iso()]);
         }
         const lastRead = Number(await db.value('SELECT COALESCE(MAX(seq), 0) FROM actor_fabric_reads WHERE agent_id = $1', [agent])) || 0;
-        for (const r of state.reads || []) {
+        for (const r of recentReads(state.reads, readCutoff(s.now()))) {
             if (Number(r.seq) <= lastRead) continue;
             await db.query(`INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (agent_id, id) DO NOTHING`,
@@ -107,19 +107,12 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 return { deleted: true, ticket_id: ticketId, tasks: tasks.length };
             });
         },
-        // Reads expire on the same 30-day retention as ended Tickets, in both copies. Driven by
-        // snapshot, read-accounting and the fabric tick itself, so accounting answers and account
-        // exports stop including aged reads without anyone reading a snapshot first.
+        async completeTask(owner, agent, assignment) {
+            return transact(owner, agent, engine => engine.taskCompleted(assignment));
+        },
         async expireReads(owner, agent) {
-            const cutoff = new Date(Date.now() - WORK_RETENTION_MS).toISOString();
-            let changed = false;
-            await transact(owner, agent, engine => {
-                const before = (engine.s.reads || []).length;
-                engine.s.reads = (engine.s.reads || []).filter(r => String(r.at || '') >= cutoff);
-                changed = engine.s.reads.length !== before;
-            });
-            const gone = await s.db.query('DELETE FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2 AND created_at < $3', [agent, owner, cutoff]);
-            return changed || (gone && gone.rowCount > 0);
+            enabledCheck();
+            return expireReadCopies(s.db, owner, agent, readCutoff(s.now()));
         },
         async snapshot(owner, agent) {
             enabledCheck();
@@ -186,8 +179,8 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             const tickets = await s.db.many(`SELECT ticket_id, count(*)::int AS read_events,
                 COALESCE(sum(array_length(trigger_ids, 1)), 0)::int AS messages_read,
                 min(created_at) AS first_read_at, max(created_at) AS last_read_at
-                FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2
-                GROUP BY ticket_id ORDER BY ticket_id`, [agent, owner]);
+                FROM actor_fabric_reads WHERE agent_id = $1 AND owner = $2 AND created_at >= $3
+                GROUP BY ticket_id ORDER BY ticket_id`, [agent, owner, readCutoff(s.now())]);
             return {
                 agent,
                 tickets,

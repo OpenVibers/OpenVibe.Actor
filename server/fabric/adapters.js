@@ -110,6 +110,8 @@ function replyTransportKey(agentId, rawKey) {
     return `fabric-reply.${createHash('sha256').update(JSON.stringify([agentId, rawKey])).digest('hex')}`;
 }
 
+const assignmentKey = (agentId, workKey) => 'fabric:' + createHash('sha256').update(agentId + '\0' + workKey).digest('hex');
+
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
 function inputFor(trigger, ticket, recoveryNote = null) {
     const who = trigger.actor && trigger.actor.kind === 'person' ? 'A person' : trigger.actor && trigger.actor.kind === 'bot' ? 'A bot' : 'A system';
@@ -175,7 +177,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null) {
         // A lease can expire after the task committed but before its work item settled. Replaying the
         // same stored work must recover that task, including after a process restart.
-        const idempotencyKey = workKey ? `fabric:${createHash('sha256').update(`${agentId}\0${workKey}`).digest('hex')}` : null;
+        const idempotencyKey = workKey ? assignmentKey(agentId, workKey) : null;
         const existing = async () => idempotencyKey ? s.db.maybe(`SELECT t.* FROM tasks t JOIN actor_fabric_tasks ft ON ft.task_id = t.id
             WHERE t.requester = $1 AND t.idem_key = $2 AND ft.agent_id = $3 AND ft.ticket_id = $4`, [owner, idempotencyKey, agentId, ticket.id]) : null;
         const bind = async (task) => {
@@ -406,27 +408,13 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         });
         if (!ticketId) return;
         const ticket = state.tickets[ticketId];
-        if (ticket.state !== 'open') return;
-        const report = reportFor(row, ticket);
-        const owned = new Set((state.meta[ticketId] && state.meta[ticketId].owned) || []);
-        // Tickets accepted before the origin trigger joined owned (and any whose owned list was
-        // cleared since) still own it by acceptance: recovering runs claim it the same way.
-        for (const [id, t] of Object.entries(state.accepted || {})) if (t === ticketId) owned.add(id);
-        const readTriggerIds = row.state === 'succeeded'
-            ? (Array.isArray(link && link.trigger_ids) ? link.trigger_ids : []).filter(id => owned.has(id))
-            : [];
-        await fabric.command(owner, agentId, 'report', { ticket_id: ticketId, report, end: true, spent_usd: Number(row.cost_usd) || 0, task_id: row.id, read_trigger_ids: readTriggerIds });
-        // One confirmation to the person on the Source thread, not a stream of progress.
-        const source = state.sources[ticket.mandate.actor.source];
-        if (source) {
-            const text = report.state === 'ready'
-                ? `${clip(report.summary, 500)}`
-                : `I stopped: ${clip(report.summary, 500)}`;
-            await fabric.command(owner, agentId, 'reply', {
-                ticket_id: ticketId, conversation: ticket.mandate.source_scope,
-                source: ticket.mandate.actor.source, key: `report:${row.id}`, text,
-            }).catch((err) => log.warn && log.warn('[Actor] fabric report reply not queued:', (err && err.message) || err));
-        }
+        if (!ticket) return;
+        const work = row.idem_key && state.work.find(w => w.conversation === 'worker:' + ticketId
+            && ['launch', 'input'].includes(w.kind) && assignmentKey(agentId, w.key) === row.idem_key);
+        await fabric.completeTask(owner, agentId, {
+            ticket_id: ticketId, task_id: row.id, report: reportFor(row, ticket), spent_usd: Number(row.cost_usd) || 0,
+            trigger_ids: link?.trigger_ids || [], work_id: work?.id, linked: !!link,
+        });
     }
 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
