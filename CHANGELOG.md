@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — room for the answer after the reasoning (plan 258)
+
+- **No empty answers from reasoning:** a model call whose reasoning spent its whole allowance (it stopped at the limit
+  with no text and no tool call) is made once more with 4096 tokens more for the answer, up to the 16000 ceiling. It
+  holds on every path (OpenVibe.AI, Exchange, the router, a person's own key, a provider straight). The result carries
+  both calls' cost and usage, so the person is charged exactly what was used, and `answer_room` says the allowance was
+  raised. Never a third call, never after a cancel, never when the allowance is already at its ceiling.
+
 ## Unreleased — a notice wears the agent's face (plan §AB.31)
 
 - **The agent on a notification:** every notice Actor sends to the Network (a step only the person can do, a task that

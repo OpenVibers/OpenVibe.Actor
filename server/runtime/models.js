@@ -96,6 +96,18 @@ async function connect(fetchImpl, url, init) {
     }
 }
 
+// The highest output allowance any path here sends (AI, Exchange and the router clamp to it too), and the room a call
+// whose reasoning ate its allowance gets for the answer when it is made again.
+const MAX_ALLOWANCE = 16000;
+const ANSWER_ROOM = 4096;
+
+/** The call stopped at its allowance with no text and no tool call: the reasoning took all of it. */
+function reasoningAteAnswer(r) {
+    if (!r || r.finish !== 'length') return false;
+    if (Array.isArray(r.toolCalls) && r.toolCalls.length) return false;
+    return !String(r.text || '').trim();
+}
+
 /** Parse a pinned tier value: "openai:gpt-5.1", or a bare model on the first configured provider. */
 function parsePin(value) {
     const text = String(value || '').trim();
@@ -558,7 +570,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             messages,
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             // L37: a wish, not a pin. The provider is the one the person's own key is for, so the wish holds.
             prefer: { provider, ...(choice.model ? { model: choice.model } : {}) },
@@ -706,7 +718,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             model: (currentChoice() && currentChoice().model) || routerModel(tier),
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             ...(ai.maxCostUsd != null ? { max_cost_usd: ai.maxCostUsd } : {}),
         };
@@ -781,7 +793,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             messages,
             ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {}),
             ...(json ? { response_format: { type: 'json_object' } } : {}),
-            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
+            max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, MAX_ALLOWANCE)),
             temperature: 0.2,
             ...(ai.maxCostUsd != null ? { max_cost_usd: ai.maxCostUsd } : {}),
             ...(subject ? { on_behalf_of: { type: 'user', id: String(subject) } } : {}),
@@ -859,8 +871,31 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         return run;
     }
 
-    /** One model call. The caller checks the budget first and meters cost_usd after; this layer only prices it. */
-    async function chat({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false } = {}) {
+    /**
+     * One model call. The caller checks the budget first and meters cost_usd after; this layer only prices it.
+     *
+     * A reasoning model can spend its whole allowance thinking and stop (finish "length") with no answer and no tool
+     * call: the person would get nothing for a call they paid for (plan 258). Such a call is made once more with room
+     * for the answer after the reasoning (ANSWER_ROOM tokens more, up to MAX_ALLOWANCE). The answer returned carries
+     * both calls' cost and usage, and `answer_room` says the allowance was raised. Never a second retry, never after a
+     * cancel, and never when the allowance is already at its ceiling.
+     */
+    async function chat(args = {}) {
+        const first = await chatOnce(args);
+        const asked = Math.max(1, Number(args.maxTokens) || 4000);
+        if (!reasoningAteAnswer(first) || asked >= MAX_ALLOWANCE || (args.signal && args.signal.aborted)) return first;
+        const raised = Math.min(MAX_ALLOWANCE, asked + ANSWER_ROOM);
+        const second = await chatOnce({ ...args, maxTokens: raised });
+        const a = first.usage || {}, b = second.usage || {};
+        return {
+            ...second,
+            usage: { input: (a.input || 0) + (b.input || 0), cached: (a.cached || 0) + (b.cached || 0), output: (a.output || 0) + (b.output || 0) },
+            cost_usd: (Number(first.cost_usd) || 0) + (Number(second.cost_usd) || 0),
+            answer_room: { asked, raised, answered: !reasoningAteAnswer(second) },
+        };
+    }
+
+    async function chatOnce({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false } = {}) {
         // The person's own key (plan L55 C3): every model call of this run goes to OpenVibe.AI with it. That path has
         // no latency class: the classes live on AI's router.
         const choice = currentChoice();
@@ -1006,4 +1041,4 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     };
 }
 
-module.exports = { connect, createModels, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
+module.exports = { connect, createModels, reasoningAteAnswer, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
