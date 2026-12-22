@@ -55,6 +55,30 @@ const end = (state, s) => ({ kind: 'end', state, at: at(s) });
     assert.deepStrictEqual(out.filter((l) => l.t === 'state').map((l) => l.state), ['running']);
 }
 
+// The same call that came back differently is two lines, each with its own result (two sub-agents given the same goal);
+// only a repeat that came back the same folds. A third identical repeat folds into the line it matches.
+{
+    const del = (input, s) => ({ kind: 'output', step: 'tool_call', tool: 'delegate', input, at: at(s) });
+    const rep = (text, s, extra) => ({ kind: 'output', step: 'tool_result', tool: 'delegate', text, at: at(s), ...extra });
+    const out = lines([
+        del('Price of B', '01'), rep('Sub-agent: 1 step, 1 finding. B costs 42.', '02', { sub_steps: { list: [{ title: 'shop one', ok: true }], more: 0 } }),
+        del('Price of B', '03'), rep('Sub-agent: 1 step, 1 finding. B costs 40.', '04', { sub_steps: { list: [{ title: 'shop two', ok: true }], more: 0 } }),
+        del('Price of B', '05'), rep('Sub-agent: 1 step, 1 finding. B costs 40.', '06', { sub_steps: { list: [{ title: 'shop two', ok: true }], more: 0 } }),
+    ], { final: true, state: 'succeeded' });
+    const tools = out.filter((l) => l.t === 'tool');
+    const results = out.filter((l) => l.t === 'tool_result');
+    assert.deepStrictEqual(tools.map((l) => l.what), ['Price of B', 'Price of B ×2'], 'a different result is its own line; the same one folds');
+    assert.deepStrictEqual(results.map((l) => [l.id, l.output]), [[tools[0].id, 'Sub-agent: 1 step, 1 finding. B costs 42.'], [tools[1].id, 'Sub-agent: 1 step, 1 finding. B costs 40.']]);
+    assert.deepStrictEqual(results.map((l) => l.sub_steps.list[0].title), ['shop one', 'shop two'], 'each keeps its own steps');
+    assert.strictEqual(results[1].duration_ms, 1000, 'the unfolded call keeps its own time');
+    // Same text, different steps: still two runs.
+    const steps = lines([
+        del('Goal', '01'), rep('Same.', '02', { sub_steps: { list: [{ title: 'a', ok: true }] } }),
+        del('Goal', '03'), rep('Same.', '04', { sub_steps: { list: [{ title: 'b', ok: false }] } }),
+    ], { final: true, state: 'succeeded' });
+    assert.strictEqual(steps.filter((l) => l.t === 'tool').length, 2);
+}
+
 // Identical calls separated by what the agent said are two tries, not one.
 {
     const out = lines([call('same', '02'), result('one', '03'), text('Let me check again.', '04'), call('same', '05'), result('two', '06')], { final: true, state: 'succeeded' });

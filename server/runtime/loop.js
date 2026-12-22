@@ -673,7 +673,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // itself is not evidence (it is a model's words), so the parent cites the ids, never the report.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: out.error || clip(reportText(out), 6000), is_error: out.error ? true : undefined });
+                // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
+                await ctx.emit({ step: 'tool_result', tool: p.name, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -975,7 +976,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
             meter: async (usd) => { spent += Number(usd) || 0; await ctx.meter(usd); },
             budgetLeft: () => Math.min(ctx.budgetLeft ? ctx.budgetLeft() : Infinity, slice - spent),
-            // A child's steps are its parent's one `delegate` step on the page; the report lists each one in words.
+            // A child's steps are its parent's one `delegate` step on the page; its result lists each one in words (sub_steps).
             emit: did.emit,
         };
         const child = {

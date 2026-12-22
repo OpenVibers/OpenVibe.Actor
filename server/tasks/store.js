@@ -126,8 +126,9 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
-        const { args, call_id, full_output, ui_sources, ui_approval, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval };
+        // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -224,12 +225,14 @@ async function eventsAfter(s, taskId, after = 0) {
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
  * the replay blanks typed text again. Only the task's own replay reads this.
  */
-async function eventsDetailed(s, taskId, after = 0) {
+async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}) };
+        // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
+        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
     });
 }
 

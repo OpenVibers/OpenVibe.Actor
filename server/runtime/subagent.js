@@ -55,21 +55,34 @@ function assertWithinParent(parent = {}, child = {}) {
 
 // ── What a sub-agent did, in words (plan 126: visible nested results) ──
 // A child's steps used to vanish: the page showed one "Sub-agent: 2 steps" line. Now its emit records each tool call in
-// words ("Searched the web for B") and whether it answered, and the parent's one delegate result carries that list, so
-// the conversation shows what each sub-agent read, also after a reload or on another device (the event is stored).
-// actor.task-event@2 has no field for nested steps, so the list rides in the result's text, in a fixed form that
-// readReport() reads back: "Its steps:" then one line a step, "✓ " answered, "✗ " failed, "· " no answer recorded.
-const { titleFor, toolWords, oneLine } = require('../agent-ui/mapper');
+// words ("Searched the web for B") and how it ended, and the parent's one delegate result carries that list, so the
+// conversation shows what each sub-agent did, also after a reload or on another device (the event is stored).
+// The list is structured (`sub_steps` on the result event), never written into the result's text: the text is the same
+// one line as before ("Sub-agent: 2 steps, 1 finding. <answer>"), and nothing ever reads steps back out of prose, so a
+// report's own words (or an older report) can never pass for steps. store.appendEvent keeps `sub_steps` in the event's
+// private detail, beside a call's arguments: the owner's own page shows it, a shared reader, the API stream and a
+// webhook never get it.
+const { titleFor, toolWords, oneLine, target } = require('../agent-ui/mapper');
 
 const MAX_STEPS_SHOWN = 12;
-const MARK = { ok: '\u2713', bad: '\u2717', none: '\u00b7' };
-const STEP_LINE = /^([\u2713\u2717\u00b7]) (.+)$/;
-const MORE_LINE = /^\+ (\d+) more steps?$/;
+const TITLE_MAX = 160;
+const FULL_MAX = 1000;
+
+/** A step's words: its short title (what the row shows) and its full description (what the row opens to). */
+function describe(name, args, clean) {
+    const said = titleFor(name, args);
+    const title = oneLine(clean((said && said.title) || toolWords(name, args)), TITLE_MAX);
+    const inner = name === 'run_tool' && args && typeof args === 'object' ? args.input : args;
+    let what = '';
+    try { what = oneLine(clean(String(target(inner) || '')), FULL_MAX); } catch { what = ''; }
+    return { title, full: what && !title.includes(what) ? `${title} \u2014 in full: ${what}` : title };
+}
 
 /**
  * Records a sub-agent's own steps from the events it would emit. Only the tool name and its already stripped event
  * arguments are read, through clean() (the loop's redactText); a tool's output never is. A result finds its call by
- * call_id, else the oldest open call of the same tool (a refused call's result carries no id).
+ * call_id, else the oldest open call of the same tool (a refused call's result carries no id). A step whose result
+ * never came stays ok: null (not known), never a success.
  */
 function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
     const calls = [];
@@ -79,8 +92,7 @@ function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
             if (e.step === 'tool_call') {
                 const name = String(e.tool || '');
                 const args = e.args !== undefined ? e.args : e.input;
-                const said = titleFor(name, args);
-                calls.push({ id: e.call_id || null, tool: name, title: oneLine(clean((said && said.title) || toolWords(name, args)), 160), ok: null });
+                calls.push({ id: e.call_id || null, tool: name, ...describe(name, args, clean), ok: null });
                 return;
             }
             if (e.step !== 'tool_result') return;
@@ -88,39 +100,37 @@ function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
             const hit = (e.call_id && open.find((c) => c.id === e.call_id)) || open.find((c) => c.tool === String(e.tool || ''));
             if (hit) hit.ok = !e.is_error;
         },
-        steps: () => ({ list: calls.slice(0, max).map((c) => ({ title: c.title, ok: c.ok })), more: Math.max(0, calls.length - max) }),
+        steps: () => ({ list: calls.slice(0, max).map((c) => ({ title: c.title, full: c.full, ok: c.ok })), more: Math.max(0, calls.length - max) }),
     };
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-/** The delegate step's result text: how much it did, each step in words, then its answer. */
+/** The delegate step's result text: how much it did, then its answer, in one line (the steps ride beside it, never in it). */
 function reportText({ steps = { list: [], more: 0 }, evidence = [], answer = '' } = {}) {
-    const list = steps.list || [];
-    const total = list.length + (steps.more || 0);
-    const head = `Sub-agent: ${plural(total, 'step')}, ${plural(evidence.length, 'finding')}.`;
-    const lines = list.map((s) => `${s.ok === true ? MARK.ok : s.ok === false ? MARK.bad : MARK.none} ${oneLine(s.title, 160)}`);
-    if (steps.more) lines.push(`+ ${plural(steps.more, 'more step')}`);
-    const did = lines.length ? `\nIts steps:\n${lines.join('\n')}` : '';
-    return `${head}${did}\n\n${String(answer || '').slice(0, 3000)}`.trim();
+    const total = (steps.list || []).length + (steps.more || 0);
+    return `Sub-agent: ${plural(total, 'step')}, ${plural(evidence.length, 'finding')}. ${String(answer || '')}`.trim();
 }
 
-/** reportText read back: { steps: [{ title, ok }], more, rest } with rest the text without the list; null for any other text. */
-function readReport(text) {
-    const all = String(text == null ? '' : text).split('\n');
-    const at = all.indexOf('Its steps:');
-    if (!/^Sub-agent: /.test(all[0] || '') || at !== 1) return null;
-    const steps = [];
-    let more = 0;
-    let end = at + 1;
-    for (; end < all.length; end++) {
-        const m = STEP_LINE.exec(all[end]);
-        const n = MORE_LINE.exec(all[end]);
-        if (m) steps.push({ title: m[2], ok: m[1] === MARK.ok ? true : m[1] === MARK.bad ? false : null });
-        else if (n) more = Number(n[1]);
-        else break;
-    }
-    return { steps, more, rest: [all[0], ...all.slice(end)].join('\n').replace(/\n{3,}/g, '\n\n').trim() };
+/**
+ * A stored `sub_steps` read back for a page: { list: [{ title, full, ok }], more }, each field checked (ok is true,
+ * false or null: not known), or null when there is none. Only this structured field is ever read, never text.
+ */
+function subSteps(value) {
+    if (!value || typeof value !== 'object' || !Array.isArray(value.list)) return null;
+    const list = value.list.slice(0, MAX_STEPS_SHOWN).filter((st) => st && typeof st === 'object' && typeof st.title === 'string' && st.title.trim())
+        .map((st) => {
+            const title = oneLine(st.title, TITLE_MAX);
+            const full = typeof st.full === 'string' && st.full.trim() ? String(st.full).slice(0, TITLE_MAX + FULL_MAX + 20) : title;
+            return { title, full, ok: st.ok === true ? true : st.ok === false ? false : null };
+        });
+    const more = Number.isInteger(value.more) && value.more > 0 ? value.more : 0;
+    return list.length || more ? { list, more } : null;
 }
 
-module.exports = { childContext, narrowTools, assertWithinParent, SCOPE_RANK, stepRecorder, reportText, readReport, MAX_STEPS_SHOWN };
+/** A sub-step's state in words, for the row that opens and for a screen reader: never a success it did not report. */
+function stepStatus(ok) {
+    return ok === true ? 'Done.' : ok === false ? 'Failed.' : 'No result was recorded for this step.';
+}
+
+module.exports = { childContext, narrowTools, assertWithinParent, SCOPE_RANK, stepRecorder, reportText, subSteps, stepStatus, MAX_STEPS_SHOWN };

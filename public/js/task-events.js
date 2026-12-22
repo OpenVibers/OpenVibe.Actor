@@ -4,7 +4,8 @@
  * finished task that left a search running forever and the run's time reading "0 s". So the page says what the events
  * say instead:
  *   - every call gets an id, and its result (with the time between them, where both carry one) lands on it;
- *   - identical consecutive calls (same tool, same input) fold into one line with a count ("×2");
+ *   - identical consecutive calls (same tool, same input) fold into one line with a count ("×2"), but only while they
+ *     also came back the same: a repeat whose result differs (two sub-agents given the same goal) is a line of its own;
  *   - a task that has ended settles any call it never answered as done, with "No result was recorded for this step."
  *   - the run's real time is the task's own: first event → last event, on the done line;
  *   - a plan the loop states becomes one divider naming the step in hand ("Step 2 of 4 · Read the pages"), so the
@@ -146,6 +147,18 @@
         var folded = null;  // the result of a folded call, which must not become a step of its own
         var n = 0;
 
+        // The count a folded line shows ("×2"), and what its result was, so only the same answer folds into it.
+        function countOn(l) {
+            var label = l.n > 1 ? (l.input ? l.input + ' ×' + l.n : '×' + l.n) : l.input;
+            l.line.what = label;
+            l.line.input = { description: label };
+        }
+        function resultKey(ev) {
+            var key = (ev.is_error ? '!' : '') + String(ev.text == null ? '' : ev.text);
+            try { if (ev.sub_steps) key += '\u0000' + JSON.stringify(ev.sub_steps); } catch (err) { key += '\u0000?'; }
+            return key;
+        }
+
         function settle(call, tool) {
             out.push({ t: 'tool_result', id: call.id, name: tool, ok: true, output: 'No result was recorded for this step.' });
         }
@@ -166,27 +179,41 @@
                 folded = null;   // a new call closes the one a duplicate expected to fold into
                 if (last && last.tool === tool && last.input === input) {
                     last.n++;
-                    var label = input ? input + ' ×' + last.n : '×' + last.n;
-                    last.line.what = label;
-                    last.line.input = { description: label };
-                    folded = { tool: tool };
+                    countOn(last);
+                    folded = { tool: tool, last: last, event: e };
                     continue;
                 }
                 var call = withAgent({ t: 'tool', id: 't' + (++n), name: tool, what: input, input: { description: input } }, e);
                 out.push(call);
-                last = { tool: tool, input: input, line: call, n: 1, at: at(e) };
+                last = { tool: tool, input: input, line: call, n: 1, at: at(e), result: null };
                 (open[tool] = open[tool] || []).push({ id: call.id, at: last.at });
                 continue;
             }
 
             if (e.step === 'tool_result') {
                 var resultTool = String(e.tool || 'tool');
-                if (folded && folded.tool === resultTool) { folded = null; continue; }
-                folded = null;
-                var queue = open[resultTool];
-                var waiting = queue && queue.length ? queue.shift() : null;
+                var waiting = null;
+                if (folded && folded.tool === resultTool) {
+                    var f = folded;
+                    folded = null;
+                    // The same answer again folds; a different one (another sub-agent's, a page that changed) is its own line.
+                    if (f.last.result === null || f.last.result === resultKey(e)) continue;
+                    f.last.n--;
+                    countOn(f.last);
+                    var again = withAgent({ t: 'tool', id: 't' + (++n), name: resultTool, what: f.last.input, input: { description: f.last.input } }, f.event);
+                    out.push(again);
+                    last = { tool: resultTool, input: f.last.input, line: again, n: 1, at: at(f.event), result: null };
+                    waiting = { id: again.id, at: last.at };
+                } else {
+                    folded = null;
+                    var queue = open[resultTool];
+                    waiting = queue && queue.length ? queue.shift() : null;
+                }
                 if (!waiting) continue;   // a result without its call (a page cut short) is not a step
+                if (last && last.line.id === waiting.id) last.result = resultKey(e);
                 var line = withAgent({ t: 'tool_result', id: waiting.id, name: resultTool, ok: !e.is_error, output: cut(e.text, 8000) }, e);
+                // A sub-agent's own steps (plan 126): the structured list its result carries, only where the reader may see it.
+                if (e.sub_steps && typeof e.sub_steps === 'object') line.sub_steps = e.sub_steps;
                 var atts = attachments(e.artifacts);
                 if (atts) line.attachments = atts;
                 var seen = at(e);

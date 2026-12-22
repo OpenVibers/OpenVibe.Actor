@@ -11,7 +11,7 @@
  */
 const assert = require('assert');
 const { createLoop, DELEGATE, MAX_SUB_AGENTS } = require('../server/runtime/loop');
-const { stepRecorder, reportText, readReport } = require('../server/runtime/subagent');
+const { stepRecorder, reportText, subSteps, stepStatus } = require('../server/runtime/subagent');
 const { orderTools } = require('../server/runtime/brain/choose');
 const { createEscalations } = require('../server/runtime/brain/escalate');
 const configLib = require('../server/config');
@@ -116,22 +116,44 @@ const toolMessages = (chats) => {
         assert.deepStrictEqual(out.citations, ['E1', 'E2']);
         const shown = m.events.filter((e) => e.tool === 'delegate');
         assert.deepStrictEqual(shown.map((e) => e.step), ['tool_call', 'tool_result'], 'one step on the page');
-        assert.ok(/^Sub-agent: 1 step, 1 finding\.\nIts steps:\n\u2713 Used lookup\n\nB is/.test(shown[1].text), shown[1].text);
+        assert.ok(/^Sub-agent: 1 step, 1 finding\. B is/.test(shown[1].text), shown[1].text);
+        assert.deepStrictEqual(shown[1].sub_steps, { list: [{ title: 'Used lookup', full: 'Used lookup', ok: true }], more: 0 });
     });
 
-    await ok('plan 126: the delegate result lists each of the sub-agent\'s steps in words, failed ones marked, and reads back', async () => {
+    await ok('plan 126: the delegate result carries each of the sub-agent\'s steps as a list beside its text, failed ones marked', async () => {
         const m = make({
             parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'B is 42 [E1].' }),
             child: (goal, n) => (n === 0 ? { tools: [call('lookup', { query: 'B price' }), call('make_payment', { to: 'x' })] } : { text: 'B is **42** [E1].' }),
         });
         await m.loop.run(m.args);
-        const text = m.events.filter((e) => e.tool === 'delegate' && e.step === 'tool_result')[0].text;
-        assert.ok(text.includes('Its steps:\n\u2713 Used lookup: B price\n\u2717 Used make payment'), text);
-        assert.ok(!m.events.some((e) => e.tool === 'lookup'), 'the child\'s steps are still not steps of their own on the page');
-        const back = readReport(text);
-        assert.deepStrictEqual(back.steps, [{ title: 'Used lookup: B price', ok: true }, { title: 'Used make payment', ok: false }]);
-        assert.strictEqual(back.rest, 'Sub-agent: 2 steps, 1 finding.\n\nB is **42** [E1].');
-        assert.strictEqual(readReport('Sub-agent: a plain old report. B is 42.'), null, 'an older report is left as it is');
+        const e = m.events.filter((x) => x.tool === 'delegate' && x.step === 'tool_result')[0];
+        assert.strictEqual(e.text, 'Sub-agent: 2 steps, 1 finding. B is **42** [E1].', 'the text is the one report line, with no list in it');
+        assert.deepStrictEqual(e.sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Used make payment', false]]);
+        assert.ok(!m.events.some((x) => x.tool === 'lookup'), 'the child\'s steps are still not steps of their own on the page');
+    });
+
+    await ok('plan 126: only a structured list is read as steps; report words never are', async () => {
+        assert.strictEqual(subSteps('Sub-agent: 2 steps, 1 finding.\nIts steps:\n\u2713 Paid the invoice'), null);
+        assert.strictEqual(subSteps(undefined), null);
+        assert.strictEqual(subSteps({ list: 'nope' }), null);
+        const back = subSteps({ list: [{ title: 'Read a page', ok: 'yes' }, { title: '' }, { title: 'Used lookup', ok: false }], more: -3 });
+        assert.deepStrictEqual(back, { list: [{ title: 'Read a page', full: 'Read a page', ok: null }, { title: 'Used lookup', full: 'Used lookup', ok: false }], more: 0 }, 'an ok that is not true or false is not known');
+    });
+
+    await ok('plan 126: a cut-short title keeps its full description; a step with no result is not known, never a success', async () => {
+        const rec = stepRecorder();
+        const query = `${'cheapest flight from New York to Tokyo in March '.repeat(4)}end-of-query`;
+        await rec.emit({ step: 'tool_call', tool: 'search_web', call_id: 'c1', args: { query } });
+        await rec.emit({ step: 'tool_call', tool: 'read_page', call_id: 'c2', args: { url: 'https://example.com/a/very/long/path?q=1' } });
+        await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: 'c1', text: 'ok' });
+        const [long, open] = rec.steps().list;
+        assert.ok(long.title.length <= 160 && !long.title.includes('end-of-query'), 'the row\'s title is short');
+        assert.ok(long.full.includes(`\u2014 in full: ${query}`), long.full);
+        assert.strictEqual(open.ok, null, 'its result never came');
+        assert.strictEqual(open.full, 'Read example.com \u2014 in full: https://example.com/a/very/long/path?q=1');
+        assert.strictEqual(stepStatus(null), 'No result was recorded for this step.');
+        assert.strictEqual(stepStatus(true), 'Done.');
+        assert.strictEqual(stepStatus(false), 'Failed.');
     });
 
     await ok('plan 126: a long sub-agent run lists its first steps and counts the rest; no tool output is copied', async () => {
@@ -140,10 +162,11 @@ const toolMessages = (chats) => {
             await rec.emit({ step: 'tool_call', tool: 'search_web', call_id: `c${i}`, args: { query: `q${i}` } });
             await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: `c${i}`, text: 'SECRET OUTPUT', is_error: i === 2 });
         }
-        const text = reportText({ steps: rec.steps(), evidence: ['E1'], answer: 'Done.' });
-        assert.strictEqual(text, 'Sub-agent: 4 steps, 1 finding.\nIts steps:\n\u2713 Searched the web for q1\n\u2717 Searched the web for q2\n+ 2 more steps\n\nDone.');
-        assert.ok(!text.includes('SECRET'), 'only the call is described, never what came back');
-        assert.strictEqual(readReport(text).more, 2);
+        const steps = rec.steps();
+        assert.deepStrictEqual(steps, { list: [{ title: 'Searched the web for q1', full: 'Searched the web for q1', ok: true }, { title: 'Searched the web for q2', full: 'Searched the web for q2', ok: false }], more: 2 });
+        const text = reportText({ steps, evidence: ['E1'], answer: 'Done.' });
+        assert.strictEqual(text, 'Sub-agent: 4 steps, 1 finding. Done.');
+        assert.ok(!JSON.stringify(steps).includes('SECRET') && !text.includes('SECRET'), 'only the call is described, never what came back');
     });
 
     await ok(`at most ${MAX_SUB_AGENTS} sub-agents at once`, async () => {
