@@ -102,6 +102,40 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             assert.ok(!chat.text.includes('ct-unfinished'));
             assert.ok(notices.some((n) => n.taskId === row.id && n.state === 'succeeded'), 'done work is still announced');
         });
+
+        // Your tasks and the follow-ups list read the same result: a run Actor did not see end is never "Done" there.
+        const rowOf = (text, id) => { const m = new RegExp(`<li class="tk-row"><a href="/tasks/${id}">[\\s\\S]*?</li>`).exec(text); return m ? m[0] : null; };
+        handoff = null;
+        const finished = await start('Fix the typo in https://github.com/octocat/Hello-World');
+        handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+        const open = await start('Fix the CI in https://github.com/octocat/Hello-World');
+        assert.deepStrictEqual([finished.result.unfinished, open.result.unfinished], [undefined, true]);
+
+        await check('all-row-unfinished: Your tasks (All) says "Not finished" for it, "Done" for work that ended', async () => {
+            const list = (await t.get('/tasks', { as: person })).text;
+            const row = rowOf(list, open.id);
+            assert.ok(row, 'the task is listed');
+            assert.ok(row.includes('<span class="tk-state tk-unfinished"><i aria-hidden="true"></i>Not finished</span>'), row);
+            assert.ok(!row.includes('Done'), 'never "Done"');
+            assert.ok(rowOf(list, finished.id).includes('<span class="tk-state tk-ok"><i aria-hidden="true"></i>Done</span>'), 'ended work is still Done');
+        });
+
+        await check('done-filter-excludes-unfinished: Your tasks (Done) leaves it out and keeps work that ended', async () => {
+            const list = (await t.get('/tasks?show=done', { as: person })).text;
+            assert.strictEqual(rowOf(list, open.id), null, 'not under Done');
+            assert.ok(rowOf(list, finished.id), 'ended work is under Done');
+        });
+
+        await check('follow-up-status: the follow-ups under an answer say "Not finished" for it', async () => {
+            const r = await t.get(`/tasks/${finished.id}/follow-up`, { as: person, headers: SAME, form: { task: 'And fix the CI too.' } });
+            assert.strictEqual(r.status, 303, r.text);
+            const kid = await t.waitFor(/tsk_\w+/.exec(r.headers.get('location'))[0]);
+            assert.deepStrictEqual([kid.state, kid.result.unfinished], ['succeeded', true], kid.error_detail || kid.error_code);
+            const page = (await t.get(`/tasks/${finished.id}`, { as: person })).text;
+            const item = new RegExp(`<a href="/tasks/${kid.id}">And fix the CI too\\.</a> <span class="pill pill-(\\w+)">([^<]*)</span>`).exec(page);
+            assert.ok(item, 'the follow-up is listed');
+            assert.deepStrictEqual([item[1], item[2]], ['unfinished', 'Not finished']);
+        });
     } finally {
         await t.close();
     }

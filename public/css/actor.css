@@ -129,7 +129,7 @@ button.sc-btn.sc-primary { border: 0; }
 .tk-state i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .tk-ok { color: var(--success-text, var(--success, #22c55e)); }
 .tk-bad { color: var(--danger-text, var(--danger, #ef4444)); }
-.tk-live, .tk-you { color: var(--accent, #3b82f6); }
+.tk-live, .tk-you, .tk-unfinished { color: var(--accent, #3b82f6); }
 .tk-live i { animation: tk-pulse 1.4s ease-in-out infinite; }
 .tk-you { color: var(--warning-text, var(--warning, #f59e0b)); }
 .tk-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 15px; line-height: 1.4; color: var(--text-primary, #e6edf7); }

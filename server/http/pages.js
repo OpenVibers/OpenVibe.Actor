@@ -56,11 +56,12 @@ const STATE_KIND = { queued: '', running: 'info', verifying: 'info', succeeded: 
 // Your tasks (2026-11-19): what a row says and how it is tinted, and the filters as [key, label, states].
 const TASK_STATE_WORD = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Cancelled' };
 const ROW_KIND = { queued: 'wait', running: 'live', verifying: 'live', needs_you: 'you', succeeded: 'ok', failed: 'bad', cancelled: 'off' };
+// A run whose Codes hand-off Actor did not see end (tasks/handoff.js) says "Not finished" and is left out of "Done".
 const TASK_FILTERS = [
     ['all', 'All', null],
     ['working', 'Working', ['queued', 'running', 'verifying']],
     ['needs_you', 'Needs you', ['needs_you']],
-    ['done', 'Done', ['succeeded']],
+    ['done', 'Done', ['succeeded'], { finished: true }],
     ['stopped', 'Didn\'t finish', ['failed', 'cancelled']],
 ];
 // What it does for you (the owner, 2026-11-09: the old examples, a flight, a desk, Lisbon, "suck"; lead with work,
@@ -949,7 +950,7 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
         const before = typeof req.query.before === 'string' && TASK_ID.test(req.query.before) ? req.query.before : null;
         const show = TASK_FILTERS.some((f) => f[0] === req.query.show) ? req.query.show : 'all';
         const filter = TASK_FILTERS.find((f) => f[0] === show);
-        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2] });
+        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2], ...(filter[3] || {}) });
         const today = await store.spendToday(s, requesterOf(req));
         const offers = await benchOffers.list(s, requesterOf(req));
         const used = tier.perDayUsd > 0 ? Math.min(100, Math.round((Number(today.usd) / tier.perDayUsd) * 100)) : 0;
@@ -959,7 +960,8 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
             const result = t.result ? (typeof t.result === 'string' ? JSON.parse(t.result) : t.result) : null;
             const agent = result && result.agent ? ((catalog.byId(result.agent) || {}).name || result.agent) : null;
             const cost = t.cost_usd == null ? null : usd(Number(t.cost_usd));
-            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${ROW_KIND[t.state] || 'plain'}"><i aria-hidden="true"></i>${TASK_STATE_WORD[t.state] || t.state}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
+            const unfinished = t.state === 'succeeded' && handoffs.isUnfinished(result);
+            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${unfinished ? 'unfinished' : (ROW_KIND[t.state] || 'plain')}"><i aria-hidden="true"></i>${unfinished ? 'Not finished' : (TASK_STATE_WORD[t.state] || t.state)}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
         });
         // After a Remove: what happened, and the way back.
         const removed = typeof req.query.removed === 'string' && TASK_ID.test(req.query.removed) ? req.query.removed : null;
@@ -1268,7 +1270,7 @@ ${progress ? taskEvents.progressRows(progress).map((row) => html`<p class="${row
         const STATE = { queued: 'Waiting', running: 'Working', verifying: 'Checking', succeeded: 'Done', failed: 'Not finished', cancelled: 'Cancelled' };
         return html`<section class="follow" id="follow-up" aria-labelledby="h-follow">
 <h2 id="h-follow"${follows.length ? '' : raw(' class="sr-only"')}>${follows.length ? 'Follow-ups' : 'Ask a follow-up'}</h2>
-${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> <span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span></li>`)}</ol>` : ''}
+${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> ${f.unfinished === true ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span>`}</li>`)}</ol>` : ''}
 ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 <form method="post" action="/tasks/${row.id}/follow-up" class="follow-form">
 <label for="follow-text" class="sr-only">Ask a follow-up</label>
