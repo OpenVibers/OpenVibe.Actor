@@ -877,6 +877,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             // OpenVibe.AI records every call it serves (ai.call.recorded@1) itself: Actor reporting it too would count
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
+            await admitRoute(priceRoute(tier, choice.provider, choice.model || null));
             let r;
             try {
                 r = await chatViaAi({ choice, messages, tools, json, maxTokens, signal, onDelta: watchFirstToken(call, onDelta), policy: policyOf });
@@ -895,6 +896,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
             args.onDelta = watchFirstToken(call, onDelta);
+            await admitRoute(priceRoute(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier)));
             let r;
             try {
                 r = routerOn() && ai.exchangeRouter && !args.target && !args.latency
@@ -907,6 +909,9 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 const automatic = autoRoute(tier, choice, routerModel(tier));
                 const own = automatic && allowanceSpent(err) && !(signal && signal.aborted) ? await ownKeyFor(args.subject) : null;
                 if (own) {
+                    // The fallback is a route of its own: priced and admitted before it is sent, never on the strength
+                    // of the refused primary. A route the budget cannot pay is not tried.
+                    try { await admitRoute(priceRoute(tier, own.provider, null)); } catch (refused) { failMetered(call, err, signal); throw refused; }
                     try {
                         r = await chatViaAi({ choice: { provider: own.provider, subject: own.subject, model: null }, messages, tools, json, maxTokens, signal, onDelta: args.onDelta, policy: policyOf });
                         endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
@@ -934,6 +939,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         if (provider && !PROVIDERS.includes(provider)) throw new ModelError(`unknown model provider "${provider}"`, { code: 'actor.model.provider' });
         const d = provider && model ? descriptor(tier, provider, model) : resolve(tier, { avoidFamily });
         if (!d.available) throw new ModelError(d.reason || `no model is available for the ${tier} tier`, { code: 'actor.model.unavailable' });
+        await admitRoute(priceRoute(tier, d.provider, d.model));
         // DeepSeek reasons by default, which can spend a short verdict's whole budget on thinking and return no JSON.
         // The check is a short structured call, so its thinking is off; the loop keeps it on.
         const extraBody = d.provider === 'deepseek' && tier === 'check' ? { thinking: { type: 'disabled' } } : null;
@@ -952,37 +958,57 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         return priced;
     }
 
+    // ── Budget admission (item 98): every route a call is actually sent on is priced and admitted first ────────
+    // The task's engine/loop installs an admission check for its run (withAdmission); chat() asks it right before each
+    // dispatch — the explicit choice/own key, the router, a direct provider, and the own-key fallback after a 402 — so the
+    // route that is priced is the route that is sent. Outside a run (no check installed) nothing changes.
+    const admissionStore = new AsyncLocalStorage();
+    function withAdmission(admit, fn) {
+        return admissionStore.run(typeof admit === 'function' ? admit : null, fn);
+    }
+    const cardUsd = (r) => (((Number(r && r.input_usd_per_mtok) || 0) * 2000) + ((Number(r && r.output_usd_per_mtok) || 0) * 500)) / 1e6 + (Number(r && r.per_call_usd) || 0);
     /**
-     * What one call would be expected to cost, priced on the route it would actually take (the same branch
-     * chat() picks): an explicit provider choice (own key/Day choice) at that provider's card, a configured
-     * tier pin at the pinned provider's card, the router at AI's card, or a direct provider at its card —
-     * free self-hosted routes estimate 0 and are never refused as if paid. `fallbackEstimate` prices the
-     * own-key route chat() falls back to when the allowance is spent. Null estimate = no local card to
-     * price from (the caller falls back to live means / tier defaults). Admission only; dispatches nothing.
+     * One route's expected cost: `estimate` from a priced card, or null when nothing here knows its price (unknown is
+     * never free). `free` only for routes known to cost nothing: the person's own computer (link) and a self-hosted
+     * local model whose card is zero.
      */
-    async function estimateCall({ tier, subject = null, choice = undefined } = {}) {
-        const effChoice = choice !== undefined ? choice : currentChoice();
-        const ratesEstimate = (r) => (((Number(r && r.input_usd_per_mtok) || 0) * 2000) + ((Number(r && r.output_usd_per_mtok) || 0) * 500)) / 1e6 + (Number(r && r.per_call_usd) || 0);
+    function priceRoute(tier, provider, model) {
+        if (provider === 'link') return { tier, provider, model: model || null, estimate: 0, free: true };
+        if (provider === 'local') {
+            const usd = cardUsd(cardFor('local'));
+            return { tier, provider, model: model || null, estimate: usd, free: usd === 0 };
+        }
+        // A paid provider with no price here (a zero/absent card: the router, an own key we hold no card for, an
+        // unpriced compatible endpoint) is unknown, never free: the caller prices it at the tier's default.
+        const usd = cardUsd(cardFor(provider));
+        return { tier, provider, model: model || null, estimate: usd > 0 ? usd : null, free: false };
+    }
+    /** The route chat() takes for this tier and choice (the same branches, in the same order), priced. */
+    function routeOf({ tier, choice = null, provider = null, model = null, avoidFamily = null } = {}) {
+        if (choice && choice.provider) return priceRoute(tier, choice.provider, choice.model || null);
+        if (routerOn() || (choice && choice.model && !choice.provider)) return priceRoute(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier));
         let d = null;
-        if (effChoice && effChoice.provider) {
-            try { d = descriptor(tier, effChoice.provider, effChoice.model || 'openvibe'); } catch { d = null; }
-        } else {
-            try { d = resolve(tier); } catch { d = null; }
-        }
-        let estimate = null;
-        if (d) {
-            const hasCard = (d.provider in rates) || (p[d.provider] && (p[d.provider].inputUsdPerMtok != null || p[d.provider].outputUsdPerMtok != null));
-            estimate = (d.provider === AI_PROVIDER && !hasCard) ? null : ratesEstimate(d.rates);
-        }
-        let fallbackEstimate = null;
-        const subj = subject || (effChoice && effChoice.subject);
-        if (subj && !(effChoice && effChoice.provider)) {
-            try {
-                const own = await ownKeyFor(subj);
-                if (own) fallbackEstimate = own.provider === 'link' ? 0 : ratesEstimate(cardFor(own.provider));
-            } catch { fallbackEstimate = null; }
-        }
-        return { estimate, fallbackEstimate, model: d ? d.model : null, provider: d ? d.provider : null, available: d ? d.available !== false : false };
+        try { d = provider && model && PROVIDERS.includes(provider) ? descriptor(tier, provider, model) : resolve(tier, { avoidFamily }); } catch { d = null; }
+        if (!d) return { tier, provider: null, model: null, estimate: null, free: false };
+        return priceRoute(tier, d.provider, d.model);
+    }
+    /** Ask the run's admission check about one route; refused → a budget error and nothing is sent. */
+    async function admitRoute(route) {
+        const admit = admissionStore.getStore();
+        if (!admit) return;
+        let ok = false;
+        try { ok = Boolean(await admit(route)); } catch { ok = false; }
+        if (!ok) throw new ModelError(`the task's budget cannot pay for this ${route.tier || ''} call on ${route.provider || 'the model'}`.replace(/\s+/g, ' '), { code: 'actor.budget.exceeded' });
+    }
+
+    /**
+     * What one call would be expected to cost, priced on the route chat() would take for it now (the explicit choice or
+     * own key, the router, a pin or a direct provider). Pure: it reads no remote state — the own-key fallback is priced
+     * only when a 402 actually sends the call there (chat() admits that route itself).
+     */
+    async function estimateCall({ tier, choice = undefined } = {}) {
+        const effChoice = choice !== undefined ? choice : currentChoice();
+        return routeOf({ tier, choice: effChoice });
     }
 
     /** GET /api/v1/agents: the model each tier resolves to, and every model the keys reach (sync after warm). */
@@ -1031,7 +1057,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         warm, chat, decide, image, resolve,
         // Whether the Decisions API can be asked here at all (OpenVibe.AI configured with Actor's client secret): the
         // router asks it only then, and otherwise sorts a task as before without an extra step.
-        decideReady: () => Boolean(routerOn()), tierList, modelList, resolveAll, withChoice, currentChoice, allowedKeys, allowanceFor, ownKeyFor, aiCatalog, latencyClass, estimateCall,
+        decideReady: () => Boolean(routerOn()), tierList, modelList, resolveAll, withChoice, currentChoice, allowedKeys, allowanceFor, ownKeyFor, aiCatalog, latencyClass, estimateCall, withAdmission,
         withMetering, currentMetering,
         tierConfig: cfg, PREFERRED, PREFERRED_CHECKED, TIERS,
         get warmed() { return warmed; },

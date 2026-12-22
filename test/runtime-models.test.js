@@ -80,6 +80,32 @@ const quiet = { log() {}, warn() {} };
         const freeEst = await local.estimateCall({ tier: 'smart' });
         assert.strictEqual(freeEst.provider, 'local');
         assert.strictEqual(freeEst.estimate, 0, 'an explicitly free self-hosted route estimates zero, never a tier default');
+        assert.strictEqual(freeEst.free, true, 'a zero-card local model is known to be free');
+        // The person's computer (Link) is free; a paid route is not, and a route with no card here is unknown, not $0.
+        const linkEst = await pinned.estimateCall({ tier: 'best', choice: { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        assert.deepStrictEqual([linkEst.provider, linkEst.estimate, linkEst.free], ['link', 0, true]);
+        assert.strictEqual(pinEst.free, false);
+        const ownKey = await pinned.estimateCall({ tier: 'smart', choice: { provider: 'anthropic', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        assert.deepStrictEqual([ownKey.estimate, ownKey.free], [null, false], 'an own key we hold no card for is unknown, never free');
+        const compat = createModels({ config: configLib.load({ ...baseEnv, ACTOR_COMPAT_URL: 'http://compat.test/v1', ACTOR_COMPAT_MODEL: 'any-1', ACTOR_MODEL_SMART: 'compatible:any-1' }), rates: RATES, fetchImpl, log: quiet });
+        await compat.warm();
+        const compatEst = await compat.estimateCall({ tier: 'smart' });
+        assert.deepStrictEqual([compatEst.provider, compatEst.estimate, compatEst.free], ['compatible', null, false], 'an unpriced endpoint is unknown cost');
+    });
+
+    await ok('chat admits the route it sends right before sending it; a refused route sends nothing', async () => {
+        const { fetchImpl, seen: calls } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const m = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat' }), rates: RATES, fetchImpl, log: quiet });
+        await m.warm();
+        const seen = [];
+        const before = calls.length;
+        await assert.rejects(m.withAdmission((route) => { seen.push(route); return false; }, () => m.chat({ tier: 'best', messages: [{ role: 'user', content: 'hi' }] })),
+            (e) => e.code === 'actor.budget.exceeded');
+        assert.deepStrictEqual([seen.length, seen[0].provider, seen[0].model], [1, 'deepseek', 'deepseek-chat'], 'the pinned route was the one priced');
+        assert.strictEqual(calls.length, before, 'nothing was sent');
+        // Admitted, the same route is sent.
+        const r = await m.withAdmission((route) => route.provider === 'deepseek', () => m.chat({ tier: 'best', messages: [{ role: 'user', content: 'hi' }] }));
+        assert.strictEqual(r.provider, 'deepseek');
     });
 
     await ok('the check skips the writer\'s family even when check is pinned to it, and says when it could not', async () => {

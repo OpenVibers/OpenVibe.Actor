@@ -48,6 +48,8 @@ const { contextView } = require('./context-edit');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
 const MAX_ANSWER_TOKENS = 5000;
+// "The Day route has not been read yet" (undefined/null are real choices: none / today's default).
+const UNREAD = Symbol('unread');
 const MAX_SUB_AGENTS = 4;
 
 const DELEGATE = Object.freeze({
@@ -330,7 +332,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function scriptAsk(state, ctx, p, n, question, data) {
         const q = clip(String(question == null ? '' : question).replace(/\s+/g, ' ').trim(), 1000);
         if (!q) return { ok: false, error: 'ask(question, data): the question is empty' };
-        if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return { ok: false, error: 'the task\'s budget is spent' };
+        if (!(await hasRoom(state, ctx, 'fast'))) return { ok: false, error: 'the task\'s budget is spent' };
         let text;
         try { text = typeof data === 'string' ? data : JSON.stringify(data == null ? null : data); } catch { text = String(data); }
         const callId = `${p.call.id}.${n}`;
@@ -436,7 +438,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     const isQuick = (state) => turnShape.quick(state.brain && state.brain.understanding, state.task, state.attachments);
     const worthReviewing = (state, draft) => turnShape.worthChecking({ understanding: state.brain && state.brain.understanding, task: state.task, attachments: state.attachments, text: draft, evidence: state.ledger && typeof state.ledger.forResult === 'function' ? state.ledger.forResult() : [] });
 
-    const chatForDay = async (ctx, args) => ctx.day && models.withChoice ? models.withChoice(await ctx.day.modelChoice(ctx.taskId), () => models.chat(args)) : models.chat(args);
+    // `choice`, when given, is the Day route the caller already read and priced: that same route is the one sent.
+    const chatForDay = async (ctx, args, choice = UNREAD) => ctx.day && models.withChoice
+        ? models.withChoice(choice === UNREAD ? await ctx.day.modelChoice(ctx.taskId) : choice, () => models.chat(args))
+        : models.chat(args);
     async function makePlan(state, ctx) {
         const fallback = () => ({ assumptions: [], steps: [{ goal: clip(state.task.replace(/\s+/g, ' ').trim(), 200) || 'Do the task', state: 'pending' }] });
         let plan = fallback();
@@ -449,7 +454,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             return plan;
         }
         try {
-            if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return plan;
+            if (!(await hasRoom(state, ctx, 'fast'))) return plan;
             startedAt = now();
             const heard = u ? `What the task means: ${u.deliverable}\nConstraints: ${u.constraints.join('; ') || 'none'}\nRisk: ${u.risk}\nAssumptions so far: ${u.assumptions.join('; ') || 'none'}${state.brain.personAnswer ? `\nThe person answered your question: ${clip(state.brain.personAnswer, 400)}` : ''}\n\n` : '';
             const r = await chatForDay(ctx, {
@@ -504,50 +509,73 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
-     * Budget admission for one call at `tier`, priced on the route the call would actually take (models'
-     * estimateCall: explicit choice/pin, own key, Day override, own-key fallback — free self-hosted routes
-     * estimate 0). The live mean for that route's model, when known, replaces the card estimate. A call is
-     * admitted when its route — or the own-key fallback route — fits what is left; with no route priced at
-     * all, the tier-label estimate is the last resort, exactly as chooseTier prices its candidates.
+     * Budget admission (item 98). A route is priced as models prices it (estimateCall: the explicit choice or own key,
+     * the router, a pin, a direct provider; models.chat admits the own-key fallback itself after a 402). A known-free
+     * route (the person's computer, a self-hosted local model) runs even with nothing left and takes no live mean from
+     * any paid history. Every other route needs room: a typed card, else the tier's default, and a live mean can only
+     * raise that estimate (a model id shared by several tiers or providers never makes a call look cheaper). Unknown
+     * cost is never free.
      */
-    async function affordable(state, ctx, tier) {
-        if (!ctx.budgetLeft) return true;
-        const left = ctx.budgetLeft();
-        if (!Number.isFinite(left)) return true;
-        let estimate = null;
-        let fallbackEstimate = null;
-        let model = null;
-        if (models && typeof models.estimateCall === 'function') {
-            let choice;
-            try { choice = ctx.day && typeof ctx.day.modelChoice === 'function' ? await ctx.day.modelChoice(ctx.taskId) : undefined; } catch { choice = undefined; }
+    async function expectedUsd(route) {
+        const tier = (route && route.tier) || 'smart';
+        let usd = route && route.estimate != null && Number.isFinite(Number(route.estimate)) ? Number(route.estimate) : estimateUsd(tier, {});
+        if (stats && route && route.model) {
             try {
-                const r = await models.estimateCall({ tier, subject: state.subject || (choice && choice.subject) || null, choice });
-                estimate = r && r.estimate != null ? Number(r.estimate) : null;
-                fallbackEstimate = r && r.fallbackEstimate != null ? Number(r.fallbackEstimate) : null;
-                model = r && r.model;
-            } catch { estimate = null; }
-        }
-        if (estimate == null && fallbackEstimate == null) {
-            let descriptor = null;
-            try { descriptor = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { descriptor = null; }
-            model = descriptor && descriptor.model;
-            estimate = estimateUsd(tier, { descriptor, live: null });
-        }
-        if (stats && model) {
-            try {
-                const live = await stats.forModel(model);
-                if (live && live.meanCostUsd != null) estimate = Number(live.meanCostUsd);
+                const live = await stats.forModel(route.model);
+                if (live && live.meanCostUsd != null && Number(live.meanCostUsd) > usd) usd = Number(live.meanCostUsd);
             } catch { /* the card estimate stands */ }
         }
-        if (estimate != null && estimate <= left + 1e-12) return true;
-        return fallbackEstimate != null && fallbackEstimate <= left + 1e-12;
+        return usd;
+    }
+    async function admits(budgetLeft, route) {
+        if (typeof budgetLeft !== 'function') return true;
+        const left = Number(budgetLeft());
+        if (Number.isNaN(left) || left === Infinity) return true;
+        if (route && route.free === true) return true;
+        if (!(left > 0)) return false;
+        return (await expectedUsd(route)) <= left + 1e-12;
+    }
+    /** Every model call of a run — fresh, resumed or forked, and the engine's later revise/escalate — is admitted. */
+    const bound = (budgetLeft, fn) => (typeof budgetLeft === 'function' && models && typeof models.withAdmission === 'function'
+        ? models.withAdmission((route) => admits(budgetLeft, route), fn) : fn());
+
+    /** The route the next call at `tier` takes: Day's live choice when `choice` is not given, else the one given. */
+    async function routeFor(ctx, tier, choice = UNREAD) {
+        let c = choice;
+        if (c === UNREAD) {
+            c = undefined;
+            if (ctx.day && typeof ctx.day.modelChoice === 'function') {
+                try { c = await ctx.day.modelChoice(ctx.taskId); } catch { c = undefined; }
+            }
+        }
+        if (models && typeof models.estimateCall === 'function') {
+            try {
+                const r = await models.estimateCall({ tier, choice: c });
+                if (r) return { tier, ...r };
+            } catch { /* priced from the descriptor below */ }
+        }
+        let d = null;
+        try { d = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { d = null; }
+        return { tier, provider: d && d.provider, model: d && d.model, estimate: estimateUsd(tier, { descriptor: d }), free: false };
+    }
+    /** Whether a call at `tier` fits what is left, priced on its actual route. */
+    async function affordable(state, ctx, tier, choice = UNREAD) {
+        if (!ctx.budgetLeft) return true;
+        return admits(ctx.budgetLeft, await routeFor(ctx, tier, choice));
+    }
+    /** Room for another call: money left, or a next route known to cost nothing. */
+    async function hasRoom(state, ctx, tier, choice = UNREAD) {
+        if (!ctx.budgetLeft || ctx.budgetLeft() > 0) return true;
+        const route = await routeFor(ctx, tier, choice);
+        return Boolean(route && route.free === true);
     }
 
     /** One model turn. Checks the clock and the budget first; meters its cost after. */
     async function callModel(state, ctx, { tools, forceNoTools = false, stepKind = 'work', taskEnd = false } = {}) {
         if (state.signal && state.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
-        if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
-        if (!(await affordable(state, ctx, state.tier))) return null;
+        // The Day route is read once and that same route is priced and sent (a live switch is repriced on the next call).
+        const choice = ctx.day && models.withChoice && typeof ctx.day.modelChoice === 'function' ? await ctx.day.modelChoice(ctx.taskId) : UNREAD;
+        if (!(await affordable(state, ctx, state.tier, choice === UNREAD ? undefined : choice))) return null;
         const defs = forceNoTools ? null : shortlistTools(tools, state);
         const startedAt = now();
         // The pieces of this call's text go to the page as they arrive (plan L55 C2), numbered by call so the page can
@@ -574,8 +602,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 ...(ctx.latency ? { latency: ctx.latency } : {}),
                 // The last step of a task carries its whole wall time on the record (AI's task_ms).
                 ...(taskEnd ? { taskEnd: true } : {}),
-            });
+            }, choice);
         } catch (err) {
+            // The model layer refused a route the budget cannot pay (its own-key fallback included): nothing was sent,
+            // and the run ends on its budget exactly as when this turn is refused up front.
+            if (err && err.code === 'actor.budget.exceeded' && !(state.signal && state.signal.aborted)) return null;
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
             throw err;
@@ -748,7 +779,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     /** The answer the evidence supports, when the budget or the clock says stop. */
     async function forceAnswer(state, ctx, why) {
         state.stopped = why;
-        if (ctx.budgetLeft && ctx.budgetLeft() > 0) {
+        if (await hasRoom(state, ctx, state.tier)) {
             state.messages.push({ role: 'user', content: `Stop working now (${why}). Answer from the evidence you already have, citing [E#] for every live fact; remove anything the evidence does not support. If the evidence cannot answer the task, say exactly what is missing.` });
             try {
                 const r = await callModel(state, ctx, { tools: null, forceNoTools: true, taskEnd: state.depth === 0 });
@@ -818,7 +849,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             models, stats, prior: state.brain.prior, preferred: state.baseTier || state.tier,
         });
         if (pick.tier) return pick.tier;
-        return pick.reason === 'budget' ? null : state.tier;
+        if (pick.reason !== 'budget') return state.tier;
+        // The bandit prices tiers by their cards; the run's own route may be known to cost nothing (the person's
+        // computer, a self-hosted model), and that route keeps going when the money is gone.
+        return (await hasRoom(state, ctx, state.tier)) && (await affordable(state, ctx, state.tier)) ? state.tier : null;
     }
 
     /**
@@ -833,6 +867,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const lastTool = actOut.lastTool || state.brain.lastTool || null;
         const esc = state.brain.escalations.plan({
             stepKey, mode: state.mode, currentTier: state.tier, currentTool: lastTool,
+            // A fixed tier stays fixed: a stalled step may only try another tool.
+            lockTier: state.fixedTier === true,
             toolNames: state.tools.map((t) => t.function.name),
             triedTiers: state.brain.triedTiers, triedTools: state.brain.triedTools,
         });
@@ -904,7 +940,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const said = state.steers.splice(0);
                 state.messages.push({ role: 'user', content: `While you work, the person says: ${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
             }
-            if (ctx.budgetLeft && ctx.budgetLeft() <= 0) {
+            if (!(await hasRoom(state, ctx, state.tier))) {
                 await answered('the task reached its budget');
                 break;
             }
@@ -921,7 +957,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim()) { state.lastText = r.text.trim(); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
             if (!r.toolCalls || !r.toolCalls.length) {
                 // A draft answer: the writer's own reflection before it is delivered.
-                if (state.selfReflections < reflections && worthReviewing(state, state.lastText) && (!ctx.budgetLeft || ctx.budgetLeft() > 0)) {
+                if (state.selfReflections < reflections && worthReviewing(state, state.lastText) && (await hasRoom(state, ctx, state.tier))) {
                     state.selfReflections += 1;
                     state.reviewing = true;
                     // The draft is not shown: the reviewed answer is the one delivered, once (11-21: the owner saw a
@@ -931,7 +967,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     continue;
                 }
                 // Open work left (plan 1.7): not the end yet, unless it was reminded twice with nothing closed.
-                const nudge = state.depth === 0 && !state.parked && (!ctx.budgetLeft || ctx.budgetLeft() > 0) ? workNudge(state) : null;
+                const nudge = state.depth === 0 && !state.parked && (await hasRoom(state, ctx, state.tier)) ? workNudge(state) : null;
                 if (nudge) {
                     state.messages.push({ role: 'user', content: nudge });
                     await saveCheckpoint(state, ctx);
@@ -1033,7 +1069,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         );
         const maxModelCalls = config.loop && config.loop.subAgentCalls != null ? config.loop.subAgentCalls : 8;
         try {
-            await drive(child, cctx, { reflections: 0, maxModelCalls });
+            // The sub-agent's calls are admitted against its own slice, not only the root's budget.
+            await bound(cctx.budgetLeft, () => drive(child, cctx, { reflections: 0, maxModelCalls }));
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
         } catch (err) {
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
@@ -1281,8 +1318,15 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
-        if (forced) { state.tier = forced; state.baseTier = forced; state.fixedTier = true; }
-        else if (!models.resolve(state.tier).available) state.tier = baseTier;
+        // A tier the person fixed (a fork's pick, or one restored from a checkpoint) runs at that tier or not at all:
+        // when it is not available here the run stops and says so, never continuing quietly on another tier.
+        if (forced) {
+            if (!models.resolve(forced).available) throw Object.assign(new Error(`the ${forced} tier picked for this run is not available here (${models.resolve(forced).reason || 'no model'}), so it was not run on another tier`), { code: 'actor.model.unavailable' });
+            state.tier = forced; state.baseTier = forced; state.fixedTier = true;
+        } else if (!models.resolve(state.tier).available) {
+            if (state.fixedTier) throw Object.assign(new Error(`the ${state.tier} tier this run was fixed to is not available here (${models.resolve(state.tier).reason || 'no model'}), so it was not continued on another tier`), { code: 'actor.model.unavailable' });
+            state.tier = baseTier;
+        }
 
         try {
             // A resumed run that was stopped inside an acting tool call asks the person before anything else. This also
@@ -1378,7 +1422,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
     }
 
-    async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false }) {
+    async function runUnbound({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false }) {
         if (resume || fork) {
             return await continueFrom({ task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
         }
@@ -1437,7 +1481,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         try {
             // Understand first (stage V2-8): one cheap call, before any tool, that sets the deliverable, the risk and
             // the one question a high-risk ambiguous task may ask. It spends against the task's budget like any call.
-            if (!ctx.budgetLeft || ctx.budgetLeft() > 0) {
+            if (await hasRoom(state, ctx, 'fast', undefined)) {
                 const u = await understand({ task: state.attachments.length ? `${state.task}\n(with ${state.attachments.length} attached file${state.attachments.length === 1 ? '' : 's'}: ${state.attachments.map((a) => a.name).join(', ')})` : state.task, mode, context: state.context, models, trace: ctx.trace, signal, now });
                 state.brain.understanding = u;
                 state.brain.kind = u.kind;
@@ -1570,14 +1614,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * One revision pass after the verifier found claims with no evidence: the model gets one turn with tools to fetch
      * them, then answers again. The engine caps these passes (config.loop.checkReflections: two at most).
      */
-    async function revise(prev, claims) {
+    async function reviseUnbound(prev, claims) {
         const state = prev.state;
         if (!state || !state.ctx) return prev;
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return prev;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
         if (!list.length) return prev;
-        if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return prev;
+        if (!(await hasRoom(state, ctx, state.tier))) return prev;
         state.messages.push({ role: 'user', content: `The verifier found claims in your answer with no evidence in this run:\n${list.map((c) => `- ${clip(c, 300)}`).join('\n')}\nFetch each one with a tool now if a tool can fetch it, or remove it. Then answer again, citing [E#] for every live fact.` });
         // The run's own tools and allow-list (sub-agents included in "best" mode), so a revision can do no more than the run.
         const tools = state.tools && state.tools.length ? state.tools : registry.definitions({ requester: state.requester, mode: state.mode, config, models, signal: ctx.signal, artifacts: ctx.artifacts, store, agentId: state.agentId, taskId: state.taskId, now, spend: ctx.spend, connectorSwitches: ctx.connectorSwitches, runPolicy: ctx.runPolicy });
@@ -1610,12 +1654,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * calls this once before its normal revision passes; the caps live in brain/escalate.js (one per step, two per
      * task). Returns the revised result, or null when no rung is available.
      */
-    async function escalate(prev, claims) {
+    async function escalateUnbound(prev, claims) {
         const state = prev && prev.state;
         if (!state || !state.ctx || !state.brain) return null;
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return null;
-        if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
+        if (!(await hasRoom(state, ctx, state.tier))) return null;
+        // A tier the person fixed (a fork's pick, kept across a restart) is never escalated to another one.
+        if (state.fixedTier) return null;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
         if (!list.length) return null;
         const esc = state.brain.escalations.plan({
@@ -1627,8 +1673,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.brain.triedTiers.push(esc.tier);
         await state.brain.escalations.span(ctx.trace, esc, { step: state.calls, name: state.model || 'escalation', date: () => new Date(now()).toISOString() });
         await ctx.emit({ step: 'escalation', text: esc.text });
-        return await revise(prev, claims);
+        return await reviseUnbound(prev, claims);
     }
+
+    // The run's admission check holds for every model call these make, on whichever route each is sent.
+    const ctxOf = (prev) => (prev && prev.state && prev.state.ctx) || {};
+    const run = (args = {}) => bound(args.budgetLeft, () => runUnbound(args));
+    const revise = (prev, claims) => bound(ctxOf(prev).budgetLeft, () => reviseUnbound(prev, claims));
+    const escalate = (prev, claims) => bound(ctxOf(prev).budgetLeft, () => escalateUnbound(prev, claims));
 
     return { run, revise, escalate, close, planText, SYSTEM };
 }

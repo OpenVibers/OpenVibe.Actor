@@ -174,6 +174,10 @@ const call = (name, args = {}) => ({ function: { name, arguments: JSON.stringify
         const t1 = tools.plan({ stepKey: 't1', mode: 'balanced', currentTier: 'smart', currentTool: 'lookup', toolNames: ['lookup', 'fetch'] });
         assert.deepStrictEqual([t1.kind, t1.tool], ['tool', 'fetch']);
         assert.notStrictEqual(t1.tool, 'lookup');
+        // A tier the person fixed is never stepped up: the only rung left is another tool.
+        const locked = createEscalations().plan({ stepKey: 'l1', mode: 'best', currentTier: 'smart', currentTool: 'lookup', toolNames: ['lookup', 'fetch'], lockTier: true });
+        assert.deepStrictEqual([locked.kind, locked.tool, locked.tier], ['tool', 'fetch', undefined], 'a fixed tier escalates by tool only');
+        assert.strictEqual(createEscalations().plan({ stepKey: 'l2', mode: 'best', currentTier: 'smart', lockTier: true }), null, 'no tool to try: no escalation');
     });
 
     await ok('an outcome is written and deduplicated, and a correction records failures plus a suggested memory', async () => {

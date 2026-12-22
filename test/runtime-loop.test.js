@@ -48,11 +48,11 @@ function fakeRegistry(runImpl) {
     };
 }
 
-function make({ smart, fast = null, run, config = {}, budgetLeft, estimateCall = null } = {}) {
-    const models = fakeModels(smart, fast, estimateCall);
+function make({ smart, fast = null, run, config = {}, budgetLeft, estimateCall = null, models: given = null, stats = null } = {}) {
+    const models = given || fakeModels(smart, fast, estimateCall);
     const registry = fakeRegistry(run);
     const cfg = configLib.load({ NODE_ENV: 'test', ...config });
-    const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} } });
+    const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} }, ...(stats ? { stats } : {}) });
     const events = [];
     const meters = [];
     return { models, registry, loop, events, meters, cfg, budgetLeft };
@@ -260,16 +260,142 @@ const runArgs = (m, extra = {}) => ({
         await free.loop.run(runArgs(free, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
         assert.ok(free.models.chats.some((c) => c.tier === 'best'), 'a free route runs even with almost nothing left');
 
-        // Primary route unaffordable but the own-key fallback route is free: admitted.
+        // A paid primary is never admitted on the strength of a cheap fallback: the primary is what is sent first
+        // (the fallback, sent only after a 402, is admitted on its own route by the model layer).
         const ownKey = make({ smart: [{ text: 'own key answer' }], config: CFG, estimateCall: async () => ({ estimate: 0.08, fallbackEstimate: 0, model: 'pin-1' }) });
         await ownKey.loop.run(runArgs(ownKey, { resume: { state: snapshot() }, budgetLeft: () => 0.005 }));
-        assert.ok(ownKey.models.chats.some((c) => c.tier === 'best'), 'the free own-key fallback admits the call');
+        assert.ok(!ownKey.models.chats.some((c) => c.tier === 'best'), 'a $0.08 primary is not sent because a fallback would be cheap');
 
         // An explicit Best fork that cannot be afforded stops instead of running Economy.
         const forked = make({ smart: [{ text: 'fork answer' }], config: CFG, estimateCall: async () => ({ estimate: 0.08, fallbackEstimate: null, model: 'pin-1' }) });
         await forked.loop.run(runArgs(forked, { fork: { checkpoint: { state: snapshot() }, change: { kind: 'tier', tier: 'best' } }, budgetLeft: () => 0.005 }));
         assert.ok(!forked.models.chats.some((c) => c.tier === 'best'), 'the explicit Best fork was not dispatched unaffordable');
         assert.ok(!forked.models.chats.some((c) => c.tier === 'fast'), 'and did not silently run at the economy tier');
+    });
+
+    // ── Item 98 review: admission binds the route actually sent, on every call of a run ─────────────────────────
+    // A fake model layer with the real contract: withChoice/withAdmission are async stores, estimateCall prices the
+    // route chat() would take, and chat() itself asks the run's admission about the route it is about to send.
+    const { AsyncLocalStorage } = require('node:async_hooks');
+    const LINK = { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: null };
+    const PRICEY = { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: 'pricey' };
+    const priceOf = ({ paid = 0.08, unknown = false, local = false } = {}) => (tier, choice) => {
+        if (choice && choice.provider === 'link') return { tier, provider: 'link', model: null, estimate: 0, free: true };
+        if (local) return { tier, provider: 'local', model: 'local-1', estimate: 0, free: true };
+        if (choice && choice.model === 'pricey') return { tier, provider: 'openvibe-ai', model: 'pricey', estimate: paid, free: false };
+        return { tier, provider: 'openvibe-ai', model: 'openvibe', estimate: unknown ? null : paid, free: false };
+    };
+    function routedModels({ price, turns = [], unavailable = [] }) {
+        const admitStore = new AsyncLocalStorage();
+        const choiceStore = new AsyncLocalStorage();
+        const sent = [];
+        const refused = [];
+        let n = 0;
+        const current = () => choiceStore.getStore() || null;
+        return {
+            sent, refused,
+            resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: !unavailable.includes(tier), ...(unavailable.includes(tier) ? { reason: `no ${tier} model here` } : {}) }; },
+            withChoice(choice, fn) { return choiceStore.run(choice || null, fn); },
+            currentChoice: current,
+            withAdmission(admit, fn) { return admitStore.run(admit, fn); },
+            async estimateCall({ tier, choice } = {}) { return price(tier, choice !== undefined ? choice : current()); },
+            async chat(req) {
+                const choice = current();
+                const route = price(req.tier, choice);
+                const admit = admitStore.getStore();
+                if (admit && !(await admit(route))) {
+                    refused.push({ tier: req.tier, choice, route });
+                    throw Object.assign(new Error('the task\'s budget cannot pay for this call'), { code: 'actor.budget.exceeded' });
+                }
+                sent.push({ tier: req.tier, choice, route });
+                const r = req.json ? { text: '{}' } : (turns[n++] || { text: 'done' });
+                return { ...reply(r), cost_usd: route.estimate || 0 };
+            },
+        };
+    }
+    const savedAt = (tier, fixed) => ({ v: 1, task: 'Find the facts', tier, baseTier: tier, fixedTier: fixed,
+        messages: [{ role: 'user', content: 'Find the facts' }],
+        plan: { assumptions: [], steps: [{ goal: 'Find the facts', state: 'active' }] } });
+    const NOREFLECT = { ACTOR_LOOP_SELF_REFLECTIONS: '0' };
+
+    await ok('fresh, resumed and forked runs: no call is sent on a $0.08 route with $0.005 left (understand and plan too)', async () => {
+        for (const [name, extra] of [
+            ['fresh', {}],
+            ['resumed', { resume: { state: savedAt('smart', false) } }],
+            ['forked', { fork: { checkpoint: { state: savedAt('smart', false) }, change: { kind: 'tier', tier: 'smart' } } }],
+        ]) {
+            const models = routedModels({ price: priceOf({ paid: 0.08 }) });
+            const m = make({ models, config: NOREFLECT });
+            await m.loop.run(runArgs(m, { budgetLeft: () => 0.005, ...extra }));
+            assert.deepStrictEqual(models.sent, [], `${name}: nothing was sent on an unaffordable route`);
+            assert.strictEqual(m.meters.filter((c) => c > 0).length, 0, `${name}: nothing was metered`);
+        }
+    });
+
+    await ok('a Day route switched mid-run is repriced, and the route priced is the route sent', async () => {
+        let reads = 0;
+        const day = { run: async () => null, modelChoice: async () => (++reads === 1 ? LINK : PRICEY) };
+        const models = routedModels({ price: priceOf({ paid: 0.08 }), turns: [{ tools: [call('lookup', { q: 'x' })] }, { text: 'never sent' }] });
+        const m = make({ models, config: NOREFLECT });
+        await m.loop.run(runArgs(m, { resume: { state: savedAt('smart', false) }, budgetLeft: () => 0.005, day }));
+        assert.strictEqual(models.sent.length, 1, 'only the call priced on the free Link route went out');
+        assert.strictEqual(models.sent[0].choice, LINK, 'the call went on the route it was priced on');
+        assert.ok(!models.sent.some((c) => c.choice === PRICEY), 'the $0.08 route the person switched to was not sent on $0.005');
+    });
+
+    await ok('known-free routes run at zero remaining without a paid live mean; an unknown cost does not', async () => {
+        const paidHistory = { forModel: async () => ({ meanCostUsd: 0.05, n: 20, successRate: 1 }), tools: async () => [] };
+        // A restored fixed Best tier on a self-hosted local model: free, so it runs with nothing left.
+        const local = routedModels({ price: priceOf({ local: true }), turns: [{ text: 'local answer' }] });
+        const m1 = make({ models: local, stats: paidHistory, config: NOREFLECT });
+        const out1 = await m1.loop.run(runArgs(m1, { resume: { state: savedAt('best', true) }, budgetLeft: () => 0 }));
+        assert.ok(local.sent.some((c) => c.tier === 'best'), 'the free local route ran at $0 left');
+        assert.strictEqual(out1.text, 'local answer');
+        // A fresh run on the person's computer (Link), chosen by the engine: understand, plan and turns all run at $0.
+        const link = routedModels({ price: priceOf({ paid: 0.08 }), turns: [{ text: 'linked answer' }] });
+        const m2 = make({ models: link, stats: paidHistory, config: NOREFLECT });
+        const out2 = await link.withChoice(LINK, () => m2.loop.run(runArgs(m2, { budgetLeft: () => 0 })));
+        assert.strictEqual(out2.text, 'linked answer', 'the Link route answered with nothing left');
+        assert.ok(link.sent.length && link.sent.every((c) => c.route.free), 'every call went out on the free route');
+        // Unknown cost is not free: nothing is sent at $0, and the tier default prices it at $0.005.
+        for (const left of [0, 0.005]) {
+            const unknown = routedModels({ price: priceOf({ unknown: true }) });
+            const m3 = make({ models: unknown, config: NOREFLECT });
+            await m3.loop.run(runArgs(m3, { resume: { state: savedAt('best', true) }, budgetLeft: () => left }));
+            assert.deepStrictEqual(unknown.sent, [], `an unknown-cost Best route is not sent with $${left} left`);
+        }
+    });
+
+    await ok('a live mean of a shared model id never makes a paid route look cheaper than its card', async () => {
+        const cheapShared = { forModel: async () => ({ meanCostUsd: 0.0004, n: 20, successRate: 1 }), tools: async () => [] };
+        const models = routedModels({ price: priceOf({ paid: 0.08 }) });
+        const m = make({ models, stats: cheapShared, config: NOREFLECT });
+        await m.loop.run(runArgs(m, { resume: { state: savedAt('best', true) }, budgetLeft: () => 0.005 }));
+        assert.deepStrictEqual(models.sent, [], 'the $0.08 route was not admitted on a $0.0004 shared mean');
+    });
+
+    await ok('a fixed tier that is unavailable stops the run instead of running another tier', async () => {
+        const resumed = routedModels({ price: priceOf({ paid: 0 }), unavailable: ['best'] });
+        const m1 = make({ models: resumed, config: NOREFLECT });
+        await assert.rejects(m1.loop.run(runArgs(m1, { resume: { state: savedAt('best', true) }, budgetLeft: () => 1 })),
+            (e) => e.code === 'actor.model.unavailable' && /best/.test(e.message));
+        assert.deepStrictEqual(resumed.sent, [], 'nothing ran at Smart in its place');
+        const forked = routedModels({ price: priceOf({ paid: 0 }), unavailable: ['best'] });
+        const m2 = make({ models: forked, config: NOREFLECT });
+        await assert.rejects(m2.loop.run(runArgs(m2, { fork: { checkpoint: { state: savedAt('smart', false) }, change: { kind: 'tier', tier: 'best' } }, budgetLeft: () => 1 })),
+            (e) => e.code === 'actor.model.unavailable');
+        assert.deepStrictEqual(forked.sent, [], 'a fork to an unavailable Best never runs Smart');
+    });
+
+    await ok('a fixed tier is not escalated after a failed check', async () => {
+        const models = routedModels({ price: priceOf({ paid: 0 }), turns: [{ text: 'first answer' }, { text: 'escalated answer' }] });
+        const m = make({ models, config: NOREFLECT });
+        const out = await m.loop.run(runArgs(m, { mode: 'best', fork: { checkpoint: { state: savedAt('smart', false) }, change: { kind: 'tier', tier: 'smart' } }, budgetLeft: () => 1 }));
+        assert.strictEqual(out.state.fixedTier, true);
+        const esc = await m.loop.escalate(out, ['an unsupported claim']);
+        assert.strictEqual(esc, null, 'no rung up from a tier the person fixed');
+        assert.strictEqual(out.state.tier, 'smart');
+        assert.ok(!models.sent.some((c) => c.tier === 'best'), 'nothing ran at Best');
     });
 
     await ok('reflection before delivery: a draft is challenged, a tool is fetched, the final answer cites it', async () => {
