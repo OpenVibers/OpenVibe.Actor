@@ -60,3 +60,6 @@
 .cn-conn-bad { display: block; padding: 8px 12px; border-radius: 10px; font-size: 13.5px; color: var(--text-primary, inherit);
   background: color-mix(in srgb, var(--danger, #ef4444) 14%, transparent); overflow-wrap: anywhere; }
 .cn-conn-text .cn-conn-bad { color: var(--text-primary, inherit); }
+.cn-conn-bad p { margin: 0; }
+.cn-conn-bad ul { margin: 6px 0 0; padding-left: 18px; }
+.cn-conn-bad a { color: inherit; text-decoration: underline; }

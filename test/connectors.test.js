@@ -304,6 +304,164 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual((await connectors.load(s, { requester: noraReq })).connectors.money.enabled, false);
     });
 
+    await check('connectors::draft-and-invalid-limit: a refused limit brings back the whole draft, every switch and limit as sent, with an error that names and links each wrong limit', async () => {
+        const stored = async () => new Map((await t.get('/api/v1/admin/connectors', { as: owner })).json().connectors.map((c) => [c.id, c]));
+        const before = await stored();
+        assert.strictEqual(before.get('robots').enabled, true, 'robots starts on');
+        // The draft: robots turned off, a good limit for OpenVibe search, a 0 for OpenVibe.Tools and words for Files.
+        const form = {};
+        for (const c of connectors.manifest()) { form[`o_${c.id}`] = c.id === 'robots' ? '0' : '1'; form[`cap_${c.id}`] = ''; }
+        form.cap_openvibe = '7';
+        form.cap_tools = '0';
+        form.cap_files = 'ten';
+        const refused = await t.get('/owner/connectors', { as: owner, method: 'POST', form, headers: SAME_SITE });
+        assert.strictEqual(refused.status, 422, refused.text.slice(0, 300));
+        const page = refused.text;
+        // Every edit is back as it was sent, not as it is stored.
+        assert.match(page, /name="o_robots" value="1" aria-label="Your robots for everyone">\s*<span class="cn-conn-state">Off<\/span>/, 'the switch the owner turned off is still off');
+        assert.ok(!/name="o_robots" value="1" checked/.test(page), 'robots is not redrawn as stored (on)');
+        assert.match(page, /name="cap_openvibe"[^>]*value="7"/, 'the good limit is still typed');
+        assert.match(page, /name="cap_tools"[^>]*value="0"[^>]*aria-invalid="true" aria-describedby="cap_err_tools"/);
+        assert.match(page, /name="cap_files"[^>]*value="ten"[^>]*aria-invalid="true" aria-describedby="cap_err_files"/);
+        assert.ok(!/name="cap_openvibe"[^>]*aria-invalid/.test(page), 'a good limit is not marked');
+        // The error: an alert at the top that names each wrong limit and links to its box; each box has its own message.
+        assert.match(page, /role="alert"/);
+        assert.match(page, /<a href="#cap_tools">OpenVibe\.Tools: 0 is not a limit/);
+        assert.match(page, /<a href="#cap_files">Files: Type a whole number/);
+        assert.match(page, /id="cap_tools" name="cap_tools"/, 'the link has a target');
+        assert.match(page, /id="cap_err_tools"[^>]*>0 is not a limit/);
+        assert.match(page, /<title>Error: Connectors/);
+        // Nothing was saved.
+        const after = await stored();
+        assert.strictEqual(after.get('robots').enabled, true, 'the switch did not change');
+        assert.strictEqual(after.get('openvibe').daily_cap, before.get('openvibe').daily_cap, 'the good limit was not saved');
+        assert.strictEqual(after.get('tools').daily_cap, before.get('tools').daily_cap);
+
+        // The API takes a JSON whole number and nothing else: no string, true or list is read as a number of calls.
+        for (const daily_cap of ['5', true, [5], '', 0, 2.5, 100001]) {
+            const res = await t.get('/api/v1/admin/connectors', {
+                as: owner, method: 'PUT', json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 4 }, { id: 'tools', daily_cap }] }, headers: SAME_SITE,
+            });
+            assert.strictEqual(res.status, 422, `${JSON.stringify(daily_cap)}: ${res.text.slice(0, 200)}`);
+            assert.strictEqual(res.json().code, 'actor.connector.invalid');
+        }
+        const unchanged = await stored();
+        assert.strictEqual(unchanged.get('tools').daily_cap, before.get('tools').daily_cap);
+        assert.strictEqual(unchanged.get('openvibe').daily_cap, before.get('openvibe').daily_cap, 'the good item beside a bad one was not saved');
+    });
+
+    await check('connectors::effective-off-unknown-and-accounting: what a connector is said to be is what dispatch does, and calls are counted when they run, on their UTC day, atomically', async () => {
+        // 1. A stored limit that is not positive (the table refuses one; a safeguard) is off, not on-and-refused.
+        const fake = (rows) => ({
+            now: () => Date.UTC(2026, 11, 22, 12),
+            tx: async (fn) => await fn(),
+            db: {
+                many: async (sql) => (/FROM actor_connector_settings/.test(sql) ? rows : []),
+                maybe: async (sql) => (/FROM actor_connector_settings/.test(sql) ? rows[0] || null : null),
+                query: async () => ({ rows: [] }),
+            },
+        });
+        const bad = await connectors.load(fake([{ connector_id: 'tools', enabled: true, daily_cap: 0 }]), { requester: 'user:usr_x' });
+        assert.strictEqual(bad.connectors.tools.enabled, false, 'a limit of 0 is not "on"');
+        assert.strictEqual(bad.connectors.tools.offForEveryone, true);
+        assert.ok(bad.off.has('tools'), 'its tools are not offered');
+        assert.strictEqual((await bad.take('tools')).ok, false, 'and not run');
+
+        // 2. Switches that could not be read: every connector off, said so, and nothing counted or run.
+        const unknown = connectors.unknown({ requester: 'user:usr_x' });
+        for (const id of connectors.CONNECTOR_IDS) assert.ok(unknown.off.has(id), id);
+        assert.strictEqual(unknown.connectors.money.enabled, false);
+        const unread = await registry.run('weather_now', { place: 'Berlin' }, { requester: 'user:usr_x', config: t.config, connectorSwitches: unknown });
+        assert.strictEqual(unread.isError, true);
+        assert.match(note(unread), /could not be read/);
+        // A tool that names no known connector never runs.
+        let ranUnknown = false;
+        const stray = { name: 'stray_tool', description: 'x', input: { type: 'object' }, scope: 'public', connector: 'nope', run: async () => { ranUnknown = true; return { text: 'ran' }; } };
+        const strayOut = await registry.run('stray_tool', {}, { config: t.config, dynamicTools: new Map([['stray_tool', stray]]) });
+        assert.strictEqual(strayOut.isError, true);
+        assert.strictEqual(ranUnknown, false, 'an unknown connector is never open');
+
+        // 3. A call that is not authorized (here: waiting for the person's approval) is not counted.
+        let taken = 0;
+        const counting = { off: new Set(), connectors: { tools: { cap: 5 } }, take: async () => { taken += 1; return { ok: true, used: taken, cap: 5 }; } };
+        const acting = { name: 'acting_tool', description: 'x', input: { type: 'object' }, scope: 'public', connector: 'tools', acts: true,
+            step: () => ({ kind: 'actor.action', summary: 'Do it', target: 'acting_tool', act: 'act' }), run: async () => ({ text: 'done' }) };
+        const pending = await registry.run('acting_tool', {}, {
+            config: t.config, connectorSwitches: counting, dynamicTools: new Map([['acting_tool', acting]]),
+            requestApproval: async () => ({ pending: true, id: 'apr_1', url: '/approvals/apr_1' }),
+        });
+        assert.strictEqual(pending.isError, true);
+        assert.strictEqual(taken, 0, 'a call that did not run used none of the day');
+        const approved = await registry.run('acting_tool', {}, {
+            config: t.config, connectorSwitches: counting, dynamicTools: new Map([['acting_tool', acting]]),
+            requestApproval: async () => ({ approved: true }),
+        });
+        assert.ok(!approved.isError, approved.text);
+        assert.strictEqual(taken, 1, 'the call that ran is counted once');
+
+        // 4. Every call that runs is counted, limit or not, so the count a person reads is true.
+        const lea = t.network.addUser('lea');
+        const leaReq = `user:${lea.subject}`;
+        const plain = { name: 'plain_files', description: 'x', input: { type: 'object' }, scope: 'public', connector: 'files', run: async () => ({ text: 'ok' }) };
+        const dyn = new Map([['plain_files', plain]]);
+        const st = await connectors.load(s, { requester: leaReq });
+        assert.strictEqual(st.connectors.files.cap, null);
+        const ran = await registry.run('plain_files', {}, { config: t.config, requester: leaReq, connectorSwitches: st, dynamicTools: dyn });
+        assert.ok(!ran.isError, ran.text);
+        assert.strictEqual((await connectors.load(s, { requester: leaReq })).connectors.files.calls, 1, 'counted with no limit');
+        // The owner turns it off in the middle of the run: the next call of that run does not run.
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', json: { connectors: [{ id: 'files', enabled: false }] }, headers: SAME_SITE });
+        const stopped = await registry.run('plain_files', {}, { config: t.config, requester: leaReq, connectorSwitches: st, dynamicTools: dyn });
+        assert.strictEqual(stopped.isError, true);
+        assert.match(note(stopped), /off for everyone/);
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', json: { connectors: [{ id: 'files', enabled: true }] }, headers: SAME_SITE });
+
+        // 5. A call is counted on the UTC day it is made, not the day its run started.
+        const lastSecond = Date.UTC(2026, 11, 22, 23, 59, 59);
+        const night = await connectors.load(s, { requester: leaReq, now: lastSecond });
+        assert.strictEqual((await night.take('space', { now: lastSecond + 2000 })).ok, true);
+        const days = await s.db.many('SELECT day, calls FROM actor_connector_calls WHERE requester = $1 AND connector_id = $2', [leaReq, 'space']);
+        assert.deepStrictEqual(days.map((r) => [r.day, Number(r.calls)]), [['2026-12-23', 1]]);
+
+        // 6. Checking and counting are one step: two calls at the same moment never both take the last one. This store
+        // runs both transactions at once, as PostgreSQL does for a row that does not exist yet (FOR UPDATE locks nothing).
+        const counts = new Map();
+        const tick = () => new Promise((resolve) => setImmediate(resolve));
+        const racing = {
+            now: () => Date.UTC(2026, 11, 22, 12),
+            tx: async (fn) => await fn(),
+            db: {
+                many: async (sql) => (/FROM actor_connector_settings/.test(sql) ? [{ connector_id: 'tools', enabled: true, daily_cap: 1 }] : []),
+                maybe: async (sql, v) => {
+                    if (/FROM actor_connector_settings/.test(sql)) return { enabled: true, daily_cap: 1 };
+                    const key = `${v[0]}|${v[1]}|${v[2]}`;
+                    await tick();
+                    if (/^\s*INSERT INTO actor_connector_calls/.test(sql)) {
+                        // ON CONFLICT DO UPDATE … WHERE: the condition is read on the row as it is when the update runs.
+                        const have = counts.get(key);
+                        if (have == null) { counts.set(key, 1); return { calls: 1 }; }
+                        if (v[3] != null && have >= v[3]) return null;
+                        counts.set(key, have + 1);
+                        return { calls: have + 1 };
+                    }
+                    return counts.has(key) ? { calls: counts.get(key) } : null;
+                },
+                query: async (sql, v) => {
+                    await tick();
+                    if (/INSERT INTO actor_connector_calls/.test(sql)) {
+                        const key = `${v[0]}|${v[1]}|${v[2]}`;
+                        counts.set(key, (counts.get(key) || 0) + 1);
+                    }
+                    return { rows: [] };
+                },
+            },
+        };
+        const both = await connectors.load(racing, { requester: 'user:usr_race' });
+        const results = await Promise.all([both.take('tools', 1), both.take('tools', 1)]);
+        assert.strictEqual(results.filter((r) => r.ok).length, 1, 'a limit of 1 lets exactly one call through');
+        assert.strictEqual([...counts.values()][0], 1);
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
