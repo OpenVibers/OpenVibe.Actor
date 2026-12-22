@@ -24,6 +24,13 @@ const RUNS_ON = ['openvibe', 'computer'];
 const KEY_PROVIDERS = ['openai', 'anthropic', 'deepseek', 'google', 'openrouter', 'mistral'];
 // Plus their own computer (plan L55 C3): Link is OpenVibe.AI's name for it.
 const OWN_PROVIDERS = [...KEY_PROVIDERS, 'link'];
+// The UI's friendly provider names vs OpenVibe.AI's credential provider identifiers (google → gemini,
+// the day picker's own:node alias → link). Saved choices keep the friendly choice; dispatch uses this.
+const CREDENTIAL_PROVIDERS = { google: 'gemini', node: 'link' };
+function credentialProvider(provider) {
+    const name = String(provider == null ? '' : provider).trim().toLowerCase();
+    return CREDENTIAL_PROVIDERS[name] || name;
+}
 // A model id: letters, digits and the marks providers use (gpt-5.1, claude-sonnet-4-5, deepseek/flash, org/model).
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 // An exact id (D3: org/model[:quant]@revision), accepted only while the AI catalog is on: `@` and `_` are marks an
@@ -43,7 +50,9 @@ function parse(body, { exactIds = false } = {}) {
     }
     if (CHOICES.includes(choice)) return { choice, provider: null, model: model || null };
     if (choice.startsWith('own:')) {
-        const provider = choice.slice(4).trim().toLowerCase();
+        const rawProvider = choice.slice(4).trim().toLowerCase();
+        // The day picker's friendly Link alias (`own:node`) saves as the canonical friendly `own:link`.
+        const provider = rawProvider === 'node' ? 'link' : rawProvider;
         if (!OWN_PROVIDERS.includes(provider)) return { error: 'choice: own:<provider> needs a provider of ' + OWN_PROVIDERS.join(', ') };
         return { choice: 'own:' + provider, provider, model: model || null };
     }
@@ -80,7 +89,7 @@ async function choiceFor(s, requester) {
     if (!row || !String(row.choice || '').startsWith('own:')) return null;
     const subject = String(requester || '').startsWith('user:') ? requester.slice(5) : null;
     if (!subject) return null;
-    return { subject, provider: row.choice.slice(4), model: row.model || null };
+    return { subject, provider: credentialProvider(row.choice.slice(4)), model: row.model || null };
 }
 
 /** Where the person's tasks run: 'openvibe' (no row, or the default) or 'computer'. */
@@ -120,4 +129,4 @@ function wire(row) {
     };
 }
 
-module.exports = { CHOICES, RUNS_ON, OWN_PROVIDERS, KEY_PROVIDERS, parse, get, put, choiceFor, runsOnFor, setRunsOn, computerChoice, wire };
+module.exports = { CHOICES, RUNS_ON, OWN_PROVIDERS, KEY_PROVIDERS, CREDENTIAL_PROVIDERS, credentialProvider, parse, get, put, choiceFor, runsOnFor, setRunsOn, computerChoice, wire };

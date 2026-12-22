@@ -6,7 +6,9 @@
  * GPU, or their own harness on a Link machine), a computer, connected apps, a Memory scope and an approval level.
  *
  * Vibe is the first agent of every person: created on the first read (ensureVibe), first in the list and not deletable.
- * There are four presets (Researcher, Inbox, Studio editor, Party host) that a create can copy.
+ * There are four presets (Researcher, Inbox, Studio editor, Party host) that a create can copy. Each carries a sample:
+ * one ask and the kind of answer it gives, written by a person, so someone can see what it is for before adding it.
+ * A sample is never copied into an agent.
  *
  * A task is a thread: it records the contact it runs as (agent_id) and its own level. The effective level is the higher
  * of the agent's level and the thread's, inherited only along the same person's parent tasks — never from another
@@ -35,29 +37,37 @@ const PRESETS = [
         model: { engine: 'runtime', model: 'smart' }, computer: { kind: 'kept-browser', placement: 'auto' },
         apps: [], memory: null, level: 'ask',
         instructions: 'Research carefully. Prefer primary sources, date every claim, and say plainly when the evidence does not settle a question.',
+        sample: { ask: 'Is a heat pump worth it for a 1970s house near Lyon?',
+            result: 'Most likely yes, once the loft and walls are insulated: it costs about a third less to run than gas at 2026 prices. Not settled: how well your model copes below -10 °C. Four sources, each with its date.' },
     },
     {
         id: 'inbox', name: 'Inbox', face: 'preset:inbox', voice: null,
         model: { engine: 'runtime', model: 'fast' }, computer: null,
         apps: ['connect.email', 'connect.slack'], memory: null, level: 'ask',
         instructions: 'Keep the person\'s inbox clear: triage what arrives, summarise threads, and draft replies for them to send. Never send to a new recipient without asking.',
+        sample: { ask: 'What in my inbox needs me today?',
+            result: 'Three need you: your landlord asks for a day to fix the boiler, Sam wants the slides by Friday, and your bank asks you to confirm a new payee. Fourteen newsletters and receipts can wait. I drafted a reply to Sam; nothing is sent.' },
     },
     {
         id: 'studio-editor', name: 'Studio editor', face: 'preset:studio', voice: null,
         model: { engine: 'own-keys', model: 'openai:gpt-5.1' }, computer: { kind: 'desktop', placement: 'link' },
         apps: ['connect.media'], memory: null, level: 'ask',
         instructions: 'Edit video and audio on the person\'s own machine. Keep every original, make the edit reversible, and show the change before publishing anything.',
+        sample: { ask: 'Cut the long pauses from last night’s stream and make a one-minute clip.',
+            result: 'I took 4 min 10 s of pauses out of 52 min and picked the part where the chat laughed most for a 58 s clip. Your original is untouched, and nothing is posted until you say so.' },
     },
     {
         id: 'party-host', name: 'Party host', face: 'preset:party', voice: null,
         model: { engine: 'runtime', model: 'fast' }, computer: { kind: 'browser', placement: 'auto' },
         apps: ['connect.chat'], memory: null, level: 'ask',
         instructions: 'Host a room warmly: greet people, keep the queue moving, and share what is playing. Never invite or message a new person without the host\'s yes.',
+        sample: { ask: 'Host my Friday room from 8 to 10.',
+            result: 'I greeted 12 people as they came in, kept five songs in the queue and answered what was playing nine times. Two people asked to come next week: I noted their names and invited no one.' },
     },
 ];
 
 const preset = (id) => PRESETS.find((p) => p.id === String(id || '')) || null;
-const presets = () => ({ presets: PRESETS.map((p) => ({ ...p, model: { ...p.model }, computer: p.computer ? { ...p.computer } : null, apps: [...p.apps] })) });
+const presets = () => ({ presets: PRESETS.map((p) => ({ ...p, model: { ...p.model }, computer: p.computer ? { ...p.computer } : null, apps: [...p.apps], sample: { ...p.sample } })) });
 
 const parse = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
 
