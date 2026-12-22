@@ -73,10 +73,12 @@ const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
  * Ask your agent about a chat shared with you (plan item 122): the one chip on this object's page (openvibe-shared's
  * kit.askAgent). A tap puts the words in the reader's own Vibe box in the Dock, unsent, and leaves the agent they chose
  * there as it is: the words name the chat and its address, never an agent. Only what the reader already sees on the
- * page's head goes in: the title and the link, not an answer, a step or an attached file.
+ * page's head goes in: the title and the link, not an answer, a step or an attached file. The title is the page's own
+ * clipped heading; the link is the turn being read, the one whose share let this reader in (each turn is shared on its
+ * own, so the chat's first turn may be Only me and would be a dead link that names a private run).
  */
-const askAboutShared = (first, baseUrl) => kit.askAgent({
-    text: `About this chat shared with me, "${clip(first.task, 60)}" (${baseUrl || 'https://openvibe.actor'}/chat/${first.id}): `,
+const askAboutShared = (title, viewedId, baseUrl) => kit.askAgent({
+    text: `About this chat shared with me, "${title}" (${baseUrl || 'https://openvibe.actor'}/chat/${viewedId}): `,
 });
 
 /** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open }], newest first. */
@@ -864,7 +866,7 @@ ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to pro
                 composer: shared ? '' : String(html`${canvasDoc ? canvasPhone(canvasDoc) : ''}${composer({ parent: lastTurn ? lastTurn.id : null, mode: lastTurn ? lastTurn.mode : 'balanced', busy, working: lastTurn && OPEN.includes(lastTurn.state) ? lastTurn.id : null, problem, text, allowance: leftLine(config.allowance, today) })}`),
                 panel: canvasDoc ? String(canvasWide(canvasDoc)) : '',
                 label: first ? 'Conversation' : 'New chat',
-            }))}${shared ? html`<div class="ct-shared-note"><p>This run was shared with you. Only its owner can carry it on.</p>${first ? raw(askAboutShared(first, config.baseUrl)) : ''}</div>` : ''}</div>`,
+            }))}${shared ? html`<div class="ct-shared-note"><p>This run was shared with you. Only its owner can carry it on.</p>${first && row ? raw(askAboutShared(title, row.id, config.baseUrl)) : ''}</div>` : ''}</div>`,
         });
     }
 

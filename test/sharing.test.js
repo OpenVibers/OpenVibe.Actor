@@ -5,7 +5,8 @@
  *
  *   - a new run is Only me; the Share button is its owner's;
  *   - Anyone with the link reads the conversation and its Details page, with no composer and no owner moves;
- *   - a reader gets one Ask your agent chip with the chat's title and link, unsent;
+ *   - a reader gets one Ask your agent chip with the chat's clipped heading and the link they read it at, unsent,
+ *     also on a follow-up shared on its own while the chat's first turn stays Only me;
  *   - Specific people shows the gate, never the question or an answer, to somebody not on the list;
  *   - the person's default for new runs, and "apply to all", work.
  */
@@ -83,13 +84,38 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             const asks = [...guest.text.matchAll(/data-ov-ask="([^"]*)"/g)].map((m) => m[1]);
             assert.strictEqual(asks.length, 1, 'one chip on the shared chat');
             const words = asks[0].replace(/&quot;/g, '"');
-            assert.ok(words.includes('"What is the cheapest Hetzner VPS?"'), words);
-            assert.ok(words.includes(`/chat/${taskId}`), 'the chat\'s address');
+            assert.strictEqual(words, `About this chat shared with me, "What is the cheapest Hetzner VPS?" (${t.config.baseUrl}/chat/${taskId}): `);
+            assert.ok(/<button [^>]*type="button" data-ov-ask=/.test(guest.text), 'a plain button: it fills the box, never posts');
             assert.ok(!words.includes('Hetzner CX22'), 'never the answer');
             assert.ok(!/@\w/.test(words), 'it names no agent: the one chosen in the Dock stays');
             assert.ok(guest.text.includes('Ask your agent'));
             const mine = await t.get(`/chat/${taskId}`, { as: kim });
             assert.ok(!mine.text.includes('data-ov-ask'), 'its owner talks to Actor right there');
+        });
+
+        await check('on a follow-up shared on its own, the chip links that turn, never the private first one, under the clipped heading', async () => {
+            const long = 'Which European VPS hosts give the most memory per euro for a small Postgres database today?';
+            const made = await say(long);
+            const firstId = /^\/chat\/(tsk_[0-9A-Z]{26})/.exec(made.headers.get('location'))[1];
+            await t.waitFor(firstId, ['succeeded']);
+            t.providers.state.script = [{ content: 'Netcup RS 1000 G11 [E1].' }];
+            const follow = await t.get('/chat', { as: kim, form: { task: 'And with backups included?', parent: firstId }, headers: SAME });
+            assert.strictEqual(follow.status, 303, follow.text);
+            const followId = /^\/chat\/(tsk_[0-9A-Z]{26})/.exec(follow.headers.get('location'))[1];
+            assert.notStrictEqual(followId, firstId, 'a follow-up is its own turn');
+            await t.waitFor(followId, ['succeeded']);
+            assert.deepStrictEqual(await audienceRow(firstId), { audience: 'private' });
+            assert.strictEqual((await setShare(followId, { audience: 'link' }, kim)).status, 200);
+            assert.strictEqual((await t.get(`/chat/${firstId}`)).status, 404, 'the first turn stays Only me');
+            const guest = await t.get(`/chat/${followId}`);
+            assert.strictEqual(guest.status, 200, guest.text);
+            const heading = /<h1 class="ovt-title">([^<]*)<\/h1>/.exec(guest.text)[1].replace(/&quot;/g, '"');
+            assert.ok(heading.endsWith('…') && heading.length === 60, heading);
+            const asks = [...guest.text.matchAll(/data-ov-ask="([^"]*)"/g)].map((m) => m[1].replace(/&quot;/g, '"'));
+            assert.strictEqual(asks.length, 1, 'one chip');
+            assert.strictEqual(asks[0], `About this chat shared with me, "${heading}" (${t.config.baseUrl}/chat/${followId}): `);
+            assert.ok(!asks[0].includes(firstId), 'never the private first turn\'s id');
+            assert.ok(!asks[0].includes('Netcup'), 'never the answer');
         });
 
         await check('Specific people: on the list reads it, a stranger gets the gate and no question', async () => {
