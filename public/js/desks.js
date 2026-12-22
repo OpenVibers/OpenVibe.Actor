@@ -212,6 +212,9 @@
         var turn = document.querySelector('.ovt-turn[data-task="' + task + '"]');
         var list = turn && turn.querySelector('[data-ovt-work]');
         if (list) side.appendChild(list.cloneNode(true));
+        // On later opens the aside may be the same size while its nested step list changed.
+        var rail = window.OpenVibeScroll && window.OpenVibeScroll.handleOf(side.parentElement);
+        if (rail) rail.update();
         var hint = v.querySelector('[data-ct-viewer-hint]');
         hint.textContent = v.dataset.teach === '1' ? 'Press Show it, then do the task on this desk as you would on your own computer.' : 'Watch Actor work, or take over to use the mouse and keyboard yourself.';
         v.querySelector('[data-ct-viewer-take]').textContent = v.dataset.teach === '1' ? 'Show it' : 'Take over';
@@ -237,7 +240,7 @@
         viewer.setAttribute('aria-label', 'The desk Actor works on');
         viewer.hidden = true;
         viewer.innerHTML = '<div class="ct-viewer-stage" data-ct-viewer-stage><span class="ct-viewer-badge" data-ct-viewer-badge>Watching</span><div class="ct-viewer-input" data-ct-viewer-input tabindex="0" aria-label="Use the desk"></div><div class="ct-viewer-caption"><span data-ct-viewer-caption-text></span><a data-ct-viewer-page hidden></a></div></div>'
-            + '<aside class="ct-viewer-side"><h2>What Actor is doing</h2><div data-ct-viewer-steps></div></aside>'
+            + '<aside class="ct-viewer-side" data-ov-scroll="overlay" tabindex="0" aria-label="What Actor is doing"><h2>What Actor is doing</h2><div data-ct-viewer-steps></div></aside>'
             + '<div class="ct-viewer-bar"><p class="ct-viewer-hint" data-ct-viewer-hint></p><button type="button" class="is-primary" data-ct-viewer-take>Take over</button><button type="button" data-ct-viewer-pause>Pause</button><button type="button" data-ct-viewer-hand hidden>Hand back</button><button type="button" class="ct-viewer-private" data-ct-viewer-private aria-pressed="false" hidden title="What you type now is not kept: for a password or a code">Private typing</button><button type="button" data-ct-viewer-stop>Stop</button><button type="button" data-ct-viewer-close>Close</button><div class="ct-viewer-note" data-ct-viewer-note hidden><input type="text" maxlength="1000" placeholder="A note for Actor, optional" data-ct-viewer-note-input aria-label="A note for Actor"><button type="button" data-ct-viewer-note-send>Hand back with note</button></div></div>';
         document.body.appendChild(viewer);
         viewer.querySelector('[data-ct-viewer-close]').addEventListener('click', closeViewer);
