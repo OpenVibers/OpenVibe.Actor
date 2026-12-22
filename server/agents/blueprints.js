@@ -257,6 +257,11 @@ async function install(s, config, owner, id, body = {}) {
     await s.db.query(`INSERT INTO agent_installs (agent_id, owner, blueprint_id, version, inputs, agreed, places, updates, pending, installed_at, updated_at)
         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, NULL, $9, $9)`,
     [made.row.id, owner, id, got.doc.version, JSON.stringify(inputs), JSON.stringify(keys), JSON.stringify(places), updates, now]);
+    // An install of an older version (plan 254: the one its screen showed) knows of the newer one, as an install made
+    // before it was published does: pending, never applied here, so no ask the person did not see is taken. Read after
+    // the row exists, so a publish on either side of this install leaves it pending.
+    await s.db.query(`UPDATE agent_installs SET pending = b.latest FROM agent_blueprints b
+        WHERE agent_installs.agent_id = $1 AND b.id = agent_installs.blueprint_id AND b.latest > agent_installs.version`, [made.row.id]);
     if (!got.own) await s.db.query('UPDATE agent_blueprints SET installs = installs + 1 WHERE id = $1', [id]);
     return { agent: made.row, install: await installOf(s, owner, made.row.id) };
 }
@@ -281,13 +286,16 @@ const TRIALS_A_DAY = 10;
 /**
  * Try an Expert before installing it: a trial agent with its persona and nothing it may do granted (no apps, no
  * computer, no memory, level ask), hidden from the person's agents (migration 0083), its inputs filled with sample data.
- * A trial of the same Expert less than a day old is reused. → { agent, reused } (BlueprintError when it cannot be tried).
+ * A trial of the same version (VERSION, default the latest) less than a day old is reused.
+ * → { agent, reused } (BlueprintError when it cannot be tried).
  */
-async function trial(s, config, owner, id, { username = null } = {}) {
-    const got = await get(s, owner, id);
+async function trial(s, config, owner, id, { username = null, version = null } = {}) {
+    const got = await get(s, owner, id, { version });
     if (!got || got.doc.state === 'draft') return null;
     if (got.state === 'retired') fail(409, 'actor.blueprint.retired', 'That version takes no new tries.');
-    const kept = await s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of = $2 AND trial_until > now() ORDER BY created_at DESC LIMIT 1', [owner, id]);
+    // A trial is of one version (plan 254): trial_of is `bp_x@N`, so a kept one is reused only for the same version.
+    const of = `${id}@${got.doc.version}`;
+    const kept = await s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of = $2 AND trial_until > now() ORDER BY created_at DESC LIMIT 1', [owner, of]);
     if (kept) return { agent: kept, reused: true };
     const lately = Number(await s.db.value("SELECT count(*) FROM actor_agents WHERE owner = $1 AND trial_of IS NOT NULL AND created_at::timestamptz > now() - interval '1 day'", [owner]));
     if (lately >= TRIALS_A_DAY) fail(429, 'actor.blueprint.trials', `You have tried ${TRIALS_A_DAY} Experts today. Install the ones you like, or try more tomorrow.`);
@@ -298,7 +306,7 @@ async function trial(s, config, owner, id, { username = null } = {}) {
     const made = await contacts.create(s, config, owner, { ...fields, computer: null, apps: [], memory: null, level: 'ask' }, { fromBlueprint: true });
     if (!made.row) fail(made.limit ? 429 : 422, made.limit ? 'actor.agent.limit' : 'actor.agent.invalid', made.error || 'The trial could not be made.');
     await s.db.query(`UPDATE actor_agents SET trial_of = $3, trial_until = now() + interval '${TRIAL_HOURS} hours', apps = '[]'::jsonb, computer = NULL, memory_scope = NULL, level = 'ask'
-        WHERE id = $1 AND owner = $2`, [made.row.id, owner, id]);
+        WHERE id = $1 AND owner = $2`, [made.row.id, owner, of]);
     return { agent: await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1', [made.row.id]), reused: false };
 }
 
