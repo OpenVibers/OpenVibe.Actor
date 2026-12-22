@@ -167,6 +167,8 @@ html[data-ov-motion="off"] .tk-row a, html[data-ov-motion="off"] .tk-meter span,
 .outcome-bad { border-color: color-mix(in srgb, var(--error, #ef4444) 40%, var(--border-light, #2c3d5c)); background: color-mix(in srgb, var(--error, #ef4444) 5%, var(--bg-secondary, #101828)); }
 .outcome-live { border-color: color-mix(in srgb, var(--accent, #3b82f6) 40%, var(--border-light, #2c3d5c)); }
 .outcome-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.retry-check { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.retry-check label { display: flex; gap: 10px; flex-basis: 100%; min-height: 44px; }
 .outcome .sc-btn { padding: 9px 16px; font-size: 14px; }
 .answer .prose { font-size: 1.02rem; line-height: 1.65; }
 .answer .prose > :first-child { margin-top: 0; }

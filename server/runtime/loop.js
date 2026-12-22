@@ -1124,7 +1124,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = 'The person said it happened; Actor did not run it again.';
                 const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
-                await ctx.emit({ step: 'tool_result', tool: name, text });
+                // With its call id, like any recorded result: a restart before the next checkpoint knows it was settled.
+                await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text });
                 note(name, true);
             } else if (choice === 'again' && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');

@@ -233,6 +233,22 @@ async function eventsDetailed(s, taskId, after = 0) {
     });
 }
 
+/**
+ * Which of these tool calls have a result in the task's own event log (plan AW-06): the loop writes every tool_result
+ * with its call id (kept in ui_detail), before the next checkpoint. A pre-act checkpoint whose action's result is here
+ * finished; one whose result is not may or may not have happened. → Set of call ids.
+ */
+async function recordedCalls(s, taskId, callIds) {
+    const ids = [...new Set((callIds || []).filter((id) => id != null).map(String))];
+    if (!taskId || !ids.length) return new Set();
+    const rows = await s.db.many(
+        `SELECT ui_detail->>'call_id' AS call_id FROM task_events
+          WHERE task_id = $1 AND body->>'step' = 'tool_result' AND ui_detail->>'call_id' = ANY($2::text[])`,
+        [taskId, ids],
+    );
+    return new Set(rows.map((r) => String(r.call_id)));
+}
+
 /** Add to a requester's and everyone's spend today (tasks counts only the requester's). */
 async function addSpend(s, requester, usd, { tasks = 0 } = {}) {
     const day = dayOf(s.now());
@@ -410,4 +426,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, recordedCalls, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

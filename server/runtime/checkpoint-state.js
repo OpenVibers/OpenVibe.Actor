@@ -193,22 +193,80 @@ function restore(snap) {
 
 /**
  * Why a stopped task was not continued, in the person's words (plan AW-06). `reason` is 'absent' (no step was saved),
- * 'unreadable' (a saved step exists but does not open), 'fork' (a fork's starting step is gone) or 'capped' (the resume
- * cap). `state` is the newest readable checkpoint, when there is one: an action it had started without a recorded
- * result is named, so "ask again" is never offered as if the action surely did not happen.
+ * 'unreadable' (a saved step exists but does not open), 'fork' (the parent's step a fork that never started would start
+ * from is gone), 'forkAbsent' (a fork that had started was stopped before it saved a step of its own) or 'capped' (the
+ * resume cap: `resumes` already made, `max` allowed).
+ *
+ * `state` is the newest readable checkpoint, when there is one, and `recorded` the call ids of its acting calls whose
+ * result the task's own event log holds (store.recordedCalls). Each action the checkpoint had started is then either
+ * recorded (it finished and its result was written: said so, nothing is left unsure) or unresolved (named, never run
+ * again, and "ask again" is never offered bare). A checkpoint with no open action was cleared: only the reason is said.
+ * At most NAMES_SHOWN tool names are written, so the whole warning always fits where it is shown (RECOVERY_MAX).
  */
-const RECOVERY = {
-    absent: 'Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart; ask again.',
-    unreadable: 'Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened; check that before you ask again.',
-    fork: 'The step this fork starts from is no longer saved, so it was not started. Fork it again.',
-    capped: 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.',
+const REASONS = {
+    absent: ['Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart.', 'Ask again.'],
+    unreadable: ['Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened.', 'Check that before you ask again.'],
+    fork: ['The step this fork starts from is no longer saved, so it was not started.', 'Fork it again.'],
+    forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from.', 'Fork it again.'],
 };
-function recoveryDetail(reason, state = null) {
-    const base = RECOVERY[reason] || RECOVERY.absent;
-    const open = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && a.tool) : [];
-    if (!open.length) return base;
-    const names = [...new Set(open.map((a) => String(a.tool).replace(/[^\w.-]/g, '').slice(0, 60)))].join(', ');
-    return `${base.replace(/ ?(?:Nothing was charged after the restart; )?ask again\.$/i, '')} An action had started and its result was never recorded (${names}). It may or may not have happened, so it was not run again; check it before you ask again.`;
+const NAMES_SHOWN = 4;
+const RECOVERY_MAX = 1000;
+const times = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`);
+
+/** The resume cap in its real numbers: a cap of 0 never resumed anything, so it does not say "twice". */
+function cappedWhy(resumes, max) {
+    const cap = Math.max(0, Math.floor(Number(max)) || 0);
+    if (!cap) return 'Actor restarted while this task ran, and resuming a task after a restart is turned off here (a resume limit of 0), so it was not resumed.';
+    const made = Math.max(cap, Math.floor(Number(resumes)) || 0);
+    return `This task was interrupted ${times(made)} before and resumed ${made === 1 ? 'that time' : made === 2 ? 'both times' : 'each time'}; Actor resumes a task at most ${times(cap)}, so after this restart it was not resumed again.`;
 }
 
-module.exports = { snapshot, restore, recoveryDetail, RECOVERY, VERSION, MAX_MESSAGES };
+const toolName = (a) => String(a.tool).replace(/[^\w.-]/g, '').slice(0, 60);
+function namesOf(list) {
+    const names = [...new Set(list.map(toolName).filter(Boolean))];
+    if (!names.length) return 'an unnamed tool';
+    const shown = names.slice(0, NAMES_SHOWN).join(', ');
+    return names.length > NAMES_SHOWN ? `${shown} and ${names.length - NAMES_SHOWN} more` : shown;
+}
+
+/** The checkpoint's started actions, split by whether the task's event log recorded their result. */
+function reconcileActing(state, recorded = null) {
+    const open = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && a.tool) : [];
+    const known = recorded instanceof Set || recorded instanceof Map ? recorded : new Set(Array.isArray(recorded) ? recorded.map(String) : []);
+    const done = (a) => a.call_id != null && known.has(String(a.call_id));
+    return { recorded: open.filter(done), unresolved: open.filter((a) => !done(a)) };
+}
+
+function recoveryDetail(reason, { state = null, recorded = null, resumes = null, max = 2 } = {}) {
+    const [why, next] = reason === 'capped' ? [cappedWhy(resumes, max), 'Ask again.'] : (REASONS[reason] || REASONS.absent);
+    const { recorded: finished, unresolved } = reconcileActing(state, recorded);
+    const parts = [why];
+    if (finished.length) {
+        parts.push(finished.length === 1
+            ? `The action it had started (${namesOf(finished)}) finished and its result is recorded on this task, so it is not in doubt.`
+            : `The ${finished.length} actions it had started (${namesOf(finished)}) finished and their results are recorded on this task, so they are not in doubt.`);
+    }
+    if (unresolved.length) {
+        parts.push(unresolved.length === 1
+            ? `An action had started and its result was never recorded (${namesOf(unresolved)}). It may or may not have happened, so it was not run again; check it before you ask again.`
+            : `${unresolved.length} actions had started and their results were never recorded (${namesOf(unresolved)}). They may or may not have happened, so they were not run again; check them before you ask again.`);
+    } else {
+        parts.push(next);
+    }
+    return parts.join(' ');
+}
+
+const RECOVERY = Object.fromEntries([...Object.keys(REASONS), 'capped'].map((r) => [r, recoveryDetail(r)]));
+
+/**
+ * Whether a failed task's own words say something may have happened that nobody recorded (plan AW-06): its retry then
+ * asks the person to check first, never one tap. A task whose stop is known to be clear keeps the plain retry.
+ */
+const UNSURE = /\bmay (?:or may not )?have happened\b/;
+function recoveryUnsure(err) {
+    if (!err) return false;
+    if (err.code === 'actor.acting.unresolved' || err.code === 'actor.checkpoint.invalid') return true;
+    return err.code === 'actor.task.interrupted' && UNSURE.test(String(err.detail || ''));
+}
+
+module.exports = { snapshot, restore, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES };

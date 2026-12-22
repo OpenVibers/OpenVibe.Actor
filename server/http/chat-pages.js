@@ -28,6 +28,7 @@ const { createTask } = require('../tasks/create');
 const { MODES } = require('../agents/router');
 const catalog = require('../agents/catalog');
 const taskEvents = require('../../public/js/task-events');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const { sameOrigin } = require('./principal');
 const looks = require('../agents/looks');
 const inputs = require('../tasks/inputs');
@@ -493,14 +494,17 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
         const err = t.error || {};
         if (SPENT_RE.test(String(err.detail || '')) || err.code === 'ai.allowance_spent') return waysBlock(row, readOnly);
         const stopped = err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail));
-        const told = stopped || (err.code === 'actor.task.interrupted' && err.detail);
-        const why = told ? String(err.detail).slice(0, 400) : {
+        // Actor's own recovery words are kept whole (plan AW-06): a cut would drop the warning at their end.
+        const recovery = err.code === 'actor.task.interrupted' && err.detail;
+        const why = recovery ? String(err.detail).slice(0, RECOVERY_MAX) : stopped ? String(err.detail).slice(0, 400) : {
             'actor.agents.exhausted': 'No answer passed its check, so nothing unchecked was shown.',
             'actor.check.unavailable': 'The answer could not be checked, so it was not shown.',
             'actor.task.timeout': 'It ran too long and was stopped.',
             'actor.task.interrupted': 'Actor restarted while this was running. Nothing more was charged.',
         }[err.code] || err.detail || 'It stopped without saying why.';
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
+        // An action that may or may not have happened: the retry waits for the person to say they checked it.
+        const unsure = recoveryUnsure(err);
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
         return html`<div class="ovt-card is-bad"><p><b>Actor couldn't finish this.</b> ${why}</p>${retry}${readOnly ? html`<a class="ct-act" href="/tasks/${row.id}?view=details">Details</a>` : ''}</div>`;
     }
 

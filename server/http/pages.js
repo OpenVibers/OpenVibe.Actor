@@ -33,6 +33,7 @@ const trace = require('../runtime/trace');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1282,7 +1283,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
-            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${again}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
+            // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
+            // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
+            const retry = recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;
         // The acting card above already says what was stopped; this box keeps only what the person can do here.
@@ -1296,7 +1300,7 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         if (!err) return 'It stopped without saying why.';
         // A stopped task says why it was not continued (stage V2-9, plan AW-06): no saved step, one that does not open,
         // the resume cap, or an action whose result was never recorded. Actor writes these words itself (engine.js).
-        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, 600);
+        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, RECOVERY_MAX);
         // An agent that stopped before answering is named with its reason (engine.js): the check sentence would be untrue.
         if (err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail))) return String(err.detail).slice(0, 600);
         const plain = {

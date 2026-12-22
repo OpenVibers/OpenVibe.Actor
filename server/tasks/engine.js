@@ -338,9 +338,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     }
 
     /**
-     * The checkpoint a queued task continues from (stage V2-9), or null. A fork starts from its parent's checkpoint at
-     * fork_of_step until it has one of its own; a task the boot resumed uses its own newest one. A task that was only
-     * ever queued has neither and starts fresh.
+     * The checkpoint a queued task continues from (stage V2-9), or null. A fork that never started starts from its
+     * parent's checkpoint at fork_of_step; once it has started or saved a step of its own (plan AW-06), only its own
+     * newest one continues it, never the parent's step again. A task the boot resumed uses its own newest one. A task
+     * that was only ever queued has neither and starts fresh.
      */
     function parseJson(value) {
         if (value == null) return null;
@@ -354,6 +355,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (row.fork_of_step != null) {
             const own = await last(row.id);
             if (own) return { kind: 'resume', checkpoint: own };
+            // Its own step exists but does not open, or it had started and saved none: starting it over from the
+            // parent's step would re-run what it already did, behind the person's back.
+            if (forkStarted(row) || await savedCount(row.id)) return null;
             let start = null;
             try { start = await checkpoints.at(row.parent_id, Number(row.fork_of_step)); } catch (err) { log.warn && log.warn('[Actor] fork checkpoint could not be opened:', row.id, (err && err.message) || err); }
             if (start) return { kind: 'fork', checkpoint: start, step: Number(row.fork_of_step), change: parseJson(row.fork_change) };
@@ -368,12 +372,22 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
-    /** Why a task has no checkpoint to continue from (plan AW-06): a fork's start is gone, none saved, or one that does not open. */
+    /** A fork that has run (a running row at boot, or one the boot already resumed), not one only ever queued. */
+    function forkStarted(row) {
+        return row.state !== 'queued' || Number(row.resumes) > 0;
+    }
+    async function savedCount(id) {
+        try { return await checkpoints.count(id); } catch { return 0; }
+    }
+
+    /**
+     * Why a task has no checkpoint to continue from (plan AW-06): one of its own that does not open, none saved, or for
+     * a fork, none of its own after it started ('forkAbsent') versus the parent's step it never started from ('fork').
+     */
     async function checkpointGap(row) {
-        if (row.fork_of_step != null) return 'fork';
-        let saved = 0;
-        try { saved = await checkpoints.count(row.id); } catch { saved = 0; }
-        return saved ? 'unreadable' : 'absent';
+        if (await savedCount(row.id)) return 'unreadable';
+        if (row.fork_of_step != null) return forkStarted(row) ? 'forkAbsent' : 'fork';
+        return 'absent';
     }
 
     async function execute(id, signal) {
@@ -1224,7 +1238,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
             if (waits && await waits.hasOpenWait(row.id)) continue;
             const start = await loadStart(row, { boot: true });
-            if (!start) {
+            // A fork that was only ever queued starts from its parent's step as it would have: that is its first
+            // start, not a resume, so it is not counted against the resume cap.
+            if (!start || start.kind === 'fork') {
                 if (row.state === 'queued' && !Number(row.resumes)) {
                     requeued.push(row.id);
                     submit(row.id);
@@ -1235,8 +1251,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             const resumes = Number(row.resumes) || 0;
             if (resumes >= max) {
-                // An action the saved step had started without a recorded result is named, never re-run (plan AW-06).
-                failed.push({ id: row.id, detail: recoveryDetail('capped', start.checkpoint && start.checkpoint.state) });
+                // An action the saved step had started is checked against the task's event log: one whose result was
+                // written there finished; one without is named as unsure, and never re-run (plan AW-06).
+                const state = start.checkpoint && start.checkpoint.state;
+                const calls = state && Array.isArray(state.acting) ? state.acting.map((a) => a && a.call_id) : [];
+                const recorded = await store.recordedCalls(s, row.id, calls).catch(() => new Set());
+                failed.push({ id: row.id, detail: recoveryDetail('capped', { state, recorded, resumes, max }) });
                 continue;
             }
             await store.updateTask(s, row.id, { state: 'queued', resumes: resumes + 1, finished_at: null });
