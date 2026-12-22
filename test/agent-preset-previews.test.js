@@ -6,8 +6,59 @@ const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { esc } = require('../server/render/html');
 const contacts = require('../server/agents/contacts');
+const fs = require('fs');
+const path = require('path');
+const { BUILTIN_THEMES, DEFAULT_VARS } = require('openvibe-shared/builtin-themes');
+
+// The sample's words in public/css/agents.css, resolved in each built-in theme: var(--x, fallback), #hex and
+// color-mix(in srgb, A p%, B), the forms the sheet uses. Measured on every surface the theme has (WCAG relative luminance).
+const hex = (h) => { h = h.trim().replace('#', ''); if (h.length === 3) h = [...h].map((c) => c + c).join(''); assert.match(h, /^[0-9a-f]{6}$/i, `not a hex colour: ${h}`); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); };
+const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+function splitTop(s) {
+    const out = []; let depth = 0, cur = '';
+    for (const ch of s) { if (ch === '(') depth++; if (ch === ')') depth--; if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += ch; }
+    return [...out, cur.trim()];
+}
+function resolve(expr, vars) {
+    expr = expr.trim();
+    if (expr.startsWith('#')) return hex(expr);
+    let m = /^var\((.*)\)$/s.exec(expr);
+    if (m) { const [name, fb] = splitTop(m[1]); return vars[name] ? resolve(vars[name], vars) : resolve(fb, vars); }
+    m = /^color-mix\((.*)\)$/s.exec(expr);
+    if (m) {
+        const [space, a, b] = splitTop(m[1]);
+        assert.strictEqual(space, 'in srgb');
+        const part = (s) => { const pm = /^(.*?)\s+([\d.]+)%$/s.exec(s); return pm ? [resolve(pm[1], vars), Number(pm[2]) / 100] : [resolve(s, vars), null]; };
+        const [ca, pa] = part(a); const [cb, pb] = part(b);
+        const wa = pa ?? (pb == null ? 0.5 : 1 - pb);
+        return ca.map((v, i) => Math.round(v * wa + cb[i] * (1 - wa)));
+    }
+    throw new Error(`cannot resolve colour ${expr}`);
+}
+const SURFACES = ['--bg-primary', '--bg-secondary', '--bg-tertiary', '--bg-card', '--bg-input', '--bg-hover'];
 
 (async () => {
+    await check('the sample\'s words read at 4.5:1 or more in every built-in theme, on every surface', async () => {
+        const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'agents.css'), 'utf8');
+        const rules = [...css.matchAll(/([^{}]*\.ac-peek[^{}]*)\{([^}]*)\}/g)];
+        const colours = rules.flatMap(([, sel, body]) => [...body.matchAll(/(?:^|;)\s*color:\s*([^;]+)/g)].map((m) => [sel.trim(), m[1].trim()]));
+        assert.ok(colours.some(([sel]) => sel === '.ac-peek > summary'), 'See an example sets its colour');
+        const low = [];
+        for (const theme of BUILTIN_THEMES) {
+            const vars = { ...DEFAULT_VARS, ...theme.variables };
+            for (const [sel, value] of colours) {
+                const ink = resolve(value, vars);
+                for (const s of SURFACES) {
+                    if (!/^#/.test(vars[s] || '')) continue;
+                    const r = ratio(ink, hex(vars[s]));
+                    if (r < 4.5) low.push(`${theme.name} ${sel} on ${s}: ${r.toFixed(2)}`);
+                }
+            }
+        }
+        assert.deepStrictEqual(low, [], 'text under 4.5:1');
+    });
+
     const t = await boot();
     try {
         const a = t.network.addUser('peek-a');
