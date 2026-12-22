@@ -46,6 +46,16 @@ async function until(fn, what) {
         await api(bea);
         assert.equal((await api(bea, '', { computer: { kind: 'openvibe' } }, 'PATCH')).status, 200, 'an OpenVibe computer is selected');
         t.config.loop.selfReflections = 0;
+        // Pin the tier bandit to its worst case for this proof. A turn that only fails (a declined
+        // action refused) is a stalled step; on 'smart', the top tier a balanced task may use, the
+        // escalation can only withhold the failing tool for the next turn. Left to Math.random, that
+        // happened on some tools in some lanes and hid the changed action's own ask.
+        for (const kind of ['answer', 'file', 'action', 'other']) {
+            for (const [tier, successes, failures] of [['smart', 200, 0], ['fast', 0, 200]]) {
+                await t.ctx.s.db.query(`INSERT INTO actor_brain_outcomes (id,task_kind,tier,step_kind,tool,successes,failures,updated_at)
+                    VALUES ($1,$2,$3,'work','',$4,$5,$6)`, [t.ctx.s.newId('boc'), kind, tier, successes, failures, t.ctx.s.iso()]);
+            }
+        }
         const dispatched = [];
         // Exercise the actual runtime schema, lane/approval guards, checkpoints and HTTP routes.
         // Substitute only availability and the outward effect, so no provider or machine is used.
@@ -132,7 +142,11 @@ async function until(fn, what) {
                 const again = await t.ctx.day.guardTool(runId, name, input, t.ctx.registry.get(name));
                 assert.equal(again.data && again.data.id, ask.id, 'the same pending action joins the same ask');
 
-                t.providers.state.script = [call(name, input), call(name, changed)];
+                // Approve: the resumed turn spends the approval on the exact action, then asks anew for the
+                // changed one. Decline: the resumed turn goes straight to the changed action. Repeating the
+                // declined action first would make a turn that only fails, and the stall escalation may then
+                // withhold the tool for the changed call; its refusal is proven by the exact guard retry below.
+                t.providers.state.script = decision === 'approve' ? [call(name, input), call(name, changed)] : [call(name, changed)];
                 assertDecision(await decide(ask, decision), ask, decision);
                 const changedAsk = await askFor(custom, label + ' changed input', ask.id);
                 assert.notEqual(await waitReady(changedAsk.id, runId), hash);
