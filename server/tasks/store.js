@@ -133,8 +133,9 @@ async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
-        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by };
+        // outcome (plan AW-06): what became of an action, for boot recovery; also kept beside the event.
+        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, outcome, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by, outcome };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -241,19 +242,35 @@ async function eventsDetailed(s, taskId, after = 0) {
 }
 
 /**
- * Which of these tool calls have a result in the task's own event log (plan AW-06): the loop writes every tool_result
- * with its call id (kept in ui_detail), before the next checkpoint. A pre-act checkpoint whose action's result is here
- * finished; one whose result is not may or may not have happened. → Set of call ids.
+ * What the task's own event log says became of these tool calls (plan AW-06). The loop writes every tool_result with
+ * its call id and its outcome (both kept in ui_detail) before the next checkpoint, so a pre-act checkpoint is checked
+ * against it. The newest result of a call decides:
+ *   'confirmed' it finished, or the person said it happened: settled, never run again;
+ *   'refused'   Actor refused it before the tool ran (a rule, a setting, an approval not given): nothing happened;
+ *   'unknown'   it ended in an error (a timeout, a failure inside the tool): it may or may not have happened.
+ * A call with no result is not in the map (missing: it may or may not have happened). A result written before outcomes
+ * were (no outcome) counts as confirmed only when it was not an error; an error is never taken to be a refusal.
+ * → Map call_id → { outcome, text }.
  */
-async function recordedCalls(s, taskId, callIds) {
+async function actionOutcomes(s, taskId, callIds) {
     const ids = [...new Set((callIds || []).filter((id) => id != null).map(String))];
-    if (!taskId || !ids.length) return new Set();
+    const out = new Map();
+    if (!taskId || !ids.length) return out;
     const rows = await s.db.many(
-        `SELECT ui_detail->>'call_id' AS call_id FROM task_events
-          WHERE task_id = $1 AND body->>'step' = 'tool_result' AND ui_detail->>'call_id' = ANY($2::text[])`,
+        `SELECT ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text
+           FROM task_events
+          WHERE task_id = $1 AND body->>'step' = 'tool_result' AND ui_detail->>'call_id' = ANY($2::text[])
+          ORDER BY seq`,
         [taskId, ids],
     );
-    return new Set(rows.map((r) => String(r.call_id)));
+    for (const r of rows) {
+        const failed = r.is_error === 'true';
+        const outcome = r.outcome === 'confirmed' && !failed ? 'confirmed'
+            : r.outcome === 'refused' && failed ? 'refused'
+                : failed ? 'unknown' : 'confirmed';
+        out.set(String(r.call_id), { outcome, text: String(r.text || '') });
+    }
+    return out;
 }
 
 /** Add to a requester's and everyone's spend today (tasks counts only the requester's). */
@@ -433,4 +450,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, recordedCalls, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

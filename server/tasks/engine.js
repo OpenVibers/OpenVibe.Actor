@@ -1293,12 +1293,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             const resumes = Number(row.resumes) || 0;
             if (resumes >= max) {
-                // An action the saved step had started is checked against the task's event log: one whose result was
-                // written there finished; one without is named as unsure, and never re-run (plan AW-06).
+                // An action the saved step had started is checked against the task's event log, as a resume below the
+                // cap checks it (loop.js resolveActing): one that finished or was refused before it ran is settled; one
+                // that ended in an error or a timeout, or has no result, is named as unsure, and never re-run (plan AW-06).
+                // A log that cannot be read settles nothing.
                 const state = start.checkpoint && start.checkpoint.state;
                 const calls = state && Array.isArray(state.acting) ? state.acting.map((a) => a && a.call_id) : [];
-                const recorded = await store.recordedCalls(s, row.id, calls).catch(() => new Set());
-                failed.push({ id: row.id, detail: recoveryDetail('capped', { state, recorded, resumes, max }) });
+                const outcomes = await store.actionOutcomes(s, row.id, calls).catch(() => new Map());
+                failed.push({ id: row.id, detail: recoveryDetail('capped', { state, outcomes, resumes, max }) });
                 continue;
             }
             await store.updateTask(s, row.id, { state: 'queued', resumes: resumes + 1, finished_at: null });

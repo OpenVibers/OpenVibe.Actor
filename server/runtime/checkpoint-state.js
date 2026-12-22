@@ -277,17 +277,22 @@ function restore(snap) {
  * from is gone), 'forkAbsent' (a fork that had started was stopped before it saved a step of its own) or 'capped' (the
  * resume cap: `resumes` already made, `max` allowed).
  *
- * `state` is the newest readable checkpoint, when there is one, and `recorded` the call ids of its acting calls whose
- * result the task's own event log holds (store.recordedCalls). Each action the checkpoint had started is then either
- * recorded (it finished and its result was written: said so, nothing is left unsure) or unresolved (named, never run
- * again, and "ask again" is never offered bare). A checkpoint with no open action was cleared: only the reason is said.
- * At most NAMES_SHOWN tool names are written, so the whole warning always fits where it is shown (RECOVERY_MAX).
+ * `state` is the newest readable checkpoint, when there is one, and `outcomes` what the task's own event log says became
+ * of its acting calls (store.actionOutcomes: call id → { outcome }). Each action the checkpoint had started is then
+ * confirmed (it finished, or the person said it happened), refused (Actor refused it before the tool ran: it did not
+ * happen), unknown (it ended in an error or a timeout) or missing (no result was recorded). Confirmed and refused are
+ * settled and said so; unknown and missing may or may not have happened: they are named, never run again, and "ask
+ * again" is never offered bare. A checkpoint with no open action was cleared: only the reason is said. At most
+ * NAMES_SHOWN tool names are written in all, the unsure ones first, so the whole warning always fits where it is shown
+ * (RECOVERY_MAX). The loop's resume (below the cap) settles and asks by the same split (loop.js resolveActing).
  */
 const REASONS = {
     absent: ['Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart.', 'Ask again.'],
     unreadable: ['Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened.', 'Check that before you ask again.'],
     fork: ['The step this fork starts from is no longer saved, so it was not started.', 'Fork it again.'],
-    forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from.', 'Fork it again.'],
+    // A fork that started and saved no step of its own is not known to be clear: a checkpoint that could not be written
+    // does not stop an action (loop.js saveCheckpoint), and a sub-agent's actions save none. So it asks for a check.
+    forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from. What it did after it started may have happened.', 'Check that before you fork it again.'],
 };
 const NAMES_SHOWN = 4;
 const RECOVERY_MAX = 1000;
@@ -302,34 +307,70 @@ function cappedWhy(resumes, max) {
 }
 
 const toolName = (a) => String(a.tool).replace(/[^\w.-]/g, '').slice(0, 60);
-function namesOf(list) {
+function namesOf(list, shownMax = NAMES_SHOWN) {
     const names = [...new Set(list.map(toolName).filter(Boolean))];
     if (!names.length) return 'an unnamed tool';
-    const shown = names.slice(0, NAMES_SHOWN).join(', ');
-    return names.length > NAMES_SHOWN ? `${shown} and ${names.length - NAMES_SHOWN} more` : shown;
+    const k = Math.max(1, shownMax);
+    const shown = names.slice(0, k).join(', ');
+    return names.length > k ? `${shown} and ${names.length - k} more` : shown;
 }
 
-/** The checkpoint's started actions, split by whether the task's event log recorded their result. */
-function reconcileActing(state, recorded = null) {
+const OUTCOMES = ['confirmed', 'refused', 'unknown'];
+/**
+ * The checkpoint's started actions, split by what the task's event log says became of them: { cleared, confirmed,
+ * refused, unknown, missing }. `outcomes` is a Map (or object) of call id → { outcome } or the outcome itself; a call
+ * it does not name, or names with anything else, is missing.
+ */
+function reconcileActing(state, outcomes = null) {
     const open = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && a.tool) : [];
-    const known = recorded instanceof Set || recorded instanceof Map ? recorded : new Set(Array.isArray(recorded) ? recorded.map(String) : []);
-    const done = (a) => a.call_id != null && known.has(String(a.call_id));
-    return { recorded: open.filter(done), unresolved: open.filter((a) => !done(a)) };
+    const get = (id) => (outcomes instanceof Map ? outcomes.get(id) : outcomes && typeof outcomes === 'object' ? outcomes[id] : undefined);
+    const out = { cleared: open.length === 0, confirmed: [], refused: [], unknown: [], missing: [] };
+    for (const a of open) {
+        const v = a.call_id != null ? get(String(a.call_id)) : undefined;
+        const outcome = v && typeof v === 'object' ? v.outcome : v;
+        out[OUTCOMES.includes(outcome) ? outcome : 'missing'].push(a);
+    }
+    return out;
 }
 
-function recoveryDetail(reason, { state = null, recorded = null, resumes = null, max = 2 } = {}) {
+/** How many names each group may show, NAMES_SHOWN in all: one for each group first, then the unsure ones. */
+function allot(groups) {
+    const left = groups.map(() => 0);
+    let free = NAMES_SHOWN;
+    groups.forEach((g, i) => { if (g.length && free > 0) { left[i] = 1; free -= 1; } });
+    groups.forEach((g, i) => { const more = Math.min(free, Math.max(0, g.length - left[i])); left[i] += more; free -= more; });
+    return left;
+}
+
+function recoveryDetail(reason, { state = null, outcomes = null, resumes = null, max = 2 } = {}) {
     const [why, next] = reason === 'capped' ? [cappedWhy(resumes, max), 'Ask again.'] : (REASONS[reason] || REASONS.absent);
-    const { recorded: finished, unresolved } = reconcileActing(state, recorded);
+    const { confirmed, refused, unknown, missing } = reconcileActing(state, outcomes);
+    const [nMissing, nUnknown, nRefused, nConfirmed] = allot([missing, unknown, refused, confirmed]);
     const parts = [why];
-    if (finished.length) {
-        parts.push(finished.length === 1
-            ? `The action it had started (${namesOf(finished)}) finished and its result is recorded on this task, so it is not in doubt.`
-            : `The ${finished.length} actions it had started (${namesOf(finished)}) finished and their results are recorded on this task, so they are not in doubt.`);
+    if (confirmed.length) {
+        parts.push(confirmed.length === 1
+            ? `The action it had started (${namesOf(confirmed, nConfirmed)}) finished and its result is recorded on this task, so it is not in doubt.`
+            : `The ${confirmed.length} actions it had started (${namesOf(confirmed, nConfirmed)}) finished and their results are recorded on this task, so they are not in doubt.`);
     }
-    if (unresolved.length) {
-        parts.push(unresolved.length === 1
-            ? `An action had started and its result was never recorded (${namesOf(unresolved)}). It may or may not have happened, so it was not run again; check it before you ask again.`
-            : `${unresolved.length} actions had started and their results were never recorded (${namesOf(unresolved)}). They may or may not have happened, so they were not run again; check them before you ask again.`);
+    if (refused.length) {
+        parts.push(refused.length === 1
+            ? `The action it had started (${namesOf(refused, nRefused)}) was refused before it ran, so it did not happen.`
+            : `The ${refused.length} actions it had started (${namesOf(refused, nRefused)}) were refused before they ran, so they did not happen.`);
+    }
+    const unsure = missing.length + unknown.length;
+    const tail = unsure === 1
+        ? 'It may or may not have happened, so it was not run again; check it before you ask again.'
+        : 'They may or may not have happened, so they were not run again; check them before you ask again.';
+    if (missing.length && unknown.length) {
+        parts.push(`${unsure} actions had started without a clear result (${namesOf(missing, nMissing)}: never recorded; ${namesOf(unknown, nUnknown)}: ended in an error or a timeout). ${tail}`);
+    } else if (missing.length) {
+        parts.push(missing.length === 1
+            ? `An action had started and its result was never recorded (${namesOf(missing, nMissing)}). ${tail}`
+            : `${missing.length} actions had started and their results were never recorded (${namesOf(missing, nMissing)}). ${tail}`);
+    } else if (unknown.length) {
+        parts.push(unknown.length === 1
+            ? `An action had started and ended in an error or a timeout (${namesOf(unknown, nUnknown)}), so its result is not clear. ${tail}`
+            : `${unknown.length} actions had started and ended in an error or a timeout (${namesOf(unknown, nUnknown)}), so their results are not clear. ${tail}`);
     } else {
         parts.push(next);
     }
