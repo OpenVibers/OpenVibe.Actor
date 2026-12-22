@@ -40,7 +40,7 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
     });
 
     // The one loop (production: ACTOR_UNIFIED_CODE_RUNS on): codes_task's data.handoff in the run's ledger.
-    let handoff = null;
+    let handoff = null, stepOk = true;
     const notices = [];
     const loop = {
         async run() {
@@ -48,7 +48,7 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             return {
                 text: handoff ? 'I handed it to your machine. [E1]' : 'Done on your machine.',
                 evidence: [], sources: [], family: 'deepseek',
-                brain: { steps: [{ tool: 'codes_task', ok: true }] },
+                brain: { steps: [{ tool: 'codes_task', ok: stepOk }] },
                 state: { ledger: { items } },
             };
         },
@@ -89,6 +89,25 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             assert.deepStrictEqual([row.result.unfinished, row.result.handoff.state], [true, 'unknown']);
             const chat = await t.get(`/chat/${row.id}`, { as: person });
             assert.match(chat.text, /It is not known right now whether your machine finished it\./);
+        });
+
+        await check('on the one loop, a start Codes never confirmed (a step that is not ok) stays open and linked, not "did not run"', async () => {
+            handoff = { state: 'unknown', task_id: null, url: 'https://openvibe.codes/run' };
+            stepOk = false;
+            try {
+                const row = await start('Fix the lint in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+                assert.notStrictEqual(row.error_code, 'actor.codes.not_run');
+                assert.deepStrictEqual([row.result.unfinished, row.result.handoff.state, row.result.handoff.url], [true, 'unknown', 'https://openvibe.codes/run']);
+                const chat = await t.get(`/chat/${row.id}`, { as: person });
+                assert.match(chat.text, /It is not known right now whether your machine finished it\./);
+            } finally { stepOk = true; }
+            handoff = null;
+            stepOk = false;
+            try {
+                const row = await start('Fix the types in https://github.com/octocat/Hello-World');
+                assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.codes.not_run'], 'no hand-off at all: Codes never took it, as before');
+            } finally { stepOk = true; }
         });
 
         await check('a Codes task that ended is shown as before', async () => {

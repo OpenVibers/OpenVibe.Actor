@@ -29,6 +29,7 @@
 
 const turnShape = require('./turn-shape');
 const { block: inputBlock } = require('../tasks/inputs');
+const handoffs = require('../tasks/handoff');
 const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
@@ -1334,6 +1335,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 for (const text of control.pending.splice(0)) await applyAssumptions(text);
             }
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1369,6 +1371,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1550,9 +1553,22 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
+    }
+
+    /**
+     * A Stop that lands between steps throws a fresh error, but a codes_task step may already have answered an open
+     * hand-off (running, or not known). The error carries that link, so the stopped task keeps it in the state it was
+     * last known in (the engine never reads it as stopped on the machine: nothing passed the Stop on).
+     */
+    function keepLink(err, state) {
+        if (!err || typeof err !== 'object' || err.handoff || !state || !state.ledger) return;
+        const stopped = err.code === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
+        const open = stopped ? handoffs.unfinishedOf({ state: { ledger: state.ledger } }) : null;
+        if (open) err.handoff = open;
     }
 
     /** Stop the task's desks when the engine is finished with the run (however the check ended). */

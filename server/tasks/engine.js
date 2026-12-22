@@ -929,7 +929,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (unifiedCode) {
                         const steps = out && out.state && out.state.brain && out.state.brain.steps
                             || out && out.brain && out.brain.steps || [];
-                        if (!steps.some((step) => step.tool === 'codes_task' && step.ok === true)) {
+                        // A start Codes never confirmed is a step that is not ok, yet Codes may have the task: it stays open
+                        // and linked (the ledger holds the link), never "did not run" with a retry that could start it twice.
+                        const open = handoffs.unfinishedOf(out);
+                        if (!open && !steps.some((step) => step.tool === 'codes_task' && step.ok === true)) {
                             // The loop's codes_task stopped to ask its owner (the approval gate made a request in this
                             // turn): the turn waits for that yes, it did not fail (11-18: "did not run … Connect your
                             // machine" sat above the card asking to start it).
