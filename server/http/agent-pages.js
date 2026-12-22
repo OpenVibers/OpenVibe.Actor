@@ -238,7 +238,7 @@ ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-c
         const paid = money ? await spend.paidFor(s, owner(req), a.id) : null;
         const decided = a.state === 'approved'
             ? (paid ? `You approved this once and paid ${paid.amount} Vibes to ${paid.to_label || paid.to_subject}.`
-                : (a.decision_scope === 'always' ? `You approved this and allowed it from now on for ${agentName}.` : 'You approved this once.'))
+                : (a.decision_scope === 'always' ? `You approved this and allowed it from now on for ${agentName}.` : a.fabric_reply_key ? 'You approved and sent this reply.' : 'You approved this once.'))
             : (a.state === 'declined' ? 'You declined this.' : 'Nobody answered this one in time.');
         const buttons = a.state === 'pending'
             ? device ? html`<div class="pa-actions" data-device-approval="${a.id}" data-kind="${a.kind}" data-precise="${p && p.precise === true ? 'true' : 'false'}">
@@ -246,7 +246,7 @@ ${a.kind === 'device.camera' ? html`<div data-photo-picker></div><p class="pa-hi
     : html`<button type="button" class="pa-btn pa-primary" data-location="coarse">Share where I am once</button>${p && p.precise === true ? html`<button type="button" class="pa-btn" data-location="precise">Share precise location once</button>` : ''}`}
 <button type="button" class="pa-btn" data-decline>Decline</button><span role="status" data-status></span></div>
 <p class="pa-hint">${a.kind === 'device.camera' ? 'The photo is taken only when you tap and choose it. It is stripped of metadata.' : 'Your location is read once when you tap. Approximate sharing rounds it to two decimal places.'} This request can never be always allowed.</p><script src="/js/device-approval.js" defer></script>`
-                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions"><button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
+                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions${a.fabric_reply_key ? ' pa-mail-approval' : ''}"><button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : a.fabric_reply_key ? 'Approve and send' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
             : html`<p class="pa-hint">${decided}${a.decided_at ? html` Decided ${whenAt(a.decided_at, nowMs)}.` : ''}</p>${a.result_task_id ? html`<p>Started as <a href="/tasks/${a.result_task_id}">this task</a>.</p>` : ''}`;
         const moneyCard = money ? html`<section class="pa-panel"><h2>What it would do</h2>
 <p>It would send <strong>${Number(money.amount) || 0} Vibes</strong> to ${money.to_label || money.to}.</p>
@@ -262,7 +262,7 @@ ${money ? moneyCard : (coding
 <pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre></section>`
             : html`<section class="pa-panel"><h2>${device ? 'Why your agent asks' : 'What it would do'}</h2><p>${device ? (p && p.why || a.summary) : a.summary}</p>
 ${cmd ? html`<p class="pa-cmd-where">${where ? html`On <b>${where}</b>, it runs:` : 'It runs:'}</p><pre class="pa-pre pa-cmd" data-ov-scroll="overlay">${cmd}</pre>${p && p.cwd ? html`<p class="pa-hint">In ${String(p.cwd).slice(0, 300)}</p>` : ''}` : ''}
-<h3 class="pa-sub">The exact request</h3><pre class="pa-pre" data-ov-scroll="overlay">${JSON.stringify(p, null, 2).slice(0, 8000)}</pre></section>`)}
+<h3 class="pa-sub">The exact request</h3><pre class="pa-pre" data-ov-scroll="overlay">${JSON.stringify(p, null, 2).slice(0, a.fabric_reply_key ? undefined : 8000)}</pre></section>`)}
 ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { styles: ['ov-upload.css'], sharedScripts: ['ov-upload.js'] } : {});
     };
     r.get('/me/approvals/:id', async (req, res) => {
