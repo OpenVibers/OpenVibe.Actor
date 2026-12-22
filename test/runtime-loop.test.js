@@ -229,6 +229,75 @@ const runArgs = (m, extra = {}) => ({
         await m.loop.close(out.state);
     });
 
+    // budget-and-settlement (plan 258): a work turn whose reasoning ate its allowance goes through the real models layer
+    // on a stand-in provider. The first call is counted at once; the retry is admitted only on what the budget has left
+    // after it; a retry that fails or is cancelled still settles the first call's cost; nothing is counted twice.
+    const ATE = { text: '', finish: 'length', out: 6024 };
+    async function settled(replies, { budget = 1, signal = undefined } = {}) {
+        const { createModels } = require('../server/runtime/models');
+        const { RATES } = require('../server/agents/catalog');
+        const { priceUsage } = require('../server/agents/providers');
+        const calls = [];
+        const fetchImpl = async (url, opts = {}) => {
+            if (String(url).endsWith('/models')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 'gpt-5.1' }] }) };
+            const body = JSON.parse(opts.body);
+            calls.push(body);
+            let r = replies[Math.min(calls.length - 1, replies.length - 1)];
+            if (typeof r === 'function') r = await r();
+            if (r.status) return { ok: false, status: r.status, headers: { get: () => null }, text: async () => '{"error":{"message":"upstream broke"}}', json: async () => ({ error: { message: 'upstream broke' } }) };
+            const j = { model: body.model, choices: [{ message: { role: 'assistant', content: r.text }, finish_reason: r.finish }], usage: { prompt_tokens: 1000, completion_tokens: r.out } };
+            return { ok: true, status: 200, text: async () => JSON.stringify(j), json: async () => j };
+        };
+        const env = { NODE_ENV: 'test', ACTOR_OPENAI_API_KEY: 'oa', ACTOR_OPENAI_BASE_URL: 'https://openai.test/v1' };
+        const real = createModels({ config: configLib.load(env), rates: RATES, fetchImpl, log: { warn() {}, log() {} } });
+        await real.warm();
+        const rates = real.resolve('smart').rates;
+        const fast = { kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the facts', 'their sources'], derive: [] }, assumptions: [], steps: [{ goal: 'Find the facts' }, { goal: 'Answer the person' }] };
+        // The understand and plan passes are free stand-ins; every other turn is the real layer on the smart tier.
+        const models = {
+            resolve: (tier) => ({ tier, provider: 'openai', model: 'gpt-5.1', family: 'openai', available: true }),
+            chat: (req) => (req.tier === 'fast' ? Promise.resolve({ ...reply({ text: JSON.stringify(fast) }), cost_usd: 0 }) : real.chat({ ...req, tier: 'smart' })),
+        };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' }), models, registry: fakeRegistry(), log: { warn() {}, log() {} } });
+        let spent = 0;
+        const meters = [];
+        const out = await loop.run({
+            task: 'Explain the tides', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ', mode: 'balanced', signal,
+            emit: async () => {}, meter: async (c) => { meters.push(c); spent += Number(c) || 0; }, budgetLeft: () => budget - spent,
+        }).then((o) => ({ ok: o }), (err) => ({ err }));
+        if (out.ok) await loop.close(out.ok.state);
+        return { calls, meters, spent, out, cost: (o) => priceUsage(rates, { input: 1000, output: o }) };
+    }
+
+    await ok('budget-and-settlement: a budget the first call used up admits no retry, and that call is counted once', async () => {
+        const probe = await settled([{ text: 'x', finish: 'stop', out: 6024 }]);
+        const first = probe.cost(6024);
+        const s = await settled([ATE, { text: 'never paid', finish: 'stop', out: 900 }], { budget: first });
+        assert.strictEqual(s.calls.length, 1, 'no second paid call past the budget');
+        assert.ok(Math.abs(s.spent - first) < 1e-12, `the first call counted once: ${s.spent} vs ${first}`);
+    });
+
+    await ok('budget-and-settlement: an admitted retry settles both calls exactly, nothing twice', async () => {
+        const s = await settled([ATE, { text: 'The Moon pulls the sea.', finish: 'stop', out: 900 }]);
+        assert.strictEqual(s.calls.length, 2);
+        assert.strictEqual(s.calls[1].max_completion_tokens, 5000 + 4096 + 1024);
+        const want = s.cost(6024) + s.cost(900);
+        assert.ok(Math.abs(s.spent - want) < 1e-12, `both calls, once: ${s.spent} vs ${want}`);
+        assert.ok(s.out.ok && /Moon/.test(s.out.ok.text));
+    });
+
+    await ok('budget-and-settlement: a retry refused or cancelled still settles the first call\'s cost', async () => {
+        const refused = await settled([ATE, { status: 400 }]);
+        assert.strictEqual(refused.calls.length, 2);
+        assert.ok(refused.out.err, 'the failure reaches the caller');
+        assert.ok(Math.abs(refused.spent - refused.cost(6024)) < 1e-12, `refused: ${refused.spent}`);
+        const ac = new AbortController();
+        const cancelled = await settled([ATE, () => { ac.abort(); const e = new Error('aborted'); e.name = 'AbortError'; throw e; }], { signal: ac.signal });
+        assert.strictEqual(cancelled.calls.length, 2);
+        assert.ok(cancelled.out.err, 'the cancel reaches the caller');
+        assert.ok(Math.abs(cancelled.spent - cancelled.cost(6024)) < 1e-12, `cancelled: ${cancelled.spent}`);
+    });
+
     await ok('reflection before delivery: a draft is challenged, a tool is fetched, the final answer cites it', async () => {
         const m = make({
             smart: [

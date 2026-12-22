@@ -129,7 +129,7 @@ button.sc-btn.sc-primary { border: 0; }
 .tk-state i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .tk-ok { color: var(--success-text, var(--success, #22c55e)); }
 .tk-bad { color: var(--danger-text, var(--danger, #ef4444)); }
-.tk-live, .tk-you { color: var(--accent, #3b82f6); }
+.tk-live, .tk-you, .tk-unfinished { color: var(--accent, #3b82f6); }
 .tk-live i { animation: tk-pulse 1.4s ease-in-out infinite; }
 .tk-you { color: var(--warning-text, var(--warning, #f59e0b)); }
 .tk-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 15px; line-height: 1.4; color: var(--text-primary, #e6edf7); }
@@ -158,7 +158,7 @@ html[data-ov-motion="off"] .tk-row a, html[data-ov-motion="off"] .tk-meter span,
 .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .pill-succeeded { color: var(--success-text, var(--success, #22c55e)); border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent); }
 .pill-failed { color: var(--error-text, var(--error, #ef4444)); border-color: color-mix(in srgb, var(--error, #ef4444) 45%, transparent); }
-.pill-running, .pill-verifying, .pill-queued { color: var(--accent-light, #60a5fa); border-color: color-mix(in srgb, var(--accent, #3b82f6) 45%, transparent); }
+.pill-running, .pill-verifying, .pill-queued, .pill-unfinished { color: var(--accent-light, #60a5fa); border-color: color-mix(in srgb, var(--accent, #3b82f6) 45%, transparent); }
 .chip { padding: 2px 9px; border-radius: 999px; background: var(--bg-card, #131c2e); border: 1px solid var(--border, #1f2d47); font-size: .8rem; color: var(--text-secondary, #96a7c2); }
 .outcome { margin: 0 0 1.6rem; padding: 18px 20px; border-radius: 16px; border: 1px solid var(--border-light, #2c3d5c); background: var(--bg-secondary, #101828); }
 .outcome > h2 { margin: 0 0 .4rem; font-size: 1.15rem; display: flex; align-items: center; gap: 10px; }

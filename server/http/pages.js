@@ -23,6 +23,7 @@ const { foldBlock } = require('../render/short');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const handoffs = require('../tasks/handoff');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -56,11 +57,12 @@ const STATE_KIND = { queued: '', running: 'info', verifying: 'info', succeeded: 
 // Your tasks (2026-11-19): what a row says and how it is tinted, and the filters as [key, label, states].
 const TASK_STATE_WORD = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Cancelled' };
 const ROW_KIND = { queued: 'wait', running: 'live', verifying: 'live', needs_you: 'you', succeeded: 'ok', failed: 'bad', cancelled: 'off' };
+// A run whose Codes hand-off Actor did not see end (tasks/handoff.js) says "Not finished" and is left out of "Done".
 const TASK_FILTERS = [
     ['all', 'All', null],
     ['working', 'Working', ['queued', 'running', 'verifying']],
     ['needs_you', 'Needs you', ['needs_you']],
-    ['done', 'Done', ['succeeded']],
+    ['done', 'Done', ['succeeded'], { finished: true }],
     ['stopped', 'Didn\'t finish', ['failed', 'cancelled']],
 ];
 // What it does for you (the owner, 2026-11-09: the old examples, a flight, a desk, Lisbon, "suck"; lead with work,
@@ -949,7 +951,7 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
         const before = typeof req.query.before === 'string' && TASK_ID.test(req.query.before) ? req.query.before : null;
         const show = TASK_FILTERS.some((f) => f[0] === req.query.show) ? req.query.show : 'all';
         const filter = TASK_FILTERS.find((f) => f[0] === show);
-        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2] });
+        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2], ...(filter[3] || {}) });
         const today = await store.spendToday(s, requesterOf(req));
         const offers = await benchOffers.list(s, requesterOf(req));
         const used = tier.perDayUsd > 0 ? Math.min(100, Math.round((Number(today.usd) / tier.perDayUsd) * 100)) : 0;
@@ -959,7 +961,8 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
             const result = t.result ? (typeof t.result === 'string' ? JSON.parse(t.result) : t.result) : null;
             const agent = result && result.agent ? ((catalog.byId(result.agent) || {}).name || result.agent) : null;
             const cost = t.cost_usd == null ? null : usd(Number(t.cost_usd));
-            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${ROW_KIND[t.state] || 'plain'}"><i aria-hidden="true"></i>${TASK_STATE_WORD[t.state] || t.state}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
+            const unfinished = t.state === 'succeeded' && handoffs.isUnfinished(result);
+            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${unfinished ? 'unfinished' : (ROW_KIND[t.state] || 'plain')}"><i aria-hidden="true"></i>${unfinished ? 'Not finished' : (TASK_STATE_WORD[t.state] || t.state)}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
         });
         // After a Remove: what happened, and the way back.
         const removed = typeof req.query.removed === 'string' && TASK_ID.test(req.query.removed) ? req.query.removed : null;
@@ -1160,7 +1163,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status"><span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
@@ -1189,6 +1192,7 @@ ${open || look ? html`<figure class="last-look" id="last-look"${look ? '' : raw(
 ${waiting ? html`<p class="muted small live-note" id="waiting-note">Waiting for your answer.${actingCard ? '' : ' The task keeps its place and its budget while you decide.'}</p>
 <section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2><div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div><script type="application/json" id="task-events">${raw(JSON.stringify(events.slice(-3000)).replace(/</g, '\\u003c'))}</script></section>` : html`<section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2>
 ${!open && plan ? planCard(plan) : ''}
+${checkStep(t)}
 <div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div>
 ${traceBlock(spans, row.id)}
 <script type="application/json" id="task-events">${raw(JSON.stringify(events.slice(-3000)).replace(/</g, '\\u003c'))}</script>
@@ -1267,7 +1271,7 @@ ${progress ? taskEvents.progressRows(progress).map((row) => html`<p class="${row
         const STATE = { queued: 'Waiting', running: 'Working', verifying: 'Checking', succeeded: 'Done', failed: 'Not finished', cancelled: 'Cancelled' };
         return html`<section class="follow" id="follow-up" aria-labelledby="h-follow">
 <h2 id="h-follow"${follows.length ? '' : raw(' class="sr-only"')}>${follows.length ? 'Follow-ups' : 'Ask a follow-up'}</h2>
-${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> <span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span></li>`)}</ol>` : ''}
+${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> ${f.unfinished === true ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span>`}</li>`)}</ol>` : ''}
 ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 <form method="post" action="/tasks/${row.id}/follow-up" class="follow-form">
 <label for="follow-text" class="sr-only">Ask a follow-up</label>
@@ -1280,6 +1284,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 
     /** The outcome card: the first thing under the task. */
     function outcome(t, row, { acting = false } = {}) {
+        // Work handed to the person's machine that Actor did not see end: its state first, then what Actor answered.
+        if (t.state === 'succeeded' && handoffs.isUnfinished(t.result)) {
+            return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
+        }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
@@ -1323,16 +1331,12 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         const cited = new Set(Array.isArray(result.citations) ? result.citations.map(String) : []);
         const took = t.finished_at && t.created_at ? Date.parse(t.finished_at) - Date.parse(t.created_at) : NaN;
         const claims = Number(checked.claims) || 0;
-        const grounded = Math.min(claims, Number(checked.grounded) || 0);
-        const by = `${modelName(checked.by)}${checked.cross_family ? ', another model family' : ', the same family'}`;
         const confMap = claimConfidences(checked);
-        const conf = checked.confidence || null;
         const left = Math.max(0, (Number(t.budget && t.budget.per_task_usd) || 0) - (Number(t.cost && t.cost.usd) || 0));
         const canChallenge = t.state === 'succeeded' && left >= 0.0015;
         const ext = (a) => (String(a.name || '').split('.').pop() || a.kind || 'file').slice(0, 5).toUpperCase();
         return html`<section class="outcome outcome-ok answer" aria-labelledby="h-answer"><h2 id="h-answer" class="sr-only">Answer</h2>
 <div class="prose">${raw(chipify(markdown(result.answer, { headingOffset: 2 }), evidence, confMap))}</div>
-<p class="checked-line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>
 ${Array.isArray(result.contested) && result.contested.length ? contestedBlock(result.contested, evidence) : ''}
 ${artifacts.length ? html`<div class="files"><h3>Files</h3><ul class="file-grid">${artifacts.map((a) => html`<li class="file-card">
 <a class="fc-preview" href="${a.url}" rel="nofollow noopener" tabindex="-1" aria-hidden="true">${/^image\/(svg\+xml|png|jpe?g|gif|webp)$/.test(a.mime) ? html`<img src="${a.url}" alt="" loading="lazy">` : html`<span class="fc-ext">${ext(a)}</span>`}</a>
@@ -1355,8 +1359,22 @@ ${canChallenge && !e.challenge ? html`<p class="ev-actions"><a class="ev-challen
     }
 
     /**
+     * How the answer was checked: the claims, how many were grounded, and the model that checked them. It is one of the
+     * steps under How it went (plan 62: the answer leads; which model checked it is how it went, not the answer).
+     */
+    function checkStep(t) {
+        if (t.state !== 'succeeded' || !t.result) return '';
+        const checked = t.result.checked || {};
+        const claims = Number(checked.claims) || 0;
+        const grounded = Math.min(claims, Number(checked.grounded) || 0);
+        const by = `${modelName(checked.by)}${checked.cross_family ? ', another model family' : ', the same family'}`;
+        const conf = checked.confidence || null;
+        return html`<p class="checked-line" id="check-step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
+    }
+
+    /**
      * Where the sources disagree (stage V2-7b): each contested claim with its sides, the evidence chips behind each,
-     * and which side the evidence supports better (or that it cannot be settled), in a calm card under the check line.
+     * and which side the evidence supports better (or that it cannot be settled), in a calm card under the answer.
      */
     function contestedBlock(list, evidence) {
         const known = new Set((evidence || []).map((e) => String(e.id)));

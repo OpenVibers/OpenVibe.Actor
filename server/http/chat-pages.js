@@ -32,6 +32,7 @@ const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const { sameOrigin } = require('./principal');
 const looks = require('../agents/looks');
 const inputs = require('../tasks/inputs');
+const handoffs = require('../tasks/handoff');
 const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
@@ -69,7 +70,8 @@ const EVENTS_MAX = 600;       // events per turn the work fold reads
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
 
-/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open }], newest first. */
+/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, unfinished }], newest
+ *  first. unfinished: the newest turn handed work to the person's machine that Actor did not see end (tasks/handoff.js). */
 function chatsOf(rows) {
     const byId = new Map(rows.map((r) => [r.id, r]));
     const rootOf = (row) => {
@@ -80,7 +82,8 @@ function chatsOf(rows) {
     const chats = new Map();
     for (const row of rows) {
         const root = rootOf(row);
-        const c = chats.get(root.id) || { id: root.id, title: clip(root.task, 80), last: root.created_at, turns: 0, open: false };
+        // Rows come newest first, so the row that makes the chat is its newest turn.
+        const c = chats.get(root.id) || { id: root.id, title: clip(root.task, 80), last: root.created_at, turns: 0, open: false, unfinished: row.unfinished === true };
         c.turns += 1;
         if (String(row.created_at) > String(c.last)) c.last = row.created_at;
         if (OPEN.includes(row.state) || row.state === 'needs_you') c.open = true;
@@ -159,7 +162,7 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
 
     async function chatsFor(requester) {
         const rows = await s.db.many(
-            'SELECT id, parent_id, fork_of_step, task, state, created_at FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2',
+            "SELECT id, parent_id, fork_of_step, task, state, created_at, COALESCE(state = 'succeeded' AND result->>'unfinished' = 'true', false) AS unfinished FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2",
             [requester, SIDEBAR_ROWS],
         );
         return chatsOf(rows);
@@ -460,6 +463,13 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         }));
     }
 
+    /** Work handed to the person's machine that Actor did not see end: not finished, with where to follow it. */
+    function unfinishedBlock(result) {
+        if (!handoffs.isUnfinished(result)) return '';
+        return html`<div class="ovt-card is-wait ct-unfinished" role="status"><p><b>Not finished.</b> ${handoffs.words(result.handoff)} Actor has stopped following it here.</p>
+<p><a class="ct-follow" href="${result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></p></div>`;
+    }
+
     function questionBlock(row, events, readOnly = false) {
         const q = [...events].reverse().find((e) => e.kind === 'output' && e.step === 'question');
         if (!q) return html`<div class="ovt-card is-wait"><p><b>Actor is waiting for you.</b></p><p><a href="/tasks/${row.id}?view=details#question">Open the question</a></p></div>`;
@@ -687,7 +697,7 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
         const evs = events || await store.eventsDetailed(s, row.id, 0);
         const open = OPEN.includes(row.state);
         let reply;
-        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${answerBlock(row, t)}`;
+        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
         else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false)}${questionBlock(row, evs, readOnly)}`;
         else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly)}`;
         else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
@@ -721,7 +731,7 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
             newHref: '/chat',
             groups: thread.group(chats, (c) => c.last, now()).map((g) => ({
                 name: g.name,
-                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open })),
+                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open, meta: c.unfinished ? 'Not finished' : '' })),
             })),
             findAction: '/chat',
             // Actor's places as the network sidebar's rows, as Codes' are (kit.sidebar, plan L35). The Console is
@@ -895,7 +905,7 @@ ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to pro
         ? html`<div class="cn-conn-row cn-conn-off"><div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
 <span class="cn-conn-meta">Off for everyone — the owner of this Actor turned it off</span></div></div>`
         : html`<div class="cn-conn-row"><div class="cn-conn-text"><b>${row.name}</b><span>${row.what}</span>
-<span class="cn-conn-meta">${connectors.RISK_WORDS[row.risk] || row.risk}${row.cap != null ? ` · ${row.calls} of ${row.cap} calls used today` : ''}</span></div>
+<span class="cn-conn-meta">${connectors.RISK_WORDS[row.risk] || row.risk}${row.cap != null ? ` · ${row.calls} of ${row.cap} calls used today` : ' · no daily limit'}</span></div>
 <label class="cn-conn-switch cn-conn-hit"><input type="hidden" name="c_${row.id}" value="0">
 <span class="cn-conn-state">${row.enabled ? 'On' : 'Off'}</span>
 <input class="ovk-switch" type="checkbox" role="switch" name="c_${row.id}" value="1"${row.enabled ? raw(' checked') : ''} aria-label="${row.name}"></label></div>`;
