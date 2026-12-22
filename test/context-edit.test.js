@@ -3,6 +3,7 @@
  * Context editing (plan §AD.26, server/runtime/context-edit.js): a long run's model calls are sent older tool results cut
  * to an excerpt, the most recent ones whole; the run's own messages and evidence are never changed.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { contextView } = require('../server/runtime/context-edit');
 
@@ -55,7 +56,7 @@ const asked = (i) => ({ role: 'assistant', content: null, tool_calls: [{ id: `c$
         const r = (x) => ({ message: { role: 'assistant', content: x.text || null, ...(x.tools ? { tool_calls: x.tools } : {}) }, text: x.text || '', toolCalls: x.tools || [], cost_usd: 0.0001, model: 'fake-1', provider: 'fake', usage: { input: 10, output: 10 } });
         const call = (id, args) => ({ id, type: 'function', function: { name: 'read_page', arguments: JSON.stringify(args) } });
         const models = {
-            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }),
             async chat(req) {
                 chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
                 if (req.tier === 'fast') return r({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Read' }, { goal: 'Answer' }] }) });

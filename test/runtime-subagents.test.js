@@ -9,6 +9,7 @@
  *     evidence;
  *   - at most 4 at once; its share of the budget and its cap on model calls stop it.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { createLoop, DELEGATE, MAX_SUB_AGENTS } = require('../server/runtime/loop');
 const { orderTools } = require('../server/runtime/brain/choose');
@@ -33,7 +34,7 @@ function make({ parent, child, mode = 'best', config = {}, budget = 1, stats = n
     let p = 0;
     const c = new Map();
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });

@@ -163,6 +163,25 @@ function parsePin(value) {
     return { provider: text.slice(0, i).trim(), model: text.slice(i + 1).trim() };
 }
 
+/**
+ * A stated card's price for one typical call (2000 tokens in, 500 out, plus its per-call fee), or null when the card
+ * does not state it. Input and output must each be typed as a finite, non-negative number: a missing field is unknown,
+ * never $0, and an explicit 0 is a real zero. A per-call fee, when the card names one, must be such a number too.
+ */
+function statedCardUsd(card) {
+    if (!card || typeof card !== 'object') return null;
+    const rate = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    const input = rate(card.input_usd_per_mtok);
+    const output = rate(card.output_usd_per_mtok);
+    if (input == null || output == null) return null;
+    let perCall = 0;
+    if (card.per_call_usd !== undefined) {
+        perCall = rate(card.per_call_usd);
+        if (perCall == null) return null;
+    }
+    return (input * 2000 + output * 500) / 1e6 + perCall;
+}
+
 const trimSlash = (s) => String(s || '').replace(/\/+$/, '');
 const clip = (s, n) => (String(s || '').length > n ? `${String(s).slice(0, n - 1)}…` : String(s || ''));
 
@@ -952,7 +971,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             // OpenVibe.AI records every call it serves (ai.call.recorded@1) itself: Actor reporting it too would count
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
-            await admitRoute(priceRoute(tier, choice.provider, choice.model || null));
+            await admitRoute(priceOnAi(tier, choice.provider, choice.model || null));
             let r;
             try {
                 r = await chatViaAi({ choice, messages, tools, json, maxTokens, signal, onDelta: watchFirstToken(call, onDelta), policy: policyOf });
@@ -971,7 +990,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
             args.onDelta = watchFirstToken(call, onDelta);
-            await admitRoute(priceRoute(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier)));
+            await admitRoute(priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier)));
             let r;
             try {
                 r = routerOn() && ai.exchangeRouter && !args.target && !args.latency
@@ -986,7 +1005,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 if (own) {
                     // The fallback is a route of its own: priced and admitted before it is sent, never on the strength
                     // of the refused primary. A route the budget cannot pay is not tried.
-                    try { await admitRoute(priceRoute(tier, own.provider, null)); } catch (refused) { failMetered(call, err, signal); throw refused; }
+                    try { await admitRoute(priceOnAi(tier, own.provider, null)); } catch (refused) { failMetered(call, err, signal); throw refused; }
                     try {
                         r = await chatViaAi({ choice: { provider: own.provider, subject: own.subject, model: null }, messages, tools, json, maxTokens, signal, onDelta: args.onDelta, policy: policyOf });
                         endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
@@ -1047,6 +1066,9 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             throw withKnownCost(err, first, room);
         }
         if (!admitted || (signal && signal.aborted)) return { ...first, answer_room: room };
+        // The retry is a call of its own on the same route: in a capped run it is sent only when its stated price still
+        // fits what is left after the first one.
+        try { await admitRoute(priceRoute(tier, d.provider, d.model)); } catch { return { ...first, answer_room: room }; }
         let second;
         try {
             second = await once(raised, now(), taskEnd);
@@ -1073,27 +1095,53 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     function withAdmission(admit, fn) {
         return admissionStore.run(typeof admit === 'function' ? admit : null, fn);
     }
-    const cardUsd = (r) => (((Number(r && r.input_usd_per_mtok) || 0) * 2000) + ((Number(r && r.output_usd_per_mtok) || 0) * 500)) / 1e6 + (Number(r && r.per_call_usd) || 0);
     /**
-     * One route's expected cost: `estimate` from a priced card, or null when nothing here knows its price (unknown is
-     * never free). `free` only for routes known to cost nothing: the person's own computer (link) and a self-hosted
-     * local model whose card is zero.
+     * The card a route is admitted on: only what a person typed. The operator's price first, else the published card,
+     * field by field as cardFor() meters them; a field nobody typed stays absent (unknown), never $0. For the runtime and
+     * compatible endpoints config fills an unset price with 0 for metering, so only the price the operator actually
+     * typed (typed*UsdPerMtok) is stated here.
+     */
+    function statedCard(key) {
+        const base = rates[key] || {};
+        const own = p[key] || {};
+        const typed = (field) => {
+            const t = `typed${field[0].toUpperCase()}${field.slice(1)}`;
+            return Object.prototype.hasOwnProperty.call(own, t) ? own[t] : own[field];
+        };
+        const pick = (ownV, baseV) => (ownV !== undefined && ownV !== null ? ownV : baseV);
+        return {
+            input_usd_per_mtok: pick(typed('inputUsdPerMtok'), base.input_usd_per_mtok),
+            output_usd_per_mtok: pick(typed('outputUsdPerMtok'), base.output_usd_per_mtok),
+            ...(base.per_call_usd !== undefined ? { per_call_usd: base.per_call_usd } : {}),
+        };
+    }
+    /**
+     * A call Actor sends straight to a provider, priced for a capped run: `estimate` from a stated card, or null when
+     * nothing here states it (unknown is never an estimate and never free). `free` only when the stated price is exactly
+     * zero: a card whose input and output were typed as 0 (a self-hosted model). A missing card or field is unknown,
+     * and a capped run does not send it.
      */
     function priceRoute(tier, provider, model) {
-        if (provider === 'link') return { tier, provider, model: model || null, estimate: 0, free: true };
-        if (provider === 'local') {
-            const usd = cardUsd(cardFor('local'));
-            return { tier, provider, model: model || null, estimate: usd, free: usd === 0 };
-        }
-        // A paid provider with no price here (a zero/absent card: the router, an own key we hold no card for, an
-        // unpriced compatible endpoint) is unknown, never free: the caller prices it at the tier's default.
-        const usd = cardUsd(cardFor(provider));
-        return { tier, provider, model: model || null, estimate: usd > 0 ? usd : null, free: false };
+        const at = { tier, provider: provider || null, model: model || null };
+        const usd = provider ? statedCardUsd(statedCard(provider)) : null;
+        if (usd == null) return { ...at, estimate: null, free: false };
+        return { ...at, estimate: usd, free: usd === 0 };
+    }
+    /**
+     * A call OpenVibe.AI serves (the router, Exchange, a person's own key, their computer): AI sets its price after the
+     * call (a router price, an own-key fee), and no card here states it. Actor's card for a provider prices Actor's own
+     * key on that provider, not a person's key through AI, so it is never used for one. Only the person's computer
+     * (link) is stated: it costs nothing. Everything else on AI is unknown until AI states a bounded price for it.
+     */
+    function priceOnAi(tier, provider, model) {
+        const at = { tier, provider: provider || null, model: model || null };
+        if (provider === 'link') return { ...at, estimate: 0, free: true };
+        return { ...at, estimate: null, free: false };
     }
     /** The route chat() takes for this tier and choice (the same branches, in the same order), priced. */
     function routeOf({ tier, choice = null, provider = null, model = null, avoidFamily = null } = {}) {
-        if (choice && choice.provider) return priceRoute(tier, choice.provider, choice.model || null);
-        if (routerOn() || (choice && choice.model && !choice.provider)) return priceRoute(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier));
+        if (choice && choice.provider) return priceOnAi(tier, choice.provider, choice.model || null);
+        if (routerOn() || (choice && choice.model && !choice.provider)) return priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier));
         let d = null;
         try { d = provider && model && PROVIDERS.includes(provider) ? descriptor(tier, provider, model) : resolve(tier, { avoidFamily }); } catch { d = null; }
         if (!d) return { tier, provider: null, model: null, estimate: null, free: false };
@@ -1105,7 +1153,12 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         if (!admit) return;
         let ok = false;
         try { ok = Boolean(await admit(route)); } catch { ok = false; }
-        if (!ok) throw new ModelError(`the task's budget cannot pay for this ${route.tier || ''} call on ${route.provider || 'the model'}`.replace(/\s+/g, ' '), { code: 'actor.budget.exceeded' });
+        if (ok) return;
+        const where = `${route.tier || ''} call on ${route.provider || 'the model'}`.replace(/\s+/g, ' ').trim();
+        const unpriced = route.estimate == null && route.free !== true;
+        throw Object.assign(new ModelError(unpriced
+            ? `the price of this ${where} is not known here, and a task with a budget only sends calls whose price is known`
+            : `the task's budget cannot pay for this ${where}`, { code: 'actor.budget.exceeded' }), { unpriced });
     }
 
     /**
@@ -1172,4 +1225,4 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     };
 }
 
-module.exports = { connect, createModels, reasoningAteAnswer, usableAnswer, answerRoomFor, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
+module.exports = { connect, createModels, statedCardUsd, reasoningAteAnswer, usableAnswer, answerRoomFor, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };

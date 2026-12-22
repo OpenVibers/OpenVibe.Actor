@@ -6,6 +6,7 @@
  * memory, a later task recalls and cites it, a page read in the same run can only produce a suggestion, and a scheduled
  * personal agent runs on the v2 loop with the REMEMBER line turned into a suggestion. Task ends reach Network once.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { testDb } = require('./helpers/db');
@@ -32,7 +33,7 @@ function fakeModels(script) {
     return {
         setScript(next) { turns = next; n = 0; },
         setFail(v) { fail = v; },
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, reason: null }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, reason: null, rates: statedRates(tier) }; },
         async warm() {},
         async chat(req) {
             if (fail) throw new Error('fake model is down');

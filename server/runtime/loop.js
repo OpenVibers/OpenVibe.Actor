@@ -35,7 +35,8 @@ const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
-const { allowedTiers, loadPrior, chooseTier, orderTools, estimateUsd, STEP_KINDS } = require('./brain/choose');
+const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
+const { statedCardUsd } = require('./models');
 const { shortlistTools } = require('./brain/shortlist');
 const { createEscalations } = require('./brain/escalate');
 const { snapshot: snapshotState, restore: restoreState, noteSeen, seenAccount, ownerOf } = require('./checkpoint-state');
@@ -50,6 +51,8 @@ const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are
 const MAX_ANSWER_TOKENS = 5000;
 // "The Day route has not been read yet" (undefined/null are real choices: none / today's default).
 const UNREAD = Symbol('unread');
+// Why a capped run stopped with money left: its next call's price is stated nowhere here.
+const UNPRICED = 'the next model call has no known price, and a task with a budget only sends calls whose price is known';
 const MAX_SUB_AGENTS = 4;
 
 const DELEGATE = Object.freeze({
@@ -511,30 +514,35 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     /**
      * Budget admission (item 98). A route is priced as models prices it (estimateCall: the explicit choice or own key,
-     * the router, a pin, a direct provider; models.chat admits the own-key fallback itself after a 402). A known-free
-     * route (the person's computer, a self-hosted local model) runs even with nothing left and takes no live mean from
-     * any paid history. Every other route needs room: a typed card, else the tier's default, and a live mean can only
-     * raise that estimate (a model id shared by several tiers or providers never makes a call look cheaper). Unknown
-     * cost is never free.
+     * the router, a pin, a direct provider; models.chat admits the own-key fallback itself after a 402). Only a stated
+     * price counts: a route whose price is stated as exactly zero (the person's computer, a self-hosted model typed at
+     * $0) runs even with nothing left and takes no live mean from any paid history; every other route needs its stated
+     * price to fit what is left, and a live mean can only raise it (a model id shared by several tiers or providers
+     * never makes a call look cheaper). A route with no stated price (no card, a missing field) is unknown: under a cap
+     * it is refused whatever is left, never priced at a tier's default and never taken as free.
      */
+    const statedUsd = (route) => (route && typeof route.estimate === 'number' && Number.isFinite(route.estimate) && route.estimate >= 0 ? route.estimate : null);
     async function expectedUsd(route) {
-        const tier = (route && route.tier) || 'smart';
-        let usd = route && route.estimate != null && Number.isFinite(Number(route.estimate)) ? Number(route.estimate) : estimateUsd(tier, {});
+        let usd = statedUsd(route);
+        if (usd == null) return null;
         if (stats && route && route.model) {
             try {
                 const live = await stats.forModel(route.model);
                 if (live && live.meanCostUsd != null && Number(live.meanCostUsd) > usd) usd = Number(live.meanCostUsd);
-            } catch { /* the card estimate stands */ }
+            } catch { /* the stated price stands */ }
         }
         return usd;
     }
+    const knownFree = (route) => Boolean(route && route.free === true && statedUsd(route) === 0);
     async function admits(budgetLeft, route) {
         if (typeof budgetLeft !== 'function') return true;
         const left = Number(budgetLeft());
         if (Number.isNaN(left) || left === Infinity) return true;
-        if (route && route.free === true) return true;
+        if (knownFree(route)) return true;
         if (!(left > 0)) return false;
-        return (await expectedUsd(route)) <= left + 1e-12;
+        const usd = await expectedUsd(route);
+        if (usd == null) return false;
+        return usd <= left + 1e-12;
     }
     /** Every model call of a run — fresh, resumed or forked, and the engine's later revise/escalate — is admitted. */
     const bound = (budgetLeft, fn) => (typeof budgetLeft === 'function' && models && typeof models.withAdmission === 'function'
@@ -550,25 +558,32 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (models && typeof models.estimateCall === 'function') {
+            // The model layer prices its own routes; when it cannot, the price is unknown (never a tier's default).
             try {
                 const r = await models.estimateCall({ tier, choice: c });
                 if (r) return { tier, ...r };
-            } catch { /* priced from the descriptor below */ }
+            } catch { /* unknown below */ }
+            return { tier, provider: null, model: null, estimate: null, free: false };
         }
+        // A model layer with no pricing of its own (a stand-in): the descriptor's card, stated fields only.
         let d = null;
         try { d = models && typeof models.resolve === 'function' ? models.resolve(tier) : null; } catch { d = null; }
-        return { tier, provider: d && d.provider, model: d && d.model, estimate: estimateUsd(tier, { descriptor: d }), free: false };
+        const usd = statedCardUsd(d && d.rates);
+        return { tier, provider: d && d.provider, model: d && d.model, estimate: usd, free: usd === 0 };
     }
     /** Whether a call at `tier` fits what is left, priced on its actual route. */
     async function affordable(state, ctx, tier, choice = UNREAD) {
         if (!ctx.budgetLeft) return true;
-        return admits(ctx.budgetLeft, await routeFor(ctx, tier, choice));
+        const route = await routeFor(ctx, tier, choice);
+        if (await admits(ctx.budgetLeft, route)) return true;
+        // Refused for want of a stated price (not of money): the run says so when it stops.
+        if (state) state.unpriced = statedUsd(route) == null;
+        return false;
     }
     /** Room for another call: money left, or a next route known to cost nothing. */
     async function hasRoom(state, ctx, tier, choice = UNREAD) {
         if (!ctx.budgetLeft || ctx.budgetLeft() > 0) return true;
-        const route = await routeFor(ctx, tier, choice);
-        return Boolean(route && route.free === true);
+        return knownFree(await routeFor(ctx, tier, choice));
     }
 
     /** One model turn. Checks the clock and the budget first; meters its cost after. */
@@ -624,7 +639,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             // The model layer refused a route the budget cannot pay (its own-key fallback included): nothing was sent,
             // and the run ends on its budget exactly as when this turn is refused up front.
-            if (err && err.code === 'actor.budget.exceeded' && !(state.signal && state.signal.aborted)) return null;
+            if (err && err.code === 'actor.budget.exceeded' && !(state.signal && state.signal.aborted)) { state.unpriced = err.unpriced === true; return null; }
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
             throw err;
@@ -799,6 +814,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return { looping, okResults, errorResults, lastTool, parked: state.parked || null };
     }
 
+    /**
+     * A capped run refused its call for want of a stated price, with nothing to deliver yet: it fails and says why,
+     * instead of "succeeding" with an empty answer. With an answer already written, that answer is delivered as when
+     * the money runs out.
+     */
+    function unpricedStop(state) {
+        // A sub-agent stops and hands back what it has; the run it works for decides.
+        if (!state.unpriced || state.depth > 0 || (state.lastText && state.lastText.trim())) return;
+        throw Object.assign(new Error(`This task was not run: ${UNPRICED}.`), { code: 'actor.budget.exceeded', unpriced: true });
+    }
+
     /** The answer the evidence supports, when the budget or the clock says stop. */
     async function forceAnswer(state, ctx, why) {
         state.stopped = why;
@@ -951,6 +977,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         for (;;) {
             if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            state.unpriced = false;   // set again by this step's own admission, if it is refused for want of a price
             if (ctx.day && ctx.day.stepMessages) {
                 const incoming = await ctx.day.stepMessages(ctx.taskId, state.dayMessageIds || []);
                 if (incoming.length) {
@@ -972,10 +999,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 break;
             }
             const tier = await tierFor(state, ctx);
-            if (tier === null) { await answered('the budget cannot pay for another model call'); break; }
+            if (tier === null) { unpricedStop(state); await answered(state.unpriced ? UNPRICED : 'the budget cannot pay for another model call'); break; }
             state.tier = tier;
             const r = await callModel(state, ctx, { tools: state.tools, stepKind: 'work', taskEnd: state.depth === 0 && state.selfReflections >= reflections });
-            if (!r) { await answered('the task reached its budget'); break; }
+            // A call with no stated price is refused under a cap even with money left: say so, not "the budget".
+            if (!r) { unpricedStop(state); await answered(state.unpriced ? UNPRICED : 'the task reached its budget'); break; }
             state.messages.push(r.message);
             if (r.text && r.text.trim()) { state.lastText = r.text.trim(); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
             if (!r.toolCalls || !r.toolCalls.length) {

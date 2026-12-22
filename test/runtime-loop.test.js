@@ -7,6 +7,7 @@
 const assert = require('assert');
 const { createLoop, SYSTEM, withoutMeta, splitCheck } = require('../server/runtime/loop');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 const results = [];
 const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}`); } };
@@ -23,7 +24,7 @@ function fakeModels(smart, fast = null, estimateCall = null) {
     return {
         chats,
         ...(estimateCall ? { estimateCall } : {}),
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             // A snapshot: the loop keeps pushing on its own array, so the request is kept as it was sent.
             chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
@@ -357,13 +358,49 @@ const runArgs = (m, extra = {}) => ({
         const out2 = await link.withChoice(LINK, () => m2.loop.run(runArgs(m2, { budgetLeft: () => 0 })));
         assert.strictEqual(out2.text, 'linked answer', 'the Link route answered with nothing left');
         assert.ok(link.sent.length && link.sent.every((c) => c.route.free), 'every call went out on the free route');
-        // Unknown cost is not free: nothing is sent at $0, and the tier default prices it at $0.005.
+        // Unknown cost is not free: nothing is sent at $0, nor with money left (never priced at a tier default).
         for (const left of [0, 0.005]) {
             const unknown = routedModels({ price: priceOf({ unknown: true }) });
             const m3 = make({ models: unknown, config: NOREFLECT });
-            await m3.loop.run(runArgs(m3, { resume: { state: savedAt('best', true) }, budgetLeft: () => left }));
+            await m3.loop.run(runArgs(m3, { resume: { state: savedAt('best', true) }, budgetLeft: () => left }))
+                .catch((e) => assert.strictEqual(e.code, 'actor.budget.exceeded'));
             assert.deepStrictEqual(unknown.sent, [], `an unknown-cost Best route is not sent with $${left} left`);
         }
+    });
+
+    // Review of 1ac6b436 (money): a capped run sends a call only on a stated price. An unknown price is refused whatever
+    // is left (no tier default, no live mean), the run says why, and a stand-in with no card is unknown too.
+    await ok('unknown-price-with-positive-budget: no call is sent on a route with no stated price, whatever is left', async () => {
+        for (const [name, extra] of [
+            ['fresh', {}],
+            ['resumed', { resume: { state: savedAt('smart', false) } }],
+            ['forked', { fork: { checkpoint: { state: savedAt('smart', false) }, change: { kind: 'tier', tier: 'smart' } } }],
+        ]) {
+            const models = routedModels({ price: priceOf({ unknown: true }) });
+            const m = make({ models, config: NOREFLECT, stats: { forModel: async () => ({ meanCostUsd: 0.0001, n: 20, successRate: 1 }), tools: async () => [] } });
+            // Nothing written yet, so the task fails and says why (not an empty "success", not "the budget ran out").
+            await assert.rejects(m.loop.run(runArgs(m, { budgetLeft: () => 1, ...extra })),
+                (e) => e.code === 'actor.budget.exceeded' && e.unpriced === true && /no known price/.test(e.message), `${name}: refused for its price`);
+            assert.deepStrictEqual(models.sent, [], `${name}: nothing was sent on an unpriced route with $1 left`);
+            assert.strictEqual(m.meters.filter((c) => c > 0).length, 0, `${name}: nothing was metered`);
+        }
+        // The same with a model layer that prices nothing itself: a card with a missing field is unknown, not $0.
+        const bare = make({ smart: [{ text: 'never sent' }], config: NOREFLECT });
+        bare.models.resolve = (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: { input_usd_per_mtok: 1 } });
+        await assert.rejects(bare.loop.run(runArgs(bare, { resume: { state: savedAt('smart', false) }, budgetLeft: () => 1 })), (e) => e.unpriced === true);
+        assert.ok(!bare.models.chats.some((c) => c.tier === 'smart'), 'a card without an output price does not admit a turn');
+        // With an answer already written (a resumed run), that answer is delivered and the stop says the price is unknown.
+        const written = routedModels({ price: priceOf({ unknown: true }) });
+        const m5 = make({ models: written, config: NOREFLECT });
+        const out5 = await m5.loop.run(runArgs(m5, { resume: { state: { ...savedAt('smart', false), lastText: 'What I found so far.' } }, budgetLeft: () => 1 }));
+        assert.deepStrictEqual(written.sent, []);
+        assert.strictEqual(out5.text, 'What I found so far.');
+        assert.match(out5.stopped, /no known price/);
+        // Uncapped, the same unpriced route runs: the rule is the cap's, not a ban on the route.
+        const open = routedModels({ price: priceOf({ unknown: true }), turns: [{ text: 'uncapped answer' }] });
+        const m4 = make({ models: open, config: NOREFLECT });
+        const out4 = await m4.loop.run(runArgs(m4, { resume: { state: savedAt('smart', false) }, budgetLeft: () => Infinity }));
+        assert.strictEqual(out4.text, 'uncapped answer');
     });
 
     await ok('a live mean of a shared model id never makes a paid route look cheaper than its card', async () => {
@@ -424,7 +461,7 @@ const runArgs = (m, extra = {}) => ({
         const fast = { kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the facts', 'their sources'], derive: [] }, assumptions: [], steps: [{ goal: 'Find the facts' }, { goal: 'Answer the person' }] };
         // The understand and plan passes are free stand-ins; every other turn is the real layer on the smart tier.
         const models = {
-            resolve: (tier) => ({ tier, provider: 'openai', model: 'gpt-5.1', family: 'openai', available: true }),
+            resolve: (tier) => ({ tier, provider: 'openai', model: 'gpt-5.1', family: 'openai', available: true, rates }),
             chat: (req) => (req.tier === 'fast' ? Promise.resolve({ ...reply({ text: JSON.stringify(fast) }), cost_usd: 0 }) : real.chat({ ...req, tier: 'smart' })),
         };
         const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' }), models, registry: fakeRegistry(), log: { warn() {}, log() {} } });

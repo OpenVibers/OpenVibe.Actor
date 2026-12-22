@@ -9,6 +9,7 @@
  *   • in a run, the system message carries the brief and the model is offered and can call the tools.
  *   node test/specialist-design.test.js
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { createSpecialists } = require('../server/specialists');
 const engines = require('../server/engines');
@@ -118,7 +119,7 @@ function fakes({ down = false } = {}) {
         const chats = [];
         let n = 0;
         const models = {
-            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }),
             async chat(req) {
                 chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
                 const r = (x) => ({ message: { role: 'assistant', content: x.text || null, ...(x.tools ? { tool_calls: x.tools } : {}) }, text: x.text || '', toolCalls: x.tools || [], cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake' });

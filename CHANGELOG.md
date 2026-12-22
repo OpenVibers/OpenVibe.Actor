@@ -1,6 +1,18 @@
 # Changelog
 
 
+## Unreleased — a capped task sends a call only on a stated price (item 98)
+
+- **Unknown is not an estimate, missing is not free:** every model call of a task's run is admitted on the price its
+  route states. A typed rate card's input and output price (and its per-call fee, when it names one) is a price; a
+  missing card or field is unknown, never $0 and never a tier's default; an explicit 0 is a real zero (a model on the
+  operator's own hardware, the person's own computer). A call at an unknown price is not sent, whatever is left of the
+  budget: a call OpenVibe.AI prices only after it (its router, a person's own key) is unknown here until AI states a
+  bounded price for it, and a runtime or compatible endpoint is unknown until both its prices are typed. A run refused
+  this way with nothing written fails with `actor.budget.exceeded` and says the price is unknown; with an answer already
+  written, that answer is delivered. An answer-room retry is admitted on its own price. Self-hosted: set both
+  `ACTOR_RUNTIME_INPUT_USD_PER_MTOK` and `…_OUTPUT_…` (`selfhost-init` writes 0 for both).
+
 ## Unreleased — room for the answer after the reasoning (plan 258)
 
 - **No empty answers from reasoning:** a model call Actor makes straight to a provider whose reasoning spent its whole

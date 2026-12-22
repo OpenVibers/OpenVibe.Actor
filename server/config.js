@@ -170,12 +170,16 @@ function load(env = process.env) {
             runtime: {
                 url: trim(env.ACTOR_RUNTIME_URL || ''), model: env.ACTOR_RUNTIME_MODEL || '', apiKey: env.ACTOR_RUNTIME_API_KEY || '',
                 inputUsdPerMtok: Math.max(0, num(env.ACTOR_RUNTIME_INPUT_USD_PER_MTOK, 0)), outputUsdPerMtok: Math.max(0, num(env.ACTOR_RUNTIME_OUTPUT_USD_PER_MTOK, 0)),
+                // Only what the operator typed (absent when unset): a capped run never takes an unset price as $0.
+                typedInputUsdPerMtok: optNum(env.ACTOR_RUNTIME_INPUT_USD_PER_MTOK), typedOutputUsdPerMtok: optNum(env.ACTOR_RUNTIME_OUTPUT_USD_PER_MTOK),
             },
             // Any other OpenAI-compatible endpoint (Actor v2, models.js): tiers may name `compatible:<model>`. Empty
             // turns it off. Priced at what the operator says.
             compatible: {
                 baseUrl: trim(env.ACTOR_COMPAT_URL || ''), apiKey: env.ACTOR_COMPAT_API_KEY || '', model: env.ACTOR_COMPAT_MODEL || '',
                 inputUsdPerMtok: Math.max(0, num(env.ACTOR_COMPAT_INPUT_USD_PER_MTOK, 0)), outputUsdPerMtok: Math.max(0, num(env.ACTOR_COMPAT_OUTPUT_USD_PER_MTOK, 0)),
+                // Only what the operator typed (absent when unset): a capped run never takes an unset price as $0.
+                typedInputUsdPerMtok: optNum(env.ACTOR_COMPAT_INPUT_USD_PER_MTOK), typedOutputUsdPerMtok: optNum(env.ACTOR_COMPAT_OUTPUT_USD_PER_MTOK),
             },
         },
         // The one agent loop's model tiers (server/runtime/models.js). A tier may be pinned as `provider:model`

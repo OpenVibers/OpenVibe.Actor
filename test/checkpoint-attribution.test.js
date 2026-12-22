@@ -7,6 +7,7 @@
  * The loop runs against a scripted model, a fake registry with one acting tool (send_note) and one read (lookup), and
  * an in-memory checkpoint store that strips secrets the way the sealed one does.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
 const { stripSecrets } = require('../server/runtime/checkpoints');
@@ -30,7 +31,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 function models(script) {
     let n = 0;
     return {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the note'], derive: [] }, assumptions: [], steps: [{ goal: 'Send the note' }, { goal: 'Answer' }] }) });
             const next = script[Math.min(n++, script.length - 1)];
