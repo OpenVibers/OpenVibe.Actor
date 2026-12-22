@@ -1,8 +1,9 @@
 'use strict';
 // The task page v2 (Actor v2, stage V2-5): the answer's citations are chips that open what the tool returned, one calm
-// line says how many claims were checked and by whom, the files are cards (a chart drawn small), the plan shows each
-// step done, in hand or next (and a live task has the card ready for the plan to arrive), the cost is against the
-// budget with the time it took, and the plan updates never split the no-script view into one attempt each.
+// line under How it went says how many claims were checked and by whom (plan 62: not under the answer), the files are
+// cards (a chart drawn small), the plan shows each step done, in hand or next (and a live task has the card ready for
+// the plan to arrive), the cost is against the budget with the time it took, and the plan updates never split the
+// no-script view into one attempt each.
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 
@@ -63,6 +64,12 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await check('one calm check line, files as cards, the cost against the budget and the time it took', async () => {
             const r = await t.get(`/tasks/${created.id}`, { as: kim });
             assert.ok(r.text.includes('Checked: 4 claims, 4 grounded · by DeepSeek Flash, another model family'));
+            // Plan 62: the answer leads on its own; which model checked it is a step of How it went, under the plan.
+            const answer = r.text.slice(r.text.indexOf('id="h-answer"'), r.text.indexOf('</section>', r.text.indexOf('id="h-answer"')));
+            assert.ok(answer.includes('A is cheapest') && !answer.includes('checked-line') && !answer.includes('DeepSeek Flash, another'), 'no check line in the answer');
+            const how = r.text.slice(r.text.indexOf('id="h-how"'));
+            assert.strictEqual((r.text.match(/class="checked-line"/g) || []).length, 1, 'the check is said once');
+            assert.ok(how.indexOf('id="plan-card"') < how.indexOf('id="check-step"') && how.indexOf('id="check-step"') < how.indexOf('id="attempts"'), 'under How it went: the plan, the check, then the steps');
             assert.ok(/<li class="file-card">[\s\S]*?<img src="[^"]+\/files\/art_[^"]+"/.test(r.text), 'the chart is drawn small on its card');
             assert.ok(r.text.includes('Price-per-month.svg'), 'its name, without the runs of dashes a title leaves');
             assert.ok(r.text.includes('<span>$0.01 of $0.05</span>') && /took 1 min 2\d s/.test(r.text), 'the cost against the budget and the time');
