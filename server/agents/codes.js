@@ -13,6 +13,8 @@
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
  * out, the answer says so and links the task's live page; when the task is cancelled, the Codes task is cancelled too.
+ * Actor restarting (an abort with reason 'shutdown') is not a cancel: the machine goes on, and the boot follows the
+ * same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
@@ -176,6 +178,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!TASK_ID.test(String(started.data.task.id))) throw new ProviderError('OpenVibe.Codes answered with no task id', { code: 'actor.agent.failed' });
         let t = started.data.task;
         await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        // The same key answered the task Codes already had: nothing new started, Actor follows that one.
+        if (started.data.created === false) await emit({ step: 'text', text: 'Following the same coding task on your machine: nothing new was started.' });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
@@ -193,7 +197,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
                 }
             }
         } finally {
-            if (signal && signal.aborted && !TERMINAL.has(t.state)) {
+            if (signal && signal.aborted && signal.reason !== 'shutdown' && !TERMINAL.has(t.state)) {
                 await call('POST', `/tasks/${t.id}/cancel`, subject).catch(() => null);
             }
         }

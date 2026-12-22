@@ -1107,6 +1107,9 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
+        // A turn that asked before a coding task is not Done while it waits for the yes (tasks/approval-follow.js).
+        const asking = !shared ? await require('../tasks/approval-follow').followOf(s, row).catch(() => null) : null;
+        const pill = asking && asking.state === 'waiting' ? { cls: 'needs_you', text: 'Waiting for your approval' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1159,7 +1162,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status"><span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}

@@ -106,6 +106,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // The waits (plan A2): the notice and the event of a wait that ended, waiting for the run it
     // resumes. One per task: the task is queued again and the payload is taken when it starts.
     const wakes = new Map();
+    // Approved coding tasks the boot follows again on the person's machine (resumeInterrupted), until each runs.
+    const refollows = new Set();
     let waits = waitsArg;
     // Triggers are created after the engine (they need it to run now); the app sets them once.
     let triggers = triggersArg;
@@ -389,7 +391,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // A resumed task keeps what it already spent; a fork has its own budget from zero (the parent's spend is not its).
         const budget = Number(row.budget_task);
         let spent = resume && resume.state ? Math.max(Number(row.cost_usd) || 0, Number(resume.state.spent) || 0) : (Number(row.cost_usd) || 0);
-        const unrecoverable = (Number(row.resumes) > 0 && !resume) || (row.fork_of_step != null && !resume && !fork);
+        // A coding task the boot follows again has no checkpoint to read: the same Codes task key is its resume.
+        const refollow = refollows.delete(id);
+        const unrecoverable = (Number(row.resumes) > 0 && !resume && !refollow) || (row.fork_of_step != null && !resume && !fork);
         const meter = async (usd) => {
             const v = Number(usd) || 0;
             if (!v) return;
@@ -668,7 +672,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const standaloneRun = !resume && !fork && ['model', 'decisions', 'a2a'].includes(chosenEngine?.kind);
             const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || chosenEngine?.kind === 'harness'));
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
-            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
+            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun && !refollow
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
                 && !(ownWork && budget <= 1e-9);
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
@@ -1205,16 +1209,30 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * Returns { resumed, failed, requeued } for the boot log.
      */
     async function resumeInterrupted() {
-        const rows = await store.openTasks(s);
-        if (!checkpoints || !checkpoints.enabled) {
-            const failed = await store.failInterrupted(s);
-            for (const id of failed) await interrupted(id);
-            return { resumed: [], failed, requeued: [] };
-        }
+        const all = await store.openTasks(s);
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
+        const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
         const resumed = [];
-        const requeued = [];
         const capped = [];
+        const rows = [];
+        for (const row of all) {
+            if (!(await codesStarted(row))) { rows.push(row); continue; }
+            const resumes = Number(row.resumes) || 0;
+            if (resumes >= max) { capped.push(row.id); continue; }
+            await store.updateTask(s, row.id, { state: 'queued', resumes: resumes + 1, finished_at: null });
+            await emit(row.id, { kind: 'state', state: 'queued' });
+            await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text: 'Actor restarted. Your machine went on with the coding task, and Actor follows the same task again.' });
+            refollows.add(row.id);
+            resumed.push(row.id);
+            submit(row.id);
+        }
+        if (!checkpoints || !checkpoints.enabled) {
+            const failed = rows.length ? await store.failInterrupted(s, { ids: rows.map((row) => row.id) }) : [];
+            const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
+            for (const id of [...gone, ...failed]) await interrupted(id);
+            return { resumed, failed: [...gone, ...failed], requeued: [] };
+        }
+        const requeued = [];
         const failed = [];
         for (const row of rows) {
             // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
@@ -1239,11 +1257,24 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             resumed.push(row.id);
             submit(row.id);
         }
-        const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
         const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
         const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
         for (const id of [...gone, ...lost]) await interrupted(id);
         return { resumed, failed: [...gone, ...lost], requeued };
+    }
+
+    /**
+     * An approved coding task that Codes confirmed (its codes.task.start result is in the task's events) is not lost when
+     * Actor restarts: the person's machine goes on. The boot follows it again with the same task key (the Actor task
+     * id), and Codes answers with the task it already has, so nothing starts twice. A task that never reached Codes is
+     * failed as before: a restart never sends work the machine did not already have.
+     */
+    async function codesStarted(row) {
+        if (row.agent !== 'codes' || !['running', 'verifying'].includes(row.state)) return false;
+        if (waits && await waits.hasOpenWait(row.id)) return false;
+        const seen = await s.db.maybe(`SELECT 1 AS ok FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
+            AND body->>'step' = 'tool_result' AND body->>'tool' = 'codes.task.start' LIMIT 1`, [row.id]);
+        return Boolean(seen);
     }
 
     /**

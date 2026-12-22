@@ -35,6 +35,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
 const replay = require('../tasks/replay');
+const approvalFollow = require('../tasks/approval-follow');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
 // Run settings and permission rules (plan 11c): the presets, the files and network defaults, the rule list.
@@ -68,8 +69,9 @@ const EVENTS_MAX = 600;       // events per turn the work fold reads
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
 
-/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open }], newest first. */
-function chatsOf(rows) {
+/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, asks }], newest first.
+ *  `asking` is the turn ids whose coding task waits for the person's yes: their chat is marked as needing them. */
+function chatsOf(rows, asking = new Set()) {
     const byId = new Map(rows.map((r) => [r.id, r]));
     const rootOf = (row) => {
         let cur = row;
@@ -83,6 +85,7 @@ function chatsOf(rows) {
         c.turns += 1;
         if (String(row.created_at) > String(c.last)) c.last = row.created_at;
         if (OPEN.includes(row.state) || row.state === 'needs_you') c.open = true;
+        if (asking.has(row.id)) c.asks = true;
         chats.set(root.id, c);
     }
     return [...chats.values()].sort((a, b) => (String(b.last) > String(a.last) ? 1 : String(b.last) < String(a.last) ? -1 : 0));
@@ -161,7 +164,7 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             'SELECT id, parent_id, fork_of_step, task, state, created_at FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2',
             [requester, SIDEBAR_ROWS],
         );
-        return chatsOf(rows);
+        return chatsOf(rows, await approvalFollow.waitingTurns(s, requester));
     }
 
     /** The turns of the chat through `row`: its follow-up chain up to the first turn, then on through the newest
@@ -459,6 +462,28 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
         }));
     }
 
+    /**
+     * A turn that asked before a coding task on the person's machine (tasks/approval-follow.js): it is not an answer.
+     * It says where the yes stands now, and once approved it links the task that yes started, so a reopened page
+     * follows that same task.
+     */
+    const STARTED_WORD = { queued: 'waiting to start', running: 'working on it', verifying: 'checking the answer', needs_you: 'waiting for you', succeeded: 'done', failed: 'did not finish', cancelled: 'stopped' };
+    function approvalBlock(follow, readOnly = false) {
+        const card = (tone, title, text, link = null) => raw(thread.card({ tone, title, text,
+            html: link && !readOnly ? String(html`<p><a class="ovt-card-btn ct-go" href="${link.href}">${link.label}</a></p>`) : '' }));
+        if (follow.state === 'waiting') {
+            return card('wait', 'Waiting for your approval.', 'The coding task starts on your machine only after your yes. Nothing has run yet.',
+                { href: `/me/approvals/${follow.approval}`, label: 'Review it' });
+        }
+        if (follow.state === 'started') {
+            return card('info', 'Approved.', `The coding task started, and it is ${STARTED_WORD[follow.started.state] || 'working on it'}.`,
+                { href: `/chat/${follow.started.id}`, label: 'Follow it' });
+        }
+        if (follow.state === 'approved') return card('info', 'Approved.', null);
+        if (follow.state === 'declined') return card('info', 'Declined.', 'Nothing ran.');
+        return card('info', 'Expired.', 'Nothing ran. Ask again to start it.');
+    }
+
     function questionBlock(row, events, readOnly = false) {
         const q = [...events].reverse().find((e) => e.kind === 'output' && e.step === 'question');
         if (!q) return html`<div class="ovt-card is-wait"><p><b>Actor is waiting for you.</b></p><p><a href="/tasks/${row.id}?view=details#question">Open the question</a></p></div>`;
@@ -682,7 +707,9 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
         const evs = events || await store.eventsDetailed(s, row.id, 0);
         const open = OPEN.includes(row.state);
         let reply;
-        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${answerBlock(row, t)}`;
+        const follow = row.state === 'succeeded' ? await approvalFollow.followOf(s, row).catch(() => null) : null;
+        if (follow) reply = html`${workBlock(row, evs, false)}${approvalBlock(follow, readOnly)}`;
+        else if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${answerBlock(row, t)}`;
         else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false)}${questionBlock(row, evs, readOnly)}`;
         else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly)}`;
         else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
@@ -716,7 +743,7 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
             newHref: '/chat',
             groups: thread.group(chats, (c) => c.last, now()).map((g) => ({
                 name: g.name,
-                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open })),
+                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open, ...(c.asks && !c.open ? { dot: 'needs' } : {}) })),
             })),
             findAction: '/chat',
             // Actor's places as the network sidebar's rows, as Codes' are (kit.sidebar, plan L35). The Console is
