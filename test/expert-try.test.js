@@ -21,7 +21,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
         await check('an Expert\'s page offers Try it beside Install, and its starters to try', async () => {
             const r = await t.get('/experts/bp_budget_coach');
             assert.strictEqual(r.status, 200);
-            assert.match(r.text, /<form method="post" action="\/experts\/bp_budget_coach\/try"><input type="hidden" name="starter" value="0"><button type="submit" class="ex-btn ex-btn--primary">/);
+            assert.match(r.text, /<form method="post" action="\/experts\/bp_budget_coach\/try"><input type="hidden" name="starter" value="0"><input type="hidden" name="version" value="1"><button type="submit" class="ex-btn ex-btn--primary">/);
             assert.match(r.text, /Try it now/);
             assert.match(r.text, /nothing is installed/);
         });
@@ -34,7 +34,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             assert.match(r.headers.get('location'), /^\/chat\/tsk_/);
             const task = await t.ctx.s.db.maybe('SELECT agent_id, task FROM tasks WHERE id = $1', [taskOf(r.headers.get('location'))]);
             const agent = await t.ctx.s.db.maybe('SELECT * FROM actor_agents WHERE id = $1', [task.agent_id]);
-            assert.strictEqual(agent.trial_of, 'bp_budget_coach');
+            assert.strictEqual(agent.trial_of, 'bp_budget_coach@1', 'a trial is of one version');
             assert.ok(agent.trial_until, 'it says when a fresh one is made');
             assert.deepStrictEqual([agent.apps, agent.computer, agent.memory_scope, agent.level], [[], null, null, 'ask'], 'nothing it may do is granted');
             assert.strictEqual(agent.name, 'Budget coach');
@@ -51,7 +51,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             assert.strictEqual(r.status, 303, r.text.slice(0, 300));
             const task = await t.ctx.s.db.maybe('SELECT agent_id FROM tasks WHERE id = $1', [taskOf(r.headers.get('location'))]);
             assert.strictEqual(task.agent_id, trialId);
-            assert.strictEqual(Number(await t.ctx.s.db.value("SELECT count(*) FROM actor_agents WHERE owner = $1 AND trial_of = 'bp_budget_coach'", [`user:${ada.subject}`])), 1);
+            assert.strictEqual(Number(await t.ctx.s.db.value("SELECT count(*) FROM actor_agents WHERE owner = $1 AND trial_of = 'bp_budget_coach@1'", [`user:${ada.subject}`])), 1);
             await t.waitFor(taskOf(r.headers.get('location')));
         });
 
@@ -61,7 +61,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             assert.strictEqual(r.status, 303, r.text.slice(0, 300));
             const task = await t.ctx.s.db.maybe('SELECT agent_id FROM tasks WHERE id = $1', [taskOf(r.headers.get('location'))]);
             const agent = await t.ctx.s.db.maybe('SELECT instructions, trial_of FROM actor_agents WHERE id = $1', [task.agent_id]);
-            assert.strictEqual(agent.trial_of, 'bp_clip_finder');
+            assert.strictEqual(agent.trial_of, 'bp_clip_finder@1');
             await t.waitFor(taskOf(r.headers.get('location')));
         });
 

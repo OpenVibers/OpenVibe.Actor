@@ -23,6 +23,14 @@ function router(ctx) {
             http.sendProblem(res, err.status, err.code || 'actor.day.invalid', { detail: err.message, ctx: req.ov });
         }
     };
+    // The shared work log (item 84): the person's surface is append-as-person, dispute and settle
+    // (arbitration is the team owner's). Agents append through the module from their runs.
+    const worklog = require('./worklog').createWorklog(ctx);
+    r.get('/worklog', route((owner, req) => worklog.list(owner, req.query.team, { limit: req.query.limit, before: req.query.before })));
+    r.get('/worklog/:id', route((owner, req) => worklog.detail(owner, req.query.team, req.params.id)));
+    r.post('/worklog', route((owner, req) => worklog.append(owner, { team_id: req.body && req.body.team_id, text: req.body && req.body.text }), 201));
+    r.post('/worklog/:id/dispute', route((owner, req) => worklog.dispute(owner, req.body && req.body.team_id, req.params.id)));
+    r.post('/worklog/:id/settle', route((owner, req) => worklog.settle(owner, req.body && req.body.team_id, req.params.id, req.body && req.body.resolution)));
     r.get('/', route((owner) => day.now(owner)));
     r.patch('/', route((owner, req) => day.update(owner, req.body)));
     r.get('/page', route(owner => day.pageData(owner)));

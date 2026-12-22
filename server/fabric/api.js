@@ -69,6 +69,7 @@ function createRoutes(ctx) {
     }));
 
     /** The six report states alone, for a panel that shows the legend before it loads a ticket. */
+    r.get('/:agent/read-accounting', run(req => ctx.fabric.readAccounting(req.principal.requester, req.params.agent)));
     r.get('/:agent/report-states', run(req => ({ agent: req.params.agent, report_states: reportStates() })));
 
     /** The reports behind the six states, ticket by ticket. */
