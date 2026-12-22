@@ -19,7 +19,7 @@
  */
 const levels = require('./levels');
 const soulSdk = require('openvibe-sdk/agents/soul');
-const { classifySoul } = require('./soul-state');
+const { classifySoul, soulForWrite } = require('./soul-state');
 
 const ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ENGINE = ['runtime', 'own-keys', 'open-gpu', 'link'];
@@ -102,11 +102,12 @@ function validate(next, soulExplicit = false) {
     if (!Array.isArray(next.apps) || next.apps.length > 50 || new Set(next.apps).size !== next.apps.length) return 'apps must be an array of at most 50 distinct app ids.';
     if (next.apps.some((a) => typeof a !== 'string' || !APP.test(a))) return 'each app id must be a connect slug.';
     if (next.memory != null && (typeof next.memory !== 'string' || next.memory.length > 100)) return 'memory must be a Memory scope id or null.';
-    // Only a soul being set is validated: an inherited stranded soul never blocks an unrelated edit, and
-    // malformed text is a named 422 here, never a throw.
-    if (soulExplicit && next.soul != null) {
-        const c = classifySoul(next.soul);
-        if (c.state === 'invalid') return c.error;
+    // Only a soul being set is validated: an inherited stranded soul never blocks an unrelated edit. A write
+    // is checked by soulForWrite, not the legacy read classifier: only JSON null clears, and blank text or
+    // the text 'null' is a named 422, never a silent erase.
+    if (soulExplicit) {
+        const w = soulForWrite(next.soul);
+        if (w.error) return w.error;
     }
     if (!levels.LEVELS.includes(next.level)) return `level must be one of ${levels.LEVELS.join(', ')}.`;
     return null;
@@ -182,7 +183,7 @@ async function create(s, config, owner, input, extra = null) {
         extra && extra.voice_author_checked ? true : false,
         extra && extra.voice_source ? extra.voice_source : null,
         JSON.stringify((extra && Array.isArray(extra.suggested_apps) ? extra.suggested_apps : []).slice(0, 50)),
-        next.soul ? JSON.stringify(classifySoul(next.soul).parsed ?? next.soul) : null]);
+        body.soul !== undefined && next.soul !== null ? JSON.stringify(soulForWrite(next.soul).soul) : null]);
     return { row };
 }
 
@@ -223,7 +224,7 @@ async function update(s, config, owner, id, patch) {
         WHERE id=$1 AND owner=$2 RETURNING *`,
     [id, owner, next.name, next.face, next.voice, next.model.engine, next.model.model, next.computer ? JSON.stringify(next.computer) : null,
         JSON.stringify(next.apps), next.memory, next.level, instructions,
-        soulExplicit ? (body.soul == null ? null : JSON.stringify(classifySoul(body.soul).parsed ?? body.soul)) : null,
+        soulExplicit && body.soul !== null ? JSON.stringify(soulForWrite(body.soul).soul) : null,
         s.iso(), soulExplicit]) };
 }
 

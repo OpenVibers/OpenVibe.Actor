@@ -161,6 +161,73 @@ const INSTRUCTIONS = 'Always end with the next stream date. Never volunteer pric
             assert.strictEqual(instructed.status, 200, instructed.text);
             assert.deepEqual((await personal.get(t.ctx.s, owner, id)).soul, GOOD, 'the interleaved repair was not undone by the later unrelated edit');
         });
+
+        await check('only JSON null clears a soul: blank text and the text "null" are refused on every write, never erase', async () => {
+            const stored = async () => t.ctx.s.db.maybe('SELECT soul, jsonb_typeof(soul) AS kind FROM actor_agents WHERE id = $1', [id]);
+            const set = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: GOOD }, headers: SAME });
+            assert.strictEqual(set.status, 200, set.text);
+            for (const empty of ['', '   ', 'null', ' null ']) {
+                const me = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: empty }, headers: SAME });
+                assert.strictEqual(me.status, 422, `/me/agents refuses soul ${JSON.stringify(empty)}: ${me.text}`);
+                const contact = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: empty }, headers: SAME });
+                assert.strictEqual(contact.status, 422, `contacts refuses soul ${JSON.stringify(empty)}: ${contact.text}`);
+                const row = await stored();
+                assert.strictEqual(row.kind, 'object', `the valid soul is still stored after ${JSON.stringify(empty)}`);
+                assert.deepEqual(row.soul, GOOD);
+            }
+            for (const scalar of [42, true, [], '42', '[]']) {
+                const me = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: scalar }, headers: SAME });
+                assert.strictEqual(me.status, 422, `/me/agents refuses soul ${JSON.stringify(scalar)}`);
+                const contact = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: scalar }, headers: SAME });
+                assert.strictEqual(contact.status, 422, `contacts refuses soul ${JSON.stringify(scalar)}`);
+            }
+            assert.deepEqual((await stored()).soul, GOOD, 'no refused write touched the soul');
+
+            // A new agent with a blank soul is refused too, on both APIs, rather than stored as a jsonb string.
+            for (const empty of ['', 'null']) {
+                const me = await post('/api/v1/me/agents', { name: 'Blank', instructions: INSTRUCTIONS, soul: empty });
+                assert.strictEqual(me.status, 422, me.text);
+                const contact = await post('/api/v1/agents', { name: 'Blank', soul: empty });
+                assert.strictEqual(contact.status, 422, contact.text);
+            }
+            assert.strictEqual(Number(await t.ctx.s.db.value("SELECT count(*) FROM actor_agents WHERE owner = $1 AND jsonb_typeof(soul) = 'string'", [owner])), 0,
+                'no soul is ever persisted as a string the API would report as null');
+
+            // JSON null clears: what the API reports is what is stored.
+            const cleared = await t.get(`/api/v1/agents/${id}`, { as: alice, method: 'PATCH', json: { soul: null }, headers: SAME });
+            assert.strictEqual(cleared.status, 200, cleared.text);
+            assert.strictEqual(cleared.json().soul, null);
+            assert.strictEqual((await stored()).soul, null, 'the column is SQL NULL, not a stored string');
+        });
+
+        await check('renaming your first agent through /me/agents or Settings renames your Actor too, stranded soul or not', async () => {
+            await t.get('/api/v1/agents', { as: alice });   // makes the first agent (Vibe)
+            const ensured = await t.get('/api/v1/me/actor', { as: alice });
+            assert.strictEqual(ensured.status, 200, ensured.text);
+            const vibe = await t.ctx.s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND is_vibe', [owner]);
+            assert.ok(vibe, 'fixture: the first agent exists');
+            await t.ctx.s.db.query('UPDATE actor_agents SET soul = $1::jsonb WHERE id = $2',
+                [JSON.stringify({ who: 'A dry, fast producer', dials: { edge: 3 } }), vibe.id]);
+            const actorName = async () => t.ctx.s.db.value('SELECT name FROM actors WHERE owner = $1', [owner]);
+
+            const viaApi = await t.get(`/api/v1/me/agents/${vibe.id}`, { as: alice, method: 'PATCH', json: { name: 'Wren' }, headers: SAME });
+            assert.strictEqual(viaApi.status, 200, viaApi.text);
+            assert.strictEqual(viaApi.json().name, 'Wren');
+            assert.strictEqual(await actorName(), 'Wren', 'the personal API keeps the Actor name in sync');
+
+            const viaSettings = await t.get(`/me/agents/${vibe.id}/edit`, { as: alice, method: 'POST', headers: SAME, form: {
+                name: 'Fern', instructions: vibe.instructions, mode: vibe.mode, budget_per_run_usd: String(vibe.budget_per_run_usd),
+                daily_runs_max: String(vibe.daily_runs_max), schedule: 'off', status: 'active' } });
+            assert.strictEqual(viaSettings.status, 303, viaSettings.text);
+            const after = await t.ctx.s.db.maybe('SELECT name FROM actor_agents WHERE id = $1', [vibe.id]);
+            assert.strictEqual(after.name, 'Fern');
+            assert.strictEqual(await actorName(), 'Fern', 'Settings keeps the Actor name in sync');
+
+            // Another agent's rename leaves the Actor alone.
+            const other = await t.get(`/api/v1/me/agents/${id}`, { as: alice, method: 'PATCH', json: { name: 'Juniper Three' }, headers: SAME });
+            assert.strictEqual(other.status, 200, other.text);
+            assert.strictEqual(await actorName(), 'Fern');
+        });
     } finally {
         await t.close();
     }

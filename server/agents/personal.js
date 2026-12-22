@@ -16,7 +16,7 @@ const MAX_PENDING = 3;   // suggestions waiting for the person, per agent
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SOUL_MD_MAX = 20 * 1024;
 
-const { parseSoul, classifySoul, soulErrorOf: soulError } = require('./soul-state');
+const { parseSoul, classifySoul, soulErrorOf: soulError, soulForWrite } = require('./soul-state');
 /**
  * The stored soul as the prompt may use it (W8): 'ok' renders, 'none' is no soul, and anything else — the
  * stored shape no longer validates after an SDK upgrade, or it cannot even be parsed — is 'invalid' with the
@@ -76,10 +76,12 @@ function validate(input, config, current = null) {
     if (typeof a.name !== 'string' || a.name.trim().length < 1 || a.name.length > 60) return 'name must be 1–60 characters.';
     if (typeof a.instructions !== 'string' || a.instructions.trim().length < 1 || a.instructions.length > 4000) return 'instructions must be 1–4000 characters.';
     // Only a soul being set is validated: a stranded soul inherited from the stored row never blocks an
-    // unrelated edit (instructions, schedule), and repairing one means sending a validated replacement.
-    if (Object.hasOwn(input, 'soul') && a.soul != null) {
-        const c = classifySoul(a.soul);
-        if (c.state === 'invalid') return c.error;
+    // unrelated edit (instructions, schedule), and repairing one means sending a validated replacement. A
+    // write goes through soulForWrite, not the legacy read classifier: only JSON null clears, so blank text
+    // or the text 'null' is refused instead of erasing a valid soul.
+    if (input.soul !== undefined) {
+        const w = soulForWrite(input.soul);
+        if (w.error) return w.error;
     }
     if (!MODES.includes(a.mode)) return 'mode is invalid.';
     if (typeof a.budget_per_run_usd !== 'number' || !Number.isFinite(a.budget_per_run_usd) || a.budget_per_run_usd <= 0 || a.budget_per_run_usd > config.allowance.perTaskUsd) return 'budget_per_run_usd exceeds the per-task allowance or is invalid.';
@@ -122,7 +124,7 @@ async function create(s, config, owner, input) {
         const now = s.iso();
         const row = await s.db.maybe(`INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, schedule_at, schedule_dow, quiet_from, quiet_to, next_run_at, status, created_at, updated_at, send_to_vibe, soul)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17) RETURNING *`,
-        [s.newId('agt'), owner, body.name, body.instructions, body.mode, body.budget_per_run_usd, body.daily_runs_max, body.schedule, body.schedule_at, body.schedule_dow, body.quiet_from, body.quiet_to, nextRun(body, now), body.status, now, body.send_to_vibe, parseSoul(body.soul) ? JSON.stringify(parseSoul(body.soul)) : null]);
+        [s.newId('agt'), owner, body.name, body.instructions, body.mode, body.budget_per_run_usd, body.daily_runs_max, body.schedule, body.schedule_at, body.schedule_dow, body.quiet_from, body.quiet_to, nextRun(body, now), body.status, now, body.send_to_vibe, body.soul != null ? JSON.stringify(soulForWrite(body.soul).soul) : null]);
         return { row: withSoulState(row) };
     });
 }
@@ -134,11 +136,19 @@ async function update(s, config, owner, id, patch) {
     if (invalid) return { error: invalid };
     const a = { ...row, ...patch };
     const at = ['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(patch, k)) ? nextRun(a, s.iso()) : row.next_run_at;
-    const cols = Object.keys(patch);
-    const args = cols.map((k) => (k === 'soul' ? (parseSoul(patch[k]) == null ? null : JSON.stringify(parseSoul(patch[k]))) : patch[k]));
+    // An absent soul (undefined) is no soul edit; a written one is the validated object, and only null clears.
+    const cols = Object.keys(patch).filter((k) => !(k === 'soul' && patch.soul === undefined));
+    const args = cols.map((k) => (k === 'soul' ? (patch.soul === null ? null : JSON.stringify(soulForWrite(patch.soul).soul)) : patch[k]));
     args.push(at, s.iso(), id, owner);
-    const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
-    return { row: withSoulState(updated) };
+    return s.tx(async () => {
+        const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
+        // Your first agent is your Actor (the owner, 11-15): a rename here (this API or Settings) renames the
+        // Actor too, as the contacts API and the Actor's own settings already keep the two names in sync.
+        if (updated && row.is_vibe && Object.hasOwn(patch, 'name') && patch.name !== row.name && patch.name.trim()) {
+            await s.db.query('UPDATE actors SET name=$2, updated_at=$3 WHERE owner=$1', [owner, patch.name.trim(), s.iso()]);
+        }
+        return { row: withSoulState(updated) };
+    });
 }
 
 /**
