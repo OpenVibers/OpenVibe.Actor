@@ -54,6 +54,8 @@ async function mailStub(opts = {}) {
         ownedSenders: new Set(),
         owner: null,
         replyStatus: opts.replyStatus || null,
+        acknowledgements: new Map(),
+        loseReplyAck: false,
     };
     const answer = (inbox) => ({ agent_id: inbox.agent_id, address: inbox.address, owner: inbox.owner, enabled: Boolean(inbox.enabled), changed_at: inbox.changed_at || null });
     const server = http.createServer(async (req, res) => {
@@ -99,12 +101,22 @@ async function mailStub(opts = {}) {
             if (!letter) return send(404, { status: 404, code: 'mail.not_found', detail: 'That message is not here.' });
             const to = String(letter.from[0] || '').toLowerCase();
             const local = /@(openvibe\.email|mask\.openvibe\.email|burn[123]\.openvibe\.email)$/.test(to);
+            if (body?.to && body.to !== to) return send(422, { code: 'mail.reply.recipient' });
+            const key = body?.idempotency_key ? slug + ':' + body.idempotency_key : null;
+            if (key && state.acknowledgements.has(key)) {
+                const remembered = state.acknowledgements.get(key);
+                if (remembered.body !== text) return send(409, { code: 'mail.reply.key_conflict' });
+                return send(200, remembered.answer);
+            }
             if (state.replyStatus) return send(state.replyStatus.status, state.replyStatus.body || { status: state.replyStatus.status, code: state.replyStatus.code, detail: state.replyStatus.detail });
             if (!local && !state.outbound) {
                 return send(409, { sent: false, message_id: null, rfc_message_id: null, reason: OUTBOUND_CLOSED, code: 'mail.outbound_closed' });
             }
             state.sent.push({ route: local ? 'local' : 'relay', to, message: letter, body: body && body.body });
-            return send(200, { sent: true, message_id: null, rfc_message_id: `reply-${state.sent.length}@openvibe.email`, reason: null });
+            const answer = { sent: true, message_id: null, rfc_message_id: `reply-${state.sent.length}@openvibe.email`, reason: null };
+            if (key) state.acknowledgements.set(key, { answer, body: text });
+            if (state.loseReplyAck) { state.loseReplyAck = false; return send(503, { code: 'mail.unreachable' }); }
+            return send(200, answer);
         }
         return send(404, { status: 404, code: 'not_found', detail: 'No such route.' });
     });
@@ -394,6 +406,129 @@ async function runOf(t, messageId) {
                 assert.strictEqual(await runOf(t, 'm-unbound'), null);
                 const page = await t.get(`/me/agents/${agent.id}`, { as: dana });
                 assert.ok(page.text.includes('no agent is bound to answer these letters'));
+            });
+        }
+
+        // ---- durable fabric Mail: real approval/store, inert HTTP receiver and synthetic letters ----------------
+        {
+            mail.state.outbound = true;
+            const sentBefore = mail.state.sent.length;
+            const args = { owner, agentId: agent.id, agentName: 'helper', peer: 'stranger@example.com',
+                messageId: 'm-fabric-1', inboxId: inbox.id, subject: 'A letter for you', text: 'Fabric answer',
+                key: `${agent.id}:reply:fabric:first` };
+            const askFor = (req) => t.ctx.agentMail.fabricReply(req);
+            const row = (id) => approvals.get(t.ctx.s, owner, id);
+            const approve = (id) => approvals.decide(t.ctx, owner, id, 'approve', { idempotent: true });
+            const postBodies = () => mail.calls.filter(c => c.method === 'POST' && c.url.endsWith('/reply')).map(c => c.body);
+            mail.state.letters.set(args.messageId, letter(dana, { inbox, messageId: args.messageId, from: args.peer }));
+
+            await ok('approval write outage creates no partial reply or phantom approval; same-work retry creates one', async () => {
+                const db = t.ctx.s.db, maybe = db.maybe;
+                db.maybe = function (sql, ...params) {
+                    if (sql.includes('INSERT INTO actor_approvals')) throw new Error('fixture approval store unavailable');
+                    return maybe.call(this, sql, ...params);
+                };
+                try { await assert.rejects(() => askFor(args), /fixture approval store unavailable/); }
+                finally { db.maybe = maybe; }
+                assert.equal(await db.maybe('SELECT id FROM actor_approvals WHERE fabric_reply_key = $1', [args.key]), null);
+                assert.equal(await runOf(t, args.messageId), null);
+                assert.equal(mail.state.sent.length, sentBefore);
+            });
+            const [first, same] = await Promise.all([askFor(args), askFor(args)]);
+            const secondArgs = { ...args, key: `${agent.id}:reply:fabric:second`, text: 'A different reply to this same letter' };
+            const second = await askFor(secondArgs);
+            await ok('one keyed approval under parallel retries, distinct drafts per letter, no unapproved send', async () => {
+                assert.equal(first.awaiting, true);
+                assert.equal(same.approvalId, first.approvalId);
+                assert.notEqual(second.approvalId, first.approvalId);
+                for (const [ask, input] of [[first, args], [second, secondArgs]]) {
+                    const stored = await row(ask.approvalId);
+                    assert.equal(stored.state, 'pending');
+                    assert.equal(stored.kind, 'send');
+                    assert.equal(stored.fabric_reply_key, input.key);
+                    assert.equal(stored.payload.draft, input.text);
+                    assert.equal(stored.payload.to, input.peer);
+                }
+                assert.equal((await askFor({ ...args, text: 'Not the stored draft' })).out.status, 409);
+                assert.equal(mail.state.sent.length, sentBefore);
+            });
+
+            await ok('closed delivery, a transient refusal and a lost acknowledgement all retain the exact request', async () => {
+                mail.state.outbound = false;
+                const callsBefore = postBodies().length;
+                const closed = await approve(first.approvalId);
+                assert.equal(closed.waiting, true);
+                assert.equal(postBodies().length, callsBefore);
+                assert.equal((await row(first.approvalId)).state, 'pending');
+                mail.state.outbound = true;
+
+                mail.state.replyStatus = { status: 503 };
+                try {
+                    const failed = await approve(first.approvalId);
+                    assert.equal(failed.pending, true);
+                    assert.equal((await row(first.approvalId)).state, 'pending');
+                    assert.equal(mail.state.sent.length, sentBefore);
+                } finally { mail.state.replyStatus = null; }
+
+                mail.state.loseReplyAck = true;
+                const lost = await approve(first.approvalId);
+                assert.equal(lost.pending, true);
+                assert.equal((await row(first.approvalId)).state, 'pending');
+                assert.equal(mail.state.sent.length, sentBefore + 1);
+                const [retry, parallel] = await Promise.all([approve(first.approvalId), approve(first.approvalId)]);
+                assert.equal(retry.row.state, 'approved');
+                assert.equal(parallel.row.state, 'approved');
+                assert.equal(mail.state.sent.length, sentBefore + 1);
+                const sentAttempts = postBodies().filter(p => p.idempotency_key === args.key);
+                assert.equal(sentAttempts.length, 3);
+                for (const attempt of sentAttempts) assert.deepEqual(attempt, { message_id: args.messageId, to: args.peer, body: args.text, idempotency_key: args.key });
+                assert.deepEqual(await askFor(args), { sent: true, repeated: true });
+                assert.equal((await row(second.approvalId)).state, 'pending');
+            });
+
+            await ok('declining or expiring one draft cannot send it or authorize a different one', async () => {
+                const declines = await approvals.decide(t.ctx, owner, second.approvalId, 'decline');
+                assert.equal(declines.row.state, 'declined');
+                assert.equal((await askFor(secondArgs)).out.status, 403);
+                assert.equal((await approve(second.approvalId)).row.state, 'declined');
+                const thirdArgs = { ...args, key: `${agent.id}:reply:fabric:expiry`, text: 'The expired draft' };
+                const third = await askFor(thirdArgs);
+                await t.ctx.s.db.query("UPDATE actor_approvals SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = $1", [third.approvalId]);
+                assert.equal((await approve(third.approvalId)).row.state, 'expired');
+                assert.equal((await askFor(thirdArgs)).out.status, 403);
+                assert.equal(mail.state.sent.length, sentBefore + 1);
+            });
+
+            await ok('the owner can see the entire draft and a different approved reply is delivered separately', async () => {
+                const long = { ...args, key: `${agent.id}:reply:fabric:long`, text: `${'字'.repeat(9700)}last Fabric draft line` };
+                const preview = await askFor(long);
+                const card = await t.get(`/me/approvals/${preview.approvalId}`, { as: dana });
+                assert.equal(card.status, 200);
+                assert.ok(card.text.includes('last Fabric draft line'), 'the entire capped reply must be available before approval');
+                assert.ok(card.text.includes('Approve and send'), 'the owner is about to send that exact draft');
+                const signedOut = await t.get(`/me/approvals/${preview.approvalId}`);
+                assert.ok(!signedOut.text.includes('last Fabric draft line'), 'signed out readers do not see the draft');
+                assert.equal((await approve(preview.approvalId)).row.state, 'approved');
+                assert.equal(mail.state.sent.length, sentBefore + 2);
+                assert.equal(mail.state.sent.at(-1).body, long.text);
+                assert.equal(mail.state.sent.at(-1).to, long.peer);
+            });
+
+            await ok('local domain membership cannot bypass consent; Mail-verified own recipient sends on the same key', async () => {
+                const local = { ...args, peer: 'neighbor@openvibe.email', messageId: 'm-fabric-local',
+                    key: `${agent.id}:reply:fabric:local`, text: 'Neighbor draft' };
+                mail.state.letters.set(local.messageId, letter(dana, { inbox, messageId: local.messageId, from: local.peer }));
+                const pending = await askFor(local);
+                assert.equal(pending.awaiting, true);
+                assert.equal(mail.state.sent.length, sentBefore + 2);
+                const own = { ...args, peer: 'dana@openvibe.email', messageId: 'm-fabric-own', key: `${agent.id}:reply:fabric:own` };
+                mail.state.ownedSenders.add(own.peer);
+                mail.state.letters.set(own.messageId, letter(dana, { inbox, messageId: own.messageId, from: own.peer }));
+                assert.equal((await askFor(own)).sent, true);
+                assert.equal((await askFor(own)).sent, true);
+                assert.equal(mail.state.sent.length, sentBefore + 3);
+                assert.equal(mail.state.sent.at(-1).to, own.peer);
+                assert.equal(await t.ctx.s.db.maybe('SELECT id FROM actor_approvals WHERE fabric_reply_key = $1', [own.key]), null);
             });
         }
     } finally {
