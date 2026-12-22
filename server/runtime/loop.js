@@ -520,6 +520,16 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // the run's own messages and evidence stay whole.
         const view = contextView(state.messages, contextOpts);
         if (view.cleared) state.contextSaved = { cuts: ((state.contextSaved && state.contextSaved.cuts) || 0) + view.cleared, chars: ((state.contextSaved && state.contextSaved.chars) || 0) + view.savedChars };
+        // A call whose reasoning ate its allowance may be made once more with room for the answer (plan 258). The first
+        // call is paid by then: it is counted at once, and the retry is admitted only when the budget has something
+        // left after it (the same rule as this turn's own admission above).
+        let metered = 0;
+        const admit = async ({ cost_usd: usd }) => {
+            const v = Number(usd) || 0;
+            if (v > 0) { await ctx.meter(v); metered += v; }
+            if (state.signal && state.signal.aborted) return false;
+            return !ctx.budgetLeft || ctx.budgetLeft() > 0;
+        };
         let r;
         try {
             r = await chatForDay(ctx, {
@@ -528,6 +538,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 tools: defs && defs.length ? defs : null,
                 maxTokens: MAX_ANSWER_TOKENS,
                 signal: state.signal,
+                admit,
                 ...(onDelta ? { onDelta } : {}),
                 // A routine's run may wait (plan BA): the class it asks AI's router for, when the caller named one.
                 ...(ctx.latency ? { latency: ctx.latency } : {}),
@@ -535,12 +546,19 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 ...(taskEnd ? { taskEnd: true } : {}),
             });
         } catch (err) {
+            // A retry that failed (a refusal, a timeout, a cancel) still names what the first call cost: count what is
+            // not counted yet, so the task settles every known cost.
+            const known = Number(err && err.cost_usd) || 0;
+            if (known > metered) {
+                try { await ctx.meter(known - metered); metered = known; } catch (e) { if (log && log.warn) log.warn('[Actor] a failed call\'s cost was not metered:', (e && e.message) || e); }
+            }
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
             throw err;
         }
         await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, result: r, step: state.calls + 1 });
-        await ctx.meter(r.cost_usd);
+        // What the admission already counted is not counted twice.
+        await ctx.meter(metered ? Math.max(0, (Number(r.cost_usd) || 0) - metered) : r.cost_usd);
         if (state.brain) { state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: true }); state.brain.tiers.add(state.tier); }
         state.model = r.model;
         state.family = r.family;
