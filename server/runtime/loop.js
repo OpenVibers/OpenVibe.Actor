@@ -216,6 +216,18 @@ function withoutMeta(text) {
     return parts.join('\n\n');
 }
 
+/**
+ * A person's edit of the plan's steps (plan 247): the steps already done stay as they were; the rest become the
+ * person's lines, in their order, the first of them in hand. Null when nothing is left to do.
+ */
+const MAX_EDITED_STEPS = 6;
+function editedSteps(steps, text) {
+    const list = String(text == null ? '' : text).split(/\n+/).map((l) => clip(l.replace(/^\s*(?:[-*·•]|\d+[.)])\s*/, '').trim(), 200)).filter(Boolean).slice(0, MAX_EDITED_STEPS);
+    if (!list.length) return null;
+    const done = (Array.isArray(steps) ? steps : []).filter((st) => st && st.state === 'done');
+    return [...done, ...list.map((goal, i) => ({ goal, state: i === 0 ? 'active' : 'pending' }))];
+}
+
 function planText(plan, brain = null) {
     const lines = [];
     if (plan.assumptions.length) lines.push(`Assumptions: ${plan.assumptions.join('; ')}`);
@@ -495,6 +507,26 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (text === state.lastPlanText) return Promise.resolve();
         state.lastPlanText = text;
         return ctx.emit({ step: 'plan', text });
+    }
+
+    /** The person's step edit on the live page: a follow-up turn in this run, and the plan the page shows. */
+    async function applySteps(state, ctx, text) {
+        const steps = editedSteps(state.plan.steps, text);
+        if (!steps) return { ok: false, reason: 'no steps were given' };
+        const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
+        state.plan.steps = steps;
+        state.plan.quick = false;
+        // Heard at the start of the next turn (like steering words), never between a tool call and its result.
+        state.planNote = `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n${todo.join('\n')}`;
+        await emitPlan(state, ctx);
+        return { ok: true, steps: state.plan.steps };
+    }
+    /** What the engine queued before the run's handlers existed: assumption edits (text) and step edits ({ steps }). */
+    async function drainEdits(control, state, ctx, applyAssumptions) {
+        for (const p of control.pending.splice(0)) {
+            if (p && typeof p === 'object') await applySteps(state, ctx, p.steps);
+            else await applyAssumptions(p);
+        }
     }
 
     /** The next sub-goal the progress ledger names: the plan's step in hand, else the last thing the model said it does. */
@@ -855,6 +887,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     await saveCheckpoint(state, ctx);
                 }
             }
+            if (state.planNote) { state.messages.push({ role: 'user', content: state.planNote }); delete state.planNote; }
             if (state.steers && state.steers.length) {
                 const said = state.steers.splice(0);
                 state.messages.push({ role: 'user', content: `While you work, the person says: ${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
@@ -1288,9 +1321,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 };
                 control.pending = Array.isArray(control.pending) ? control.pending : [];
                 control.assume = applyAssumptions;
+                control.editSteps = (text) => applySteps(state, ctx, text);
                 control.steer = steerOf(state, ctx);
                 control.plan = () => state.plan;
-                for (const text of control.pending.splice(0)) await applyAssumptions(text);
+                await drainEdits(control, state, ctx, applyAssumptions);
             }
         } catch (err) {
             await close(state).catch(() => {});
@@ -1387,6 +1421,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (control && typeof control === 'object') {
             control.pending = Array.isArray(control.pending) ? control.pending : [];
             control.assume = async (text) => { control.pending.push(String(text == null ? '' : text)); return { ok: true, queued: true }; };
+            control.editSteps = async (text) => { control.pending.push({ steps: String(text == null ? '' : text) }); return { ok: true, queued: true }; };
             control.steer = steerOf(state, ctx);
         }
         try {
@@ -1480,8 +1515,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     return { ok: true, assumptions: state.plan.assumptions };
                 };
                 control.assume = applyAssumptions;
+                control.editSteps = (text) => applySteps(state, ctx, text);
                 control.plan = () => state.plan;
-                for (const text of control.pending.splice(0)) await applyAssumptions(text);
+                await drainEdits(control, state, ctx, applyAssumptions);
             }
             // Read from config each run so a test (or an operator's change) takes effect without rebuilding the loop.
             const maxSelf = config.loop && config.loop.selfReflections != null ? config.loop.selfReflections : selfReflections;
@@ -1588,4 +1624,4 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     return { run, revise, escalate, close, planText, SYSTEM };
 }
 
-module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, editedSteps, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };

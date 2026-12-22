@@ -311,6 +311,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return await control.assume(text);
     }
 
+    /** A step edit on a live task's page (plan 247): the steps still to do become the person's, in the same run. */
+    async function editSteps(id, text) {
+        const control = controls.get(id);
+        if (!control || typeof control.editSteps !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        return await control.editSteps(text);
+    }
+
     /** Words for a running task (the chat's composer while it works): the run hears them at its next turn. */
     async function steer(id, text) {
         const control = controls.get(id);
@@ -792,6 +799,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const control = { pending: [] };
                 control.assume = async (text) => {
                     control.pending.push(String(text == null ? '' : text).slice(0, 2000));
+                    if (control.pending.length > 5) control.pending.shift();
+                    return { ok: true, queued: true };
+                };
+                control.editSteps = async (text) => {
+                    control.pending.push({ steps: String(text == null ? '' : text).slice(0, 2000) });
                     if (control.pending.length > 5) control.pending.shift();
                     return { ok: true, queued: true };
                 };
@@ -1298,7 +1310,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

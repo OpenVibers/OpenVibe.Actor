@@ -30,6 +30,7 @@ const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
+const { MAX_EDITED_STEPS } = require('../runtime/loop');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
@@ -838,6 +839,20 @@ ${raw(foldBlock({
         return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?assume=gone'}#plan-card`);
     });
 
+    // The plan's steps still to do are the person's too (plan 247): done steps stay; the run hears the new list.
+    r.post('/tasks/:id/steps', require('express').urlencoded({ extended: false, limit: '32kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A step edit must come from openvibe.actor itself.');
+        const row = await store.getTask(s, req.params.id);
+        if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        if (!OPEN_STATES.includes(row.state)) return res.redirect(303, `/tasks/${row.id}`);
+        const raw = req.body && req.body.steps;
+        const text = String(Array.isArray(raw) ? raw[0] : raw || '').slice(0, 2000);
+        const out = await engine.editSteps(row.id, text);
+        return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?steps=gone'}#plan-card`);
+    });
+
     /** The evidence item and the claim a Challenge would re-check, from a finished task's result. */
     function challengeTarget(result, ev) {
         const evidence = Array.isArray(result && result.evidence) ? result.evidence : [];
@@ -1121,7 +1136,8 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
-        const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
+        const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.'
+            : req.query.steps === 'gone' ? 'Those steps could not be changed: write at least one, while the task is running.' : null;
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
         const kind = cls ? CLASS_TEXT[cls[1]] || cls[1] : null;
         const desk = !shared && open ? store.deskFrom(events) : null;
@@ -1248,7 +1264,15 @@ ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumpt
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
 <button class="sc-btn" type="submit">Update assumptions</button>
-</form>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
+</form>
+<details class="steps-edit" id="steps-edit">
+<summary>Change the steps</summary>
+<form method="post" action="/tasks/${opts.taskId}/steps" class="assume-form">
+<label for="steps-text">Steps still to do, one per line (up to ${MAX_EDITED_STEPS}). Done steps stay.</label>
+<textarea id="steps-text" name="steps" rows="4" maxlength="2000">${steps.filter((st) => st.state !== 'done').map((st) => st.goal).join('\n')}</textarea>
+<button class="sc-btn" type="submit">Update steps</button>
+</form>
+</details>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
 <div class="plan-ledger" id="plan-ledger"${ledger || progress ? '' : raw(' hidden')}>
 ${ledger ? html`<p><b>Given:</b> ${ledger.given.length ? ledger.given.join('; ') : 'none'}</p>
 <p><b>To find:</b> ${ledger.lookup.length ? ledger.lookup.join('; ') : 'none'}</p>
