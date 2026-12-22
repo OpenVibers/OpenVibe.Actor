@@ -13,6 +13,7 @@
 (function () {
     'use strict';
     var streams = [];
+    var canvasOwner = null, canvasObserver = null;
 
     // The person's own timezone, for a trigger made in the chat: the browser knows it, the server should not guess.
     // A cookie, not a token or a task field; the parser still refuses a zone Node does not know and asks instead.
@@ -23,6 +24,11 @@
 
     function start() {
         var chat = document.querySelector('.chat');
+        if (chat !== canvasOwner) {
+            if (canvasObserver) canvasObserver.disconnect();
+            canvasObserver = null;
+            canvasOwner = chat;
+        }
         if (!chat || chat.dataset.ready) return;
         chat.dataset.ready = '1';
         // Composer v2 (openvibe-shared 4.215.0, the agent preset): the server renders a plain form for a browser without
@@ -59,6 +65,11 @@
             var word = n + (n === 1 ? ' item' : ' items');
             chat.querySelectorAll('[data-cc-canvas-count]').forEach(function (el) { el.textContent = word; });
         }
+        function updateCanvasRail(box) {
+            var el = box.matches('[data-ov-scroll]') ? box : box.querySelector('.cc-canvas-body[data-ov-scroll]');
+            var rail = el && window.OpenVibeScroll && window.OpenVibeScroll.handleOf(el);
+            if (rail) rail.update();
+        }
         function paintCanvas(doc) {
             if (!doc || !window.OVCanvas) return;
             chat.querySelectorAll('[data-cc-canvas]').forEach(function (box) {
@@ -67,6 +78,7 @@
                     onAsk: function (label) { canvasAsk(doc, label); },
                     onCheck: function (blockId, itemId, done) { canvasCheck(doc, blockId, itemId, done); },
                 });
+                updateCanvasRail(box);
             });
             canvasCount(Array.isArray(doc.blocks) ? doc.blocks.length : 0);
             canvasVersion = Number(doc.version) || canvasVersion;
@@ -127,6 +139,22 @@
             var first = null;
             chat.querySelectorAll('[data-cc-canvas]').forEach(function (box) { if (!first) first = canvasDocOf(box); });
             if (first) paintCanvas(first);
+            // Shared observes the fixed-size scrollport, not nested Canvas content. A live revision or
+            // a late image can resize the content without resizing that scrollport.
+            if (first && typeof ResizeObserver === 'function') {
+                canvasObserver = new ResizeObserver(function (entries) {
+                    // Updating the rail measures and writes layout; leave the ResizeObserver delivery
+                    // frame so resizing a revealed fold never feeds back into the same observation.
+                    requestAnimationFrame(function () {
+                        if (!chat.isConnected) return;
+                        entries.forEach(function (entry) {
+                            var box = entry.target.closest('[data-cc-canvas]');
+                            if (box && chat.contains(box)) updateCanvasRail(box);
+                        });
+                    });
+                });
+                chat.querySelectorAll('[data-cc-canvas-host]').forEach(function (host) { canvasObserver.observe(host); });
+            }
             // Closed first (the bar is one 44 px line); the person's choice is kept per thread for this visit, so
             // a reload does not reopen what they closed or close what they opened.
             var folds = chat.querySelectorAll('.cc-canvas-phone');
@@ -135,6 +163,7 @@
                 try { if (window.sessionStorage && sessionStorage.getItem(key) === '1') box.open = true; } catch (e) { /* private mode */ }
                 box.addEventListener('toggle', function () {
                     try { if (window.sessionStorage) sessionStorage.setItem(key, box.open ? '1' : '0'); } catch (e) { /* private mode */ }
+                    updateCanvasRail(box);
                 });
             });
         })();
