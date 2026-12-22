@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — reopen a closed desk view (plan 129, undo close)
+
+- **Reopen:** closing the desk viewer (Close or Escape) never closed the desk, but it left no way back to it, and a
+  person who closed it while driving left Actor waiting with nothing on screen to say so. Now a small bar offers
+  **Reopen**, which brings the same desk back in the same hands: still driving (without a second take-over step on the
+  task) or watching. Closed while driving, the bar says Actor waits and stays until used; closed while watching, it
+  goes after 10 seconds. Stop offers nothing to reopen, and a desk that ended meanwhile says so.
+
 ## Unreleased — a notice wears the agent's face (plan §AB.31)
 
 - **The agent on a notification:** every notice Actor sends to the Network (a step only the person can do, a task that

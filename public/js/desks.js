@@ -22,6 +22,8 @@
     var seen = new WeakSet();
     var streams = new WeakMap();   // tile → { live, frame, timer, visible, paused, blob }
     var viewer = null;
+    var closed = null;      // the view the person just closed: { task, desk, control, teach }, for Reopen (undo close)
+    var reopenBar = null;
 
     function taskOf(el) { return el.getAttribute('data-task'); }
     function deskIdOf(el) { return el.getAttribute('data-desk'); }
@@ -159,6 +161,7 @@
         var task = taskOf(tile);
         var desk = deskIdOf(tile);
         if (!task || !desk) return;
+        hideReopen();
         var v = ensureViewer();
         v.hidden = false;
         v.dataset.task = task; v.dataset.desk = desk;
@@ -243,7 +246,7 @@
             + '<aside class="ct-viewer-side" data-ov-scroll="overlay" tabindex="0" aria-label="What Actor is doing"><h2>What Actor is doing</h2><div data-ct-viewer-steps></div></aside>'
             + '<div class="ct-viewer-bar"><p class="ct-viewer-hint" data-ct-viewer-hint></p><button type="button" class="is-primary" data-ct-viewer-take>Take over</button><button type="button" data-ct-viewer-pause>Pause</button><button type="button" data-ct-viewer-hand hidden>Hand back</button><button type="button" class="ct-viewer-private" data-ct-viewer-private aria-pressed="false" hidden title="What you type now is not kept: for a password or a code">Private typing</button><button type="button" data-ct-viewer-stop>Stop</button><button type="button" data-ct-viewer-close>Close</button><div class="ct-viewer-note" data-ct-viewer-note hidden><input type="text" maxlength="1000" placeholder="A note for Actor, optional" data-ct-viewer-note-input aria-label="A note for Actor"><button type="button" data-ct-viewer-note-send>Hand back with note</button></div></div>';
         document.body.appendChild(viewer);
-        viewer.querySelector('[data-ct-viewer-close]').addEventListener('click', closeViewer);
+        viewer.querySelector('[data-ct-viewer-close]').addEventListener('click', function () { closeViewer(true); });
         viewer.querySelector('[data-ct-viewer-take]').addEventListener('click', function () { takeOver(viewer); });
         viewer.querySelector('[data-ct-viewer-pause]').addEventListener('click', function () { pauseViewer(viewer); });
         viewer.querySelector('[data-ct-viewer-stop]').addEventListener('click', function () { stopViewer(viewer); });
@@ -260,16 +263,73 @@
         viewer.querySelector('[data-ct-viewer-input]').addEventListener('pointerdown', onPointer);
         viewer.querySelector('[data-ct-viewer-input]').addEventListener('wheel', onWheel, { passive: false });
         viewer.querySelector('[data-ct-viewer-input]').addEventListener('keydown', onKey);
-        document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && viewer && !viewer.hidden) closeViewer(); });
+        document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && viewer && !viewer.hidden) closeViewer(true); });
         return viewer;
     }
 
-    function closeViewer() {
+    /** Closing the view never closes the desk: with `offer` the person gets Reopen, back to the same desk and state. */
+    function closeViewer(offer) {
         if (!viewer) return;
+        var was = !viewer.hidden && viewer.dataset.task ? { task: viewer.dataset.task, desk: viewer.dataset.desk, control: viewer.dataset.control === '1', teach: viewer.dataset.teach === '1' } : null;
         viewer.hidden = true;
         clearInterval(viewer._timer);
         viewer.querySelectorAll('iframe').forEach(function (f) { f.remove(); });
         document.querySelectorAll('[data-ct-desk]').forEach(function (tile) { var st = streams.get(tile); if (st) paint(tile, st); });
+        if (offer === true && was) offerReopen(was);
+    }
+
+    // ── Reopen (undo close) ─────────────────────────────────────────────────────────────────────────────────────────
+    function ensureReopenBar() {
+        if (reopenBar) return reopenBar;
+        reopenBar = document.createElement('div');
+        reopenBar.className = 'ct-reopen';
+        reopenBar.setAttribute('role', 'status');
+        reopenBar.hidden = true;
+        reopenBar.innerHTML = '<p data-ct-reopen-text></p><button type="button" data-ct-reopen>Reopen</button><button type="button" class="ct-reopen-x" data-ct-reopen-dismiss aria-label="Dismiss">\u00d7</button>';
+        document.body.appendChild(reopenBar);
+        reopenBar.querySelector('[data-ct-reopen]').addEventListener('click', reopenView);
+        reopenBar.querySelector('[data-ct-reopen-dismiss]').addEventListener('click', hideReopen);
+        return reopenBar;
+    }
+    function hideReopen() {
+        closed = null;
+        if (!reopenBar) return;
+        clearTimeout(reopenBar._timer);
+        reopenBar.hidden = true;
+    }
+    function offerReopen(was) {
+        var bar = ensureReopenBar();
+        clearTimeout(bar._timer);
+        closed = was;
+        bar.querySelector('[data-ct-reopen-text]').textContent = was.control
+            ? 'View closed. You still have the desk, so Actor waits.'
+            : 'View closed.';
+        bar.querySelector('[data-ct-reopen]').hidden = false;
+        bar.hidden = false;
+        // Watching ends on its own; while the person holds the desk the way back stays until they use it.
+        if (!was.control) bar._timer = setTimeout(hideReopen, 10000);
+        bar.querySelector('[data-ct-reopen]').focus();
+    }
+    function tileFor(task, desk) {
+        var tiles = Array.prototype.filter.call(document.querySelectorAll('[data-ct-desk]'), function (t) { return taskOf(t) === task; });
+        return tiles.find(function (t) { return deskIdOf(t) === desk; }) || tiles[0] || null;
+    }
+    function reopenView() {
+        var was = closed;
+        if (!was) return hideReopen();
+        var tile = tileFor(was.task, was.desk);
+        if (!tile) {
+            // The task ended while the view was closed: its desk is gone, so there is nothing to reopen.
+            closed = null;
+            reopenBar.querySelector('[data-ct-reopen-text]').textContent = 'That desk is gone: the task ended.';
+            reopenBar.querySelector('[data-ct-reopen]').hidden = true;
+            clearTimeout(reopenBar._timer);
+            reopenBar._timer = setTimeout(hideReopen, 5000);
+            return;
+        }
+        openTile(tile, false, was.teach);
+        // Still the person's desk: show it in their hands again without a second take-over step.
+        if (was.control) showControl(viewer);
     }
 
     function stageSize(v) {
@@ -327,22 +387,26 @@
         var hint = v.querySelector('[data-ct-viewer-hint]');
         try {
             await api.takeOver(v.dataset.task, v.dataset.desk);
-            v.dataset.control = '1';
-            v.dataset.state = 'control';
-            v.querySelector('[data-ct-viewer-badge]').textContent = 'You are driving';
-            v.querySelector('[data-ct-viewer-take]').hidden = true;
-            v.querySelector('[data-ct-viewer-hand]').hidden = false;
-            var teaching = v.dataset.teach === '1';
-            v.querySelector('[data-ct-viewer-note]').hidden = teaching;
-            v.querySelector('[data-ct-viewer-private]').hidden = !teaching;
-            if (teaching) v.querySelector('[data-ct-viewer-badge]').textContent = 'Showing it';
-            hint.textContent = teaching
-                ? 'It is watching. Do the task once, step by step, then press Done. Use Private typing for a password.'
-                : 'You are driving. Actor waits; click and type on the picture.';
-            v.querySelector('[data-ct-viewer-input]').focus();
+            showControl(v);
         } catch (err) {
             hint.textContent = err.message || 'Actor could not hand over the desk.';
         }
+    }
+    function showControl(v) {
+        var hint = v.querySelector('[data-ct-viewer-hint]');
+        v.dataset.control = '1';
+        v.dataset.state = 'control';
+        v.querySelector('[data-ct-viewer-badge]').textContent = 'You are driving';
+        v.querySelector('[data-ct-viewer-take]').hidden = true;
+        v.querySelector('[data-ct-viewer-hand]').hidden = false;
+        var teaching = v.dataset.teach === '1';
+        v.querySelector('[data-ct-viewer-note]').hidden = teaching;
+        v.querySelector('[data-ct-viewer-private]').hidden = !teaching;
+        if (teaching) v.querySelector('[data-ct-viewer-badge]').textContent = 'Showing it';
+        hint.textContent = teaching
+            ? 'It is watching. Do the task once, step by step, then press Done. Use Private typing for a password.'
+            : 'You are driving. Actor waits; click and type on the picture.';
+        v.querySelector('[data-ct-viewer-input]').focus();
     }
     async function handBack(v) {
         var note = (v.querySelector('[data-ct-viewer-note-input]') || {}).value || '';
@@ -387,7 +451,7 @@
     }
     function stopViewer(v) {
         fetch('/tasks/' + encodeURIComponent(v.dataset.task) + '/cancel', { method: 'POST', credentials: 'same-origin', redirect: 'manual' })
-            .catch(function () {}).then(function () { closeViewer(); });
+            .catch(function () {}).then(function () { closeViewer(false); });
     }
 
     // ── Replay ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -457,7 +521,7 @@
         var open = e.target.closest && e.target.closest('[data-ct-desk-open]');
         if (open) { var tile = open.closest('[data-ct-desk]'); if (tile) openTile(tile, false); }
     });
-    window.OVDesks = { scan: scan, sync: syncDesk, open: openTile };
+    window.OVDesks = { scan: scan, sync: syncDesk, open: openTile, reopen: reopenView };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan); else scan();
     document.addEventListener('ov:boost:load', scan);
 })();
