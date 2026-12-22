@@ -633,20 +633,33 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 ? 'openvibe' : await modelPrefs.runsOnFor(s, row.requester).catch(() => 'openvibe');
             // The model the loop will actually use, with existing precedence: day brain/override, person's saved choice,
             // runs-on-computer, task model override, then the content tier. A goal's brain can be pinned even with no row model.
+            let explicitSelection = false;
             const resolveChoice = async () => {
                 let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
+                let explicit = Boolean(chosen && (chosen.provider || !autoModel(chosen.model)));
                 // Day uses its own brain selector. A chat-level machine preference must not override it.
-                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') chosen = modelPrefs.computerChoice(row.requester);
+                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') {
+                    chosen = modelPrefs.computerChoice(row.requester);
+                    explicit = false;   // Runs on: computer is a placement, not an explicit model selection.
+                }
                 const subject = subjectOf(row.requester);
                 if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
-                if (typeof row.model === 'string' && row.model.trim()) chosen = { ...(chosen || {}), model: row.model.trim().slice(0, 256) };
+                if (typeof row.model === 'string' && row.model.trim()) {
+                    const model = row.model.trim().slice(0, 256);
+                    chosen = { ...(chosen || {}), model };
+                    explicit = Boolean(chosen.provider || !autoModel(model));
+                }
                 if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
+                explicitSelection = explicit;
                 return chosen;
             };
             let choice = await resolveChoice();
             // An explicit key, their own computer or a pinned model is not Auto: the classifier must not send the task
             // to another provider or funding source (nor charge Auto when that credential is missing or denied).
             const explicitRoute = Boolean(choice && (choice.provider || !autoModel(choice.model)));
+            // An ordinary task whose model the person explicitly selected keeps that model and loop even when its
+            // explanatory text classifies as code; Codes/unified coding is for Auto-routed coding work.
+            const explicitModel = explicitSelection && !ownWork && !row.agent && (!chosenEngine || chosenEngine.kind === 'agent');
 
             // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
             // chose its route, so it does not pay to classify again. An explicit route uses the free heuristic and
@@ -689,9 +702,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
             const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
-                && !(ownWork && budget <= 1e-9);
+                && !(ownWork && budget <= 1e-9) && !explicitModel;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
-                && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode);
+                && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode || explicitModel);
             // Resolve the model the loop will actually use before considering the allowance road.
             if (!useLoop) choice = null;
             let preflightKey = null;

@@ -257,6 +257,43 @@ function aiFetch(calls, failStatus = 0) {
         assert.ok(!ai.calls.some((c) => c.path === '/api/v1/decisions'));
         assert.ok(ai.calls.some((c) => c.path === '/api/v1/runs' && c.body.input.model === 'openvibe/fast' && c.body.on_behalf_of.id === overUser.subject));
 
+        // An ordinary task whose model was explicitly selected (task model override or saved own key) keeps that
+        // selection on a code-related explanatory task, in both hosted unified-code mode and its rollback mode.
+        for (const unified of [true, false]) {
+            const previousUnified = t.config.unifiedCodeRuns;
+            t.config.unifiedCodeRuns = unified;
+            try {
+                const explicitTask = t.network.addUser('matrix-explicit-task-' + unified);
+                fresh();
+                let reply = await t.get('/api/v1/tasks', { as: explicitTask, json: {
+                    task: 'Explain what this code does without running it: function add(a, b) { return a + b; }',
+                    model: 'openvibe/fast',
+                }, headers: SAME });
+                assert.ok(reply.status < 300, reply.text);
+                let explicitRow = await t.waitFor(reply.json().id);
+                assert.strictEqual(explicitRow.state, 'succeeded', `explicit task model (${unified}): ${explicitRow.error_detail}`);
+                assert.ok(!ai.calls.some((c) => c.path === '/api/v1/decisions'), 'explicit task model skips the Auto classifier');
+                assert.ok(ai.calls.some((c) => c.path === '/api/v1/runs' && c.body.input.model === 'openvibe/fast'
+                    && c.body.on_behalf_of && c.body.on_behalf_of.id === explicitTask.subject), 'explicit task model reaches the selected model');
+                assert.deepStrictEqual([loopChoices[0].provider, loopChoices[0].model], [undefined, 'openvibe/fast']);
+
+                const explicitKey = t.network.addUser('matrix-explicit-key-' + unified);
+                assert.strictEqual((await t.get('/api/v1/me/model', { as: explicitKey, method: 'PUT', json: { choice: 'own:google' }, headers: SAME })).status, 200);
+                fresh();
+                reply = await t.get('/api/v1/tasks', { as: explicitKey, json: {
+                    task: 'Explain what this code does without running it: function add(a, b) { return a + b; }',
+                }, headers: SAME });
+                assert.ok(reply.status < 300, reply.text);
+                explicitRow = await t.waitFor(reply.json().id);
+                assert.strictEqual(explicitRow.state, 'succeeded', `explicit saved key (${unified}): ${explicitRow.error_detail}`);
+                assert.ok(!ai.calls.some((c) => c.path === '/api/v1/decisions'), 'explicit saved key skips the Auto classifier');
+                assert.ok(ai.calls.some((c) => c.path === '/v1/chat/completions' && c.headers['x-openvibe-credential'] === 'gemini:' + explicitKey.subject), 'explicit saved key reaches its canonical provider');
+                assert.strictEqual(loopChoices[0].provider, 'gemini');
+            } finally {
+                t.config.unifiedCodeRuns = previousUnified;
+            }
+        }
+
         // Both Link labels save/accept and the Actor page shows friendly labels and one shared checkmark.
         const linkUser = t.network.addUser('matrix-link');
         put = await t.get('/api/v1/me/model', { as: linkUser, method: 'PUT', json: { choice: 'own:node' }, headers: SAME });
