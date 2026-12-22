@@ -40,11 +40,12 @@ function fixture() {
     } } };
     const adapter = createFabricAdapters({ s, config: {}, fabric, models: {}, log: { warn() {} },
         runAgent: async () => { throw Error('no task dispatch is part of this test'); } });
-    const settle = (w) => engine.settle({ id: w.id, claim: w.claim, ok: true });
+    const settle = (w, refused = false) => engine.settle({ id: w.id, claim: w.claim, ok: true,
+        ...(refused ? { assignment_failure: { ticket_id: ticket, assignment_id: ticket, state: 'failed', summary: 'Fixture refused', pr: null, tests_run: [], risks: [] } } : {}) });
     function bind(id, w, { linked = true, ids, key = true, bound = true, settleWork = true } = {}) {
         const source = w.kind === 'launch' ? w.payload.ticket.trigger_id : w.payload.trigger.id;
         if (linked) links.set(id, { agent_id: AGENT, owner: OWNER, ticket_id: ticket, trigger_ids: ids ?? [source] });
-        if (bound) engine.bind({ ticket_id: ticket, task_id: id });
+        if (bound) engine.bind({ ticket_id: ticket, task_id: id, ...(key ? { work_id: w.id } : {}) });
         tasks.set(id, key ? bindKey(w) : null);
         if (settleWork) settle(w);
     }
@@ -139,7 +140,7 @@ test('a completion before a sibling is bound does not drop an admitted follow-up
     f.engine.receive(trigger('follow'));
     await f.complete('tsk_launch');
     assert.equal(f.state(), 'open', 'the follow-up is still queued');
-    f.engine.bind({ ticket_id: f.ticket, task_id: 'tsk_launch' });
+    f.engine.bind({ ticket_id: f.ticket, task_id: 'tsk_launch', work_id: launch.id });
     f.settle(launch);
     f.bind('tsk_follow', f.claim('input'));
     await f.complete('tsk_follow');
@@ -166,5 +167,171 @@ test('late initial work records only its receipt and cannot close a newer round'
     assert.equal(f.state(), 'ended');
     assert.deepEqual(f.reads(), ['follow', 'origin']);
     assert.equal(f.meta().spent_usd, 0.06);
+    assert.equal(f.replies(), 1);
+});
+
+
+for (const prior of ['succeeded', 'failed', 'cancelled']) for (const first of ['recovery', 'followup']) {
+    test('last claim settles after both real completions: ' + [prior, first].join(' / '), async () => {
+        const f = fixture();
+        f.bind('tsk_initial', f.claim('launch'));
+        await f.complete('tsk_initial', prior);
+        f.engine.receive(trigger('follow'));
+        f.settle(f.claim('end'));
+        f.bind('tsk_recovery', f.claim('launch'));
+        const last = f.claim('input');
+        f.bind('tsk_followup', last, { settleWork: false });
+        await f.complete('tsk_' + first);
+        await f.complete('tsk_' + (first === 'recovery' ? 'followup' : 'recovery'));
+        await f.complete('tsk_followup');
+        assert.equal(f.state(), 'open', 'the last delivery claim has not settled');
+        assert.equal(f.meta().reports.length, 3);
+        assert.equal(f.meta().spent_usd, 0.06);
+        assert.deepEqual(f.reads(), ['follow', 'origin']);
+        f.restart();
+        f.settle(last);
+        assert.equal(f.state(), 'ended', 'late settlement reevaluates the saved terminal receipt');
+        assert.equal(f.replies(), 2);
+        await f.complete('tsk_recovery');
+        assert.equal(f.meta().reports.length, 3);
+        assert.equal(f.replies(), 2);
+    });
+}
+
+for (const refused of ['recovery', 'followup']) for (const late of [false, true]) {
+    test('refusal does not kill a sibling, even with late settlement: ' + [refused, late].join(' / '), async () => {
+        const f = fixture();
+        f.bind('tsk_initial', f.claim('launch'));
+        await f.complete('tsk_initial', 'failed');
+        f.engine.receive(trigger('follow'));
+        f.settle(f.claim('end'));
+        const recovery = f.claim('launch');
+        let refusal;
+        if (refused === 'recovery') {
+            f.settle(recovery, true);
+            refusal = recovery;
+            assert.equal(f.state(), 'open', 'the queued follow-up must survive a refused recovery');
+            const input = f.claim('input');
+            f.bind('tsk_sibling', input, { settleWork: !late });
+            await f.complete('tsk_sibling');
+            if (late) { assert.equal(f.state(), 'open'); f.settle(input); }
+        } else {
+            f.bind('tsk_sibling', recovery);
+            refusal = f.claim('input');
+            if (late) await f.complete('tsk_sibling');
+            f.settle(refusal, true);
+            if (!late) {
+                assert.equal(f.state(), 'open', 'an active recovery must survive a refused follow-up');
+                await f.complete('tsk_sibling');
+            }
+        }
+        assert.equal(f.state(), 'ended');
+        assert.equal(f.meta().reports.filter(r => r.summary === 'Fixture refused').length, 1);
+        assert.equal(f.meta().spent_usd, 0.04, 'the refusal brings no spend and the sibling spends once');
+        assert.deepEqual(f.reads(), [refused === 'recovery' ? 'follow' : 'origin']);
+        await f.complete('tsk_sibling');
+        assert.throws(() => f.settle(refusal, true), /Stale work claim/);
+        assert.equal(f.meta().reports.length, 3);
+        assert.equal(f.replies(), 2);
+    });
+}
+
+test('a late old bind and claim refusal cannot stop a reopened round', async () => {
+    const f = fixture();
+    const old = f.claim('launch');
+    f.bind('tsk_old', old, { bound: false, settleWork: false });
+    f.engine.end({ ticket_id: f.ticket });
+    f.engine.receive(trigger('follow'));
+    f.settle(f.claim('end'));
+    f.engine.bind({ ticket_id: f.ticket, task_id: 'tsk_old', work_id: old.id });
+    f.settle(old, true);
+    assert.deepEqual(f.meta().active_tasks, []);
+    assert.equal(f.state(), 'open');
+    assert.deepEqual(f.meta().reports, []);
+    const recovery = f.claim('launch');
+    f.bind('tsk_recovery', recovery);
+    const input = f.claim('input');
+    f.bind('tsk_followup', input);
+    await f.complete('tsk_old', 'failed');
+    assert.equal(f.state(), 'open', 'a stale failed callback records spend without ending the active round');
+    await f.complete('tsk_followup');
+    await f.complete('tsk_recovery');
+    assert.equal(f.state(), 'ended');
+    assert.equal(f.meta().spent_usd, 0.06);
+    assert.equal(f.meta().reports.length, 3);
+    assert.equal(f.replies(), 1);
+});
+
+test('explicit and completion reads exclude accepted but unassigned batch inputs', async () => {
+    for (const opts of [{ linked: false }, { ids: [] }, { ids: ['origin', 'companion'] }, { ids: ['companion'] }]) {
+        const f = fixture();
+        f.engine.receive(trigger('companion'));
+        f.engine.s.accepted.companion = f.ticket; // another input accepted with the same evaluation, not dispatched
+        f.engine.s.work = f.engine.s.work.filter(w => w.payload.trigger?.id !== 'companion');
+        const launch = f.claim('launch');
+        f.bind('tsk_init', launch, opts);
+        assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin', 'companion'] }), /did not own/);
+        assert.deepEqual(f.reads(), [], 'the refused read is atomic');
+        await f.complete('tsk_init');
+        assert.deepEqual(f.reads(), opts.ids?.[0] === 'companion' ? [] : ['origin']);
+        assert.equal(f.meta().spent_usd, 0.02);
+    }
+});
+
+test('a scoped read cannot claim a sibling, handed-back input or fresh input after Stop', async () => {
+    const f = fixture();
+    const launch = f.claim('launch');
+    f.bind('tsk_origin', launch);
+    f.engine.receive(trigger('follow'));
+    const input = f.claim('input');
+    f.bind('tsk_follow', input);
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['follow'], work_id: launch.id }), /did not own/);
+    f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'], work_id: launch.id });
+    f.engine.read({ ticket_id: f.ticket, trigger_ids: ['origin'], work_id: launch.id });
+    assert.equal(f.engine.s.reads.length, 1, 'a repeated explicit read has one ledger event');
+    assert.ok(f.engine.handBack({ ticket_id: f.ticket, trigger_id: 'follow', reason: 'Fixture handed back' }));
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['follow'], work_id: input.id }), /did not own/);
+    f.engine.receive(trigger('unread'));
+    const unread = f.claim('input');
+    f.bind('tsk_unread', unread);
+    f.engine.receive(trigger('stop'));
+    f.engine.stop({ ticket_id: f.ticket, trigger_id: 'stop', reason: 'Fixture Stop' });
+    assert.throws(() => f.engine.read({ ticket_id: f.ticket, trigger_ids: ['unread'], work_id: unread.id }), /did not own/);
+    await f.complete('tsk_follow');
+    await f.complete('tsk_origin');
+    await f.complete('tsk_unread');
+    assert.deepEqual(f.reads(), ['origin'], 'a stopped run adds no new read');
+    assert.equal(f.meta().spent_usd, 0.06, 'legitimate spend is still recorded after Stop');
+    assert.equal(f.replies(), 0, 'stop does not produce a late completion reply');
+});
+
+
+test('two refused starts finish privately, with no spend or synthesized source reply', async () => {
+    const f = fixture();
+    f.bind('tsk_initial', f.claim('launch'));
+    await f.complete('tsk_initial');
+    f.engine.receive(trigger('follow'));
+    f.settle(f.claim('end'));
+    f.settle(f.claim('launch'), true);
+    assert.equal(f.state(), 'open');
+    f.settle(f.claim('input'), true);
+    assert.equal(f.state(), 'ended');
+    assert.deepEqual(f.meta().reports.map(r => r.state), ['ready', 'failed', 'failed']);
+    assert.equal(f.meta().spent_usd, 0.02);
+    assert.deepEqual(f.reads(), ['origin']);
+    assert.equal(f.replies(), 1, 'only the earlier completed task has a source reply');
+});
+
+test('an uncertain delivery settlement cannot undo a confirmed task callback', async () => {
+    const f = fixture();
+    const launch = f.claim('launch');
+    f.bind('tsk_initial', launch, { settleWork: false });
+    await f.complete('tsk_initial');
+    assert.equal(f.state(), 'open');
+    f.engine.settle({ id: launch.id, claim: launch.claim, ok: false });
+    assert.equal(f.state(), 'ended');
+    assert.equal(f.engine.s.work.find(w => w.id === launch.id).state, 'done');
+    assert.equal(f.meta().spent_usd, 0.02);
+    assert.deepEqual(f.reads(), ['origin']);
     assert.equal(f.replies(), 1);
 });

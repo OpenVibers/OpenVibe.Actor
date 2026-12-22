@@ -174,14 +174,14 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     function sourceOf(state, id) { return state.sources[id] || null; }
 
     /** The executor port: one run of the owner's agent for the Ticket, its task id bound to the Ticket. */
-    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null) {
+    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null, workId = null) {
         // A lease can expire after the task committed but before its work item settled. Replaying the
         // same stored work must recover that task, including after a process restart.
         const idempotencyKey = workKey ? assignmentKey(agentId, workKey) : null;
         const existing = async () => idempotencyKey ? s.db.maybe(`SELECT t.* FROM tasks t JOIN actor_fabric_tasks ft ON ft.task_id = t.id
             WHERE t.requester = $1 AND t.idem_key = $2 AND ft.agent_id = $3 AND ft.ticket_id = $4`, [owner, idempotencyKey, agentId, ticket.id]) : null;
         const bind = async (task) => {
-            await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id })
+            await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id, ...(workId ? { work_id: workId } : {}) })
                 .catch((err) => log.warn && log.warn('[Actor] fabric bind:', ticket.id, (err && err.message) || err));
             return task;
         };
@@ -214,20 +214,20 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             const why = out && (out.detail || out.code) ? `${out.code || 'actor.fabric.assign'}: ${out.detail}` : 'The agent could not start';
             throw Object.assign(new Error(why), { permanent: true });
         }
-        return bind(out.task || await existing());
+        return bind(out?.task || await existing());
     }
 
-    /** A permanent assignment failure is a failed report, not an endless retry. */
-    async function reportFailure(owner, agentId, payload, reason) {
-        const ticket = payload.ticket || (payload.ticket_id && (await snapshot(owner, agentId)).tickets[payload.ticket_id]);
-        if (!ticket) return;
+    /** A definite refusal is committed with this work claim, never as an unfenced Ticket end. */
+    function reportFailure(ticket, err) {
+        if (!err?.permanent) throw err;
+        const reason = err.message;
         const report = {
             ticket_id: ticket.id, assignment_id: ticket.id, state: 'failed',
             summary: clip(reason || 'The agent could not start.', 600), pr: null, tests_run: [],
             risks: [clip(reason || 'The agent could not start.', 300)],
         };
         contracts.assertValid('agent.report@1', report);
-        await fabric.command(owner, agentId, 'report', { ticket_id: ticket.id, report, end: true });
+        return { assignment_failure: report };
     }
 
     const handlers = (owner, agentId) => ({
@@ -276,16 +276,16 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             }
         },
 
-        async launch(payload, { idempotency_key: workKey } = {}) {
+        async launch(payload, { idempotency_key: workKey, work_id: workId } = {}) {
             const ticket = payload.ticket;
             const state = await snapshot(owner, agentId);
             const trigger = state.triggers[ticket.trigger_id];
             if (!trigger) throw new Error('The Ticket has no originating Trigger');
-            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery); }
-            catch (err) { await reportFailure(owner, agentId, { ticket }, (err && err.message) || String(err)); }
+            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery, workId); }
+            catch (err) { return reportFailure(ticket, err); }
         },
 
-        async input(payload, { idempotency_key: workKey } = {}) {
+        async input(payload, { idempotency_key: workKey, work_id: workId } = {}) {
             if (payload.context_only) return;
             const state = await snapshot(owner, agentId);
             const ticket = state.tickets[payload.ticket_id];
@@ -293,8 +293,8 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             if (!ticket || !trigger) return;
             const meta = state.meta[ticket.id] || {};
             const parentId = meta.task_id || null;
-            try { await assign(owner, agentId, ticket, trigger, parentId, workKey); }
-            catch (err) { await reportFailure(owner, agentId, { ticket }, (err && err.message) || String(err)); }
+            try { await assign(owner, agentId, ticket, trigger, parentId, workKey, null, workId); }
+            catch (err) { return reportFailure(ticket, err); }
         },
 
         async end() { /* the Ticket ended; its task needs no further message */ },

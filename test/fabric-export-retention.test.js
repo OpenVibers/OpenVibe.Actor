@@ -61,6 +61,28 @@ test('direct and delivered account exports prune 30-day Fabric read copies witho
         assert.equal(out, 'exported');
         assert.deepEqual(await ledger(agent), ['alice_recent']);
         await seed(agent, alice, 'alice');
+        assert.deepEqual((await fabric.snapshot('user:' + alice, agent)).state.reads.map(r => r.ticket_id), ['alice_recent']);
+        await seed(agent, alice, 'alice');
+        // Capture the stale response, then let the real pruner win before snapshot() runs its own prune.
+        let concurrent = false;
+        const interleaved = Object.create(db);
+        interleaved.maybe = async (sql, args) => {
+            const row = await db.maybe(sql, args);
+            if (!concurrent && sql.startsWith('SELECT f.state, f.revision')) {
+                concurrent = true;
+                assert.deepEqual(row.state.reads.map(r => r.ticket_id), ['alice_aged', 'alice_recent']);
+                assert.equal(await fabric.expireReads('user:' + alice, agent), true);
+            }
+            return row;
+        };
+        const mounted = createFabric({ s: { db: interleaved, now: () => now, iso: () => iso() }, enabled: true });
+        assert.deepEqual((await mounted.snapshot('user:' + alice, agent)).state.reads.map(r => r.ticket_id), ['alice_recent']);
+        assert.equal(concurrent, true, 'the stale copy was captured before concurrent pruning');
+        assert.deepEqual(await snapshot(agent), ['alice_recent']);
+        assert.deepEqual(await ledger(agent), ['alice_recent']);
+        assert.deepEqual(await snapshot(other), ['bob_aged', 'bob_recent']);
+        assert.deepEqual(await ledger(other), ['bob_aged', 'bob_recent']);
+        await seed(agent, alice, 'alice');
         assert.deepEqual((await fabric.readAccounting('user:' + alice, agent)).tickets.map(t => t.ticket_id), ['alice_recent']);
         assert.deepEqual(await snapshot(agent), ['alice_recent']);
         assert.deepEqual(await ledger(agent), ['alice_recent']);

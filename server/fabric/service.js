@@ -116,7 +116,8 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
         },
         async snapshot(owner, agent) {
             enabledCheck();
-            let row = await s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
+            const current = () => s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
+            let row = await current();
             if (!row) throw Object.assign(new Error('Fabric not found'), { status: 404 });
             const state = typeof row.state === 'string' ? JSON.parse(row.state) : row.state;
             const cutoff = Date.now() - WORK_RETENTION_MS;
@@ -124,8 +125,11 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 && Date.parse(state.meta?.[id]?.created_at || '') < cutoff).map(([id]) => id);
             for (const id of expired) await this.deleteTicket(owner, agent, id);
             const readsGone = await this.expireReads(owner, agent);
-            if (expired.length || readsGone) row = await s.db.maybe('SELECT f.state, f.revision FROM actor_work_fabric f JOIN actor_agents a ON a.id = f.agent_id WHERE f.agent_id = $1 AND f.owner = $2 AND a.owner = $2', [agent, owner]);
-            return row;
+            if (expired.length || readsGone) row = await current();
+            if (!row) throw Object.assign(new Error('Fabric not found'), { status: 404 });
+            // Concurrent pruning may return "nothing deleted" even though our earlier copy is stale.
+            const captured = typeof row.state === 'string' ? JSON.parse(row.state) : row.state;
+            return { ...row, state: { ...captured, reads: recentReads(captured.reads, readCutoff(s.now())) } };
         },
         async command(owner, agent, name, args = {}) {
             assert(COMMANDS.has(name) || ['schedule', 'cancelSchedule', 'tick'].includes(name), 'Unknown fabric command');
@@ -134,6 +138,11 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 if (name === 'schedule') return sources.schedule(engine, args);
                 if (name === 'cancelSchedule') { assert(Object.hasOwn(engine.s.schedules, args.id), 'Unknown schedule'); engine.s.schedules[args.id].cancelled = true; return true; }
                 if (name === 'tick') return sources.tick(engine);
+                // Only the internal executor may attach an assignment refusal to a claim settlement.
+                if (name === 'settle') {
+                    const { id, claim, ok, permanent_reason } = args;
+                    return engine.settle({ id, claim, ok, permanent_reason });
+                }
                 if (name === 'configure' && args.sources) {
                     args = structuredClone(args);
                     for (const [id, source] of Object.entries(args.sources)) {
@@ -191,7 +200,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 },
             };
         },
-        worker(owner, agent, ticket) {
+        worker(owner, agent, ticket, workId = null) {
             const allowed = new Set(['handBack', 'read', 'end', 'subscribe', 'unsubscribe', 'reply']);
             return {
                 command: (name, args = {}) => {
@@ -199,6 +208,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                     // Worker ports cannot claim a human stop, change policy or create an authoritative binding.
                     const safe = { ...args, ticket_id: ticket, person: false };
                     if (name === 'subscribe') safe.kind = 'context';
+                    if (name === 'read') safe.work_id = workId;
                     return this.command(owner, agent, name, safe);
                 },
             };
@@ -237,10 +247,13 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             if (!work) return false;
             try {
                 const ticket = work.payload.ticket?.id || work.payload.ticket_id;
-                await handlers[work.kind](work.payload, { idempotency_key: work.key,
+                const result = await handlers[work.kind](work.payload, { idempotency_key: work.key, work_id: work.id,
                     ...(work.reply_delivery ? { reply_delivery: work.reply_delivery } : {}),
-                    ...(ticket ? { worker: this.worker(owner, agent, ticket) } : {}) });
-                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: true });
+                    ...(ticket ? { worker: this.worker(owner, agent, ticket, work.id) } : {}) });
+                const receipt = { id: work.id, claim: work.claim, ok: true };
+                if (result?.assignment_failure) {
+                    await transact(owner, agent, engine => engine.settle({ ...receipt, assignment_failure: result.assignment_failure }));
+                } else await this.command(owner, agent, 'settle', receipt);
             } catch (err) {
                 // A handler that marked its refusal permanent (a destination that will not take this
                 // reply) drops the work now instead of riding the doubling retry schedule forever.

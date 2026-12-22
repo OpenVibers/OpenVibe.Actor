@@ -289,7 +289,10 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
             e.configure({ sources: { chat: { kind: 'chat', self: 'agent', enabled: true, scopes: ['global'] } }, policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Fix defects' }], sources: { chat: { allowed: ['alice'], bots: [], admission: {} } } } });
             const t = { id: 'a', source: 'chat', actor: { source: 'chat', id: 'alice', kind: 'person' }, source_scope: 'global', threads: ['global'], occurred_at: '2026-11-09T12:00:00.000Z', text: 'Fix it', addresses_agent: 'mention' };
             e.receive(t); const ev = e.start({ thread: 'global' });
-            return { e, k: e.decide({ evaluation: ev.id, decision: 'accept', scope: 'Fix it' }).ticket };
+            const k = e.decide({ evaluation: ev.id, decision: 'accept', scope: 'Fix it' }).ticket;
+            const launch = e.claim({ kinds: ['launch'] });
+            e.settle({ id: launch.id, claim: launch.claim, ok: true });
+            return { e, k };
         };
         const endWith = async (state, ticketId, taskId, rowState) => {
             const fabric = fakeFabric(state);
@@ -306,7 +309,11 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         const recovery = accepted();
         assert.deepEqual(await endWith(recovery.e.s, recovery.k.id, 'tsk_1', 'failed'), [], 'a failed run claims no read');
         recovery.e.receive({ ...recovery.e.s.triggers.a, id: 'next', text: 'One more detail' });
-        recovery.e.bind({ ticket_id: recovery.k.id, task_id: 'tsk_2' });
+        const ended = recovery.e.claim({ kinds: ['end'] });
+        recovery.e.settle({ id: ended.id, claim: ended.claim, ok: true });
+        const launch = recovery.e.claim({ kinds: ['launch'] });
+        recovery.e.bind({ ticket_id: recovery.k.id, task_id: 'tsk_2', work_id: launch.id });
+        recovery.e.settle({ id: launch.id, claim: launch.claim, ok: true });
         assert.deepEqual(await endWith(recovery.e.s, recovery.k.id, 'tsk_2', 'succeeded'), ['a'], 'recovery reads the bound origin');
         const legacy = accepted();
         legacy.e.s.meta[legacy.k.id].owned = [];
