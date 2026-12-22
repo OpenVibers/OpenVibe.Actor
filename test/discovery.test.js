@@ -59,7 +59,46 @@ const PRIVATE = ['/tasks', '/auth/', '/api/', '/limits.json'];
             assert.ok(r.text.includes('(https://openvibe.services)'), 'no pointer to the developer platform');
             assert.ok(r.text.includes('https://openvibe.actor/sitemap.xml'), 'sitemap not listed');
             assert.ok(r.text.includes('(https://openvibe.actor/llms-full.txt)'), 'llms-full.txt not listed');
+            assert.ok(r.text.includes('## Command line'), 'llms.txt has a Command line section');
+            assert.ok(r.text.includes(`curl -fsS "https://openvibe.actor/api/v1/agent-systems" | jq '.agents | map(.id)'`));
+            assert.ok(r.text.includes(`curl -fsS "https://openvibe.actor/limits.json" | jq '.'`));
+            assert.ok(r.text.includes(`curl -fsS "https://openvibe.actor/docs.md" | head -20`));
+            assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
             for (const p of ['/tasks', '/auth/']) assert.ok(!r.text.includes(`https://openvibe.actor${p}`), `private path in llms.txt: ${p}`);
+
+            const block = /## Command line[\s\S]*?```sh\n([\s\S]*?)```/.exec(r.text);
+            assert.ok(block, 'fenced Command line shell block');
+            const commands = block[1].split('\n').map((line) => line.trim()).filter((line) => line.startsWith('curl '));
+            assert.strictEqual(commands.length, 3, 'three curl recipes');
+            assert.deepStrictEqual(commands, [
+                `curl -fsS "https://openvibe.actor/api/v1/agent-systems" | jq '.agents | map(.id)'`,
+                `curl -fsS "https://openvibe.actor/limits.json" | jq '.'`,
+                `curl -fsS "https://openvibe.actor/docs.md" | head -20`,
+            ], 'all three complete printed recipes match exactly');
+            // Verify the recipe endpoints with fixed Node HTTP requests (no shell tools required).
+            const agentsRes = await t.get('/api/v1/agent-systems');
+            assert.strictEqual(agentsRes.status, 200);
+            const agentsJson = JSON.parse(agentsRes.text);
+            assert.ok(Array.isArray(agentsJson.agents), 'agent-systems recipe returns an agents list');
+            assert.deepStrictEqual(agentsJson.agents.map((a) => a.id), agentsJson.agents.map((a) => a.id).filter(Boolean), 'jq map(.id) yields ids');
+            const limitsRes = await t.get('/limits.json');
+            assert.strictEqual(limitsRes.status, 200);
+            const limitsJson = JSON.parse(limitsRes.text);
+            assert.ok(limitsJson && typeof limitsJson === 'object', 'limits recipe returns a JSON object');
+            // Warm the HTML /docs page first, then read the /docs.md twin: front-matter Markdown within the first
+            // 20 lines and no HTML; reading the twin first also leaves the HTML page HTML.
+            const warmHtml = await t.get('/docs', { headers: { Accept: 'text/html' } });
+            assert.strictEqual(warmHtml.status, 200);
+            assert.match(warmHtml.headers.get('content-type') || '', /^text\/html/);
+            const docs = await t.get('/docs.md');
+            assert.strictEqual(docs.status, 200, 'docs.md twin answers');
+            assert.match(docs.text, /^---\n[\s\S]*title:/, 'docs twin returns Markdown after HTML was warmed');
+            assert.ok(docs.text.split('\n').slice(0, 20).join('\n').trim().length > 0, 'docs twin has content in the first 20 lines');
+            assert.ok(!/<\/?(?:html|head|body)\b/i.test(docs.text), 'docs twin returns no HTML');
+            const docsAgain = await t.get('/docs.md');
+            assert.strictEqual(docsAgain.status, 200);
+            const htmlAgain = await t.get('/docs', { headers: { Accept: 'text/html' } });
+            assert.match(htmlAgain.headers.get('content-type') || '', /^text\/html/, 'HTML docs stays HTML after the twin was read');
         });
 
         await check('llms.txt: every URL it lists answers a GET, and the POST-only endpoint is described, not linked', async () => {
