@@ -45,7 +45,8 @@ module.exports = {
         try {
             const out = await codes.adapter({ task, requester: ctx.requester, signal: ctx.signal, emit: ctx.emit, taskId: ctx.taskId || null, ...(typeof input.agent === 'string' && input.agent ? { agent: input.agent } : {}) });
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
-            return { text: out.text, data: { sources: out.sources, model: out.model }, sources: (out.sources || []).map((url) => ({ url })) };
+            // data.handoff: where the Codes task stands when it did not end in time, so the run's task is not called done.
+            return { text: out.text, data: { sources: out.sources, model: out.model, ...(out.handoff ? { handoff: out.handoff } : {}) }, sources: (out.sources || []).map((url) => ({ url })) };
         } catch (err) {
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
             throw err;

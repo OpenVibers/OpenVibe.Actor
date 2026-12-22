@@ -77,6 +77,16 @@ const LATENCY_CLASSES = ['interactive', 'background', 'batch'];
 // ACTOR_AI_ROUTER on it IS the model layer (every tier is a run of ai.complete on AI's router); with it off, it is
 // still reached when a person chooses their own key (sealed in AI's vault).
 const AI_PROVIDER = 'openvibe-ai';
+/**
+ * The credential provider OpenVibe.AI knows for a saved own-key choice. AI calls Google's keys gemini; the person's
+ * own computer is link there (its credentials store and selfForRun name it link, at no cost), so the old own:node
+ * alias goes as link too — AI has no node credential and refuses one. Applied at dispatch only: the saved choice stands.
+ */
+function aiCredentialProvider(provider) {
+    if (provider === 'google') return 'gemini';
+    if (provider === 'node') return 'link';
+    return provider;
+}
 
 /**
  * A model call's connection, tried again when it failed before any answer came (11-21: one dropped connection to
@@ -553,6 +563,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         let host = base;
         try { host = new URL(base).host; } catch { /* a plain host is fine */ }
         const provider = choice.provider;
+        // AI's name for the provider: google is gemini there, and the person's computer is link under either alias.
+        const dispatchProvider = aiCredentialProvider(provider);
         const body = {
             model: choice.model || 'openvibe',
             messages,
@@ -561,7 +573,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1500, 16000)),
             temperature: 0.2,
             // L37: a wish, not a pin. The provider is the one the person's own key is for, so the wish holds.
-            prefer: { provider, ...(choice.model ? { model: choice.model } : {}) },
+            prefer: { provider: dispatchProvider, ...(choice.model ? { model: choice.model } : {}) },
             // The content tier (the Exchange remake's "uncensored"). AI checks the named person's 18+ confirmation
             // before it answers on that tier, and refuses the tier without one.
             ...(policy === 'uncensored' ? { policy: 'uncensored' } : {}),
@@ -582,7 +594,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                     accept: onDelta ? 'text/event-stream' : 'application/json',
                     ...(await tokens.authHeaders()),
                     // The person's own key for this provider, and who the person is (the bare usr_… id).
-                    'x-openvibe-credential': provider + ':' + choice.subject,
+                    'x-openvibe-credential': dispatchProvider + ':' + choice.subject,
                 },
                 body: JSON.stringify(body),
                 signal: sig,
