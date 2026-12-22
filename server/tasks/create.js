@@ -89,7 +89,7 @@ async function replayTask(s, requester, key, hash) {
     return { status: 200, task: prior };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false }) {
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, handoffNote = null }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
@@ -240,6 +240,8 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
             // call, the model it asked for, and the content tier it answers under.
             conversation: turn.conversation, tools: turn.tools, model: (chosenEngine && chosenEngine.kind === 'agent' && chosenEngine.model) || turn.model, tier: turn.tier,
             run_settings: runSettings,
+            // An approved coding task's frozen hand-off note (agents/approvals.js): only on work for the person's own machine.
+            handoff_note: own && handoffNote ? handoffNote : null,
         });
         // What belongs with the task from its first moment (the chat's attached files), in the same transaction: the
         // engine starts it only after this commits, so the run never begins without them.

@@ -50,9 +50,13 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
         [owner, agentId, fabricReplyKey]);
 }
 
+// A coding request may hold an earlier run's hand-off note, frozen when it asked (engine.js askBeforeCodesTask). Only
+// approving uses it; a request declined or expired keeps nothing of it.
+const DROP_NOTE = "CASE WHEN jsonb_typeof(payload) = 'object' THEN payload - 'handoff_note' ELSE payload END";
+
 /** Pending requests past their expiry become expired as they are read. */
 async function expire(s, owner) {
-    await s.db.query("UPDATE actor_approvals SET state = 'expired', decided_at = $2 WHERE owner = $1 AND state = 'pending' AND expires_at < $2", [owner, s.iso()]);
+    await s.db.query(`UPDATE actor_approvals SET state = 'expired', decided_at = $2, payload = ${DROP_NOTE} WHERE owner = $1 AND state = 'pending' AND expires_at < $2`, [owner, s.iso()]);
 }
 
 async function list(s, owner) {
@@ -106,7 +110,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
         return { error: `This request is already ${row.state}.`, status: 409 };
     }
     if (decision === 'decline') {
-        const done = await s.db.maybe("UPDATE actor_approvals SET state = 'declined', decided_at = $2, decided_by = $3 WHERE id = $1 AND state = 'pending' RETURNING *", [id, s.iso(), owner]);
+        const done = await s.db.maybe(`UPDATE actor_approvals SET state = 'declined', decided_at = $2, decided_by = $3, payload = ${DROP_NOTE} WHERE id = $1 AND state = 'pending' RETURNING *`, [id, s.iso(), owner]);
         if (!done) return { error: 'This request was already answered.', status: 409 };
         if (done.device_wait_id && ctx.waits) await ctx.waits.wakeDevice(done, { declined: true });
         return { row: done };
@@ -179,7 +183,10 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+    // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
+    // checks its shape again), and only while hand-off notes are on; nothing is read again from the stopped run.
+    const note = config.handoffNotes === true ? require('../runtime/handoff').frozen(payload && payload.handoff_note) : null;
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true, ...(note ? { handoffNote: note } : {}) });
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
     if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };

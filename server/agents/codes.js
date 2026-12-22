@@ -8,12 +8,16 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, handoff? }) → { text, sources, model, handoff? }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, handoffNote? })
+ *       → { text, sources, model, handoff?, note_delivery? }
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
  * out, the answer says so and links the task's live page, and carries `handoff` { state, task_id, url } so the task is
  * shown as not finished (tasks/handoff.js); when the task is cancelled, the Codes task is cancelled too.
+ * `handoffNote` is an earlier run's note (runtime/handoff.js): it follows the task in the prompt only, whole or not at
+ * all, and `note_delivery` (also on a thrown error) says whether it reached Codes: 'delivered', 'refused', 'not_sent' or
+ * 'unknown' (the start may have reached it).
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
@@ -44,14 +48,19 @@ function repoIn(text) {
     return m[0].replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
 }
 
+const PROMPT_MAX = 8000;
+/** The characters a hand-off note may use after `task` in the prompt (the task always comes first, whole). */
+const noteRoom = (task) => Math.max(0, PROMPT_MAX - String(task).slice(0, PROMPT_MAX).length - 2);
+
 /**
- * The prompt Codes gets: the task first, whole, then an earlier run's hand-off note (runtime/handoff.js) in the room
- * left. The note is never part of the task text the repository is read from, so a link in it never picks the repo.
+ * The prompt Codes gets: the task first, whole, then an earlier run's hand-off note (runtime/handoff.js) when it fits
+ * whole. A note is never cut (a cut note could lose the lines that say what is not known). The note is never part of
+ * the task text the repository is read from, so a link in it never picks the repo.
  */
-function promptWith(task, handoff) {
-    const base = String(task).slice(0, 8000);
-    const room = 8000 - base.length - 2;
-    return handoff && room >= 200 ? `${base}\n\n${String(handoff).slice(0, room)}` : base;
+function promptWith(task, note) {
+    const base = String(task).slice(0, PROMPT_MAX);
+    const add = typeof note === 'string' ? note : '';
+    return add && add.length <= noteRoom(task) ? `${base}\n\n${add}` : base;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -162,7 +171,20 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, handoff = null }) {
+    async function adapter(args) {
+        // Whether an earlier run's note reached Codes rides on the answer and on any error (engine.js settles its receipt).
+        const note = typeof args.handoffNote === 'string' && args.handoffNote ? args.handoffNote : null;
+        const seen = { delivery: note ? 'not_sent' : null };
+        try {
+            const out = await start(args, note, seen);
+            return seen.delivery ? { ...out, note_delivery: seen.delivery } : out;
+        } catch (err) {
+            if (seen.delivery && err && typeof err === 'object') err.noteDelivery = seen.delivery;
+            throw err;
+        }
+    }
+
+    async function start({ task, requester, signal, emit, taskId = null, agent = null }, note, seen) {
         if (!enabled) throw new ProviderError('OpenVibe.Codes is not connected to this server', { code: 'actor.agent.unavailable' });
         const subject = personOf(requester);
         if (!subject || !USER_SUBJECT.test(subject)) {
@@ -176,7 +198,12 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
-        const started = await call('POST', '/tasks', subject, { body: { repo, prompt: promptWith(task, handoff), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
+        const prompt = promptWith(task, note);
+        const sends = Boolean(note) && prompt.length > String(task).slice(0, PROMPT_MAX).length;
+        if (sends) seen.delivery = 'unknown';
+        // A start that throws (a timeout, a dropped connection) may still have reached Codes: the delivery stays unknown.
+        const started = await call('POST', '/tasks', subject, { body: { repo, prompt, ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
+        if (sends) seen.delivery = started.ok && started.data && started.data.task && TASK_ID.test(String(started.data.task.id)) ? 'delivered' : started.status >= 400 && started.status < 500 ? 'refused' : 'unknown';
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
         }
@@ -237,4 +264,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call };
 }
 
-module.exports = { createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };
+module.exports = { createCodes, repoIn, answerOf, promptWith, noteRoom, personOf, sessionEventsOf, harnessSetup };
