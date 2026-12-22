@@ -232,6 +232,42 @@ const lanesOf = (segs) => segs.filter((s) => s.type === 'run').map((s) => s.lane
         }
     }
 
+    for (const zone of ['UTC', 'America/Los_Angeles']) {
+        const startMs = Date.UTC(2026, 0, 5, zone === 'UTC' ? 8 : 16);
+        const at = (id, minutes, offset, over = {}) => once(id, minutes, 0, {
+            nextDueAtMs: startMs + offset * M, ...over,
+        });
+        for (const firstMinutes of [100, 10]) {
+            const when = firstMinutes === 100 ? 'after a run' : 'during idle';
+            await check(`reflection preserves a staggered second run at the cap ${when} in ${zone}`, async () => {
+                const goals = [at('first', firstMinutes, 0), at('alternate', 5, 100, { lane: 'watch_deals' }),
+                    at('second', 8, 106)];
+                const opts = { goals, startMs, budgetMinutes: 132, reflectEveryMinutes: 100 };
+                assert.deepStrictEqual(clocked(planDay(opts), startMs), [
+                    ['first', 0, firstMinutes], ['alternate', 100, 5], ['second', 106, 8],
+                ], 'both runs must survive; the later one is not due at the first choice');
+                const repick = [goals[0], at('same', 5, 100), at('alternate', 8, 106, { lane: 'watch_deals' })];
+                assert.deepStrictEqual(clocked(planDay({ ...opts, goals: repick, budgetMinutes: 133 }), startMs), [
+                    ['first', 0, firstMinutes], ['reflect', 100, 20], ['alternate', 120, 8], ['same', 128, 5],
+                ], 'when all fit, the newly due different lane wins the re-pick');
+            });
+
+            await check(`reflection preserves a staggered closing window ${when} in ${zone}`, async () => {
+                const schedule = { days: [1], start: 9, end: 10, zone };
+                const goals = [at('first', firstMinutes, 0), at('alternate', 5, 100, { lane: 'watch_deals' }),
+                    at('closing', 5, 106, { schedule })];
+                const opts = { goals, startMs, budgetMinutes: 155, reflectEveryMinutes: 100 };
+                assert.deepStrictEqual(clocked(planDay(opts), startMs), [
+                    ['first', 0, firstMinutes], ['alternate', 100, 5], ['closing', 106, 5], ['reflect', 111, 20],
+                ], 'the later goal gets its current window, even if a reflection would fit within the day cap');
+                assert.deepStrictEqual(clocked(planDay({ ...opts, goals: [...goals.slice(0, 2),
+                    { ...goals[2], schedule: { ...schedule, end: 11 } }] }), startMs), [
+                    ['first', 0, firstMinutes], ['reflect', 100, 20], ['alternate', 120, 5], ['closing', 125, 5],
+                ], 'an open window allows the reflection and both runs');
+            });
+        }
+    }
+
     await check('a newly eligible alternate may re-pick, but cannot consume the second pending run', async () => {
         const goals = [once('first', 180), once('a', 5, 180), once('b', 5, 180),
             once('new alternate', 5, 190, { lane: 'watch_deals' })];

@@ -61,8 +61,8 @@ function pickNext(goals, ms, lastLane = null, isOpen = isOpenDefault) {
  * never planned before everyMinutes has passed since its last planned run), never start outside
  * their schedule window, and the whole day fits inside `budgetMinutes`. A reflect is inserted
  * only after new work and once the day clock since the last reflect reaches
- * `reflectEveryMinutes`, including during the final idle. It is optional if it would make the
- * otherwise-runnable work that is already eligible miss its window or no longer fit the day.
+ * `reflectEveryMinutes`, including during the final idle. Skip it if it would make
+ * otherwise-runnable work miss its window or no longer fit the day.
  */
 function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = DEFAULT_REFLECT_EVERY_MINUTES, isOpen = isOpenDefault } = {}) {
     if (!Number.isFinite(startMs)) throw new TypeError('planDay needs a startMs');
@@ -90,8 +90,8 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
         return true; // findNext already checked the actual start itself.
     };
     // Forecast against copies with the same lane re-picking, due clocks and fit checks as
-    // the planner. Protect one pending run for each already-eligible goal that actually
-    // would run; don't reserve all its hypothetical future recurrences.
+    // the planner. Protect one pending run for each goal that actually would run;
+    // don't reserve all its hypothetical future recurrences.
     const projectBatch = (from, pending, original = null) => {
         const jobs = pool.map((goal) => ({ ...goal }));
         const remaining = new Set(pending);
@@ -117,9 +117,15 @@ function planDay({ goals, startMs, budgetMinutes = 1440, reflectEveryMinutes = D
         if (!workSinceReflect || end > dayEnd) return false;
         if (next && start > next.at) return false;
         if (next && end > next.at) {
-            const due = dueGoals(pool, next.at, lastLane, isOpen)
-                .filter((goal) => fits(goal, next.at)).map((goal) => pool.indexOf(goal));
-            const before = projectBatch(next.at, due);
+            // The first choice can survive the delay while a later-due job loses its slot.
+            // Let the no-reflection forecast decide which pending goals would actually run.
+            // Exclude jobs with no possible start so a closed window cannot make the forecast
+            // replay every recurrence of an unrelated short job until the end of the day.
+            const pending = pool.flatMap((goal, slot) => {
+                const earliest = Math.max(next.at, goal.nextDueAtMs);
+                return runMs(goal) > 0 && fits(goal, earliest) && findNext([goal], earliest, null) ? [slot] : [];
+            });
+            const before = projectBatch(next.at, pending);
             if (projectBatch(end, before.keys(), before).size !== before.size) return false;
         }
         segments.push({ type: 'reflect', startMs: start, endMs: end, minutes: REFLECT_MINUTES });
