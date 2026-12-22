@@ -150,7 +150,23 @@ function runOf(row, names, now) {
         cost: Object.keys(cost).length ? cost : null,
         where: { kind: kind === 'harness' || row.agent === 'codes' ? 'machine' : 'openvibe' },
     };
+    const model = chosenModel(row, way);
+    if (model) out.model = model;
     return out;
+}
+
+// agents.run@1 model.id: what the contract takes, so a stored id it would refuse is left out rather than cut.
+const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
+/**
+ * The model the run was asked to use (agents.run@1 `model`, "as the picker chose it"): the turn's model (the chip's
+ * choice, kept by the next message, or the agent engine's), else the one-model or Decisions engine's. Auto names none,
+ * so a reopened session on another device says which model it runs on and never claims one nobody chose; the model
+ * that actually answered stays on the turn's receipt step.
+ */
+function chosenModel(row, way) {
+    const id = [row.model, way && way.model].find((v) => typeof v === 'string' && v.trim());
+    const clean = id ? id.trim() : '';
+    return clean && clean !== 'openvibe/auto' && RUN_MODEL_ID.test(clean) ? { id: clean } : null;
 }
 
 const oneLine = (v, n) => clip(String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), n);
