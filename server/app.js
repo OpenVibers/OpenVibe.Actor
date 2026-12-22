@@ -191,6 +191,13 @@ async function createApp(opts = {}) {
         const out = await fabricMail.getMessage(args);
         if (!out.ok) throw new Error('Fabric Mail Source read unavailable');
         return out.data;
+    }, readFeed: async () => {
+        // The public Feed's newest posts from Network (feed.item@1), with no one's token: only public cards come back.
+        const base = String(config.networkInternalUrl || config.networkUrl).replace(/\/+$/, '');
+        const r = await fetchImpl(`${base}/api/v1/feed?kind=post&limit=50`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+        if (!r.ok) throw new Error(`Fabric Feed Source read answered ${r.status}`);
+        const body = await r.json();
+        return Array.isArray(body && body.items) ? body.items : [];
     } });
     ctx.day = require('./day').createDay(ctx);
     engine.setDay(ctx.day);

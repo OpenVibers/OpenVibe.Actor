@@ -29,6 +29,17 @@ const plugins = {
         if (!letter || !Array.isArray(letter.from) || letter.from.length !== 1 || letter.from[0].trim().toLowerCase() !== p.from.trim().toLowerCase() || letter.spam || letter.owner !== source.owner_subject || letter.agent_id !== source.mail_agent || letter.inbox !== p.inbox) return null;
         return { event_id: p.message_id, scope, thread: letter.references?.[0] || letter.in_reply_to || letter.message_id, actor: p.from.trim().toLowerCase(), kind: 'person', address: 'direct', text: letter.text || JSON.stringify({ message_id: p.message_id, subject: letter.subject || '' }), pointer: `https://openvibe.email/inbox/${encodeURIComponent(p.inbox_id)}/message/${encodeURIComponent(p.message_id)}` };
     },
+    // A Feed card (feed.item@1, Network's one feed) is a request to review, never an order: it is never addressed to the
+    // agent, so it can only be inferred, and the engine holds every Feed evaluation for the owner (engine.js decide).
+    // Public posts by a person only; a follower-only card or one from before the Source was turned on is not taken in.
+    feed(event, source) {
+        if (event.event_type !== 'feed.item') return null;
+        const c = event.payload || {}, scope = `feed:${c.site}`;
+        if (c.kind !== 'post' || c.visibility || !source.scopes.includes(scope) || !/^usr_[A-Za-z0-9]{6,40}$/.test(c.subject || '') || !text(c.at)) return null;
+        if (source.since && !(Date.parse(c.at) > Date.parse(source.since))) return null;
+        const words = [c.title, c.text].map(x => String(x || '').trim()).filter(Boolean).join('\n');
+        return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(/^https:\/\//.test(c.url || '') ? { pointer: c.url } : {}) };
+    },
     time(event, source) {
         if (event.event_type !== 'actor.fabric.time' || !source.scopes.includes(event.payload.scope)) return null;
         const p = event.payload;

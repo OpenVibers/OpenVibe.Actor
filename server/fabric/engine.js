@@ -6,6 +6,7 @@ const own = (map, key) => Object.hasOwn(map, key) ? map[key] : undefined;
 const emptyDirection = () => ({ implementation_requested: false, target_basis: 'undetermined', requires_design_decision: false, evidence: [] });
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
+const FEED_REVIEW = 'A request from the Feed waits for your review: nothing was started. Feed requests never start work on their own.';
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
 // a destination that never takes a reply must not be retried on the doubling schedule forever.
@@ -112,7 +113,7 @@ class Engine {
     configure({ sources, policy: next }) {
         if (sources) {
             for (const [id, s] of Object.entries(sources)) {
-                assert(/^[a-zA-Z0-9_-]{1,80}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id) && ['chat', 'mail', 'time'].includes(s.kind) && Array.isArray(s.scopes) && s.scopes.every(text) && Array.isArray(s.receive_all || []) && (s.receive_all || []).every(x => s.scopes.includes(x)), 'Invalid Source configuration');
+                assert(/^[a-zA-Z0-9_-]{1,80}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id) && ['chat', 'mail', 'time', 'feed'].includes(s.kind) && Array.isArray(s.scopes) && s.scopes.every(text) && Array.isArray(s.receive_all || []) && (s.receive_all || []).every(x => s.scopes.includes(x)), 'Invalid Source configuration');
                 assert(text(s.self), 'Source needs its own bot identity');
                 assert(typeof s.enabled === 'boolean', 'Source needs enabled flag');
             }
@@ -228,8 +229,10 @@ class Engine {
         } else assert(!a, 'Explicit candidates do not use assessment');
         const lanes = e.strength === 'inferred' ? matched.map(id => this.lane(id)).filter(Boolean) : [];
         const anyObserve = lanes.some(r => laneMode(r) !== 'auto');
+        // A request from the Feed waits for the owner whatever the lanes say: the Feed has no authority to start work.
+        const feed = e.ids.map(id => this.s.triggers[id]).filter(t => this.s.sources[t.source]?.kind === 'feed');
         const preDecision = decision;
-        if (decision === 'accept' && e.strength === 'inferred' && (this.s.policy.mode !== 'auto' || anyObserve)) {
+        if (decision === 'accept' && e.strength === 'inferred' && (this.s.policy.mode !== 'auto' || anyObserve || feed.length)) {
             decision = 'ignore'; audit.would_accept = true;
         }
         let observe = null;
@@ -245,13 +248,14 @@ class Engine {
             const estimate = observing || accepted
                 ? this.estimateFor(lanes, e.ids.map(id => this.s.triggers[id]), scopeText)
                 : { ...NOTHING_RUNS };
-            const why = observing ? 'Observe: nothing was launched. Promote this lane to auto to let it act.'
+            const why = observing && feed.length ? FEED_REVIEW
+                : observing ? 'Observe: nothing was launched. Promote this lane to auto to let it act.'
                 : accepted ? 'Auto: the work was launched.'
                     : decision === 'unavailable' ? clip(audit.reason || 'The gate could not decide, so nothing ran.', 400)
                         : clip(audit.reason || 'No enabled rule matched, so nothing would run.', 400);
             observe = this.recordObserve({
                 thread: Object.keys(this.s.threads).find(key => this.s.threads[key] === th) || null,
-                mode: this.s.policy.mode === 'auto' && lanes.length && lanes.every(r => laneMode(r) === 'auto') ? 'auto' : 'observe',
+                mode: !feed.length && this.s.policy.mode === 'auto' && lanes.length && lanes.every(r => laneMode(r) === 'auto') ? 'auto' : 'observe',
                 trigger_ids: e.ids,
                 rule_ids: lanes.map(r => r.id),
                 gate: { admitted: true, strength: e.strength, basis: e.basis || null, decision: preDecision },
@@ -262,6 +266,7 @@ class Engine {
                     : accepted ? { action: 'launch', summary: `Started work: ${clip(scopeText || 'the matched work', 300)}` }
                         : { action: 'ignore', summary: why },
                 estimate, demoted_rules: [], reason: why,
+                ...(feed.length ? { review: { source: 'feed', links: [...new Set(feed.map(t => t.read_pointer).filter(Boolean))] } } : {}),
             });
             observe.demote = demote;
         }

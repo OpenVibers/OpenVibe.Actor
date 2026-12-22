@@ -8,7 +8,7 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // The first promotion review needs a little history; a single run is not a basis for an estimate.
 const ESTIMATE_RUNS = 3;
 const WORK_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-function createFabric({ s, enabled = false, readMail, validate = (name, value) => {
+function createFabric({ s, enabled = false, readMail, readFeed, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
 } }) {
@@ -119,9 +119,11 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                     args = structuredClone(args);
                     for (const [id, source] of Object.entries(args.sources)) {
                         source.owner_subject = owner.replace(/^user:/, '');
-                        delete source.cursor; delete source.message_threads;
+                        delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
-                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; source.since = old.since; }
+                        // A Feed Source takes in what is posted after it was set up, never the backlog.
+                        if (source.kind === 'feed' && !source.since) source.since = s.iso();
                     }
                 }
                 return engine[name](args);
@@ -181,6 +183,29 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 out.push(...await transact(row.owner, row.agent_id, e => sources.receiveEvent(e, event, letter)));
             }
             return out;
+        },
+        /**
+         * Feed cards (feed.item@1) into every owner's enabled Feed Source. A card that is not a valid feed.item@1 is
+         * skipped; the rest are stored as Triggers and wait for review (sources.js feed, engine.js decide).
+         */
+        async onFeedItems(items) {
+            if (!enabled || !Array.isArray(items)) return [];
+            const cards = items.filter(c => { try { contracts.assertValid('feed.item@1', c); return true; } catch { return false; } });
+            const rows = (await s.db.many('SELECT agent_id, owner, state FROM actor_work_fabric ORDER BY agent_id'))
+                .filter(r => Object.values(r.state.sources || {}).some(x => x.kind === 'feed' && x.enabled));
+            const out = [];
+            for (const row of rows) {
+                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }))));
+            }
+            return out;
+        },
+        /** One read of the public Feed, only when some owner has a Feed Source on; nobody's Feed Source: no request. */
+        async pullFeed() {
+            if (!enabled || typeof readFeed !== 'function') return [];
+            const on = Number(await s.db.value(`SELECT count(*) FROM actor_work_fabric f, jsonb_each(f.state->'sources') x
+                WHERE x.value->>'kind' = 'feed' AND x.value->>'enabled' = 'true'`)) || 0;
+            if (!on) return [];
+            return this.onFeedItems(await readFeed());
         },
         async tick() {
             if (!enabled) return;

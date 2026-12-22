@@ -73,6 +73,8 @@ async function start() {
         extra.push(require('./utils/jobs').every('actor-fabric-time', 1000, () => ctx.fabric.tick(), { initialDelayMs: 1000, log: console }));
         // The work the Sources create is claimed and performed here; launch/input submit a task and return at once.
         extra.push(require('./utils/jobs').every('actor-fabric-work', 2000, () => ctx.fabricAdapters.drainAll(), { initialDelayMs: 1500, log: console }));
+        // The Feed Source reads the public Feed once a minute, and only when an owner turned a Feed Source on.
+        extra.push(require('./utils/jobs').every('actor-fabric-feed', 60_000, () => ctx.fabric.pullFeed(), { initialDelayMs: 30_000, log: console }));
     }
     const dayJobs = ctx.day.startJobs();
     extra.push(() => { for (const stop of dayJobs) stop(); });
