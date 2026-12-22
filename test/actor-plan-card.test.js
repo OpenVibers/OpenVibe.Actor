@@ -135,6 +135,62 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
         await page.waitForFunction(() => document.querySelector('.ay-plan-link') !== window.__oldLink);
         assert.ok(await page.evaluate(() => document.activeElement === document.querySelector('.ay-plan-link')), 'the refreshed link keeps the focus');
         assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '/tasks/' + longTask);
+
+        // refresh-action-identity (#890 review): the refresh gives focus back only to the same control of the same task,
+        // Ask and action. A Switch for task A, or a field or button of Ask 1, never hands the keyboard to task B's Switch or
+        // Ask 2's controls when the refresh swaps them in: the new section holds it, and pressing it does nothing.
+        const refreshed = async id => {
+            await page.evaluate(i => { window.__oldSection = document.getElementById(i); }, id);
+            const swap = page.waitForResponse(r => r.url().includes('/you?fragment=1'));
+            await page.clock.fastForward(15000);
+            await swap;
+            await page.waitForFunction(i => document.getElementById(i) !== window.__oldSection, id);
+        };
+        const focusNow = () => page.evaluate(() => { const f = document.activeElement; return { id: f.id, tag: f.tagName, text: f.textContent.trim().slice(0, 40), task: f.closest('[data-task]')?.dataset.task || null, ask: f.closest('.ay-ask')?.querySelector('h3')?.textContent || null }; });
+        const held = id => ({ id, tag: 'SECTION', text: '', task: null, ask: null });
+        // Now: the Switch of the model row, the same task -> the new Switch; another task in hand -> Now holds the keyboard.
+        assert.equal(await page.getAttribute('#ay-run-model', 'data-task'), longTask, 'the model row is drawn for the task in hand');
+        await page.locator('#ay-run-model').getByRole('button', { name: 'Switch', exact: true }).focus();
+        await refreshed('ay-now');
+        assert.deepEqual(await focusNow(), { id: '', tag: 'BUTTON', text: 'Switch', task: longTask, ask: null }, 'the same task: the same Switch');
+        const taskB = await addTask(a.owner, [{ step: 'plan', text: '\u00b7 1. Another task' }]);
+        await working(taskB);
+        await refreshed('ay-now');
+        const nowHeld = await focusNow();
+        assert.equal(await page.getAttribute('#ay-run-model', 'data-task'), taskB);
+        assert.deepEqual({ ...nowHeld, text: '' }, held('ay-now'), 'task B in hand: never task B\u2019s Switch');
+        await page.locator('#ay-run-model-pick').focus();
+        await working(longTask);
+        await refreshed('ay-now');
+        assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-now'), 'task A back: never its model menu from B\u2019s');
+        // Asks: the same Ask -> its own field; Ask 2 in place of Ask 1 -> Asks holds the keyboard (field, Answer, Sign in).
+        let shownAsks = [];
+        const actualPage = t.ctx.day.pageData;
+        t.ctx.day.pageData = async owner => { const d = await actualPage(owner); d.actor.asks = shownAsks; return d; };
+        try {
+            const ask = (id, kind) => ({ id, kind, text: 'Ask ' + id, options: kind === 'sign_in' ? ['Sign in', 'Done'] : ['Paris', 'Berlin'] });
+            shownAsks = [ask('one', 'answer_question')];
+            await refreshed('ay-asks');
+            await page.locator('.ay-ask form input[name="text"]').focus();
+            await refreshed('ay-asks');
+            { const f = await focusNow(); assert.deepEqual(f, { id: '', tag: 'INPUT', text: '', task: null, ask: 'Ask one' }, 'the same Ask: its own field ' + JSON.stringify(f)); }
+            shownAsks = [ask('two', 'answer_question')];
+            await refreshed('ay-asks');
+            assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-asks'), 'Ask 2 in place of Ask 1: never Ask 2\u2019s field');
+            await page.locator('.ay-ask form').getByRole('button', { name: 'Answer', exact: true }).focus();
+            shownAsks = [ask('three', 'answer_question')];
+            await refreshed('ay-asks');
+            assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-asks'), 'never Ask 3\u2019s Answer');
+            shownAsks = [ask('s1', 'sign_in')];
+            await refreshed('ay-asks');
+            await page.locator('.ay-ask [data-sign-in]').focus();
+            shownAsks = [ask('s2', 'sign_in')];
+            await refreshed('ay-asks');
+            assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-asks'), 'never another Ask\u2019s Sign in');
+            await page.keyboard.press('Enter');
+            assert.equal(await page.locator('.ay-ask').count(), 1, 'the held section does nothing when pressed');
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-asks');
+        } finally { t.ctx.day.pageData = actualPage; }
         assert.deepEqual(errors, []);
         await context.close();
     } finally { if (browser) await browser.close(); await t.close(); }

@@ -17,16 +17,38 @@
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
         return value;
     }
-    // The control in a freshly rendered section that is the one in focus in the old: the same tag and the same id, link,
-    // name or first data- attribute, the nth of its kind (#890 review: the plan's task link lost focus on each refresh).
-    function keyOf(el) {
-        const data = [...el.attributes].find(x => x.name.startsWith('data-'));
-        return el.tagName + '|' + (el.id ? '#' + el.id : el.getAttribute('href') || el.getAttribute('name') || (data ? data.name + '=' + data.value : ''));
+    // The control in a freshly rendered section that is the one in focus in the old (#890 review: the plan's task link lost
+    // focus on each refresh). A control's identity is its own id, link, name and data- attributes (its words when it has none)
+    // and those of every element around it in the section: the form of the task it acts on (data-task), the Ask it answers
+    // (data-ask, data-answer-form), the screen it shows (data-session). The new control is drawn by the server and the old one
+    // has been worked on by the page's scripts since (they add marks such as data-ov-field or …-wired), so the new one is the
+    // twin when it sits at the same depth under the same tags and every such attribute it carries, at every level, the old
+    // one carries with the same value; and it is the only one each way. So a Switch for task A or an answer to Ask 1 never
+    // hands the keyboard to task B's Switch or Ask 2's field when the refresh swaps them in.
+    const marks = el => [...el.attributes].filter(x => x.name === 'id' || x.name === 'href' || x.name === 'name' || x.name.startsWith('data-'));
+    function covers(old, from, drawn, into) {
+        if (old.tagName !== drawn.tagName) return false;
+        const own = marks(drawn);
+        if (!own.length && old.textContent.trim() !== drawn.textContent.trim()) return false;
+        let o = old, d = drawn;
+        for (; o && o !== from && d && d !== into; o = o.parentElement, d = d.parentElement) {
+            if (o.tagName !== d.tagName || !marks(d).every(x => o.getAttribute(x.name) === x.value)) return false;
+        }
+        return o === from && d === into;
     }
     function twinOf(el, from, into) {
-        const key = keyOf(el), sel = el.tagName.toLowerCase();
-        const was = [...from.querySelectorAll(sel)].filter(x => keyOf(x) === key), now = [...into.querySelectorAll(sel)].filter(x => keyOf(x) === key);
-        return now[was.indexOf(el)] || null;
+        const sel = el.tagName.toLowerCase(), found = [...into.querySelectorAll(sel)].filter(d => covers(el, from, d, into));
+        if (found.length !== 1) return null;
+        return [...from.querySelectorAll(sel)].filter(o => covers(o, from, found[0], into)).length === 1 ? found[0] : null;
+    }
+    // No twin (the task, the Ask or the action is another now): the keyboard stays in the section, on the section itself,
+    // which does nothing when pressed, rather than on a control that would act on something you never chose.
+    function hold(section) {
+        if (section.hidden) return;
+        section.tabIndex = -1;
+        section.classList.add('ay-focus-held');
+        section.addEventListener('blur', () => { section.removeAttribute('tabindex'); section.classList.remove('ay-focus-held'); }, { once: true });
+        section.focus({ preventScroll: true });
     }
     async function refresh() {
         if (refreshing || document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
@@ -41,11 +63,14 @@
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
                 if (!current || !next) continue;
-                const twin = focused && focused !== current && current.contains(focused) ? twinOf(focused, current, next) : null;
+                const inside = Boolean(focused && focused !== document.body && current.contains(focused));
+                const twin = inside && focused !== current ? twinOf(focused, current, next) : null;
                 current.replaceWith(next);
                 // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
-                // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes it.
+                // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes
+                // it; when there is none, the new section holds it (never a control for another task or Ask).
                 if (twin) twin.focus({ preventScroll: true });
+                else if (inside) hold(next);
             }
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }

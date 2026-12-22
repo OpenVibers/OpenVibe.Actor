@@ -118,3 +118,5 @@ html[data-ov-motion=off] .ay-bar{transition:none}
 .ay-plan-assume{margin:6px 0 0;font-size:.82rem;line-height:1.45;color:var(--text-secondary)}
 .ay-plan-link{display:inline-flex;align-items:center;gap:6px;min-height:44px;font-size:.86rem;font-weight:650}
 .ay-plan-link .ovk-i{width:14px;height:14px}
+/* A refreshed section holding the keyboard because the control it was on is gone (you.js hold): no ring round the card. */
+.ay-page .ay-focus-held:focus{outline:none}
