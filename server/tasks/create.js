@@ -94,17 +94,23 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
-    const engineParsed = require('../engines').parseEngine(bodyEngine);
+    const { parseEngine, MODEL_KINDS } = require('../engines');
+    const engineParsed = parseEngine(bodyEngine);
     if (engineParsed.error) return { status: 422, code: 'actor.task.invalid', detail: engineParsed.error };
-    const chosenEngine = engineParsed.engine;
+    let chosenEngine = engineParsed.engine;
     const v = contracts.validate('actor.task-create-request@1', contractBody);
     if (!v.valid) return { status: 422, code: 'actor.task.invalid', detail: (v.errors || []).map((e) => `${e.path || e.instancePath || ''} ${e.message}`.trim()).join('; ').slice(0, 500) || 'invalid request' };
     const turn = turnFields(turnTools, turnConversation, turnModel, turnTier);
     if (turn.error) return turn.error;
-    // One model per run (PR #891 review): a turn's model and an engine's model that name two different models are
-    // refused in words, never one run while the other is shown. Auto as the turn's model leaves it to the engine's.
-    if (chosenEngine && chosenEngine.model && turn.model && !autoModel(turn.model) && turn.model !== chosenEngine.model) {
-        return { status: 422, code: 'actor.task.invalid', detail: `model (${turn.model}) and engine.model (${chosenEngine.model}) name two different models: name one.` };
+    // One model per run (PR #891 review, "launcher A / device B: one consistent choice"): the turn's model is the
+    // choice (a launcher's or the chip's), so an engine that takes a model runs it, whatever model the engine came with,
+    // and the run never runs one model while it names another. Auto as the turn's model leaves it to the engine's. (Actor's
+    // agent with no model of its own already runs the turn's: tasks.model, below.)
+    if (chosenEngine && MODEL_KINDS.includes(chosenEngine.kind) && (chosenEngine.model || chosenEngine.kind !== 'agent')
+        && turn.model && !autoModel(turn.model) && turn.model !== chosenEngine.model) {
+        const aligned = parseEngine({ ...chosenEngine, model: turn.model });
+        if (aligned.error) return { status: 422, code: 'actor.task.invalid', detail: aligned.error };
+        chosenEngine = aligned.engine;
     }
     const tier = config.allowance;
     // A trigger's run is linked to its card. A Watch path validates the original binding under lock below.

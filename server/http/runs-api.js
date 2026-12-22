@@ -56,11 +56,6 @@ function modelAsked(b) {
     if (clean.length > 256) return { error: 'model: an exact model id, at most 256 characters' };
     return { given: true, id: clean };
 }
-/** A new run's model: the id asked for, else none (Auto, or nothing usable: 11-15, the chip's model was dropped on the floor). */
-function modelOf(b) {
-    const asked = modelAsked(b);
-    return asked.given ? asked.id : null;
-}
 /**
  * The way a run is worked (server/engines; 11-16, "swap between … the different ways"): the session's choice
  * { kind, model?, harness? } or a kind's name; 'auto' gives it back to Actor. undefined: this body names none.
@@ -68,6 +63,23 @@ function modelOf(b) {
  */
 const engineIn = (b) => (b && typeof b === 'object' && b.engine !== undefined ? b.engine : undefined);
 const engineStored = (row) => { const e = row && row.engine; if (!e) return undefined; try { return typeof e === 'string' ? JSON.parse(e) : e; } catch { return undefined; } };
+const takesModel = (way) => Boolean(way && typeof way === 'object' && MODEL_KINDS.includes(way.kind));
+/**
+ * One selection for a turn (PR #891 review, "launcher A / device B: one consistent choice"; "explicit Auto clears the
+ * full pin"). A `model` the body names (an id, or Auto) is the choice: the session's launcher or its chip put it there,
+ * while an engine's own model is the chip's way carrying whatever the device last kept. So an engine that takes a model
+ * runs the named one, and Auto takes the engine's model away too. With no `model`, the engine is left as it came.
+ */
+function selected(asked, way) {
+    if (!asked.given) return { model: null, way };
+    let w = typeof way === 'string' && MODEL_KINDS.includes(way) ? { kind: way } : way;
+    if (takesModel(w)) {
+        w = { ...w };
+        delete w.model;
+        if (asked.id) w.model = asked.id;
+    }
+    return { model: asked.id, way: w };
+}
 // A conversation's step numbers, so one cursor reads them all: a turn's place × TURN, + 1 for the person's message,
 // + 1 + its own event number for each of its steps, and TURN − 1 for an answer kept only in its result.
 const TURN = 1000000;
@@ -483,8 +495,9 @@ function createRunsRoutes(ctx) {
             const text = textOf(b);
             if (!text) return problem(req, res, 422, 'agents.run.start_needs_words', 'Say what the run is for ({ text }).');
             const key = String(b.idempotency_key || req.get('idempotency-key') || '');
-            const model = modelOf(b);
-            const chosen = engineIn(b);
+            // The launcher's or the chip's model is the run's, its engine's too (a bad id here is still ignored, as before).
+            const asked = modelAsked(b);
+            const { model, way: chosen } = selected(asked.error ? { given: false } : asked, engineIn(b));
             const body = { task: text, mode: 'balanced',
                 ...(model ? { model } : {}),
                 ...(chosen !== undefined ? { engine: chosen } : {}),
@@ -582,29 +595,21 @@ function createRunsRoutes(ctx) {
         if (store.OPEN.includes(latest.state) || latest.state === 'needs_you') {
             return problem(req, res, 409, 'agents.run.busy', 'Your Actor is still working on the last message. Wait for it, or stop it.');
         }
-        // The model (PR #891 review): no `model` keeps the one the conversation runs on, Auto (null) unpins it, an id swaps
-        // to it. And the way it is worked: kept from the newest turn, unless this message names another (the session's chip).
+        // The model (PR #891 review): a `model` is the choice (an id swaps to it, Auto unpins it, the engine's model with
+        // it); no `model` keeps the one the conversation runs on, through a change of the way it is worked too (an engine
+        // named without a model runs the kept model, never its own Auto behind the person's back). And the way: kept from
+        // the newest turn, unless this message names another (the session's chip).
         const asked = modelAsked(req.body);
         if (asked.error) return problem(req, res, 422, 'agents.run.model', asked.error);
         const named = engineIn(req.body);
-        let way = named !== undefined ? named : engineStored(latest);
-        if (typeof way === 'string' && MODEL_KINDS.includes(way)) way = { kind: way };
-        const takesModel = Boolean(way && typeof way === 'object' && MODEL_KINDS.includes(way.kind));
-        let model;
-        if (asked.given) {
-            model = asked.id;
-            // One selection: a swap or Auto is the kept engine's model too (a one-model conversation swapped from A to B
-            // runs B, not A under B's name); a named engine without a model takes the swapped one.
-            if (takesModel && (named === undefined || !way.model)) {
-                way = { ...way };
-                delete way.model;
-                if (model) way.model = model;
-            }
-        } else {
-            // No change: the model the conversation runs on, the kept engine's own where it has one.
-            const kept = typeof latest.model === 'string' && latest.model.trim() ? latest.model.trim() : null;
-            model = takesModel && way.model ? way.model : kept;
-        }
+        const stored = engineStored(latest);
+        const storedWay = typeof stored === 'string' && MODEL_KINDS.includes(stored) ? { kind: stored } : stored;
+        const kept = typeof latest.model === 'string' && latest.model.trim() && !autoModel(latest.model.trim()) ? latest.model.trim() : null;
+        // What the conversation runs on now: a kept engine that takes a model runs its own (none: its Auto); any other way
+        // runs the turn's (Actor's loop), or keeps it for when the way comes back to one that takes it.
+        const pin = takesModel(storedWay) ? runModel(storedWay, kept) : kept;
+        const { model: picked, way } = selected(asked, named !== undefined ? named : stored);
+        const model = asked.given ? picked : takesModel(way) && way.model ? way.model : pin;
         const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...(model ? { model } : {}), ...(way !== undefined ? { engine: way } : {}) },
             parentId: latest.id, personToken: bearerOf(req), timezone: tzOf(req) });
         if (out.code) return failed(req, res, out);
