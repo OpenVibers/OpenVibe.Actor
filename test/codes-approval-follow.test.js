@@ -7,10 +7,13 @@
  * confirmed is not sent at boot.
  */
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const { boot, check, done } = require('./helpers/boot');
 const personal = require('../server/agents/personal');
 const approvals = require('../server/agents/approvals');
 const { createCodes } = require('../server/agents/codes');
+const approvalFollow = require('../server/tasks/approval-follow');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const CODES_TASK = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
@@ -76,6 +79,9 @@ function fakeCodes() {
         };
 
         let first;
+        let no;
+        let old;
+        let startedId;
         await check('a coding task waiting for a yes says so in the chat, the sidebar and the task page, not Done', async () => {
             first = await ask();
             const chat = await t.get(`/chat/${first.id}`, { as: ada });
@@ -93,6 +99,7 @@ function fakeCodes() {
             const res = await t.get(`/me/approvals/${first.approval}`, { as: ada, form: { decision: 'approve' }, headers: SAME });
             assert.strictEqual(res.status, 303);
             const started = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(res.headers.get('location'))[1];
+            startedId = started;
             assert.strictEqual((await t.waitFor(started)).state, 'succeeded');
             const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks');
             assert.deepStrictEqual(posts.map((c) => c.body.idempotency_key), [started], 'the started task\u2019s id is the Codes task key');
@@ -103,10 +110,10 @@ function fakeCodes() {
         });
 
         await check('a declined or expired yes says nothing ran', async () => {
-            const no = await ask();
+            no = await ask();
             await t.get(`/me/approvals/${no.approval}`, { as: ada, form: { decision: 'decline' }, headers: SAME });
             assert.match((await t.get(`/chat/${no.id}`, { as: ada })).text, /Declined\.<\/b> Nothing ran\./);
-            const old = await ask();
+            old = await ask();
             await t.ctx.s.db.query('UPDATE actor_approvals SET expires_at = $2 WHERE id = $1', [old.approval, '2000-01-01T00:00:00.000Z']);
             assert.match((await t.get(`/chat/${old.id}`, { as: ada })).text, /Expired\.<\/b> Nothing ran\./);
             assert.strictEqual((await approvals.get(t.ctx.s, owner, old.approval)).state, 'expired');
@@ -144,6 +151,133 @@ function fakeCodes() {
             assert.match(said, /Actor restarted\. Your machine went on with the coding task/);
             assert.match(said, /Following the same coding task on your machine: nothing new was started\./);
             assert.strictEqual((await db.maybe('SELECT state FROM tasks WHERE id = $1', [unsent])).state, 'failed');
+        });
+
+        // The task page's pill and the chat's card for one turn, as its owner (or as `as`) sees them.
+        const pillOf = async (id, as = ada) => {
+            const page = await t.get(`/tasks/${id}?view=details`, { as });
+            assert.strictEqual(page.status, 200, `the task page of ${id} draws`);
+            const m = /<span class="pill pill-([a-z_]+)">([^<]+)<\/span>/.exec(page.text);
+            return { cls: m[1], text: m[2], page: page.text };
+        };
+        const cardOf = async (id, as = ada) => {
+            const chat = await t.get(`/chat/${id}`, { as });
+            assert.strictEqual(chat.status, 200, `the chat of ${id} draws`);
+            const turn = chat.text.slice(chat.text.indexOf(`id="t-${id}"`) >= 0 ? chat.text.indexOf(`id="t-${id}"`) : 0);
+            const m = /<div class="ovt-card is-\w+"><p><b>([^<]+)<\/b>/.exec(turn);
+            return { title: m ? m[1] : null, page: chat.text };
+        };
+
+        await check('passive-truthful-status-matrix: every state of the yes has its own true label, never Done', async () => {
+            const db = t.ctx.s.db;
+            // Dummy fixtures, set straight in the tables: nothing is approved, declined or started through Actor here.
+            const waiting = await ask();
+            const queued = await ask();
+            const queuedTask = 'tsk_01M4XENCR31NXDJQYDCCW2J9C1';
+            await db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at, agent, level)
+                VALUES ($1, $2, 'In https://github.com/ada/site fix the failing bug.', 'balanced', 0, 1, 'queued', $3, 'codes', 'full')`, [queuedTask, owner, new Date().toISOString()]);
+            await db.query("UPDATE actor_approvals SET state = 'approved', decided_at = $2, result_task_id = $3 WHERE id = $1", [queued.approval, new Date().toISOString(), queuedTask]);
+            const gone = await ask();
+            await db.query("UPDATE actor_approvals SET state = 'approved', decided_at = $2, result_task_id = $3 WHERE id = $1", [gone.approval, new Date().toISOString(), 'tsk_01M4XENCR31NXDJQYDCCW2J9C2']);
+            const missing = await ask();
+            await db.query('DELETE FROM actor_approvals WHERE id = $1', [missing.approval]);
+            try {
+                const want = {
+                    [waiting.id]: ['needs_you', 'Waiting for your approval', 'Waiting for your approval.'],
+                    [queued.id]: ['queued', 'Approved · waiting to start', 'Approved.'],
+                    [first.id]: ['succeeded', 'Approved · coding task done', 'Approved.'],
+                    [gone.id]: ['unknown', 'Approved · status unavailable', 'Approved.'],
+                    [no.id]: ['declined', 'Declined · nothing ran', 'Declined.'],
+                    [old.id]: ['expired', 'Expired · nothing ran', 'Expired.'],
+                    [missing.id]: ['unknown', 'Approval status unavailable', 'Approval status unavailable.'],
+                };
+                const labels = [];
+                for (const [id, [cls, text, title]] of Object.entries(want)) {
+                    const pill = await pillOf(id);
+                    assert.deepStrictEqual([pill.cls, pill.text], [cls, text], `the task page pill of ${id}`);
+                    assert.notStrictEqual(pill.text, 'Done');
+                    const card = await cardOf(id);
+                    assert.strictEqual(card.title, title, `the chat card of ${id}`);
+                    labels.push(pill.text);
+                }
+                assert.strictEqual(new Set(labels.filter((l) => !/unavailable/.test(l))).size, labels.filter((l) => !/unavailable/.test(l)).length, 'each known state has its own label');
+                assert.match((await cardOf(queued.id)).page, /The coding task started, and it is waiting to start\./);
+                assert.match((await cardOf(missing.id)).page, /href="\/me\/approvals"/, 'an unreadable status points to the approvals list');
+                // A read that fails is the same: status unavailable, not the old answer and not Done.
+                const get = approvals.get;
+                approvals.get = async () => { throw new Error('approvals unreachable'); };
+                try {
+                    const pill = await pillOf(no.id);
+                    assert.deepStrictEqual([pill.cls, pill.text], ['unknown', 'Approval status unavailable']);
+                    const card = await cardOf(no.id);
+                    assert.strictEqual(card.title, 'Approval status unavailable.');
+                    assert.doesNotMatch(card.page, /Declined\./);
+                } finally { approvals.get = get; }
+            } finally {
+                await db.query('DELETE FROM tasks WHERE id = $1', [queuedTask]);
+            }
+        });
+
+        await check('owner-status-only: a reader the chat is shared with never learns where the owner\u2019s yes stands', async () => {
+            // Static: every page that asks for the status names who is looking.
+            const calls = [];
+            const walk = (dir) => {
+                for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                    const f = path.join(dir, e.name);
+                    if (e.isDirectory()) walk(f);
+                    else if (f.endsWith('.js')) {
+                        const src = fs.readFileSync(f, 'utf8');
+                        for (const m of src.matchAll(/\bfollowOf\(([^)]*)\)/g)) if (!/^\s*async function/.test(src.slice(src.lastIndexOf('\n', m.index) + 1, m.index))) calls.push({ f, args: m[1] });
+                    }
+                }
+            };
+            walk(path.join(__dirname, '..', 'server'));
+            assert.ok(calls.length >= 2, JSON.stringify(calls));
+            for (const c of calls) assert.strictEqual(c.args.split(',').length, 3, `${c.f}: followOf(${c.args}) names the viewer`);
+            // Unit: for anybody but the owner, nothing is read at all.
+            const row = await t.ctx.s.db.maybe('SELECT * FROM tasks WHERE id = $1', [no.id]);
+            const sealed = { ...t.ctx.s, db: new Proxy({}, { get: () => () => { throw new Error('read'); } }) };
+            for (const viewer of [null, undefined, 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0ZZ']) {
+                assert.deepStrictEqual(await approvalFollow.followOf(sealed, row, viewer), { state: 'private' });
+            }
+            // The pages, as somebody the chats were shared with publicly.
+            const bo = t.network.addUser('bo');
+            for (const id of [no.id, first.id, old.id]) {
+                await t.ctx.sharing.register(owner, id, 'public').catch(() => false);
+                await t.ctx.sharing.shares.setAudience({ subject: { type: 'user', id: ada.subject } }, { service: 'actor', kind: 'run', id }, 'public');
+                for (const as of [bo, null]) {
+                    const pill = await pillOf(id, as);
+                    assert.deepStrictEqual([pill.cls, pill.text], ['asked', 'Asked its owner'], `the shared task page of ${id}`);
+                    const card = await cardOf(id, as);
+                    assert.strictEqual(card.title, 'Asked its owner first.');
+                    const turn = await t.get(`/chat/turn/${id}`, { as });
+                    assert.strictEqual(turn.status, 200);
+                    for (const text of [card.page, turn.text, pill.page]) {
+                        assert.doesNotMatch(text, /Declined\.|Expired\.|Approved\.|Approved ·|Waiting for your approval|pill-succeeded">Done/);
+                        assert.ok(!text.includes(`/chat/${startedId}`), 'the started task is not linked');
+                    }
+                }
+            }
+            // Its owner still sees it.
+            assert.strictEqual((await cardOf(no.id)).title, 'Declined.');
+        });
+
+        await check('sidebar-metadata-unavailable: when the waiting turns cannot be read, the page still draws and says so', async () => {
+            const waiting = await ask();
+            const turns = approvalFollow.waitingTurns;
+            approvalFollow.waitingTurns = async () => { throw new Error('approvals unreachable'); };
+            try {
+                const chat = await t.get(`/chat/${waiting.id}`, { as: ada });
+                assert.strictEqual(chat.status, 200, 'the page draws');
+                assert.match(chat.text, /Waiting for your approval\./, 'the turn itself still reads its own approval');
+                const row = new RegExp(`href="/chat/${waiting.id}"[^]*?</a>`).exec(chat.text);
+                assert.ok(row, 'the chat is in the sidebar');
+                assert.match(row[0], /ovk-sidebar-m">Status unavailable</, 'its sidebar row says the status is unavailable');
+                const settings = await t.get('/chat/settings', { as: ada });
+                assert.strictEqual(settings.status, 200, 'every page with the sidebar draws');
+            } finally { approvalFollow.waitingTurns = turns; }
+            const chat = await t.get(`/chat/${waiting.id}`, { as: ada });
+            assert.match(new RegExp(`href="/chat/${waiting.id}"[^]*?</a>`).exec(chat.text)[0], /is-needs/, 'readable again, it is marked as needing the person');
         });
     } finally { await t.close(); }
     done();

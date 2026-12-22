@@ -8,11 +8,12 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff? }
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
- * out, the answer says so and links the task's live page; when the task is cancelled, the Codes task is cancelled too.
+ * out, the answer says so and links the task's live page, and carries `handoff` { state, task_id, url } so the task is
+ * shown as not finished (tasks/handoff.js); when the task is cancelled, the Codes task is cancelled too.
  * Actor restarting (an abort with reason 'shutdown') is not a cancel: the machine goes on, and the boot follows the
  * same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
@@ -204,7 +205,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'actor.task.cancelled' });
         const sources = [t.url];
         if (!TERMINAL.has(t.state)) {
-            return { text: `${LABEL[t.state] || t.state}, and it is not done yet. Follow it live, and see the change when it ends: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes' };
+            return { text: `${LABEL[t.state] || t.state}, and it is not done yet. Follow it live, and see the change when it ends: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes', handoff: { state: t.state, task_id: t.id, url: t.url } };
         }
         if (t.state === 'expired') throw new ProviderError(`No machine of yours took the task in time. Is it online at https://openvibe.link/machines, with the Codes job runner (install it with --worker)? The task: ${t.url}`, { code: 'actor.agent.failed' });
         const failure = t.state !== 'succeeded' ? (t.error || '') : (!t.result || !t.result.ok ? ((t.result && t.result.error) || '') : null);

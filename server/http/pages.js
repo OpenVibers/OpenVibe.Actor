@@ -23,6 +23,8 @@ const { foldBlock } = require('../render/short');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const handoffs = require('../tasks/handoff');
+const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -55,11 +57,12 @@ const STATE_KIND = { queued: '', running: 'info', verifying: 'info', succeeded: 
 // Your tasks (2026-11-19): what a row says and how it is tinted, and the filters as [key, label, states].
 const TASK_STATE_WORD = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Cancelled' };
 const ROW_KIND = { queued: 'wait', running: 'live', verifying: 'live', needs_you: 'you', succeeded: 'ok', failed: 'bad', cancelled: 'off' };
+// A run whose Codes hand-off Actor did not see end (tasks/handoff.js) says "Not finished" and is left out of "Done".
 const TASK_FILTERS = [
     ['all', 'All', null],
     ['working', 'Working', ['queued', 'running', 'verifying']],
     ['needs_you', 'Needs you', ['needs_you']],
-    ['done', 'Done', ['succeeded']],
+    ['done', 'Done', ['succeeded'], { finished: true }],
     ['stopped', 'Didn\'t finish', ['failed', 'cancelled']],
 ];
 // What it does for you (the owner, 2026-11-09: the old examples, a flight, a desk, Lisbon, "suck"; lead with work,
@@ -948,7 +951,7 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
         const before = typeof req.query.before === 'string' && TASK_ID.test(req.query.before) ? req.query.before : null;
         const show = TASK_FILTERS.some((f) => f[0] === req.query.show) ? req.query.show : 'all';
         const filter = TASK_FILTERS.find((f) => f[0] === show);
-        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2] });
+        const pageRows = await store.listTasks(s, requesterOf(req), { limit: 30, before, states: filter[2], ...(filter[3] || {}) });
         const today = await store.spendToday(s, requesterOf(req));
         const offers = await benchOffers.list(s, requesterOf(req));
         const used = tier.perDayUsd > 0 ? Math.min(100, Math.round((Number(today.usd) / tier.perDayUsd) * 100)) : 0;
@@ -958,7 +961,8 @@ ${enough ? html`<form method="post" action="/tasks/${row.id}/challenge">
             const result = t.result ? (typeof t.result === 'string' ? JSON.parse(t.result) : t.result) : null;
             const agent = result && result.agent ? ((catalog.byId(result.agent) || {}).name || result.agent) : null;
             const cost = t.cost_usd == null ? null : usd(Number(t.cost_usd));
-            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${ROW_KIND[t.state] || 'plain'}"><i aria-hidden="true"></i>${TASK_STATE_WORD[t.state] || t.state}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
+            const unfinished = t.state === 'succeeded' && handoffs.isUnfinished(result);
+            return html`<li class="tk-row"><a href="/tasks/${t.id}"><span class="tk-state tk-${unfinished ? 'unfinished' : (ROW_KIND[t.state] || 'plain')}"><i aria-hidden="true"></i>${unfinished ? 'Not finished' : (TASK_STATE_WORD[t.state] || t.state)}</span><span class="tk-text">${t.task}</span><span class="tk-meta">${agent ? html`<span>${agent}</span>` : ''}${cost && cost !== '$0' ? html`<span>${cost}</span>` : ''}<span>${time(t.created_at)}</span></span></a>${['wait', 'live', 'you'].includes(ROW_KIND[t.state]) ? '' : html`<form class="tk-remove" method="post" action="/tasks/${t.id}/remove"><input type="hidden" name="show" value="${show}"><button type="submit" title="Remove" aria-label="Remove from your tasks: ${t.task.slice(0, 60)}">${raw(require('openvibe-shared/glyphs').svg('trash', { size: 18 }))}</button></form>`}</li>`;
         });
         // After a Remove: what happened, and the way back.
         const removed = typeof req.query.removed === 'string' && TASK_ID.test(req.query.removed) ? req.query.removed : null;
@@ -1107,9 +1111,11 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
-        // A turn that asked before a coding task is not Done while it waits for the yes (tasks/approval-follow.js).
-        const asking = !shared ? await require('../tasks/approval-follow').followOf(s, row).catch(() => null) : null;
-        const pill = asking && asking.state === 'waiting' ? { cls: 'needs_you', text: 'Waiting for your approval' } : { cls: t.state, text: STATE_TEXT[t.state] };
+        // A turn that asked before a coding task is never Done: its pill says where the yes stands, to its owner only; a
+        // reader it was shared with sees that it asked its owner (tasks/approval-follow.js).
+        const asking = await approvalFollow.followOf(s, row, mine ? requesterOf(req) : null);
+        const pill = asking ? approvalFollow.view(asking).pill
+            : handoffs.isUnfinished(t.result) ? { cls: 'unfinished', text: 'Not finished' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1270,7 +1276,7 @@ ${progress ? taskEvents.progressRows(progress).map((row) => html`<p class="${row
         const STATE = { queued: 'Waiting', running: 'Working', verifying: 'Checking', succeeded: 'Done', failed: 'Not finished', cancelled: 'Cancelled' };
         return html`<section class="follow" id="follow-up" aria-labelledby="h-follow">
 <h2 id="h-follow"${follows.length ? '' : raw(' class="sr-only"')}>${follows.length ? 'Follow-ups' : 'Ask a follow-up'}</h2>
-${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> <span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span></li>`)}</ol>` : ''}
+${follows.length ? html`<ol class="follow-list">${follows.map((f) => html`<li><a href="/tasks/${f.id}">${f.task.length > 120 ? `${f.task.slice(0, 119)}…` : f.task}</a> ${f.unfinished === true ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${f.state}">${STATE[f.state] || f.state}</span>`}</li>`)}</ol>` : ''}
 ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 <form method="post" action="/tasks/${row.id}/follow-up" class="follow-form">
 <label for="follow-text" class="sr-only">Ask a follow-up</label>
@@ -1283,6 +1289,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
 
     /** The outcome card: the first thing under the task. */
     function outcome(t, row, { acting = false } = {}) {
+        // Work handed to the person's machine that Actor did not see end: its state first, then what Actor answered.
+        if (t.state === 'succeeded' && handoffs.isUnfinished(t.result)) {
+            return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
+        }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
