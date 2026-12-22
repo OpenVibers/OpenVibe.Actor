@@ -6,8 +6,8 @@
  *    and a short one fits.
  *  - ways compare (/compare/:id): the poll swaps only changed cards. Shared decorates a live card (ov-scroll's rail,
  *    and the navbar's tabindex + data-ov-scroll-focus on a box that scrolls), which must not read as a change.
- *    Unchanged polls keep the long card's node, its scroll (221) and the keyboard focus. When the other side changes,
- *    only that card is swapped, with its rail on at once, and the long card is untouched.
+ *    Unchanged polls keep both cards; a sibling update swaps only that card and attaches its rail at once.
+ *    An update to the active card preserves its answer's scroll (221) and either the scroller or its focused citation.
  *
  * Hosted CI runs it (OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 makes a missing Chrome fail). Elsewhere it is skipped (exit 0)
  * without Chrome, or with OV_SKIP_BROWSER=1.
@@ -59,7 +59,23 @@ function workingPage(served) {
     const card2 = variant.lastIndexOf('<article', second);
     const head = variant.slice(card2, variant.indexOf('>', card2) + 1);
     variant = variant.replace(head, head.replace(/data-cmp-rev="[0-9a-f]+"/, 'data-cmp-rev="ffffffffffffffff"'));
-    return { page, variant };
+    const reviseFirst = (body, rev, stateTo) => {
+        const start = body.lastIndexOf('<article', body.indexOf(open));
+        const end = body.indexOf('</article>', start);
+        assert.ok(start > 0 && end > start, 'first card bounds');
+        const before = body.slice(start, end);
+        const changed = before.replace(/data-cmp-rev="[0-9a-f]+"/, 'data-cmp-rev="' + rev + '"')
+            .replace(/<span class="cmp-state">[^<]*<\/span>/, '<span class="cmp-state">' + stateTo + '</span>');
+        assert.notStrictEqual(changed, before);
+        assert.ok(changed.includes('<span class="cmp-state">' + stateTo + '</span>'), 'fixture changes the first status');
+        return body.slice(0, start) + changed + body.slice(end);
+    };
+    const scroller = reviseFirst(variant, 'aaaaaaaaaaaaaaaa', 'Checking');
+    const guide = '<a href="/help">Read the guide</a>';
+    const linked = reviseFirst(scroller.replace('Long answer paragraph 5:', guide + ' Long answer paragraph 5:'),
+        'bbbbbbbbbbbbbbbb', 'Working');
+    const statusOnly = reviseFirst(linked, 'cccccccccccccccc', 'Done');
+    return { page, variant, scroller, linked, statusOnly };
 }
 
 (async () => {
@@ -121,20 +137,15 @@ function workingPage(served) {
             await ctx.addCookies([{ name: cookieName, value: rest.join('='), url: t.base }, { name: 'ov_theme_id', value: preset.id, url: t.base }]);
             const errors = [];
             const ways = `${t.base}/compare/${cmpId}`;
-            let serveVariant = false;
+            let responsePage = pages.page;
             let served = 0;
-            const waiters = [];
-            const polled = (n) => new Promise((resolve, reject) => {
-                if (served >= n) { resolve(); return; }
-                const timer = setTimeout(() => reject(new Error(`${name}: timed out waiting for compare.js poll ${n} (served ${served})`)), 20000);
-                waiters.push({ n, done: () => { clearTimeout(timer); resolve(); } });
-            });
             await ctx.route('**/*', (route) => {
                 const url = route.request().url();
                 if (url === ways) {
-                    served++;
-                    for (const w of waiters.splice(0)) { if (served >= w.n) w.done(); else waiters.push(w); }
-                    return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: serveVariant ? pages.variant : pages.page });
+                    const poll = ++served;
+                    const body = responsePage.replace('data-cmp-state="working">', 'data-cmp-state="working">'
+                        + '<span hidden data-fixture-poll="' + poll + '"></span>');
+                    return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
                 }
                 return url.startsWith(t.base + '/') ? route.continue() : route.abort();
             });
@@ -191,7 +202,8 @@ function workingPage(served) {
                 }, SCROLL);
                 assert.deepStrictEqual(ready, { top: SCROLL, focused: true, overflow: true, longFits: false, shortFits: true, shortRail: true },
                     `${name}: the long answer overflows, scrolled and focused; the short one fits under its rail`);
-                await polled(served + 2);
+                // Wait for the poll's DOM update, not merely for the response to be served.
+                await page.waitForFunction((n) => Number(document.querySelector('[data-cmp-state] [data-fixture-poll]')?.dataset.fixturePoll) >= n, served + 2);
                 const kept = await page.evaluate(() => {
                     const cards = document.querySelectorAll('.cmp-sides > *');
                     const long = cards[0].querySelector('.cmp-answer');
@@ -212,7 +224,7 @@ function workingPage(served) {
                         }
                     }).observe(document.querySelector('.cmp-sides'), { childList: true });
                 });
-                serveVariant = true;
+                responsePage = pages.variant;
                 await page.waitForFunction(() => !!window.__landed);
                 const after = await page.evaluate(() => {
                     const cards = document.querySelectorAll('.cmp-sides > *');
@@ -223,8 +235,38 @@ function workingPage(served) {
                 });
                 assert.deepStrictEqual(after, { card0Same: true, card1Same: false, changed: true, railOnLanding: true, top: SCROLL, focused: true },
                     `${name}: only the changed card is swapped, its rail attached as it lands; the long card keeps its scroll and focus`);
+                // Now change the focused side itself. First restore focus to the answer scroller, then test a
+                // link inside that answer on a status-only update (the server's new card still contains the same link).
+                await page.evaluate(() => { window.__sibling = document.querySelectorAll('.cmp-sides > *')[1]; });
+                responsePage = pages.scroller;
+                await page.waitForFunction(() => document.querySelector('.cmp-sides > *').dataset.cmpRev === 'aaaaaaaaaaaaaaaa');
+                const focusState = () => page.evaluate(() => {
+                    const [first, sibling] = document.querySelectorAll('.cmp-sides > *');
+                    const answer = first.querySelector('.cmp-answer');
+                    const link = answer.querySelector('a[href="/help"]');
+                    return { siblingSame: sibling === window.__sibling, top: answer.scrollTop,
+                        scrollerFocused: document.activeElement === answer, linkFocused: !!link && document.activeElement === link,
+                        rails: answer.querySelectorAll(':scope > .ovs-rail').length };
+                });
+                assert.deepStrictEqual(await focusState(),
+                    { siblingSame: true, top: SCROLL, scrollerFocused: true, linkFocused: false, rails: 1 },
+                    `${name}: a changed, focused answer restores its own scroll and focus without replacing the sibling`);
+
+                responsePage = pages.linked;
+                await page.waitForFunction(() => document.querySelector('.cmp-sides > *').dataset.cmpRev === 'bbbbbbbbbbbbbbbb');
+                await page.evaluate((y) => {
+                    const answer = document.querySelector('.cmp-sides > * .cmp-answer');
+                    answer.scrollTop = y;
+                    answer.querySelector('a[href="/help"]').focus({ preventScroll: true });
+                }, SCROLL);
+                assert.equal((await focusState()).linkFocused, true, `${name}: the citation was focused before the poll`);
+                responsePage = pages.statusOnly;
+                await page.waitForFunction(() => document.querySelector('.cmp-sides > *').dataset.cmpRev === 'cccccccccccccccc');
+                assert.deepStrictEqual(await focusState(),
+                    { siblingSame: true, top: SCROLL, scrollerFocused: false, linkFocused: true, rails: 1 },
+                    `${name}: a status-only update keeps the equivalent citation focused and preserves scroll`);
                 assert.deepStrictEqual(errors, [], 'no page errors');
-                console.log(`compare-scroll-chrome ${name}: two-runs capped and scrolled; ways polls keep scroll ${SCROLL} and focus; a changed side swaps alone, re-railed`);
+                console.log(`compare-scroll-chrome ${name}: two-runs capped; ways polls retain scroll ${SCROLL}, sibling, rail and scroller or citation focus`);
             } finally {
                 await ctx.close();
             }
