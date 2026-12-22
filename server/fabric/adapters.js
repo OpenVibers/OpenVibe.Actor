@@ -110,6 +110,8 @@ function replyTransportKey(agentId, rawKey) {
     return `fabric-reply.${createHash('sha256').update(JSON.stringify([agentId, rawKey])).digest('hex')}`;
 }
 
+const assignmentKey = (agentId, workKey) => 'fabric:' + createHash('sha256').update(agentId + '\0' + workKey).digest('hex');
+
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
 function inputFor(trigger, ticket, recoveryNote = null) {
     const who = trigger.actor && trigger.actor.kind === 'person' ? 'A person' : trigger.actor && trigger.actor.kind === 'bot' ? 'A bot' : 'A system';
@@ -172,15 +174,21 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     function sourceOf(state, id) { return state.sources[id] || null; }
 
     /** The executor port: one run of the owner's agent for the Ticket, its task id bound to the Ticket. */
-    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null) {
+    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null, workId = null) {
         // A lease can expire after the task committed but before its work item settled. Replaying the
         // same stored work must recover that task, including after a process restart.
-        const idempotencyKey = workKey ? `fabric:${createHash('sha256').update(`${agentId}\0${workKey}`).digest('hex')}` : null;
+        const idempotencyKey = workKey ? assignmentKey(agentId, workKey) : null;
         const existing = async () => idempotencyKey ? s.db.maybe(`SELECT t.* FROM tasks t JOIN actor_fabric_tasks ft ON ft.task_id = t.id
             WHERE t.requester = $1 AND t.idem_key = $2 AND ft.agent_id = $3 AND ft.ticket_id = $4`, [owner, idempotencyKey, agentId, ticket.id]) : null;
+        // An unbound task runs untracked: its claim must not settle, or a sibling could close the Ticket under
+        // it. The failure is never permanent, so the claim retries and the replay above binds the same task.
         const bind = async (task) => {
-            await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id })
-                .catch((err) => log.warn && log.warn('[Actor] fabric bind:', ticket.id, (err && err.message) || err));
+            try {
+                await fabric.command(owner, agentId, 'bind', { ticket_id: ticket.id, task_id: task.id, ...(workId ? { work_id: workId } : {}) });
+            } catch (err) {
+                log.warn && log.warn('[Actor] fabric bind:', ticket.id, (err && err.message) || err);
+                throw new Error('The task started but is not yet bound to its Ticket');
+            }
             return task;
         };
         const prior = await existing();
@@ -212,20 +220,20 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             const why = out && (out.detail || out.code) ? `${out.code || 'actor.fabric.assign'}: ${out.detail}` : 'The agent could not start';
             throw Object.assign(new Error(why), { permanent: true });
         }
-        return bind(out.task || await existing());
+        return bind(out?.task || await existing());
     }
 
-    /** A permanent assignment failure is a failed report, not an endless retry. */
-    async function reportFailure(owner, agentId, payload, reason) {
-        const ticket = payload.ticket || (payload.ticket_id && (await snapshot(owner, agentId)).tickets[payload.ticket_id]);
-        if (!ticket) return;
+    /** A definite refusal is committed with this work claim, never as an unfenced Ticket end. */
+    function reportFailure(ticket, err) {
+        if (!err?.permanent) throw err;
+        const reason = err.message;
         const report = {
             ticket_id: ticket.id, assignment_id: ticket.id, state: 'failed',
             summary: clip(reason || 'The agent could not start.', 600), pr: null, tests_run: [],
             risks: [clip(reason || 'The agent could not start.', 300)],
         };
         contracts.assertValid('agent.report@1', report);
-        await fabric.command(owner, agentId, 'report', { ticket_id: ticket.id, report, end: true });
+        return { assignment_failure: report };
     }
 
     const handlers = (owner, agentId) => ({
@@ -274,16 +282,16 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             }
         },
 
-        async launch(payload, { idempotency_key: workKey } = {}) {
+        async launch(payload, { idempotency_key: workKey, work_id: workId } = {}) {
             const ticket = payload.ticket;
             const state = await snapshot(owner, agentId);
             const trigger = state.triggers[ticket.trigger_id];
             if (!trigger) throw new Error('The Ticket has no originating Trigger');
-            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery); }
-            catch (err) { await reportFailure(owner, agentId, { ticket }, (err && err.message) || String(err)); }
+            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery, workId); }
+            catch (err) { return reportFailure(ticket, err); }
         },
 
-        async input(payload, { idempotency_key: workKey } = {}) {
+        async input(payload, { idempotency_key: workKey, work_id: workId } = {}) {
             if (payload.context_only) return;
             const state = await snapshot(owner, agentId);
             const ticket = state.tickets[payload.ticket_id];
@@ -291,8 +299,8 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             if (!ticket || !trigger) return;
             const meta = state.meta[ticket.id] || {};
             const parentId = meta.task_id || null;
-            try { await assign(owner, agentId, ticket, trigger, parentId, workKey); }
-            catch (err) { await reportFailure(owner, agentId, { ticket }, (err && err.message) || String(err)); }
+            try { await assign(owner, agentId, ticket, trigger, parentId, workKey, null, workId); }
+            catch (err) { return reportFailure(ticket, err); }
         },
 
         async end() { /* the Ticket ended; its task needs no further message */ },
@@ -406,24 +414,13 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         });
         if (!ticketId) return;
         const ticket = state.tickets[ticketId];
-        if (ticket.state !== 'open') return;
-        const report = reportFor(row, ticket);
-        const owned = new Set((state.meta[ticketId] && state.meta[ticketId].owned) || []);
-        const readTriggerIds = row.state === 'succeeded'
-            ? (Array.isArray(link && link.trigger_ids) ? link.trigger_ids : []).filter(id => owned.has(id))
-            : [];
-        await fabric.command(owner, agentId, 'report', { ticket_id: ticketId, report, end: true, spent_usd: Number(row.cost_usd) || 0, task_id: row.id, read_trigger_ids: readTriggerIds });
-        // One confirmation to the person on the Source thread, not a stream of progress.
-        const source = state.sources[ticket.mandate.actor.source];
-        if (source) {
-            const text = report.state === 'ready'
-                ? `${clip(report.summary, 500)}`
-                : `I stopped: ${clip(report.summary, 500)}`;
-            await fabric.command(owner, agentId, 'reply', {
-                ticket_id: ticketId, conversation: ticket.mandate.source_scope,
-                source: ticket.mandate.actor.source, key: `report:${row.id}`, text,
-            }).catch((err) => log.warn && log.warn('[Actor] fabric report reply not queued:', (err && err.message) || err));
-        }
+        if (!ticket) return;
+        const work = row.idem_key && state.work.find(w => w.conversation === 'worker:' + ticketId
+            && ['launch', 'input'].includes(w.kind) && assignmentKey(agentId, w.key) === row.idem_key);
+        await fabric.completeTask(owner, agentId, {
+            ticket_id: ticketId, task_id: row.id, report: reportFor(row, ticket), spent_usd: Number(row.cost_usd) || 0,
+            trigger_ids: link?.trigger_ids || [], work_id: work?.id, linked: !!link,
+        });
     }
 
     return { handlers, assign, drainAll, pump, onTaskState, ROUTER_HANDLERS };
