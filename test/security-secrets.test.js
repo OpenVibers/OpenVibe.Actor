@@ -19,6 +19,9 @@ const { crawlWrites, getPaths, crawl, listRoutes, expand, leaks, nextAddress } =
 
 const SECRETS = { OV_OAUTH_CLIENT_SECRET: 'sentinel-not-a-secret-codes-oauth-client' };
 
+/** The app's own origin: the write half sends it, or the crawl refuses to run. */
+const ORIGIN = 'https://openvibe.actor';
+
 (async () => {
     const t = await boot({ env: SECRETS });
     const dev = t.network.addUser('dev');
@@ -44,7 +47,7 @@ const SECRETS = { OV_OAUTH_CLIENT_SECRET: 'sentinel-not-a-secret-codes-oauth-cli
 
     await check('every write route with a broken body, anonymous and as the developer: no sentinel', async () => {
         const people = { anonymous: null, dev };
-        const r = await crawlWrites(t, capturedApp, () => ['x'], people, SECRETS);
+        const r = await crawlWrites(t, capturedApp, () => ['x'], people, SECRETS, { origin: ORIGIN });
         // The matrix is counted, not assumed: every write route and path of the app was asked, as every
         // person, each request with its own address, and each one must have reached the app.
         const writePairs = [];
