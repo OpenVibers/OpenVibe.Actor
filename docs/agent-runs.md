@@ -51,8 +51,12 @@ these routes with the person's own Bearer (2026-11-15: the old Vibe character is
 - `POST /api/v1/runs { text, agent?, idempotency_key? }` — a new conversation with the person's Actor (or one of
   their own `agt_` agents). `201` with the conversation's run; the same `Idempotency-Key` answers `200` with the
   same run. A body with `skill` is still the catalogue's skill run.
-- `POST /api/v1/runs/:id/messages { text }` — the next turn, from the conversation's newest one (as typing it on
-  openvibe.actor does); `409 agents.run.busy` while a turn is still working. `202 { ok, run }`.
+- `POST /api/v1/runs/:id/messages { text, model?, engine? }` — the next turn, from the conversation's newest one (as
+  typing it on openvibe.actor does); `409 agents.run.busy` while a turn is still working. `202 { ok, run }`. `model`
+  says one of three things: absent, no change (the conversation keeps its model); `null` or `openvibe/auto`, Auto (the
+  pin is dropped); an id (bare or the chip's `{ id }`), a swap. A swap or Auto also sets a kept engine's model, so the
+  turn runs the model the run's `model` names; anything else is `422 agents.run.model`, and a `model` and an
+  `engine.model` that disagree are `422 actor.task.invalid`.
 - `POST /api/v1/runs/:id/stop` — stops the turn under way; the conversation stays.
 - `?conversations=1` on the list, `?conversation=1` on `GET /runs/:id` and `/runs/:id/steps` — a run is a whole
   conversation: the first turn's id, `kind: "chat"`, `title` (the first message), `turns`, `preview`

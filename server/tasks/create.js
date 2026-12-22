@@ -18,6 +18,7 @@ const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
 const triggerStore = require('../triggers/store');
 const runTokens = require('../triggers/tokens');
+const { autoModel } = require('../runtime/allowance');
 
 /**
  * The sharing system (design 2026-11-06), injected once by server/app.js. A run is its owner's until the Share sheet
@@ -100,6 +101,11 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     if (!v.valid) return { status: 422, code: 'actor.task.invalid', detail: (v.errors || []).map((e) => `${e.path || e.instancePath || ''} ${e.message}`.trim()).join('; ').slice(0, 500) || 'invalid request' };
     const turn = turnFields(turnTools, turnConversation, turnModel, turnTier);
     if (turn.error) return turn.error;
+    // One model per run (PR #891 review): a turn's model and an engine's model that name two different models are
+    // refused in words, never one run while the other is shown. Auto as the turn's model leaves it to the engine's.
+    if (chosenEngine && chosenEngine.model && turn.model && !autoModel(turn.model) && turn.model !== chosenEngine.model) {
+        return { status: 422, code: 'actor.task.invalid', detail: `model (${turn.model}) and engine.model (${chosenEngine.model}) name two different models: name one.` };
+    }
     const tier = config.allowance;
     // A trigger's run is linked to its card. A Watch path validates the original binding under lock below.
     const triggerOwner = String(principal.requester).replace(/^user:/, '');

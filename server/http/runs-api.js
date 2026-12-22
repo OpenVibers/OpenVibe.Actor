@@ -32,21 +32,34 @@ const store = require('../tasks/store');
 const catalog = require('../agents/catalog');
 const canvases = require('../canvases');
 const { createTask } = require('../tasks/create');
+const { runModel, MODEL_KINDS } = require('../engines');
+const { autoModel } = require('../runtime/allowance');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT_ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const IDEMPOTENCY = /^[A-Za-z0-9._:-]{8,128}$/;
 /**
- * The model a run was asked for: the context chip's { id, source, name } (the Frame forwards it) or a bare exact id.
- * It rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js). 'openvibe/auto'
- * and an empty choice leave it to the person's own model preference (11-15: the chip's model was dropped on the floor).
+ * What a body says about the model (PR #891 review: "distinguish no change, Auto, explicit swap"):
+ *   { given: false }            no `model` at all: no change, the conversation keeps the model it runs on
+ *   { given: true, id: null }   Auto: null, '', 'auto', 'openvibe' or 'openvibe/auto' (bare or as the chip's { id })
+ *   { given: true, id }         an exact id: the chip's { id, source, name } (the Frame forwards it) or a bare id
+ *   { error }                   anything else, refused in words rather than read as "no change"
+ * The id rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js).
  */
+function modelAsked(b) {
+    if (!b || typeof b !== 'object' || b.model === undefined) return { given: false };
+    const m = b.model;
+    const raw = m === null ? null : typeof m === 'string' ? m : m && typeof m === 'object' && !Array.isArray(m) && (m.id === null || typeof m.id === 'string') ? m.id : undefined;
+    if (raw === undefined) return { error: 'model: an exact model id, the chip\'s { id }, or null for Auto' };
+    const clean = raw === null ? '' : raw.trim();
+    if (!clean || autoModel(clean)) return { given: true, id: null };
+    if (clean.length > 256) return { error: 'model: an exact model id, at most 256 characters' };
+    return { given: true, id: clean };
+}
+/** A new run's model: the id asked for, else none (Auto, or nothing usable: 11-15, the chip's model was dropped on the floor). */
 function modelOf(b) {
-    const m = b && b.model;
-    const id = typeof m === 'string' ? m : m && typeof m === 'object' && typeof m.id === 'string' ? m.id : '';
-    const clean = id.trim();
-    if (!clean || clean === 'openvibe/auto' || clean.length > 256) return null;
-    return clean;
+    const asked = modelAsked(b);
+    return asked.given ? asked.id : null;
 }
 /**
  * The way a run is worked (server/engines; 11-16, "swap between … the different ways"): the session's choice
@@ -158,15 +171,15 @@ function runOf(row, names, now) {
 // agents.run@1 model.id: what the contract takes, so a stored id it would refuse is left out rather than cut.
 const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
 /**
- * The model the run was asked to use (agents.run@1 `model`, "as the picker chose it"): the turn's model (the chip's
- * choice, kept by the next message, or the agent engine's), else the one-model or Decisions engine's. Auto names none,
- * so a reopened session on another device says which model it runs on and never claims one nobody chose; the model
- * that actually answered stays on the turn's receipt step.
+ * The model the run was asked to use (agents.run@1 `model`, "as the picker chose it"), by the one rule the run executes
+ * (engines.runModel): Actor's agent runs the engine's model, else the turn's (the chip's, kept by the next message); one
+ * model and Decisions run their engine's; the other engines run none of the person's choosing. Auto names none, so a
+ * reopened session on another device says which model it runs on and never claims one it does not run; the model that
+ * actually answered stays on the turn's receipt step.
  */
 function chosenModel(row, way) {
-    const id = [row.model, way && way.model].find((v) => typeof v === 'string' && v.trim());
-    const clean = id ? id.trim() : '';
-    return clean && clean !== 'openvibe/auto' && RUN_MODEL_ID.test(clean) ? { id: clean } : null;
+    const clean = runModel(way, row.model) || '';
+    return clean && !autoModel(clean) && RUN_MODEL_ID.test(clean) ? { id: clean } : null;
 }
 
 const oneLine = (v, n) => clip(String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), n);
@@ -569,11 +582,29 @@ function createRunsRoutes(ctx) {
         if (store.OPEN.includes(latest.state) || latest.state === 'needs_you') {
             return problem(req, res, 409, 'agents.run.busy', 'Your Actor is still working on the last message. Wait for it, or stop it.');
         }
-        // The next turn keeps the model the conversation runs on, unless this message names another (a swap mid-session).
-        const model = modelOf(req.body) || (typeof latest.model === 'string' && latest.model.trim() ? latest.model.trim() : null);
-        // And the way it is worked: kept from the newest turn, unless this message names another (the session's chip).
+        // The model (PR #891 review): no `model` keeps the one the conversation runs on, Auto (null) unpins it, an id swaps
+        // to it. And the way it is worked: kept from the newest turn, unless this message names another (the session's chip).
+        const asked = modelAsked(req.body);
+        if (asked.error) return problem(req, res, 422, 'agents.run.model', asked.error);
         const named = engineIn(req.body);
-        const way = named !== undefined ? named : engineStored(latest);
+        let way = named !== undefined ? named : engineStored(latest);
+        if (typeof way === 'string' && MODEL_KINDS.includes(way)) way = { kind: way };
+        const takesModel = Boolean(way && typeof way === 'object' && MODEL_KINDS.includes(way.kind));
+        let model;
+        if (asked.given) {
+            model = asked.id;
+            // One selection: a swap or Auto is the kept engine's model too (a one-model conversation swapped from A to B
+            // runs B, not A under B's name); a named engine without a model takes the swapped one.
+            if (takesModel && (named === undefined || !way.model)) {
+                way = { ...way };
+                delete way.model;
+                if (model) way.model = model;
+            }
+        } else {
+            // No change: the model the conversation runs on, the kept engine's own where it has one.
+            const kept = typeof latest.model === 'string' && latest.model.trim() ? latest.model.trim() : null;
+            model = takesModel && way.model ? way.model : kept;
+        }
         const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...(model ? { model } : {}), ...(way !== undefined ? { engine: way } : {}) },
             parentId: latest.id, personToken: bearerOf(req), timezone: tzOf(req) });
         if (out.code) return failed(req, res, out);

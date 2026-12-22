@@ -93,6 +93,116 @@ const { boot, check, done } = require('./helpers/boot');
             await db.query('UPDATE tasks SET model = $1 WHERE id = $2', [`vendor/${'m'.repeat(220)}`, r.json().id]);
             assert.ok(!('model' in await frameRead(r.json().id)));
         });
+
+        // PR #891 review (1): one selection. What a turn runs and what the run says it runs on are the same model.
+        const turnRow = async (id) => {
+            const row = await t.waitFor(id);
+            const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+            return { ...row, engine: parse(row.engine) };
+        };
+        // What the one-model engine was called with: its own first words, "Asking <model>, one call, no tools."
+        const asked = async (id) => (await db.many(`SELECT body->>'text' AS text FROM task_events WHERE task_id = $1 AND body->>'agent' = 'one-model'
+            AND body->>'step' = 'plan' AND body->>'text' LIKE 'Asking %' ORDER BY seq`, [id])).map((x) => x.text);
+        const say = async (id, body) => {
+            const r = await t.get(`/api/v1/runs/${id}/messages`, { bearer: kimB, json: body });
+            return r;
+        };
+
+        await check('a one-model conversation swapped from A to B runs B, and says B', async () => {
+            answer('Rome.');
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Capital of Italy?', engine: { kind: 'model', model: 'openai/gpt-5.2' } } });
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json().id;
+            await t.waitFor(id);
+            answer('Madrid.');
+            const m = await say(id, { text: 'And Spain?', model: { id: 'deepseek/deepseek-v4-flash', source: 'openvibe', name: 'DeepSeek' } });
+            assert.strictEqual(m.status, 202, m.text);
+            const row = await turnRow(await newest());
+            assert.deepStrictEqual(row.engine, { kind: 'model', model: 'deepseek/deepseek-v4-flash' }, 'the engine runs the swapped model');
+            assert.deepStrictEqual(await asked(row.id), ['Asking deepseek/deepseek-v4-flash, one call, no tools.'], 'the one-model engine was called with B');
+            assert.strictEqual(row.model, 'deepseek/deepseek-v4-flash');
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'deepseek/deepseek-v4-flash' });
+            answer('Lisbon.');
+            assert.strictEqual((await say(id, { text: 'And Portugal?' })).status, 202);
+            const kept = await turnRow(await newest());
+            assert.deepStrictEqual(kept.engine, { kind: 'model', model: 'deepseek/deepseek-v4-flash' }, 'and keeps B after');
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'deepseek/deepseek-v4-flash' });
+        });
+
+        await check('an agent-engine conversation swapped from A to B runs B in the loop, and says B', async () => {
+            answer('Noted.');
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Plan a trip', engine: { kind: 'agent', model: 'openai/gpt-5.2' } } });
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json().id;
+            await t.waitFor(id);
+            answer('Shorter.');
+            assert.strictEqual((await say(id, { text: 'Shorter', model: 'deepseek/deepseek-v4-flash' })).status, 202);
+            const row = await turnRow(await newest());
+            assert.strictEqual(row.model, 'deepseek/deepseek-v4-flash', 'the loop reads tasks.model: B');
+            assert.deepStrictEqual(row.engine, { kind: 'agent', model: 'deepseek/deepseek-v4-flash' });
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'deepseek/deepseek-v4-flash' });
+        });
+
+        await check('a model and an engine model that disagree are refused in words, never one run under the other\'s name', async () => {
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Hi', model: 'deepseek/deepseek-v4-flash', engine: { kind: 'model', model: 'openai/gpt-5.2' } } });
+            assert.strictEqual(r.status, 422, r.text);
+            assert.match(r.text, /two different models/);
+        });
+
+        await check('an engine that runs no chosen model says none, though the turn carries one', async () => {
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Search the news', model: 'deepseek/deepseek-v4-flash', engine: 'openai-agent' } });
+            assert.strictEqual(r.status, 201, r.text);
+            assert.ok(!('model' in r.json()), JSON.stringify(r.json().model));
+            await t.waitFor(r.json().id);
+        });
+
+        // PR #891 review (2): a message says no change (no model), Auto, or a swap, and each is told apart.
+        await check('Auto on the next message unpins the model; no model keeps it; a swap moves it', async () => {
+            answer('Hello.');
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Draft a note', model: 'anthropic/claude-sonnet-5-5' } });
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json().id;
+            await t.waitFor(id);
+            answer('Kept.');
+            assert.strictEqual((await say(id, { text: 'Go on' })).status, 202);
+            assert.strictEqual((await turnRow(await newest())).model, 'anthropic/claude-sonnet-5-5', 'no model: no change');
+            answer('Auto.');
+            const auto = await say(id, { text: 'Any model will do', model: { id: 'openvibe/auto', source: 'openvibe', name: 'Auto' } });
+            assert.strictEqual(auto.status, 202, auto.text);
+            assert.ok(!('model' in auto.json().run), 'the run says Auto at once');
+            assert.strictEqual((await turnRow(await newest())).model, null, 'Auto is not the old pin');
+            assert.ok(!('model' in await frameRead(id)));
+            answer('Still auto.');
+            assert.strictEqual((await say(id, { text: 'Thanks' })).status, 202);
+            assert.strictEqual((await turnRow(await newest())).model, null, 'and stays Auto');
+            answer('Swapped.');
+            assert.strictEqual((await say(id, { text: 'Use Sonnet', model: 'anthropic/claude-sonnet-5-5' })).status, 202);
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'anthropic/claude-sonnet-5-5' });
+            answer('Null.');
+            assert.strictEqual((await say(id, { text: 'Auto again', model: null })).status, 202);
+            assert.strictEqual((await turnRow(await newest())).model, null, 'null is Auto too');
+        });
+
+        await check('Auto on a one-model conversation gives the engine back its own Auto', async () => {
+            answer('Rome.');
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Capital of Italy?', engine: { kind: 'model', model: 'openai/gpt-5.2' } } });
+            const id = r.json().id;
+            await t.waitFor(id);
+            answer('Bern.');
+            assert.strictEqual((await say(id, { text: 'And Switzerland?', model: null })).status, 202);
+            const row = await turnRow(await newest());
+            assert.deepStrictEqual(row.engine, { kind: 'model' });
+            assert.deepStrictEqual(await asked(row.id), ['Asking a model, one call, no tools.'], 'not still A');
+            assert.ok(!('model' in await frameRead(id)));
+        });
+
+        await check('a model the message cannot mean is refused, not read as no change', async () => {
+            for (const model of [`vendor/${'m'.repeat(300)}`, 42, { name: 'no id' }, ['openai/gpt-5.2']]) {
+                const r = await say(runId, { text: 'Hm', model });
+                assert.strictEqual(r.status, 422, `${JSON.stringify(model).slice(0, 40)}: ${r.text}`);
+                assert.strictEqual(r.json().code, 'agents.run.model');
+            }
+        });
     } finally {
         await done(t);
     }
