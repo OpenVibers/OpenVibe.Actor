@@ -3,9 +3,19 @@
 // assignments it may start each UTC day, on /you and through PATCH /api/v1/me/actor. The count is off until set.
 const assert = require('assert');
 const crypto = require('crypto');
-const { boot, done } = require('./helpers/boot');
+const fs = require('fs');
+const path = require('path');
+const { boot, check, done } = require('./helpers/boot');
 const tasks = require('../server/tasks/store');
+const limitsForm = require('../public/js/you.js');
+const YOU_JS = fs.readFileSync(path.join(__dirname, '../public/js/you.js'), 'utf8');
 const SAME = { 'sec-fetch-site': 'same-origin' };
+// The limit fields of a rendered /you, as a browser holds them: what was saved (defaultValue) and what is typed (value).
+const fieldsOf = (page) => [...page.slice(page.indexOf('<form id="ay-limits"'), page.indexOf('</form>', page.indexOf('<form id="ay-limits"'))).matchAll(/<input name="(usd|minutes|runs)" ([^>]*)>/g)].map(([, name, attrs]) => {
+    const value = (attrs.match(/ value="([^"]*)"/) || [])[1];
+    return { name, attrs, value, defaultValue: value };
+});
+const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/div>/) || [])[1] || '';
 (async () => {
     let clock = Date.parse(new Date().toISOString().slice(0, 10)) + 12 * 3600000;
     const t = await boot({ now: () => clock, env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
@@ -13,64 +23,187 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
     const submit = t.ctx.engine.submit;
     t.ctx.engine.submit = () => {};
     try {
-        const ann = t.network.addUser('ann');
-        const other = t.network.addUser('other');
-        const first = (await api(ann)).json();
-        assert.equal(first.caps.runs, undefined, 'no count limit until the person sets one');
-        assert.equal(first.now.runs_today, 0);
+        await check('runs-a-day', async () => {
+            const ann = t.network.addUser('ann');
+            const other = t.network.addUser('other');
+            const first = (await api(ann)).json();
+            assert.equal(first.caps.runs, undefined, 'no count limit until the person sets one');
+            assert.equal(first.now.runs_today, 0);
 
-        for (const runs of [-1, 1.5, '2', 501]) {
-            const bad = await api(ann, '', { caps: { runs } }, 'PATCH');
-            assert.equal(bad.status, 422, `runs ${JSON.stringify(runs)} is refused`);
-        }
-        const goalWithCount = await api(ann, '/goals', { text: 'x', lane: 'brief_me', budget: { usd: 0.1, minutes: 5, runs: 1 } });
-        assert.equal(goalWithCount.status, 422, 'the count is the Actor’s limit, not a goal’s');
+            for (const runs of [-1, 1.5, '2', 501]) {
+                const bad = await api(ann, '', { caps: { runs } }, 'PATCH');
+                assert.equal(bad.status, 422, `runs ${JSON.stringify(runs)} is refused`);
+            }
+            const goalWithCount = await api(ann, '/goals', { text: 'x', lane: 'brief_me', budget: { usd: 0.1, minutes: 5, runs: 1 } });
+            assert.equal(goalWithCount.status, 422, 'the count is the Actor’s limit, not a goal’s');
 
-        const set = await api(ann, '', { caps: { usd: 0.5, minutes: 30, runs: 1 } }, 'PATCH');
-        assert.equal(set.status, 200, set.text);
-        assert.deepEqual(set.json().caps, { usd: 0.5, minutes: 30, balance_floor_usd: 0.05, runs: 1 });
-        assert.equal((await api(other)).json().caps.runs, undefined, 'one person’s limits are theirs alone');
-        const kept = await api(ann, '', { name: 'Ann’s Actor' }, 'PATCH');
-        assert.equal(kept.json().caps.runs, 1, 'another change keeps the count');
+            const set = await api(ann, '', { caps: { usd: 0.5, minutes: 30, runs: 1 } }, 'PATCH');
+            assert.equal(set.status, 200, set.text);
+            assert.deepEqual(set.json().caps, { usd: 0.5, minutes: 30, balance_floor_usd: 0.05, runs: 1 });
+            assert.equal((await api(other)).json().caps.runs, undefined, 'one person’s limits are theirs alone');
+            const kept = await api(ann, '', { name: 'Ann’s Actor' }, 'PATCH');
+            assert.equal(kept.json().caps.runs, 1, 'another change keeps the count');
 
-        const goal = (await api(ann, '/goals', { text: 'Brief me on the news', lane: 'brief_me', every_minutes: 5 })).json();
-        assert.equal((await api(ann, '/resume', {})).status, 200);
-        const [id] = await t.ctx.day.tick();
-        assert.ok(id, 'the first assignment of the day starts');
-        assert.equal((await t.ctx.day.run(id)).goal_id, goal.id);
-        await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0.01 });
-        await t.ctx.day.recordSpend(id, 0.01);
-        await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            const goal = (await api(ann, '/goals', { text: 'Brief me on the news', lane: 'brief_me', every_minutes: 5 })).json();
+            assert.equal((await api(ann, '/resume', {})).status, 200);
+            const [id] = await t.ctx.day.tick();
+            assert.ok(id, 'the first assignment of the day starts');
+            assert.equal((await t.ctx.day.run(id)).goal_id, goal.id);
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0.01 });
+            await t.ctx.day.recordSpend(id, 0.01);
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
 
-        clock += 10 * 60000;
-        assert.deepEqual(await t.ctx.day.tick(), [], 'the goal is due again, but the day’s one assignment is used');
-        const now = (await api(ann)).json();
-        assert.equal(now.now.runs_today, 1);
-        const page = await t.get('/you?fragment=1', { as: ann });
-        assert.equal(page.status, 200, page.text);
-        assert.match(page.text, /<form id="ay-limits"/);
-        assert.match(page.text, /name="runs"[^>]*value="1"/);
-        assert.match(page.text, /name="usd"[^>]*value="0\.50"/);
-        assert.match(page.text, /1 of 1 assignments/);
+            clock += 10 * 60000;
+            assert.deepEqual(await t.ctx.day.tick(), [], 'the goal is due again, but the day’s one assignment is used');
+            const now = (await api(ann)).json();
+            assert.equal(now.now.runs_today, 1);
+            const page = await t.get('/you?fragment=1', { as: ann });
+            assert.equal(page.status, 200, page.text);
+            assert.match(page.text, /<form id="ay-limits"/);
+            assert.match(page.text, /name="runs"[^>]*value="1"/);
+            assert.match(page.text, /name="usd"[^>]*value="0\.5"/);
+            assert.match(page.text, /1 of 1 assignments/);
 
-        clock += 86400000;
-        const [nextDay] = await t.ctx.day.tick();
-        assert.ok(nextDay, 'a new UTC day starts a new count');
-        await tasks.updateTask(t.ctx.s, nextDay, { state: 'succeeded', cost_usd: 0 });
-        await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, nextDay));
-        clock += 10 * 60000;
-        assert.deepEqual(await t.ctx.day.tick(), []);
+            clock += 86400000;
+            const [nextDay] = await t.ctx.day.tick();
+            assert.ok(nextDay, 'a new UTC day starts a new count');
+            await tasks.updateTask(t.ctx.s, nextDay, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, nextDay));
+            clock += 10 * 60000;
+            assert.deepEqual(await t.ctx.day.tick(), []);
 
-        const paused = await api(ann, '/pause', {});
-        assert.equal(paused.status, 200);
-        const cleared = await api(ann, '', { caps: { runs: null } }, 'PATCH');
-        assert.equal(cleared.status, 200, cleared.text);
-        assert.equal(cleared.json().caps.runs, undefined, 'null removes the count limit');
-        assert.match((await t.get('/you?fragment=1', { as: ann })).text, /name="runs"[^>]*placeholder="No limit" value=""/);
-        await api(ann, '/resume', {});
-        clock += 10 * 60000;
-        assert.equal((await t.ctx.day.tick()).length, 1, 'with no count, money and minutes still allow more work');
-        console.log('actor day limits: assignments a day, set, enforced, shown, cleared');
+            const paused = await api(ann, '/pause', {});
+            assert.equal(paused.status, 200);
+            const cleared = await api(ann, '', { caps: { runs: null } }, 'PATCH');
+            assert.equal(cleared.status, 200, cleared.text);
+            assert.equal(cleared.json().caps.runs, undefined, 'null removes the count limit');
+            assert.match((await t.get('/you?fragment=1', { as: ann })).text, /name="runs"[^>]*placeholder="No limit" value=""/);
+            await api(ann, '/resume', {});
+            clock += 10 * 60000;
+            assert.equal((await t.ctx.day.tick()).length, 1, 'with no count, money and minutes still allow more work');
+        });
+
+        // Review of dfbd8deb, point 1: two tabs each change a different limit; whichever saves last keeps the other's.
+        await check('disjoint-edits', async () => {
+            assert.match(YOU_JS, /'ay-limits'\) \{ const caps = limits\.changedCaps\(/, 'the form sends what changedCaps returns');
+            const bea = t.network.addUser('bea');
+            for (const order of [['a', 'b'], ['b', 'a']]) {
+                assert.equal((await api(bea, '', { caps: { usd: 0.5, minutes: 30, runs: 3 } }, 'PATCH')).status, 200);
+                const html = (await t.get('/you?fragment=1', { as: bea })).text;
+                const tabs = { a: fieldsOf(html), b: fieldsOf(html) };
+                assert.equal(limitsForm.changedCaps(tabs.a), null, 'an untouched form sends nothing');
+                tabs.a.find((f) => f.name === 'usd').value = '0.75';
+                tabs.b.find((f) => f.name === 'runs').value = '5';
+                for (const tab of order) {
+                    const caps = limitsForm.changedCaps(tabs[tab]);
+                    assert.deepEqual(caps, tab === 'a' ? { usd: 0.75 } : { runs: 5 });
+                    assert.equal((await api(bea, '', { caps }, 'PATCH')).status, 200);
+                }
+                assert.deepEqual((await api(bea)).json().caps, { usd: 0.75, minutes: 30, balance_floor_usd: 0.05, runs: 5 }, order.join(' then ') + ': both edits kept');
+            }
+            const clear = fieldsOf((await t.get('/you?fragment=1', { as: bea })).text);
+            clear.find((f) => f.name === 'runs').value = '';
+            assert.deepEqual(limitsForm.changedCaps(clear), { runs: null }, 'emptying the count removes it, and only it');
+        });
+
+        // Point 2: a limit saved with finer precision than cents or whole minutes is shown and kept exactly.
+        await check('precision', async () => {
+            const cid = t.network.addUser('cid');
+            const saved = await api(cid, '', { caps: { usd: 0.016, minutes: 1.5 } }, 'PATCH');
+            assert.equal(saved.status, 200, saved.text);
+            assert.deepEqual([saved.json().caps.usd, saved.json().caps.minutes], [0.016, 1.5]);
+            const html = (await t.get('/you?fragment=1', { as: cid })).text;
+            const fields = fieldsOf(html);
+            const usd = fields.find((f) => f.name === 'usd'), minutes = fields.find((f) => f.name === 'minutes');
+            assert.equal(usd.value, '0.016');
+            assert.equal(minutes.value, '1.5');
+            for (const f of [usd, minutes]) assert.match(f.attrs, /step="any"/, f.name + ': the browser accepts the saved value as it is');
+            assert.match(statusOf(html), /of \$0\.016 /);
+            assert.match(html, /<small>of \$0\.016<\/small>/, 'the status bar shows the cap as saved');
+            fields.find((f) => f.name === 'runs').value = '2';
+            const caps = limitsForm.changedCaps(fields);
+            assert.deepEqual(caps, { runs: 2 }, 'saving another limit does not resend a rounded one');
+            assert.equal((await api(cid, '', { caps }, 'PATCH')).status, 200);
+            assert.deepEqual((await api(cid)).json().caps, { usd: 0.016, minutes: 1.5, balance_floor_usd: 0.05, runs: 2 });
+        });
+
+        // Point 3: an open page shows today's use after a run and after UTC midnight, and keeps a limit being typed.
+        await check('warm-usage', async () => {
+            assert.match(YOU_JS, /'ay-limits-status'/, 'the refresh replaces the limits status');
+            assert.match(YOU_JS, /limits\.syncLimits\(form\.querySelectorAll\('input\[name\]'\), fresh\.querySelectorAll\('input\[name\]'\)\)/);
+            const dee = t.network.addUser('dee');
+            const owner = 'user:' + dee.subject;
+            assert.equal((await api(dee, '', { caps: { usd: 0.5, minutes: 30, runs: 2 } }, 'PATCH')).status, 200);
+            await api(dee, '/goals', { text: 'Watch a lamp price', lane: 'watch_deals', every_minutes: 5 });
+            const open = fieldsOf((await t.get('/you?fragment=1', { as: dee })).text);
+            assert.match(statusOf((await t.get('/you?fragment=1', { as: dee })).text), /\$0\.00 of \$0\.50 · 0 of 2 assignments/);
+            open.find((f) => f.name === 'runs').value = '4';
+            assert.equal((await api(dee, '/resume', {})).status, 200);
+            await t.ctx.day.tick();
+            const id = (await t.ctx.day.get(owner)).active_task;
+            assert.ok(id, 'a run starts');
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0.01 });
+            await t.ctx.day.recordSpend(id, 0.01);
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            assert.equal((await api(dee, '', { caps: { minutes: 45 } }, 'PATCH')).status, 200, 'another tab changes the minutes');
+            const after = (await t.get('/you?fragment=1', { as: dee })).text;
+            assert.match(statusOf(after), /\$0\.01 of \$0\.50 · 1 of 2 assignments/, 'the refreshed part shows the run');
+            limitsForm.syncLimits(open, fieldsOf(after));
+            assert.equal(open.find((f) => f.name === 'runs').value, '4', 'the draft stays');
+            assert.equal(open.find((f) => f.name === 'minutes').value, '45', 'an untouched field takes the saved value');
+            assert.deepEqual(limitsForm.changedCaps(open), { runs: 4 }, 'and saving sends only the draft');
+            clock = Date.parse(new Date(clock).toISOString().slice(0, 10)) + 86400000 + 60000;
+            const tomorrow = (await t.get('/you?fragment=1', { as: dee })).text;
+            assert.match(statusOf(tomorrow), /\$0\.00 of \$0\.50 · 0 of 2 assignments/, 'a new UTC day starts at zero');
+            limitsForm.syncLimits(open, fieldsOf(tomorrow));
+            assert.equal(open.find((f) => f.name === 'runs').value, '4', 'the draft survives the rollover too');
+            await api(dee, '/pause', {});
+        });
+
+        // Point 4: "Do it now" at a zero or used-up limit says so and queues nothing; otherwise it starts, or says it is queued.
+        await check('cap-do-now', async () => {
+            assert.match(YOU_JS, /r\.do_now && r\.do_now\.notice\) notice\(r\.do_now\.notice\)/, 'the page shows a queued notice');
+            const eve = t.network.addUser('eve');
+            const owner = 'user:' + eve.subject;
+            const goal = (await api(eve, '/goals', { text: 'Brief me on design tools', lane: 'brief_me', every_minutes: 1440 })).json();
+            assert.equal((await api(eve, '/resume', {})).status, 200);
+            const blocked = async (caps, pattern, label) => {
+                assert.equal((await api(eve, '', { caps }, 'PATCH')).status, 200);
+                const r = await api(eve, '/do-now', { goal: goal.id });
+                assert.equal(r.status, 409, label + ': ' + r.text);
+                assert.equal(r.json().code, 'actor.day.limit_reached');
+                assert.match(r.json().detail, pattern, label);
+                assert.equal((await t.ctx.day.get(owner)).active_task, null, label + ': nothing started');
+                const row = await t.ctx.s.db.maybe('SELECT do_now FROM actor_day_goals WHERE id=$1', [goal.id]);
+                assert.equal(row.do_now, false, label + ': nothing queued for later');
+            };
+            await blocked({ usd: 0.5, minutes: 30, runs: 0 }, /0 assignments a day/, 'zero assignments');
+            await blocked({ usd: 0, runs: null }, /\$0 a day/, 'zero money');
+            await blocked({ usd: 0.5, minutes: 0 }, /0 minutes a day/, 'zero minutes');
+            assert.equal((await api(eve, '', { caps: { usd: 0.5, minutes: 30, runs: 1 } }, 'PATCH')).status, 200);
+            const first = await api(eve, '/do-now', { goal: goal.id });
+            assert.equal(first.status, 200, first.text);
+            assert.deepEqual(first.json().do_now, { goal: goal.id, started: true, notice: null });
+            const id = first.json().active_task;
+            const again = await api(eve, '/do-now', { goal: goal.id });
+            assert.equal(again.status, 409, 'the one assignment of the day is in use');
+            assert.match(again.json().detail, /1 of 1/);
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            await blocked({ runs: 1 }, /assignments are used \(1 of 1\)/, 'reached count');
+            await t.ctx.s.db.query('INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,0) ON CONFLICT (goal_id,day) DO UPDATE SET usd=EXCLUDED.usd',
+                [(await t.ctx.day.get(owner)).id, goal.id, owner, new Date(clock).toISOString().slice(0, 10), 0.2]);
+            await blocked({ usd: 0.2, runs: null }, /money limit is reached \(\$0\.20\)/, 'reached money');
+            // Room left, but it is busy with another goal's run: it says the goal is queued, not that it started.
+            assert.equal((await api(eve, '', { caps: { usd: 1, runs: null } }, 'PATCH')).status, 200);
+            const other = (await api(eve, '/goals', { text: 'Watch a desk price', lane: 'watch_deals', every_minutes: 1440 })).json();
+            const busy = await api(eve, '/do-now', { goal: other.id });
+            assert.equal(busy.json().do_now.started, true, busy.text);
+            const queued = await api(eve, '/do-now', { goal: goal.id });
+            assert.equal(queued.status, 200, queued.text);
+            assert.equal(queued.json().do_now.started, false);
+            assert.match(queued.json().do_now.notice, /^Queued: it starts this goal when the assignment it is on now finishes\.$/);
+        });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();
 })().catch((err) => { console.error(err); process.exit(1); });

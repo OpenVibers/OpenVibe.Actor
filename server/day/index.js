@@ -236,15 +236,23 @@ function createDay(ctx) {
         // Kept until a run claims it, including while the Actor is off or waiting on an answer.
         return message;
     }
-    async function pick(a) {
+    // What today's limits leave the Actor, and the first one that stops it (`stop`: usd, minutes, runs or balance), so
+    // "Do it now" can say why it cannot start instead of quietly doing nothing.
+    async function room(a) {
         const used = await usage(a.id);
         const balance = await tasks.spendToday(s, a.owner);
         const available = Math.max(0, config.allowance.perDayUsd - balance.usd - balance.reserved - a.caps.balance_floor_usd);
         const usd = Math.min(a.caps.usd - used.usd, available, config.allowance.perTaskUsd);
         const minutes = a.caps.minutes - used.minutes;
-        if (usd <= 0.000001 || minutes < 1 / 6) return null;
+        const runs = a.caps.runs != null ? await runsToday(a.id) : null;
         // Rechecked under the Actor's lock before the task is written, so two ticks cannot both take the last one.
-        if (a.caps.runs != null && await runsToday(a.id) >= a.caps.runs) return null;
+        const stop = a.caps.usd - used.usd <= 0.000001 ? 'usd' : minutes < 1 / 6 ? 'minutes'
+            : runs != null && runs >= a.caps.runs ? 'runs' : usd <= 0.000001 ? 'balance' : null;
+        return { usd, minutes, runs, used, stop };
+    }
+    async function pick(a) {
+        const { usd, minutes, stop } = await room(a);
+        if (stop) return null;
         for (const g of await goals(a.owner)) {
             if (!g.enabled || g.next_due_at > s.iso() || (!g.do_now && !require('./schedule').open(g.schedule, s.now()))) continue;
             const spent = await usage(a.id, g.id);
@@ -437,7 +445,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (config.drill || config.nodeEnv === 'test') return [];
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage, room, usage });
     return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }

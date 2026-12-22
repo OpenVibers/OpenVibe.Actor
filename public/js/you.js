@@ -1,7 +1,38 @@
+// The Daily limits form on /you (plan 250), pure so test/actor-day-limits.test.js runs it in Node.
+// changedCaps: only the limits the person changed are sent; the server keeps the others, so two open tabs that each
+// change a different limit keep both. syncLimits: the page's refresh brings each field the saved value, except a field
+// with an unsaved draft, which keeps it (its baseline still moves, so a later save sends only what differs).
+(function (root) {
+    const NAMES = ['usd', 'minutes', 'runs'];
+    function changedCaps(fields) {
+        const caps = {};
+        for (const f of fields) {
+            if (!NAMES.includes(f.name)) continue;
+            const v = String(f.value).trim();
+            if (v === String(f.defaultValue).trim()) continue;
+            caps[f.name] = v === '' ? (f.name === 'runs' ? null : NaN) : Number(v);
+        }
+        return Object.keys(caps).length ? caps : null;
+    }
+    function syncLimits(current, next) {
+        const fresh = new Map(Array.from(next, (n) => [n.name, n]));
+        for (const f of current) {
+            const n = fresh.get(f.name);
+            if (!n || !NAMES.includes(f.name)) continue;
+            const draft = f.value !== f.defaultValue;
+            f.defaultValue = n.defaultValue;
+            if (!draft) f.value = n.defaultValue;
+        }
+    }
+    const api = { changedCaps, syncLimits };
+    if (typeof module === 'object' && module.exports) module.exports = api;
+    else root.OpenVibeActorLimits = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
 (function () {
     'use strict';
-    if (!document.querySelector('[data-actor-page]')) return;
+    if (typeof document === 'undefined' || !document.querySelector('[data-actor-page]')) return;
     const $ = s => document.querySelector(s);
+    const limits = window.OpenVibeActorLimits;
     if (document.querySelector('[data-ov-machines]') && !window.OpenVibeMachines) {
         const picker = document.createElement('script');
         picker.src = '/shared/machines.js';
@@ -24,12 +55,15 @@
             const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
             if (!r.ok) return;
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
+            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain','ay-limits-status','ay-money-total']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
                 if (current && next) current.replaceWith(next);
             }
+            // Today's use is current after a run or past midnight UTC; a limit being typed is not overwritten.
+            const form = document.getElementById('ay-limits'), fresh = doc.getElementById('ay-limits');
+            if (form && fresh) limits.syncLimits(form.querySelectorAll('input[name]'), fresh.querySelectorAll('input[name]'));
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }
     }
@@ -70,7 +104,7 @@
     }
     document.addEventListener('click', handle(async ev => {
         const b = ev.target.closest('button'); if (!b || !b.closest('[data-actor-page]')) return;
-        if (b.dataset.action) { await request('/' + b.dataset.action, {}); await refresh(); }
+        if (b.dataset.action) { const r = await request('/' + b.dataset.action, {}); if (r.do_now && r.do_now.notice) notice(r.do_now.notice); await refresh(); }
         else if (b.hasAttribute('data-rename')) { const name = window.prompt('Your Actor’s name', $('.ay-name-button').textContent); if (name) { await request('', { name }, 'PATCH'); await refresh(); } }
         else if (b.dataset.jump) document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior:'smooth' });
         else if (b.dataset.answer || b.dataset.decline) { controlling = false; await request('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); await refresh(); }
@@ -104,7 +138,7 @@
             const id = fields.get('id'), body = { text:fields.get('text'),lane:fields.get('lane'),every_minutes:Math.round(Number(fields.get('hours'))*60),budget:{usd:Number(fields.get('usd')),minutes:Number(fields.get('minutes'))},asks_before:String(fields.get('asks_before')).split('\n').map(x=>x.trim()).filter(Boolean),schedule:{days:fields.getAll('day').map(Number),start:Number(fields.get('start')),end:Number(fields.get('end')),zone:fields.get('zone')} };
             await request('/goals' + (id ? '/' + id : ''),body,id?'PATCH':'POST'); $('#ay-goal-editor').close(); await refresh();
         } else if (f.getAttribute('id') === 'ay-run-model') { await request('/runs/' + encodeURIComponent(f.dataset.task) + '/model',{model:fields.get('model')}); notice('The next step will use that model.'); await refresh(); }
-        else if (f.getAttribute('id') === 'ay-limits') { const runs = String(fields.get('runs') || '').trim(); await request('', { caps:{ usd:Number(fields.get('usd')), minutes:Number(fields.get('minutes')), runs:runs === '' ? null : Number(runs) } }, 'PATCH'); notice('Limits saved.'); location.reload(); }
+        else if (f.getAttribute('id') === 'ay-limits') { const caps = limits.changedCaps(f.querySelectorAll('input[name]')); if (!caps) { notice('No limit changed.'); return; } await request('', { caps }, 'PATCH'); notice('Limits saved.'); location.reload(); }
         else if (f.getAttribute('id') === 'ay-earn') { await request('/earnings',{text:fields.get('text'),usd:Number(fields.get('usd')),confirmed:fields.get('confirmed')==='on'}); f.reset(); notice('Earnings added.'); location.reload(); }
         else if (f.getAttribute('id') === 'ay-computer-form') { const kind=fields.get('kind'); await request('',{computer:{kind,...(kind==='link'?{machine_id:fields.get('machine_id')}:{})}},'PATCH'); notice('Computer saved.'); await refresh(); }
         else if (f.getAttribute('id') === 'ay-type' && controlling) { const text=fields.get('text'); f.reset(); await input({action:'type',text}); }
@@ -130,12 +164,12 @@
     },2000);
 })();
 // More (the status bar): it closes when one of its items is chosen, or on a press anywhere else.
-document.addEventListener('click', (e) => { const m = document.querySelector('.ay-more[open]'); if (m && (!m.contains(e.target) || (e.target.closest && e.target.closest('.ay-more-item')))) m.open = false; });
+if (typeof document !== 'undefined') document.addEventListener('click', (e) => { const m = document.querySelector('.ay-more[open]'); if (m && (!m.contains(e.target) || (e.target.closest && e.target.closest('.ay-more-item')))) m.open = false; });
 // The status bar tucks away while you scroll down and comes back as you scroll up (2026-11-15, the owner's shot of /you:
 // the sticky bar sat over the card under it and cut "Add earnings"). It stays while its More menu is open, near the top
 // and while the keyboard is in it. The page's refresh replaces the bar, so it is found again on every scroll.
 (function () {
-    if (!document.querySelector('.ay-bar')) return;
+    if (typeof document === 'undefined' || !document.querySelector('.ay-bar')) return;
     let last = window.scrollY, ticking = false;
     const decide = () => {
         ticking = false;

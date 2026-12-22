@@ -1,6 +1,19 @@
 'use strict';
 const tasks = require('../tasks/store');
-const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status }); };
+const fail = (text, status = 422, code) => { throw Object.assign(new Error(text), { status, ...(code ? { code } : {}) }); };
+// A limit in the units it was saved in: $0.016 stays $0.016 (cents when it has none finer).
+const exactUsd = (n) => { const v = Number(n || 0), cents = v.toFixed(2); return '$' + (Number(cents) === v ? cents : String(v)); };
+// Why "Do it now" cannot start today, from the first daily limit that stops it.
+function limitReason(caps, left) {
+    if (left.stop === 'usd') return caps.usd <= 0 ? 'Its money limit is $0 a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s money limit is reached (' + exactUsd(caps.usd) + '). Raise it under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'minutes') return caps.minutes <= 0 ? 'Its time limit is 0 minutes a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s time limit is reached (' + caps.minutes + ' minutes). Raise it under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'runs') return caps.runs === 0 ? 'Its limit is 0 assignments a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s assignments are used (' + left.runs + ' of ' + caps.runs + '). Raise the limit under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'balance') return 'Your account’s spending for today is used, down to the balance it keeps. It can start again after midnight UTC.';
+    return null;
+}
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
     async function session(owner) {
@@ -59,9 +72,25 @@ function createPageData(ctx, day) {
         if (!a.enabled) fail('Resume your Actor first.', 409);
         const goal = id ? (await day.goals(owner)).find(g => g.id === id) : (await day.goals(owner)).find(g => g.enabled);
         if (!goal || !goal.enabled) fail('Choose an enabled goal.');
+        // A limit that is used up, or set to zero, is said plainly and nothing is queued: "Do it now" never waits silently
+        // for midnight UTC to spend again.
+        const left = await day.room(a);
+        const reason = left.stop && limitReason(a.caps, left);
+        if (reason) fail(reason, 409, 'actor.day.limit_reached');
+        const spent = await day.usage(a.id, goal.id);
+        if (goal.budget.usd - spent.usd <= 0.000001 || goal.budget.minutes - spent.minutes < 1 / 6) fail(goal.budget.usd <= 0 || goal.budget.minutes <= 0
+            ? 'This goal’s daily budget is zero, so it cannot start. Raise its budget first.'
+            : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');
+        const busy = a.active_task;
         await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, s.iso()]);
         await s.db.query('UPDATE actors SET next_due_at=$2 WHERE id=$1', [a.id, s.iso()]);
-        await day.tick(); return day.now(owner);
+        await day.tick();
+        const after = await day.now(owner);
+        const started = Boolean(after.active_task && after.active_task !== busy && (await day.run(after.active_task) || {}).goal_id === goal.id);
+        // Not started here means queued, and the person is told so.
+        return { ...after, do_now: { goal: goal.id, started, notice: started ? null : after.active_task
+            ? 'Queued: it starts this goal when the assignment it is on now finishes.'
+            : 'Queued: it starts this goal at its next check, within about a minute.' } };
     }
     async function earn(owner, body) {
         const a = await day.ensure(owner);
