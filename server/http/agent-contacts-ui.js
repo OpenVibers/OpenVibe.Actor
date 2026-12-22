@@ -9,7 +9,7 @@
  *   usesLine(agent)        "OpenVibe AI · a browser that remembers · Email, Slack"
  *   levelChip(level)       the level in two words
  *   roster(rows)           the contact rows, Vibe first
- *   presetCards(presets)   "Add an agent" from a preset, one form each
+ *   presetCards(presets)   "Add an agent" from a preset, one form each, its sample folded under it
  *   levelPicker(agent)     four cards and the floor, posting to /me/agents/:id/level
  */
 
@@ -93,10 +93,20 @@ function roster(rows, { when = () => '' , teach = false } = {}) {
     })}</ul>`;
 }
 
-/** "Add an agent": each preset as a card that makes it in one press (its instructions come with the preset). */
+/** A preset's sample, folded under its card: one ask and the kind of answer it gives. It sits outside the card's form
+ * and needs no script, so opening it posts nothing: no agent is made, no app or computer is attached, nothing runs. */
+function samplePeek(p) {
+    if (!p.sample || !p.sample.ask || !p.sample.result) return '';
+    return html`<details class="ac-peek"><summary>See an example<span class="sr-only"> from ${p.name}</span></summary>
+<div class="ac-peek-body"><p><b>You</b> ${p.sample.ask}</p><p><b>${p.name}</b> ${p.sample.result}</p>
+<p class="ac-peek-note">An example, not a real run. Looking adds nothing and turns nothing on.</p></div></details>`;
+}
+
+/** "Add an agent": each preset as a card that makes it in one press (its instructions come with the preset), with its
+ * sample under it to look at first. */
 function presetCards(presets) {
     return html`<ul class="ac-presets">${presets.map((p) => html`<li><form method="post" action="/me/agents/preset"><input type="hidden" name="preset" value="${p.id}">
-<button type="submit" class="ac-preset">${face(p, 40)}<span><strong>${p.name}</strong><small>${usesLine(p)}</small></span></button></form></li>`)}</ul>`;
+<button type="submit" class="ac-preset">${face(p, 40)}<span><strong>${p.name}</strong><small>${usesLine(p)}</small></span></button></form>${samplePeek(p)}</li>`)}</ul>`;
 }
 
 /** The level picker: four cards (no JavaScript needed), and the floor that holds at every level. */
@@ -111,4 +121,4 @@ ${Object.entries(LEVEL_WORDS).map(([id, [title, line]]) => html`<label class="ac
 <button type="submit" class="pa-btn pa-primary">Save</button></form>`;
 }
 
-module.exports = { face, usesLine, levelChip, roster, presetCards, levelPicker, LEVEL_WORDS, FLOOR_WORDS };
+module.exports = { face, usesLine, levelChip, roster, presetCards, samplePeek, levelPicker, LEVEL_WORDS, FLOOR_WORDS };

@@ -11,7 +11,7 @@
  *   list(s, owner, agentId)      → the active rules of one agent
  *   listAll(s, owner)            → every active rule of the person
  *   grant(s, owner, agentId, kind, target) → the rule (made or found again)
- *   revoke(s, owner, id)         → the rule, revoked
+ *   revoke(s, owner, id, { agentId }) → the rule, revoked (null when no such active rule, or not this agent's)
  *   matches(rules, kind, target) → true when a rule covers exactly this step
  */
 
@@ -64,9 +64,16 @@ async function get(s, owner, id) {
     return await s.db.maybe('SELECT * FROM actor_approval_allows WHERE id = $1 AND owner = $2', [id, owner]);
 }
 
-/** Revoke one rule of the person. */
-async function revoke(s, owner, id) {
+/**
+ * Revoke one rule of the person, optionally only when it is this agent's. The one UPDATE is the check: a rule of
+ * another person or agent, or one already revoked, returns null, so two racing revokes cannot both succeed.
+ */
+async function revoke(s, owner, id, { agentId = null } = {}) {
     if (!ID.test(String(id || ''))) return null;
+    if (agentId) {
+        return await s.db.maybe(`UPDATE actor_approval_allows SET revoked_at = $3
+            WHERE id = $1 AND owner = $2 AND agent_id = $4 AND revoked_at IS NULL RETURNING *`, [id, owner, s.iso(), agentId]);
+    }
     return await s.db.maybe(`UPDATE actor_approval_allows SET revoked_at = $3
         WHERE id = $1 AND owner = $2 AND revoked_at IS NULL RETURNING *`, [id, owner, s.iso()]);
 }
