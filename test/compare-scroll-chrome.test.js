@@ -1,31 +1,66 @@
 'use strict';
 /**
- * Compare pages under ov-scroll (12-20 review of #873), in real headless Chrome:
- *  - two-runs compare (/tasks/:a/compare/:b): the answer panels are capped by task.css (compare.css
- *    never loads there) — a long answer scrolls inside its panel under the overlay rail, a short one fits;
- *  - ways compare (/compare/:id): the poll swaps only changed cards. ov-scroll's rail inside a live
- *    card must not make every poll look like a change — an unchanged poll keeps the card node, its
- *    scroll and the focus; a changed card is replaced and re-railed, its neighbour untouched.
+ * Compare pages under ov-scroll (reviews of #873), in real headless Chrome, at 390 and 1280 in Paper and Vibe:
+ *  - two-runs compare (/tasks/:a/compare/:b): the answer panels are capped by task.css (compare.css never loads
+ *    there). A long answer scrolls inside its panel under the overlay rail (scrolled to 221 px, the thumb follows),
+ *    and a short one fits.
+ *  - ways compare (/compare/:id): the poll swaps only changed cards. Shared decorates a live card (ov-scroll's rail,
+ *    and the navbar's tabindex + data-ov-scroll-focus on a box that scrolls), which must not read as a change.
+ *    Unchanged polls keep the long card's node, its scroll (221) and the keyboard focus. When the other side changes,
+ *    only that card is swapped, with its rail on at once, and the long card is untouched.
  *
- * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1.
+ * Hosted CI runs it (OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 makes a missing Chrome fail). Elsewhere it is skipped (exit 0)
+ * without Chrome, or with OV_SKIP_BROWSER=1.
  */
 const assert = require('assert');
-const fs = require('fs');
+const { findChrome } = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot, check, done } = require('./helpers/boot');
 
-let playwright = null;
-try { playwright = require('playwright'); } catch {
-    try { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); } catch { playwright = null; }
-}
-const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
-if (process.env.OV_SKIP_BROWSER === '1' || !playwright || !fs.existsSync(CHROME)) {
+const CHROME = findChrome();
+if (!CHROME || process.env.OV_SKIP_BROWSER === '1') {
+    if (process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1') throw Error('Chrome is required for the compare scroll regression; set CHROME_BIN');
     console.log('compare-scroll-chrome: skipped (no Chrome; set CHROME_BIN)');
     process.exit(0);
 }
+const { chromium } = require('playwright-core');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const SHORT = 'Short answer.';
 const LONG = Array.from({ length: 120 }, (_, i) => `Long answer paragraph ${i}: enough words here to wrap across several lines on screen so the panel must scroll internally.`).join('\n\n');
+const SCROLL = 221;
+const CASES = [];
+for (const theme of ['paper', 'vibe']) for (const width of [390, 1280]) CASES.push({ theme, width });
+
+// The theme is the person's saved choice before the first document; the page's own Shared loader paints it.
+function themeState(base, theme) {
+    const at = Date.now();
+    return { cookies: [], origins: [{ origin: new URL(base).origin, localStorage: [
+        { name: 'ov_theme', value: JSON.stringify({ id: theme.id, variables: theme.variables, at }) },
+        { name: 'ov_display', value: JSON.stringify({ seasonal: 'off', scheme: 'manual', motion: 'off', at }) },
+    ] }] };
+}
+
+// The real comparison page, held in the "working" state so compare.js polls, with a long answer in the first card
+// (no link inside, so the navbar makes the box itself focusable) and the short one in the second.
+function workingPage(served) {
+    const working = served.replace('data-cmp-state="done"', 'data-cmp-state="working"');
+    assert.notStrictEqual(working, served, 'the served page says done; the test holds it in working state so compare.js polls');
+    const open = '<div class="cmp-answer" data-ov-scroll="overlay">';
+    const at = working.indexOf(open);
+    assert.ok(at > 0, 'the ways compare page has answer panels');
+    const end = working.indexOf('</div>\n<footer>', at);
+    const long = LONG.split('\n\n').map((p) => `<p>${p}</p>`).join('');
+    const page = working.slice(0, at + open.length) + long + working.slice(end);
+    // The other side changes: new words in its answer, and (where the server draws one) a new revision.
+    const second = page.indexOf(open, page.indexOf(open) + open.length);
+    assert.ok(second > 0, 'two answer panels');
+    let variant = page.slice(0, second + open.length) + '<p>CHANGEDMARKER</p>' + page.slice(second + open.length);
+    const card2 = variant.lastIndexOf('<article', second);
+    const head = variant.slice(card2, variant.indexOf('>', card2) + 1);
+    variant = variant.replace(head, head.replace(/data-cmp-rev="[0-9a-f]+"/, 'data-cmp-rev="ffffffffffffffff"'));
+    return { page, variant };
+}
 
 (async () => {
     const answers = [SHORT, LONG];
@@ -35,10 +70,7 @@ const LONG = Array.from({ length: 120 }, (_, i) => `Long answer paragraph ${i}: 
     };
     const t = await boot({ loop });
     const kim = t.network.addUser('compare-scroll-kim');
-    const cookieOf = (user) => {
-        const [name, value] = t.signIn(user).split('=');
-        return { name, value, url: t.base };
-    };
+    const [cookieName, ...rest] = t.signIn(kim).split('=');
     const makeTask = async (text) => {
         const res = await t.get('/api/v1/tasks', { as: kim, json: { task: text }, headers: SAME });
         assert.strictEqual(res.status, 201, res.text);
@@ -47,12 +79,6 @@ const LONG = Array.from({ length: 120 }, (_, i) => `Long answer paragraph ${i}: 
     };
 
     let browser;
-    const errors = [];
-    const watch = (page) => {
-        page.on('console', (m) => { if (m.type() === 'error' && !/favicon/.test(m.text())) errors.push(m.text()); });
-        page.on('pageerror', (e) => errors.push(String(e)));
-    };
-
     try {
         let cmpId;
         await check('seed: a graded ways comparison', async () => {
@@ -72,95 +98,143 @@ const LONG = Array.from({ length: 120 }, (_, i) => `Long answer paragraph ${i}: 
             longId = (await makeTask('give a long answer')).id;
         });
 
-        await check('two-runs compare: long answer capped with its rail, short answer fits', async () => {
-            browser = await playwright.chromium.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-            const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-            await ctx.addCookies([cookieOf(kim)]);
-            const page = await ctx.newPage();
-            watch(page);
-            const res = await page.goto(`${t.base}/tasks/${shortId}/compare/${longId}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            assert.strictEqual(res.status(), 200);
-            const railed = await page.waitForSelector('.cmp-panel-answer .cmp-answer .ovs-rail', { timeout: 30000, state: 'attached' }).catch(() => null);
-            if (!railed) {
-                const dump = await page.evaluate(() => ({
-                    rails: document.querySelectorAll('.ovs-rail').length,
-                    marked: [...document.querySelectorAll('[data-ov-scroll]')].map((el) => String(el.className).split(' ')[0] + '|' + el.getAttribute('data-ov-scroll') + '|kids:' + [...el.children].map((c) => String(c.className).split(' ')[0]).join(',')),
-                    answers: [...document.querySelectorAll('.cmp-answer')].map((el) => ({ ch: el.clientHeight, sh: el.scrollHeight, ov: getComputedStyle(el).overflowY, mh: getComputedStyle(el).maxHeight })),
-                    scripts: [...document.querySelectorAll('script')].map((s) => s.src.split('/').pop()),
-                }));
-                assert.fail('two-runs rail never attached: ' + JSON.stringify(dump) + ' page-errors: ' + errors.join(' | '));
-            }
-            const panels = await page.evaluate(() => [...document.querySelectorAll('.cmp-panel-answer .cmp-answer')].map((el) => ({
-                clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, rail: !!el.querySelector(':scope > .ovs-rail'),
-                marked: el.getAttribute('data-ov-scroll') === 'overlay',
-            })));
-            assert.strictEqual(panels.length, 2, JSON.stringify(panels));
-            const long = panels[1];
-            const short = panels[0];
-            assert.ok(long.marked && short.marked, 'both panels are overlay scrollers');
-            assert.ok(long.scrollHeight > long.clientHeight, `long answer overflows its panel: ${JSON.stringify(long)}`);
-            assert.ok(long.clientHeight <= 450, `long answer panel is capped at 28rem, not page-tall: ${JSON.stringify(long)}`);
-            assert.strictEqual(long.rail, true, 'the overlay rail floats over the long panel');
-            assert.ok(short.scrollHeight <= short.clientHeight + 1, `short answer fits without scrolling: ${JSON.stringify(short)}`);
-            await ctx.close();
+        let pages;
+        await check('seed: the ways page, held working, with a long first answer', async () => {
+            const res = await t.get(`/compare/${cmpId}`, { as: kim });
+            assert.strictEqual(res.status, 200);
+            pages = workingPage(res.text);
         });
 
-        await check('ways compare poll: unchanged polls preserve card, scroll and focus; a changed card swaps alone', async () => {
-            const htmlRes = await t.get(`/compare/${cmpId}`, { as: kim });
-            assert.strictEqual(htmlRes.status, 200);
-            const working = htmlRes.text.replace('data-cmp-state="done"', 'data-cmp-state="working"');
-            assert.notStrictEqual(working, htmlRes.text, 'the served page says done; the test holds it in working state so compare.js polls');
-            const changedAt = working.indexOf('cmp-answer', working.indexOf('cmp-answer') + 1);
-            const changedOpen = working.indexOf('>', changedAt);
-            const variant = working.slice(0, changedOpen + 1) + 'CHANGEDMARKER ' + working.slice(changedOpen + 1);
+        browser = await chromium.launch({ executablePath: CHROME, headless: true, args: [
+            '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-background-networking', '--no-proxy-server',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        ] });
+
+        // One context per case, all at once (each waits on compare.js's 3 s polls; one after another would not fit the
+        // runner's minute).
+        const runCase = async ({ theme, width }) => {
+            const name = `${theme} ${width}`;
+            const preset = BUILTIN_THEMES.find((v) => v.id === theme);
+            assert.ok(preset, 'the pinned Shared theme exists: ' + theme);
+            const ctx = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 900 }, hasTouch: width < 700,
+                colorScheme: preset.mode, storageState: themeState(t.base, preset) });
+            await ctx.addCookies([{ name: cookieName, value: rest.join('='), url: t.base }, { name: 'ov_theme_id', value: preset.id, url: t.base }]);
+            const errors = [];
+            const ways = `${t.base}/compare/${cmpId}`;
             let serveVariant = false;
             let served = 0;
-            const until = async (fn, ms, what) => {
-                const deadline = Date.now() + ms;
-                while (Date.now() < deadline) { if (fn()) return; await page.waitForTimeout(250); }
-                assert.fail(`timed out waiting for ${what}`);
-            };
-            const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-            await ctx.addCookies([cookieOf(kim)]);
+            const waiters = [];
+            const polled = (n) => new Promise((resolve, reject) => {
+                if (served >= n) { resolve(); return; }
+                const timer = setTimeout(() => reject(new Error(`${name}: timed out waiting for compare.js poll ${n} (served ${served})`)), 20000);
+                waiters.push({ n, done: () => { clearTimeout(timer); resolve(); } });
+            });
+            await ctx.route('**/*', (route) => {
+                const url = route.request().url();
+                if (url === ways) {
+                    served++;
+                    for (const w of waiters.splice(0)) { if (served >= w.n) w.done(); else waiters.push(w); }
+                    return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: serveVariant ? pages.variant : pages.page });
+                }
+                return url.startsWith(t.base + '/') ? route.continue() : route.abort();
+            });
             const page = await ctx.newPage();
-            watch(page);
-            await page.route(`**/compare/${cmpId}`, (route) => {
-                served++;
-                return route.fulfill({
-                    status: 200, contentType: 'text/html; charset=utf-8', body: serveVariant ? variant : working,
+            page.setDefaultTimeout(15000);
+            page.on('pageerror', (e) => errors.push(`${name}: ${e.message}`));
+            page.on('console', (m) => { if (m.type() === 'error' && !/favicon|Failed to load resource/.test(m.text())) errors.push(`${name}: ${m.text()}`); });
+            const painted = () => page.waitForFunction((id) => document.documentElement.getAttribute('data-theme') === id, preset.id).catch(async () => {
+                assert.fail(`${name}: the ${preset.id} theme never painted (data-theme=${await page.evaluate(() => document.documentElement.getAttribute('data-theme'))})`);
+            });
+            try {
+                // ── two-runs compare: short fits, long is capped, has its rail and scrolls ──
+                const res = await page.goto(`${t.base}/tasks/${shortId}/compare/${longId}`, { waitUntil: 'domcontentloaded' });
+                assert.strictEqual(res.status(), 200, name);
+                await painted();
+                await page.waitForFunction(() => document.querySelectorAll('.cmp-panel-answer .cmp-answer > .ovs-rail').length === 2);
+                const panels = await page.evaluate(() => [...document.querySelectorAll('.cmp-panel-answer .cmp-answer')].map((el) => ({
+                    clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, fits: el.classList.contains('ovs-fits'),
+                    marked: el.getAttribute('data-ov-scroll') === 'overlay',
+                })));
+                const [short, long] = panels;
+                assert.ok(long.marked && short.marked, `${name}: both panels are overlay scrollers`);
+                assert.ok(long.scrollHeight > long.clientHeight + SCROLL, `${name}: the long answer overflows its panel: ${JSON.stringify(long)}`);
+                assert.ok(long.clientHeight <= 450, `${name}: the long panel is capped at 28rem, not page-tall: ${JSON.stringify(long)}`);
+                assert.ok(!long.fits, `${name}: ov-scroll knows the long one scrolls: ${JSON.stringify(panels)}`);
+                assert.ok(short.scrollHeight <= short.clientHeight + 1, `${name}: the short answer fits without scrolling: ${JSON.stringify(short)}`);
+                await page.evaluate((y) => { document.querySelectorAll('.cmp-panel-answer .cmp-answer')[1].scrollTop = y; }, SCROLL);
+                await page.waitForFunction(() => {
+                    const el = document.querySelectorAll('.cmp-panel-answer .cmp-answer')[1];
+                    const m = /translateY\((\d+(?:\.\d+)?)px\)/.exec(el.querySelector('.ovs-thumb').style.transform);
+                    return m && Number(m[1]) > 0;
                 });
-            });
-            await page.goto(`${t.base}/compare/${cmpId}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            await page.waitForSelector('.cmp-sides > * .ovs-rail', { timeout: 30000, state: 'attached' });
-            const servedAfterLoad = served;
-            await page.evaluate(() => {
-                window.__card0 = document.querySelector('.cmp-sides > *');
-                window.__card1 = document.querySelectorAll('.cmp-sides > *')[1];
-                const focusable = window.__card0.querySelector('a[href], button, input, select, [tabindex]');
-                (focusable || window.__card0).focus();
-            });
-            await until(() => served >= servedAfterLoad + 2, 30000, 'two compare.js polls (first at 2.5s, then every 3s)');
-            const preserved = await page.evaluate(() => ({
-                card0Same: document.querySelector('.cmp-sides > *') === window.__card0,
-                card1Same: document.querySelectorAll('.cmp-sides > *')[1] === window.__card1,
-                focusKept: window.__card0.contains(document.activeElement),
-            }));
-            assert.deepEqual(preserved, { card0Same: true, card1Same: true, focusKept: true }, 'unchanged polls must not rebuild cards (the rail inside must not read as a change)');
-            serveVariant = true;
-            await page.waitForFunction(() => {
-                const cards = document.querySelectorAll('.cmp-sides > *');
-                return cards[1] && cards[1].textContent.includes('CHANGEDMARKER') && cards[1].querySelector('.cmp-answer .ovs-rail');
-            }, null, { timeout: 30000 });
-            const after = await page.evaluate(() => ({
-                card0Same: document.querySelector('.cmp-sides > *') === window.__card0,
-                card1Same: document.querySelectorAll('.cmp-sides > *')[1] === window.__card1,
-                focusKept: window.__card0.contains(document.activeElement),
-            }));
-            assert.deepEqual(after, { card0Same: true, card1Same: false, focusKept: true }, 'only the changed card swaps (and re-rails); its neighbour and the focus survive');
-            await ctx.close();
+                assert.strictEqual(await page.evaluate(() => document.querySelectorAll('.cmp-panel-answer .cmp-answer')[1].scrollTop), SCROLL, `${name}: the long two-runs answer scrolls inside its panel`);
+
+                // ── ways compare: unchanged polls keep the decorated long card, its scroll and the focus ──
+                await page.goto(ways, { waitUntil: 'domcontentloaded' });
+                await painted();
+                // Shared's navbar makes the overflowing answer focusable (tabindex + data-ov-scroll-focus) once the page
+                // settles: the decoration that made every poll look like a change.
+                await page.waitForFunction(() => {
+                    const a = document.querySelector('.cmp-sides > * .cmp-answer');
+                    return a && a.querySelector(':scope > .ovs-rail') && a.hasAttribute('data-ov-scroll-focus') && a.getAttribute('tabindex') === '0';
+                });
+                const ready = await page.evaluate((y) => {
+                    const cards = document.querySelectorAll('.cmp-sides > *');
+                    window.__card0 = cards[0];
+                    window.__card1 = cards[1];
+                    const long = cards[0].querySelector('.cmp-answer');
+                    const short = cards[1].querySelector('.cmp-answer');
+                    long.scrollTop = y;
+                    long.focus();
+                    return { top: long.scrollTop, focused: document.activeElement === long, overflow: long.scrollHeight > long.clientHeight + y,
+                        longFits: long.classList.contains('ovs-fits'), shortFits: short.scrollHeight <= short.clientHeight + 1, shortRail: !!short.querySelector(':scope > .ovs-rail') };
+                }, SCROLL);
+                assert.deepStrictEqual(ready, { top: SCROLL, focused: true, overflow: true, longFits: false, shortFits: true, shortRail: true },
+                    `${name}: the long answer overflows, scrolled and focused; the short one fits under its rail`);
+                await polled(served + 2);
+                const kept = await page.evaluate(() => {
+                    const cards = document.querySelectorAll('.cmp-sides > *');
+                    const long = cards[0].querySelector('.cmp-answer');
+                    return { card0Same: cards[0] === window.__card0, card1Same: cards[1] === window.__card1, top: long.scrollTop,
+                        focused: document.activeElement === long };
+                });
+                assert.deepStrictEqual(kept, { card0Same: true, card1Same: true, top: SCROLL, focused: true },
+                    `${name}: unchanged polls keep both cards, the long answer's scroll and the focus`);
+
+                // ── ways compare: the other side changes; only it is swapped, with its rail on as it lands ──
+                await page.evaluate(() => {
+                    window.__landed = null;
+                    new MutationObserver((records) => {
+                        for (const r of records) for (const n of r.addedNodes) {
+                            if (n.nodeType === 1 && n.textContent.includes('CHANGEDMARKER') && !window.__landed) {
+                                window.__landed = { rail: !!n.querySelector('.cmp-answer > .ovs-rail') };
+                            }
+                        }
+                    }).observe(document.querySelector('.cmp-sides'), { childList: true });
+                });
+                serveVariant = true;
+                await page.waitForFunction(() => !!window.__landed);
+                const after = await page.evaluate(() => {
+                    const cards = document.querySelectorAll('.cmp-sides > *');
+                    const long = cards[0].querySelector('.cmp-answer');
+                    return { card0Same: cards[0] === window.__card0, card1Same: cards[1] === window.__card1,
+                        changed: cards[1].textContent.includes('CHANGEDMARKER'), railOnLanding: window.__landed.rail,
+                        top: long.scrollTop, focused: document.activeElement === long };
+                });
+                assert.deepStrictEqual(after, { card0Same: true, card1Same: false, changed: true, railOnLanding: true, top: SCROLL, focused: true },
+                    `${name}: only the changed card is swapped, its rail attached as it lands; the long card keeps its scroll and focus`);
+                assert.deepStrictEqual(errors, [], 'no page errors');
+                console.log(`compare-scroll-chrome ${name}: two-runs capped and scrolled; ways polls keep scroll ${SCROLL} and focus; a changed side swaps alone, re-railed`);
+            } finally {
+                await ctx.close();
+            }
+        };
+        await check('two-runs short/overflow and ways unchanged/changed polls at 390 and 1280 in Paper and Vibe', async () => {
+            const results = await Promise.allSettled(CASES.map(runCase));
+            const failed = results.filter((r) => r.status === 'rejected').map((r) => r.reason && r.reason.stack ? r.reason.stack : String(r.reason));
+            assert.deepStrictEqual(failed, [], failed.join('\n\n'));
         });
 
-        assert.deepEqual(errors, [], 'no console errors: ' + errors.join(' | '));
         done();
     } catch (e) {
         console.error(e);

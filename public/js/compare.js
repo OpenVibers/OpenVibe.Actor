@@ -26,6 +26,23 @@
     }
     var lede = document.querySelector('[data-cmp-state]');
     if (!lede || lede.getAttribute('data-cmp-state') === 'done') return;
+    // ov-scroll (and the navbar's keyboard reach for a box that scrolls) on markup this script drew.
+    function rail(scope) {
+        try { if (window.OpenVibeScroll) window.OpenVibeScroll.scan(scope); } catch (e) { /* a plain scroller still works */ }
+        try { if (window.OpenVibeNavbar && window.OpenVibeNavbar.focusScrollers) window.OpenVibeNavbar.focusScrollers(); } catch (e) { /* the same */ }
+    }
+    // A changed card is replaced by the server's; its answer keeps where it was scrolled to, and the focus when it was there.
+    function swap(card, next) {
+        var fresh = document.importNode(next, true);
+        var old = card.querySelector('.cmp-answer');
+        var top = old ? old.scrollTop : 0;
+        var focused = !!old && document.activeElement === old;
+        card.replaceWith(fresh);
+        rail(fresh);
+        var answer = fresh.querySelector('.cmp-answer');
+        if (answer && top) answer.scrollTop = top;
+        if (answer && focused && answer.hasAttribute('tabindex')) answer.focus({ preventScroll: true });
+    }
     var tries = 0;
     function tick() {
         if (document.hidden) { setTimeout(tick, 5000); return; }
@@ -39,31 +56,23 @@
                 var nextLede = doc.querySelector('[data-cmp-state]');
                 var sides = document.querySelector('.cmp-sides');
                 if (nextSides && sides) {
-                    // Swap only the cards that changed. ov-scroll's rail lives inside the live
-                    // cards, so compare rail-stripped: an unchanged card keeps its DOM node (and
-                    // its scroll position and focus) across polls instead of being rebuilt.
-                    var stripRails = function (node) {
-                        // Undo everything ov-scroll did to the live card: its rail subtree, the
-                        // host classes it adds/toggles, and the inline position it sets.
-                        var probe = node.cloneNode(true);
-                        Array.prototype.forEach.call(probe.querySelectorAll('.ovs-rail'), function (r) { r.remove(); });
-                        Array.prototype.forEach.call(probe.querySelectorAll('*'), function (el) {
-                            el.classList.remove('ovs-host', 'ovs-overlay', 'ovs-fits', 'ovs-moving', 'ovs-dragging');
-                            if (el.style && el.style.position === 'relative') {
-                                el.style.removeProperty('position');
-                                if (!el.style.cssText) el.removeAttribute('style');
-                            }
-                        });
-                        return probe.innerHTML;
-                    };
+                    // Swap only the cards whose server revision (data-cmp-rev) changed. The live cards are never compared
+                    // with the server's HTML: Shared's scripts decorate them (ov-scroll's rail and classes, the navbar's
+                    // tabindex on a box that scrolls), so that comparison rebuilt them on every poll, dropping their scroll
+                    // and focus. An unchanged card keeps its node; a changed one is swapped and its rail attached again.
+                    var revs = function (list) { return Array.prototype.map.call(list, function (c) { return c.getAttribute('data-cmp-rev') || ''; }); };
                     var nextCards = nextSides.querySelectorAll(':scope > *');
                     var cards = sides.querySelectorAll(':scope > *');
-                    if (nextCards.length === cards.length) {
-                        nextCards.forEach(function (next, i) {
-                            if (stripRails(cards[i]) !== next.innerHTML) cards[i].replaceWith(next.cloneNode(true));
+                    var was = revs(cards);
+                    var now = revs(nextCards);
+                    if (was.length === now.length && now.every(Boolean)) {
+                        Array.prototype.forEach.call(nextCards, function (next, i) {
+                            if (was[i] !== now[i]) swap(cards[i], next);
                         });
-                    } else if (nextSides.innerHTML !== stripRails(sides)) {
+                    } else {
+                        // A side came or went, or a page drawn before revisions: the cards are drawn again.
                         sides.innerHTML = nextSides.innerHTML;
+                        rail(sides);
                     }
                 }
                 if (nextLede) { lede.innerHTML = nextLede.innerHTML; lede.setAttribute('data-cmp-state', nextLede.getAttribute('data-cmp-state')); }
