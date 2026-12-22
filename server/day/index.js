@@ -7,6 +7,40 @@ const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+// What Run's reply must say for a sign-in Ask's screen step to count as done (AW-02): a save says it saved, and a
+// hand-back names the Actor as the screen's holder. An empty, partial or other reply is not taken as done.
+const CONFIRMED = {
+    save: (out) => !!(out && out.saved === true),
+    back: (out) => !!(out && out.lease && out.lease.holder && out.lease.holder.kind === 'ai' && out.lease.holder.subject === 'svc:actor'),
+};
+// What a person is told about the screen of a sign-in Ask they answered, by what became of it.
+const SCREEN_NOTES = {
+    closed: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.',
+    saved: 'Your sign-in on that screen was saved, but the screen closed before your Actor could take it back.',
+    unsure: 'That screen closed while your sign-in was being saved, so it may not have been kept, and your Actor did not take the screen back.',
+};
+// How much of the wake event's data the woken run reads (runtime/loop.js clips the JSON there), and how much of each
+// earlier answer is given when there is room after the latest.
+const WAKE_ROOM = 2000;
+const EARLIER_CHARS = 150;
+// One answered Ask as the woken run sees it. A text longer than `room` is cut there and says so (text_cut).
+function askEntry(r, room) {
+    const full = r.answered.text ? String(r.answered.text) : '';
+    const shown = full.slice(0, room);
+    return { id: r.id, kind: r.session_id ? 'sign_in' : r.kind, asked: plain(r.text, 200), decision: r.answered.decision,
+        ...(r.answered.screen ? { screen: r.answered.screen } : {}), ...(r.answered.note ? { note: r.answered.note } : {}),
+        ...(full ? { text: shown } : {}), ...(shown.length < full.length ? { text_cut: { shown: shown.length, of: full.length } } : {}) };
+}
+// The latest answer with as much of its text as fits the run's room on its own, and what was cut ({ shown, of }) or null.
+function latestView(r) {
+    const full = r.answered.text ? String(r.answered.text) : '';
+    const fits = (n) => JSON.stringify({ latest: askEntry(r, n), earlier: [] }).length <= WAKE_ROOM;
+    let lo = 0;
+    let hi = full.length;
+    while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid - 1; }
+    const view = askEntry(r, lo);
+    return { view, cut: view.text_cut || null };
+}
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const date = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => date(ms).slice(0, 10);
@@ -398,9 +432,19 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         let row;
         try {
             const screen = q.session_id && !decline ? await handBack(owner, q, token) : null;
-            const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}), ...(screen ? { screen } : {}),
-                ...(screen === 'closed' ? { note: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.' } : {}),
-                ...(screen === 'saved' ? { note: 'Your sign-in on that screen was saved, but the screen closed before your Actor could take it back.' } : {}) };
+            const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}), ...(screen ? { screen } : {}) };
+            // What the person is told besides: what became of the screen, and when their answer is longer than the woken
+            // task can be given whole, how much of it it reads (it is told the rest was cut, and nothing is cut silently).
+            // The note is part of what the task reads, so how much of the text fits is worked out with the note in place.
+            const noteFor = (cut) => [SCREEN_NOTES[screen], cut ? `Your Actor reads the first ${cut.shown} characters of your answer; it is told the rest was cut.` : null].filter(Boolean).join(' ');
+            let cut = null;
+            for (let i = 0; i < 4; i += 1) {
+                const note = noteFor(cut);
+                const next = latestView({ ...q, answered: { ...answered, ...(note ? { note } : {}) } }).cut;
+                if (JSON.stringify(next) === JSON.stringify(cut)) break;
+                cut = next;
+            }
+            if (noteFor(cut)) answered.note = noteFor(cut);
             // Kept once, and only while the Ask still holds: the Actor on, the same task, the wait open, this answer's token.
             row = await s.tx(async () => {
                 const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
@@ -423,37 +467,51 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     // that task is still the Actor's current one with the Actor on (AW-02). The answer, the screen controls and their
     // picture use this one check. Run that cannot be reached throws (502), so the caller can say it may be retried.
     async function liveScreen(owner, sessionId, taskId) {
-        const seen = await ctx.computers.sessionOf(owner.slice(5), sessionId)
-            .catch(() => fail('Your Actor’s screen could not be reached. Try again.', 502));
-        if (!seen || seen.state !== 'running' || seen.task_id !== taskId) return false;
+        if (!await screenRuns(owner, sessionId, taskId)) return false;
         const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE owner=$1', [owner]);
         return !!(a && a.enabled && a.active_task === taskId);
     }
+    // Run's part of that check alone: the session is running and was opened for this task.
+    async function screenRuns(owner, sessionId, taskId) {
+        const seen = await ctx.computers.sessionOf(owner.slice(5), sessionId)
+            .catch(() => fail('Your Actor’s screen could not be reached. Try again.', 502));
+        return !!(seen && seen.state === 'running' && seen.task_id === taskId);
+    }
     // A sign-in Ask gives its screen back to the Actor only through liveScreen. Save, then hand back, each at most once:
-    // a step that worked is recorded on the Ask, so trying again after a failure does only what is left, and a sign-in
-    // saved before the screen closed is kept and said ('saved'). A closed, missing or other screen is neither saved to
-    // the Actor's sign-ins nor taken back ('closed'). Before each step the Ask is checked again, so a Pause or the end of
-    // the wait meanwhile stops it there.
+    // a step is recorded on the Ask only once Run confirmed it (CONFIRMED) and Run still had the screen running for this
+    // task after it, so trying again after a failure does only what is left. A sign-in saved before the screen closed
+    // is kept and said ('saved'); a closed, missing or other screen is neither saved to the Actor's sign-ins nor taken
+    // back ('closed'); a screen that closed while a save was being tried may or may not have kept it ('unsure'). Before
+    // each step the Ask is checked again, so a Pause or the end of the wait meanwhile stops it there.
     async function handBack(owner, q, token) {
         const subject = owner.slice(5);
         const done = { ...(q.answering || {}) };
-        const live = await liveScreen(owner, q.session_id, q.task_id).catch((err) => {
+        const record = async (field) => {
+            done[field] = s.iso();
+            await s.db.query(`UPDATE actor_day_asks SET answering=answering || $2::jsonb WHERE id=$1 AND answering->>'token'=$3`, [q.id, JSON.stringify({ [field]: done[field] }), token]);
+        };
+        const reached = (look) => look(owner, q.session_id, q.task_id).catch((err) => {
             if (err.status === 502) fail(done.saved_at ? 'Your sign-in was saved, but your Actor’s screen could not be reached, so your answer was not sent yet. Try again.'
                 : 'Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502);
             throw err;
         });
-        if (!live) {
-            await fence(q, token);
-            return done.saved_at ? 'saved' : 'closed';
-        }
+        const gone = async () => { await fence(q, token); return done.saved_at ? 'saved' : done.save_tried_at ? 'unsure' : 'closed'; };
+        if (!await reached(liveScreen)) return gone();
         for (const [action, key] of [['save', 'saved_at'], ['back', 'returned_at']]) {
             if (done[key]) continue;
             await fence(q, token);
-            try { await ctx.computers.personSession(subject, q.session_id, action); }
-            catch { fail(done.saved_at ? 'Your sign-in was saved, but your Actor could not take its screen back, so your answer was not sent yet. Try again.'
-                : 'Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502); }
-            done[key] = s.iso();
-            await s.db.query(`UPDATE actor_day_asks SET answering=answering || $2::jsonb WHERE id=$1 AND answering->>'token'=$3`, [q.id, JSON.stringify({ [key]: done[key] }), token]);
+            // A save once tried may have happened even when Run's reply is lost, so a screen that closes after this is
+            // never said to have saved nothing.
+            if (action === 'save' && !done.save_tried_at) await record('save_tried_at');
+            const out = await ctx.computers.personSession(subject, q.session_id, action).catch(() => null);
+            // Run answers a save on a screen that has just ended as if it worked, so Run is asked again after. What Run
+            // confirmed is recorded even if the Actor was paused or the wait ended meanwhile; the next fence or the
+            // keeping of the answer stops there.
+            const live = await reached(screenRuns);
+            if (live && CONFIRMED[action](out)) { await record(key); continue; }
+            if (!live) return gone();
+            fail(action === 'back' ? 'Your sign-in was saved, but your Actor could not take its screen back, so your answer was not sent yet. Try again.'
+                : 'Your Actor’s screen did not confirm that your sign-in was saved, so your answer was not sent yet. Try again.', 502);
         }
         return 'returned';
     }
@@ -480,20 +538,26 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             if (queued) engine.submit(q.task_id);
         }
     }
-    // What the person answered, for the woken run (AW-02). The latest answer comes first, with what became of its screen
-    // in the notice too: the run clips the event's data, so an earlier long answer can never push the latest one out.
+    // What the person answered, for the woken run (AW-02). The latest answer comes first and gets all the room the run
+    // gives the event's data (WAKE_ROOM); earlier ones follow only while they fit. Whatever has to be cut says so
+    // (text_cut: how much of how much is shown), and the notice says it too, so nothing the person wrote is cut silently.
     async function wakePayload(taskId) {
         const rows = await s.db.many('SELECT id,kind,text,session_id,answered FROM actor_day_asks WHERE task_id=$1 AND answered IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 4', [taskId]);
         if (!rows.length) return null;
-        const view = (r, n) => ({ id: r.id, kind: r.session_id ? 'sign_in' : r.kind, asked: plain(r.text, 200), decision: r.answered.decision,
-            ...(r.answered.screen ? { screen: r.answered.screen } : {}), ...(r.answered.note ? { note: r.answered.note } : {}),
-            ...(r.answered.text ? { text: plain(r.answered.text, n) } : {}) });
-        const screen = rows[0].answered.screen;
+        const { view: latest, cut } = latestView(rows[0]);
+        const payload = { latest, earlier: [] };
+        for (const r of rows.slice(1)) {
+            const next = { ...payload, earlier: [...payload.earlier, askEntry(r, EARLIER_CHARS)] };
+            if (JSON.stringify(next).length > WAKE_ROOM) break;
+            payload.earlier = next.earlier;
+        }
         const told = { closed: ' The screen you handed over had already closed when they answered: nothing on it was saved and you do not have it back. Open a new one if you still need it.',
             saved: ' Their sign-in on the screen you handed over was saved, but that screen closed before you could take it back. Open a new one; the sign-in is kept.',
-            returned: ' They gave the screen back to you: look at it again before you go on.' }[screen] || '';
-        return { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.' + told,
-            event: { event_type: 'actor.ask.answered', at: rows[0].answered.at, payload: { latest: view(rows[0], 600), earlier: rows.slice(1).map((r) => view(r, 150)) } } };
+            unsure: ' The screen you handed over closed while their sign-in was being saved, so it may not have been kept, and you do not have that screen back. Open a new one and check whether you are signed in.',
+            returned: ' They gave the screen back to you: look at it again before you go on.' }[rows[0].answered.screen] || '';
+        const long = cut ? ` Their answer was too long to give you whole: you have its first ${cut.shown} of ${cut.of} characters. Ask them for the rest if you need it.` : '';
+        return { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.' + told + long,
+            event: { event_type: 'actor.ask.answered', at: rows[0].answered.at, payload } };
     }
     async function guardTool(taskId, name, input, tool) {
         const r = await run(taskId);

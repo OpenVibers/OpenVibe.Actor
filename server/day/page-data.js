@@ -4,19 +4,19 @@ const fail = (text, status = 422) => { throw Object.assign(new Error(text), { st
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
     // The Actor's open screen, only while Run says it is running for the Actor's current task (AW-02, the same check as a
-    // sign-in answer): the screen an Ask names comes from the model, so it could be closed or another task's. Throws (502)
-    // when Run cannot be reached.
+    // sign-in answer): the screen an Ask names comes from the model, so it could be closed or another task's. The task's
+    // screens are tried in turn, the likeliest first: an open sign-in Ask's, the one the task itself opened last, then
+    // the newest answered Ask's. The first Run confirms is the one, so an Ask whose screen has closed cannot hide the
+    // screen the task opened in its place. Throws (502) when Run cannot be reached.
     async function session(owner) {
         const a = await day.ensure(owner);
         if (!a.enabled || !a.active_task) return null;
-        const q = await s.db.maybe('SELECT session_id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1', [a.active_task]);
-        let id = q && q.session_id;
-        if (!id) {
-            const t = await tasks.getTask(s, a.active_task);
-            const c = t && await tasks.taskComputer(s, t);
-            id = c && c.session_id || null;
-        }
-        return id && await day.liveScreen(owner, id, a.active_task) ? id : null;
+        const asked = await s.db.many('SELECT session_id,answered IS NULL AS open FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 2', [a.active_task]);
+        const t = await tasks.getTask(s, a.active_task);
+        const c = t && await tasks.taskComputer(s, t);
+        const ids = new Set([...asked.filter((q) => q.open).map((q) => q.session_id), c && c.session_id, ...asked.filter((q) => !q.open).map((q) => q.session_id)].filter(Boolean));
+        for (const id of ids) if (await day.liveScreen(owner, id, a.active_task)) return id;
+        return null;
     }
     async function computerCall(owner, action, body) {
         const id = await session(owner);

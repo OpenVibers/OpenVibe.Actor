@@ -3,16 +3,20 @@
 // A closed, missing or other task's screen is never saved to the Actor's sign-ins nor taken back; the answer is kept and
 // says so, on the page and to the woken task, and a late second answer cannot restart it. An unreachable screen keeps
 // the Ask. The screen controls, their picture and the end-of-task cleanup use the same check. One answer holds the Ask
-// at a time; a Pause or the end of the wait stops it between steps; save and hand-back each happen once, and a step that
-// worked is kept when a later one fails.
+// at a time; a Pause or the end of the wait stops it between steps; save and hand-back each happen once, count only when
+// Run confirms them, and a step that worked is kept when a later one fails. The screen shown is the first of the task's
+// screens Run confirms, so a closed one an Ask named cannot hide its replacement. The woken task gets the person's whole
+// answer when it fits, and is told (and so is the person) when it does not.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { boot, done } = require('./helpers/boot');
+const tasks = require('../server/tasks/store');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const SCREEN = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
+const REPLACEMENT = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
 const OTHER_TASK = 'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2B';
 async function until(fn) {
     const deadline = Date.now() + 15000;
@@ -21,7 +25,7 @@ async function until(fn) {
 }
 
 // public/js/you.js in a small stand-in page: one click on an Ask's button, with fetch answering as the server would.
-async function clickAnswer(answerBody) {
+async function clickAnswer(answerBody, { refreshFails = false } = {}) {
     const listeners = {};
     const page = {};
     const notice = { textContent: '', classList: { toggle() {} } };
@@ -34,6 +38,7 @@ async function clickAnswer(answerBody) {
     const fetch = async (url, init) => {
         fetched.push(url);
         if (url === '/api/v1/me/actor/asks/ask_1/answer') return { ok: true, json: async () => answerBody };
+        if (refreshFails && url === '/you?fragment=1') throw new Error('Failed to fetch');
         return { ok: false, json: async () => ({}) };
     };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../public/js/you.js'), 'utf8'), {
@@ -52,6 +57,10 @@ async function clickAnswer(answerBody) {
     const note = 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.';
     assert.equal(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'closed', note } }), note, 'the closed-screen notice is shown');
     assert.equal(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'returned' } }), '', 'a returned screen needs no notice');
+    // A page that cannot refresh after the answer still says what became of the screen, and that the answer was sent.
+    const kept = await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'closed', note } }, { refreshFails: true });
+    assert.ok(kept.startsWith(note), 'a refresh error does not lose the notice: ' + kept);
+    assert.match(kept, /answer was sent, but this page could not be updated: Failed to fetch/);
 
     const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
     try {
@@ -62,10 +71,18 @@ async function clickAnswer(answerBody) {
         const goal = (await api('/goals', { text: 'Find a useful job', lane: 'find_work' })).json();
         assert.equal((await api('/resume', {})).status, 200);
         const calls = [];
+        const used = [];
         const ends = [];
         let seen = async () => null;
         let act = null;
-        t.ctx.computers.personSession = async (subject, id, action) => { calls.push(action); if (act) await act(action); return { done: true }; };
+        // Run's own replies: a save says it saved, a hand-back or take-over names the new holder. `act` may answer otherwise.
+        const replies = { save: { saved: true }, back: { lease: { holder: { kind: 'ai', subject: 'svc:actor' } } },
+            take: { lease: { holder: { kind: 'person', subject: user.subject } } } };
+        t.ctx.computers.personSession = async (subject, sid, action) => {
+            calls.push(action); used.push(sid);
+            const out = act ? await act(action) : undefined;
+            return out !== undefined ? out : replies[action] || {};
+        };
         t.ctx.computers.sessionOf = async (...args) => seen(...args);
         t.ctx.computers.endSession = async (subject, machine) => { ends.push(machine); return { stopped: true }; };
         t.ctx.computers.still = async () => ({ type: 'image/png', bytes: Buffer.from('png') });
@@ -81,7 +98,7 @@ async function clickAnswer(answerBody) {
             const ask = await until(async () => (await t.ctx.day.asks(owner))[0]);
             assert.equal(ask.kind, 'sign_in');
             await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [ask.id])).remaining_ms != null);
-            calls.length = 0; ends.length = 0; act = null;
+            calls.length = 0; used.length = 0; ends.length = 0; act = null;
             return { id, ask };
         }
         // The task's day card is closed (taskState ran, cleanup included).
@@ -116,7 +133,16 @@ async function clickAnswer(answerBody) {
         assert.equal(woken.woken_by.by, 'person', 'the person’s answer woke the same task');
         assert.equal((await t.ctx.s.db.maybe('SELECT resumes FROM tasks WHERE id=$1', [id])).resumes, 1, 'the task went on from its saved step');
         assert.ok(resumedWith('had already closed when they answered'), 'the woken task’s model is told the screen closed');
-        assert.match(JSON.stringify((await t.ctx.day.wakePayload(id)).event.payload.latest), /already closed/, 'the latest outcome leads the event');
+        const woke = await t.ctx.day.wakePayload(id);
+        assert.match(JSON.stringify(woke.event.payload.latest), /already closed/, 'the latest outcome leads the event');
+        // Too long to give whole: the cut is said to the task and to the person, and the event fits what the run reads.
+        assert.ok(JSON.stringify(woke.event.payload).length <= 2000, 'the event fits the run’s room');
+        const cut = woke.event.payload.latest.text_cut;
+        assert.equal(cut.of, 3006);
+        assert.equal(woke.event.payload.latest.text.length, cut.shown);
+        assert.ok(cut.shown > 1000, 'the latest answer gets the room: ' + cut.shown);
+        assert.match(r.json().answered.note, new RegExp(`reads the first ${cut.shown} characters of your answer`), 'the person is told how much is read');
+        assert.ok(resumedWith(`you have its first ${cut.shown} of 3006 characters`), 'the woken task is told its answer was cut');
         await settled();
         assert.deepEqual(ends, [], 'a screen Run says has ended is not ended again');
         const before = await t.ctx.s.db.maybe('SELECT state,resumes FROM tasks WHERE id=$1', [id]);
@@ -128,6 +154,9 @@ async function clickAnswer(answerBody) {
 
         // Absent, and replaced by another task's screen: the same plain outcome. Another task's screen is not shown, cannot
         // be taken over, and is not ended with this task.
+        // A 912-character answer fits what the woken task reads, so it reaches it whole and uncut.
+        const whole = ('Done. ' + 'y'.repeat(1000)).slice(0, 904) + ' the-end';
+        assert.equal(whole.length, 912);
         for (const look of [async () => null, async (subject, sid) => ({ id: sid, state: 'running', task_id: OTHER_TASK })]) {
             ({ id, ask } = await park());
             seen = look;
@@ -135,11 +164,17 @@ async function clickAnswer(answerBody) {
             assert.equal((await api('/computer/input', { kind: 'input', value: { action: 'type', text: 'x' } })).status, 409);
             assert.equal((await t.get('/api/v1/me/actor/computer/still', { as: user })).status, 404, 'no picture of it');
             assert.equal((await api('/page')).json().session_id, null);
-            r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+            const text = whole;
+            r = await api('/asks/' + ask.id + '/answer', { text });
             assert.equal(r.status, 200, r.text);
             assert.equal(r.json().answered.screen, 'closed');
+            assert.equal(r.json().answered.note, note, 'nothing to say about the length of an answer that fits');
             assert.deepEqual(calls, []);
             await t.waitFor(id);
+            const payload = (await t.ctx.day.wakePayload(id)).event.payload;
+            assert.equal(payload.latest.text, text, 'the whole answer reaches the woken task');
+            assert.equal(payload.latest.text_cut, undefined);
+            assert.ok(resumedWith(text), 'the woken task’s model reads all of it');
             await settled();
             assert.deepEqual(ends, [], 'another task’s screen is not ended with this one');
         }
@@ -204,6 +239,101 @@ async function clickAnswer(answerBody) {
         await t.waitFor(id);
         assert.ok(resumedWith('Their sign-in on the screen you handed over was saved'), 'the woken task is told');
         await settled();
+
+        // A closed screen an Ask named does not hide the one the task opened in its place: the page shows it, its picture
+        // comes, and Take over reaches it. The Ask's own screen is still not saved or taken back.
+        ({ id, ask } = await park());
+        await tasks.appendEvent(t.ctx.s, id, { kind: 'output', step: 'tool_result', tool: 'computer_desk', computer: { session_id: REPLACEMENT, machine: 'run:' + REPLACEMENT } });
+        seen = async (subject, sid) => (subject !== user.subject ? null : { id: sid, state: sid === REPLACEMENT ? 'running' : 'ended', task_id: id });
+        assert.equal((await api('/page')).json().session_id, REPLACEMENT, 'the replacement screen is shown');
+        assert.equal((await t.get('/api/v1/me/actor/computer/still', { as: user })).status, 200, 'its picture comes');
+        assert.equal((await api('/computer/take', {})).status, 200);
+        assert.deepEqual(used, [REPLACEMENT], 'Take over reached the replacement');
+        calls.length = 0;
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.json().answered.screen, 'closed', 'the Ask’s own closed screen is not saved or taken back');
+        assert.deepEqual(calls, []);
+        await t.waitFor(id);
+        await settled();
+
+        // A reply that does not confirm the step is not taken as done: a save that does not say it saved, then a hand-back
+        // that leaves someone else holding the screen. Each is tried again, and only the confirmed one is kept.
+        ({ id, ask } = await park());
+        seen = own(id);
+        act = async (action) => (action === 'save' ? {} : undefined);
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 502, r.text);
+        assert.match(r.json().detail, /did not confirm that your sign-in was saved/);
+        assert.equal((await row(ask.id)).answering.saved_at, undefined, 'an unconfirmed save is not recorded as saved');
+        assert.equal((await row(ask.id)).answered, null);
+        act = async (action) => (action === 'back' ? { lease: { holder: { kind: 'person', subject: user.subject } } } : undefined);
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 502, r.text);
+        assert.match(r.json().detail, /could not take its screen back/);
+        assert.ok((await row(ask.id)).answering.saved_at, 'the confirmed save is kept');
+        assert.equal((await row(ask.id)).answering.returned_at, undefined, 'an unconfirmed hand-back is not recorded');
+        act = null;
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.json().answered.screen, 'returned');
+        assert.deepEqual(calls, ['save', 'save', 'back', 'back'], 'each step tried until Run confirmed it, then not again');
+        await t.waitFor(id);
+        await settled();
+
+        // Run says it saved, but the screen ended as it did (Run answers a save on an ended screen the same way): the
+        // outcome is unknown, so neither the person nor the task is told it was saved, and the screen is not taken back.
+        ({ id, ask } = await park());
+        seen = own(id);
+        act = async (action) => { if (action === 'save') seen = async (subject, sid) => ({ id: sid, state: 'ended', task_id: id }); };
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.json().answered.screen, 'unsure');
+        assert.match(r.json().answered.note, /may not have been kept/);
+        assert.deepEqual(calls, ['save'], 'not handed back');
+        await t.waitFor(id);
+        assert.ok(resumedWith('closed while their sign-in was being saved, so it may not have been kept'), 'the woken task is told it may not be saved');
+        await settled();
+
+        // The save's reply is lost, then the screen closes: the retry says the same, never that nothing was saved.
+        ({ id, ask } = await park());
+        seen = own(id);
+        act = async (action) => { if (action === 'save') throw new Error('timed out'); };
+        assert.equal((await api('/asks/' + ask.id + '/answer', { text: 'Done' })).status, 502);
+        seen = async (subject, sid) => ({ id: sid, state: 'ended', task_id: id });
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.json().answered.screen, 'unsure');
+        assert.deepEqual(calls, ['save']);
+        await t.waitFor(id);
+        await settled();
+
+        // A Pause while the screen is being handed back: what Run confirmed is recorded as it happened, but the answer is
+        // not sent and says why, so the paused task is not woken.
+        ({ id, ask } = await park());
+        seen = own(id);
+        act = async (action) => { if (action === 'back') { act = null; await t.ctx.day.setEnabled(owner, false); } };
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 409, r.text);
+        assert.match(r.json().detail, /paused/);
+        assert.equal((await row(ask.id)).answered, null);
+        assert.ok((await row(ask.id)).answering.saved_at);
+        assert.ok((await row(ask.id)).answering.returned_at, 'the confirmed hand-back is recorded');
+        assert.deepEqual(calls, ['save', 'back']);
+        assert.equal((await t.waitFor(id)).state, 'cancelled');
+        assert.equal((await api('/resume', {})).status, 200);
+
+        // The wait ends while the screen is being handed back: the answer is not sent and says it ran out of time.
+        ({ id, ask } = await park());
+        seen = own(id);
+        act = async (action) => { if (action === 'back') await t.ctx.s.db.query('UPDATE actor_waits SET deadline_at=$2 WHERE id=(SELECT wait_id FROM actor_day_asks WHERE id=$1)', [ask.id, '2000-01-01T00:00:00.000Z']); };
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 409, r.text);
+        assert.match(r.json().detail, /ran out of time/);
+        assert.equal((await row(ask.id)).answered, null, 'the answer is not sent past its wait');
+        assert.equal((await wake(ask.id)).woken_by, null, 'the task is not woken');
+        await api('/pause', {});
+        await t.waitFor(id);
+        assert.equal((await api('/resume', {})).status, 200);
 
         // A Pause while the sign-in is being saved: the screen is not handed back, the answer is not sent and says why,
         // and the save that happened is kept.

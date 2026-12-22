@@ -35,11 +35,14 @@
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { notice(err.message, true); } };
     // An answer can say what became of the Actor's screen (AW-02: it had already closed, or the sign-in was saved but the
-    // screen closed before it was taken back). The Ask leaves the page, so its note is shown here.
+    // screen closed before it was taken back) or how much of a long answer the Actor reads. The Ask leaves the page, so
+    // its note is shown here, and a page that then fails to refresh does not lose it: both are said.
     async function answer(path, body) {
         const out = await request(path, body);
-        await refresh();
-        if (out && out.answered && out.answered.note) notice(out.answered.note);
+        const note = out && out.answered && out.answered.note;
+        try { await refresh(); }
+        catch (err) { notice((note ? note + ' ' : '') + 'Your answer was sent, but this page could not be updated: ' + err.message, true); return; }
+        if (note) notice(note);
     }
     async function take() {
         await request('/computer/take', {});
