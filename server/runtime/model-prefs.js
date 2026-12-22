@@ -50,7 +50,9 @@ function parse(body, { exactIds = false } = {}) {
     }
     if (CHOICES.includes(choice)) return { choice, provider: null, model: model || null };
     if (choice.startsWith('own:')) {
-        const provider = choice.slice(4).trim().toLowerCase();
+        const rawProvider = choice.slice(4).trim().toLowerCase();
+        // The day picker's friendly Link alias (`own:node`) saves as the canonical friendly `own:link`.
+        const provider = rawProvider === 'node' ? 'link' : rawProvider;
         if (!OWN_PROVIDERS.includes(provider)) return { error: 'choice: own:<provider> needs a provider of ' + OWN_PROVIDERS.join(', ') };
         return { choice: 'own:' + provider, provider, model: model || null };
     }

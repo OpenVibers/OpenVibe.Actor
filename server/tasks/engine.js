@@ -665,7 +665,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // The Decisions API first (plan §AD.27 item 6), then the cheap model, then the heuristic. With OpenVibe.AI on,
                 // the cheap model is its fast tier (any maker), not a provider key of Actor's own (11-21: model-agnostic).
                 const quick = decisionsHere() && typeof models.chat === 'function' ? (args) => models.chat({ tier: 'fast', ...args }) : (adapters.checkers.deepseek || null);
-                const c = await withChoice(models, choice, () => classify(row.task, { chat: quick, decide: decisionsHere() ? models.decide : null, signal }));
+                // Auto classification keeps its pre-existing behaviour: no person/own-key route is held in the choice
+                // store while it asks (an explicit-key, Link or pinned-model route above already skipped this branch).
+                const c = await classify(row.task, { chat: quick, decide: decisionsHere() ? models.decide : null, signal });
                 await meter(c.cost_usd);
                 cls = c.class;
             }
