@@ -8,6 +8,10 @@
   **Reopen**, which brings the same desk back in the same hands: still driving (without a second take-over step on the
   task) or watching. Closed while driving, the bar says Actor waits and stays until used; closed while watching, it
   goes after 10 seconds. Stop offers nothing to reopen, and a desk that ended meanwhile says so.
+- **Reopen follows what Actor confirms:** a take-over or hand-back that answers after the view was closed changes the
+  offer, never a view opened since; Stop's late answer closes only its own view. Reopen asks Actor first: the very desk
+  that was closed, still the person's, or it says the desk ended or was replaced. Private typing in a lesson stays on
+  across close and Reopen.
 
 ## Unreleased — a notice wears the agent's face (plan §AB.31)
 
