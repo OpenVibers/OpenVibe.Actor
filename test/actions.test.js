@@ -29,10 +29,10 @@ const DAY = 86_400_000;
         const now = Date.now();
         const iso = (ms) => new Date(ms).toISOString();
 
-        async function addTask({ requester = `user:${ada.subject}`, id = ids.newId('task'), state = 'running', text = 'Do the thing', created = now, finished = null, cost = null, error = null, result = null, agent = null, events = [] }) {
-            await db.query(`INSERT INTO tasks (id, requester, task, mode, agent, budget_task, budget_day, state, cost_usd, error_detail, result, created_at, finished_at)
-                VALUES ($1, $2, $3, 'balanced', $4, 0.001, 1, $5, $6, $7, $8::jsonb, $9, $10)`,
-            [id, requester, text, agent, state, cost, error, result == null ? null : JSON.stringify(result), iso(created), finished ? iso(finished) : null]);
+        async function addTask({ requester = `user:${ada.subject}`, id = ids.newId('task'), state = 'running', text = 'Do the thing', created = now, finished = null, cost = null, error = null, errorCode = null, result = null, agent = null, events = [] }) {
+            await db.query(`INSERT INTO tasks (id, requester, task, mode, agent, budget_task, budget_day, state, cost_usd, error_detail, result, created_at, finished_at, error_code)
+                VALUES ($1, $2, $3, 'balanced', $4, 0.001, 1, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
+            [id, requester, text, agent, state, cost, error, result == null ? null : JSON.stringify(result), iso(created), finished ? iso(finished) : null, errorCode]);
             let seq = 0;
             for (const e of events) {
                 seq++;
@@ -46,7 +46,7 @@ const DAY = 86_400_000;
                 ['queued', 'running', {}], ['running', 'running', {}], ['verifying', 'running', {}],
                 ['running', 'waiting', { needsYou: true }], ['pending', 'waiting', {}],
                 ['scheduled', 'scheduled', {}], ['succeeded', 'done', {}], ['approved', 'done', {}],
-                ['failed', 'failed', {}], ['declined', 'failed', {}], ['cancelled', 'failed', {}], ['expired', 'failed', {}],
+                ['failed', 'failed', {}], ['interrupted', 'failed', {}], ['declined', 'failed', {}], ['cancelled', 'failed', {}], ['expired', 'failed', {}],
             ];
             for (const [state, bucket, opts] of table) assert.strictEqual(items.bucketFor(state, opts), bucket, state);
             assert.deepStrictEqual(items.actionsFor('running', { canCancel: true }), ['open', 'cancel']);
@@ -66,6 +66,7 @@ const DAY = 86_400_000;
         const succeeded = ids.newId('task');
         const failed = ids.newId('task');
         const cancelled = ids.newId('task');
+        const interrupted = ids.newId('task');
         const old = ids.newId('task');
         const theirs = ids.newId('task');
         const approval = `apr_${ids.ulid()}`;
@@ -82,6 +83,8 @@ const DAY = 86_400_000;
             await addTask({ id: needs, state: 'running', text: 'Sign in for me', created: now - 3 * 3600_000, events: [{ at: iso(now - 2 * 3600_000), step: 'text', text: 'Needs you: sign in to GitHub' }] });
             await addTask({ id: succeeded, state: 'succeeded', text: '# Fixed **the** [bug](https://example.com)', created: now - 2 * DAY, finished: now - DAY, cost: 0.12, result: { answer: '<p>All **done** &amp; shipped.</p>' }, events: [{ step: 'tool_call', tool: 'read', text: 'read' }, { step: 'tool_call', tool: 'write', text: 'write' }] });
             await addTask({ id: failed, state: 'failed', text: 'Broken task', created: now - 4 * DAY, finished: now - 3 * DAY, error: '<script>it broke</script>' });
+            // A restart stopped it: Actor's own sentence says why it was not continued.
+            await addTask({ id: interrupted, state: 'failed', text: 'Book the train', created: now - 6 * 3600_000, finished: now - 5 * 3600_000, errorCode: 'actor.task.interrupted', error: 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.' });
             await addTask({ id: cancelled, state: 'cancelled', text: 'Stopped task', created: now - 5 * DAY, finished: now - 4 * DAY });
             await addTask({ id: old, state: 'succeeded', text: 'Ancient', created: now - 45 * DAY, finished: now - 40 * DAY });
             await addTask({ id: theirs, requester: `user:${bo.subject}`, state: 'running', text: 'Bo\'s task' });
@@ -117,6 +120,15 @@ const DAY = 86_400_000;
             assert.strictEqual(byId.get(succeeded).summary, 'All done & shipped.');
             assert.deepStrictEqual([byId.get(failed).bucket, byId.get(failed).run_error.code, byId.get(failed).actions], ['failed', 'task.failed', ['open', 'retry']]);
             assert.ok(!JSON.stringify(byId.get(failed)).includes('it broke'), 'raw failure detail stays out of the list');
+            assert.strictEqual(byId.get(failed).state, 'failed', 'an ordinary failure is not called interrupted');
+            // Interrupted work is its own state with the shared run.interrupted words and Actor's reason, so the
+            // queue can tell "Actor stopped" from "the task failed".
+            const stopped = byId.get(interrupted);
+            assert.deepStrictEqual([stopped.bucket, stopped.state, stopped.actions], ['failed', 'interrupted', ['open', 'retry']]);
+            assert.deepStrictEqual(stopped.run_error, { code: 'run.interrupted', ...(({ words, next, action }) => ({ words, next, action }))(require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes['run.interrupted']) });
+            assert.strictEqual(stopped.error, stopped.run_error.words);
+            assert.strictEqual(stopped.summary, 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.');
+            assert.ok(validate('ai.run-error@1', stopped.run_error).valid, 'run_error is an ai.run-error@1');
             assert.deepStrictEqual([byId.get(cancelled).bucket, byId.get(cancelled).actions], ['failed', ['open', 'retry']]);
             assert.ok(byId.has(approval) && byId.get(approval).bucket === 'waiting', 'the pending approval waits');
             assert.deepStrictEqual(byId.get(approval).actions, ['approve', 'decline', 'open']);

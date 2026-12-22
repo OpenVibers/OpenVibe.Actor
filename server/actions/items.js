@@ -8,6 +8,8 @@
 
 const PUBLIC_ORIGIN = 'https://openvibe.actor';
 const kinds = require('../agents/kinds');
+// The shared code map (Contracts' ai.run-error@1): the words, next step and action every product shows for a code.
+const RUN_ERRORS = require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes;
 const OPEN = ['queued', 'running', 'verifying'];
 
 // Actor's own word → the Action Center bucket. A task whose newest event is a "Needs you:" line is waiting, though
@@ -23,6 +25,7 @@ const STATE_BUCKET = Object.freeze({
     approved: 'done',
     done: 'done',
     failed: 'failed',
+    interrupted: 'failed',
     declined: 'failed',
     cancelled: 'failed',
     expired: 'failed',
@@ -91,17 +94,26 @@ function waitLineOf(wait, now = () => Date.now()) {
     return `${line} · ${mins} min`;
 }
 
+function runErrorFor(code) {
+    const known = RUN_ERRORS[code] || RUN_ERRORS.unknown;
+    return { code: RUN_ERRORS[code] ? code : 'unknown', words: known.words, next: known.next, action: known.action };
+}
+
 function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () => Date.now() } = {}) {
     const needs = needsYou(lastEvent);
-    const state = needs ? 'needs_you' : row.state;
+    const interrupted = row.state === 'failed' && row.error_code === 'actor.task.interrupted';
+    const state = needs ? 'needs_you' : (interrupted ? 'interrupted' : row.state);
     const bucket = bucketFor(row.state, { needsYou: Boolean(needs) });
     const updated = row.finished_at || (lastEvent && lastEvent.at) || row.created_at;
     const last = lastEvent && (lastEvent.text || (lastEvent.tool ? `Using ${lastEvent.tool}` : ''));
     const waiting = waitLineOf(wait, now);
-    // The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; the
-    // words below are what Actor answers with until the Contracts release that carries the manifest is pinned here.
-    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: 'Open the task to review it, then retry.', action: 'open' } : null;
-    const summary = waiting || (needs ? needs.what : (failure ? failure.words : (answerOf(row.result) || last)));
+    // A task a restart or a deploy stopped is its own state, not a failure like any other: the person sees that
+    // Actor stopped (not the task), and why it was not continued. Its error_detail is always a sentence Actor wrote
+    // itself (tasks/store.js failInterrupted, tasks/engine.js), never a provider's text, so it is safe to show;
+    // any other failure keeps its raw detail out of the list.
+    const failure = row.state === 'failed' ? runErrorFor(interrupted ? 'run.interrupted' : 'task.failed') : null;
+    const reason = interrupted ? plain(row.error_detail, 400) : '';
+    const summary = waiting || (needs ? needs.what : (failure ? (reason || failure.words) : (answerOf(row.result) || last)));
     const duration = row.started_at && row.finished_at ? Math.max(0, Date.parse(row.finished_at) - Date.parse(row.started_at)) : null;
     return {
         service: 'actor',
