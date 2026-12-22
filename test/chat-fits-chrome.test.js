@@ -22,13 +22,18 @@ const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-chat-fits-'));
     const browser = await h.launch({ tmpDir });
     try {
-        for (const [w, ht] of [[320, 480], [390, 844]]) {
-            const p = await h.openPage(browser, await browser.newContext(), { width: w, height: ht });
-            await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 6000 });
-            const m = await p.evaluate("(() => { const r = document.getElementById('m').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: r.height }; })()");
-            assert.ok(m.bottom <= ht - 58 + 1, `${w}x${ht}: the messenger ends above the app bar (bottom ${Math.round(m.bottom)}, bar at ${ht - 58})`);
-            if (ht === 844) assert.ok(m.h >= 420, `${w}x${ht}: a tall phone keeps the full height (${Math.round(m.h)})`);
-        }
+        // The two sizes are independent pages in one browser: run them together instead of paying each load twice.
+        await Promise.all([[320, 480], [390, 844]].map(async ([w, ht]) => {
+            const ctx = await browser.newContext();
+            try {
+                const p = await h.openPage(browser, ctx, { width: w, height: ht });
+                await p.goto(`http://127.0.0.1:${server.address().port}/`, { quietMs: 150, maxMs: 6000 });
+                const m = await p.evaluate("(() => { const r = document.getElementById('m').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: r.height }; })()");
+                assert.ok(m.bottom <= ht - 58 + 1, `${w}x${ht}: the messenger ends above the app bar (bottom ${Math.round(m.bottom)}, bar at ${ht - 58})`);
+                if (ht === 844) assert.ok(m.h >= 420, `${w}x${ht}: a tall phone keeps the full height (${Math.round(m.h)})`);
+                await p.close();
+            } finally { await ctx.dispose(); }
+        }));
         console.log('chat-fits-chrome: the messenger ends above the app bar at 320x480 and keeps its height on a tall phone');
     } finally {
         await browser.close();
