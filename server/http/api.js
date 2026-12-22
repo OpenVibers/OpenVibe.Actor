@@ -557,8 +557,10 @@ function createApi(ctx) {
             agent: { id: agent.id, name: agent.name, face: agent.face || null,
                 state: agent.status === 'paused' ? 'paused' : (runs[0] && ['running', 'verifying'].includes(runs[0].state) ? 'working' : 'idle'),
                 instructions: agent.instructions, voice: agent.voice || null,
-                // Its Access: each step the person said it may always take, in plain words, so the sheet can take one back.
-                access: rules.map((rule) => ({ id: rule.id, kind: rule.kind, what: kinds.phrase(rule.kind, rule.target), since: rule.created_at })) },
+                // Its Access: each step the person said it may always take, so the sheet can take one back. Only display
+                // metadata leaves: the rule's id, the fixed plain label of its kind and when it was given. The exact
+                // target a rule matches on (a recipient, a host, a command) is matching data and stays in Actor.
+                access: rules.map((rule) => ({ id: rule.id, what: kinds.label(rule.kind), since: rule.created_at })) },
             now: runs.find((run) => ['running', 'verifying'].includes(run.state)) || null,
             work: runs, asks: approvalsForAgent,
             asks_empty: approvalsForAgent.some((ask) => ask.state === 'pending') ? null : 'Requests to approve or decline will appear here.',
@@ -576,34 +578,14 @@ function createApi(ctx) {
         if (req.query.view === 'sheet') return agentSheet(req, res, row);
         res.json(row);
     });
-    // The sheet's Memory and Access, changed where they are read (plan 57): rewrite or forget one of this agent's notes,
-    // and take back one step it may always take (the next identical step asks again). Another person's agent, or a
-    // note or a rule of another agent, is the same 404 as one that does not exist.
-    const agentNote = async (req, res) => {
-        const row = await loadAgent(req, res); if (!row) return null;
-        const note = await s.db.maybe('SELECT id FROM actor_agent_memory WHERE id = $1 AND agent_id = $2 AND owner = $3', [String(req.params.mem || ''), row.id, row.owner]);
-        if (!note) { problem(req, res, 404, 'actor.memory.not_found', 'No such note.'); return null; }
-        return { row, note };
-    };
-    r.patch('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
-        const text = (req.body || {}).text;
-        if (typeof text !== 'string') return problem(req, res, 422, 'actor.memory.invalid', 'text must be the note in words.');
-        const found = await agentNote(req, res); if (!found) return;
-        const out = await memoryStore.edit(s, found.row.owner, found.note.id, { text });
-        if (!out) return problem(req, res, 404, 'actor.memory.not_found', 'No such note.');
-        if (out.error) return problem(req, res, 422, 'actor.memory.invalid', out.error);
-        res.json(out.row);
-    });
-    r.delete('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
-        const found = await agentNote(req, res); if (!found) return;
-        await memoryStore.remove(s, found.row.owner, found.note.id);
-        res.status(204).end();
-    });
+    // The sheet's Access, changed where it is read (plan 57): take back one step this agent may always take (the next
+    // identical step asks again). Its Memory is changed through the released /me/agents/:id/memory routes below. One
+    // UPDATE scoped to the person, this agent and a rule still in force confirms the revoke, so another person's agent,
+    // another agent's rule, one already taken back and a second of two racing revokes are all the same 404.
     r.delete('/me/agents/:id/access/:allowId', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
-        const rule = await allows.get(s, row.owner, req.params.allowId);
-        if (!rule || rule.agent_id !== row.id || rule.revoked_at) return problem(req, res, 404, 'actor.access.not_found', 'No such permission.');
-        await allows.revoke(s, row.owner, rule.id);
+        const gone = await allows.revoke(s, row.owner, req.params.allowId, { agentId: row.id });
+        if (!gone) return problem(req, res, 404, 'actor.access.not_found', 'No such permission.');
         res.status(204).end();
     });
     // The agent's voice as a file (actor.voice@1). Another person's agent is the same 404 as one that does not exist.
