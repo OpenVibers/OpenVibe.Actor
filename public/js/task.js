@@ -86,6 +86,11 @@
 
   // The plan card: drawn again from each plan the agent states (task-events.js reads it back), DOM nodes only.
   var PLAN_STATE = { done: 'done', active: 'working on it', todo: 'next' };
+  // The steps box follows the newest plan only while it holds what the page last put there (the person has not changed it).
+  function syncSteps(box) {
+    if (box.dataset.latest == null || box.value !== box.dataset.synced) return;
+    box.value = box.dataset.synced = box.dataset.latest;
+  }
   function paintPlan(text) {
     var card = document.getElementById('plan-card');
     var p = card && window.OpenVibeTaskEvents ? window.OpenVibeTaskEvents.plan(text) : null;
@@ -107,12 +112,16 @@
     if (box && document.activeElement !== box) box.value = p.assumptions.join('\n');
     // The same for the steps still to do (plan 247): done steps are not the person's to change. A box the person changed
     // stays theirs after it loses focus too: it follows the plan only while it still holds what the page last put there.
+    // A clean box that had focus when the plan changed takes the newest plan when it loses focus.
     var stepsBox = document.getElementById('steps-text');
     if (stepsBox) {
       if (stepsBox.dataset.synced == null) stepsBox.dataset.synced = stepsBox.defaultValue;
-      if (document.activeElement !== stepsBox && stepsBox.value === stepsBox.dataset.synced) {
-        stepsBox.value = stepsBox.dataset.synced = p.steps.filter(function (st) { return st.state !== 'done'; }).map(function (st) { return st.goal; }).join('\n');
+      stepsBox.dataset.latest = p.steps.filter(function (st) { return st.state !== 'done'; }).map(function (st) { return st.goal; }).join('\n');
+      if (!stepsBox.dataset.follows) {
+        stepsBox.dataset.follows = '1';
+        stepsBox.addEventListener('blur', function () { syncSteps(stepsBox); });
       }
+      if (document.activeElement !== stepsBox) syncSteps(stepsBox);
     }
     // The brain's ledgers ride in the plan event too (stage V2-8), so the live card keeps them current.
     var ledger = document.getElementById('plan-ledger');

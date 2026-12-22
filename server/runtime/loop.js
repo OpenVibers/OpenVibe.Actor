@@ -218,11 +218,14 @@ function withoutMeta(text) {
 
 /**
  * A person's edit of the plan's steps (plan 247): the steps already done stay as they were; the rest become the
- * person's lines, in their order, the first of them in hand. Null when nothing is left to do.
+ * person's lines, in their order, the first of them in hand. Null when nothing is left to do. Each line is the step as
+ * written: the box shows each goal on its own line, so a goal that starts with "2) " or "- " goes back unchanged. Only a
+ * line that is nothing but a list mark (an empty bullet) is no step.
  */
 const MAX_EDITED_STEPS = 6;
+const BARE_MARK = /^(?:[-*·•]|\d+[.)])$/;
 function editedSteps(steps, text) {
-    const list = String(text == null ? '' : text).split(/\n+/).map((l) => clip(l.replace(/^\s*(?:[-*·•]|\d+[.)])\s*/, '').trim(), 200)).filter(Boolean).slice(0, MAX_EDITED_STEPS);
+    const list = String(text == null ? '' : text).split(/\r?\n+/).map((l) => l.trim()).filter((l) => l && !BARE_MARK.test(l)).map((l) => clip(l, 200)).slice(0, MAX_EDITED_STEPS);
     if (!list.length) return null;
     const done = (Array.isArray(steps) ? steps : []).filter((st) => st && st.state === 'done');
     return [...done, ...list.map((goal, i) => ({ goal, state: i === 0 ? 'active' : 'pending' }))];
@@ -541,12 +544,21 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
         state.plan.steps = steps;
         state.plan.quick = false;
-        // A tool result that comes back after this edit was asked for under the old steps: it must not mark a new one done.
+        // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
         state.planEdits = (state.planEdits || 0) + 1;
         // Heard at the start of the next turn (like steering words), never between a tool call and its result.
         state.planNote = `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n${todo.join('\n')}`;
+        // Durable before it is acknowledged: the checkpoint a restart would resume from gets these steps and the note.
+        await persistEdit(state, ctx);
         await emitPlan(state, ctx);
         return { ok: true, steps: state.plan.steps };
+    }
+    /** Say a step edit the model has not heard yet, and record the plan revision it now works under. */
+    function hearPlan(state) {
+        if (!state.planNote) return;
+        state.messages.push({ role: 'user', content: state.planNote });
+        delete state.planNote;
+        state.planHeard = state.planEdits || 0;
     }
     /**
      * What the engine queued before the run's handlers existed (assumption edits as text, step edits as { steps }),
@@ -909,7 +921,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const answered = async (why) => {
             // The run ends here: a step edit from now on is refused, and one not yet heard reaches the final answer.
             state.closing = true;
-            if (state.planNote) { state.messages.push({ role: 'user', content: state.planNote }); delete state.planNote; }
+            hearPlan(state);
             state.lastText = await forceAnswer(state, ctx, why);
             state.answered = true;
             await saveCheckpoint(state, ctx);
@@ -925,7 +937,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     await saveCheckpoint(state, ctx);
                 }
             }
-            if (state.planNote) { state.messages.push({ role: 'user', content: state.planNote }); delete state.planNote; }
+            hearPlan(state);
             if (state.steers && state.steers.length) {
                 const said = state.steers.splice(0);
                 state.messages.push({ role: 'user', content: `While you work, the person says: ${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
@@ -941,8 +953,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const tier = await tierFor(state, ctx);
             if (tier === null) { await answered('the budget cannot pay for another model call'); break; }
             state.tier = tier;
-            // The plan this turn was asked under: a step edit during the model call or its tools makes its result stale.
-            const editsSeen = state.planEdits || 0;
+            // The plan revision this turn is asked under is the one the model has heard, not the latest: an edit made
+            // while the tier was chosen, during the model call or during its tools is not in these messages, so this
+            // turn's results (success or error) belong to the older plan.
+            const editsSeen = state.planHeard || 0;
             const r = await callModel(state, ctx, { tools: state.tools, stepKind: 'work', taskEnd: state.depth === 0 && state.selfReflections >= reflections });
             if (!r) { await answered('the task reached its budget'); break; }
             state.messages.push(r.message);
@@ -984,13 +998,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
-            if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                // These results answer the steps the model saw; after a step edit the person's new steps are all still to do.
-                if ((state.planEdits || 0) === editsSeen) {
-                    state.plan.steps.forEach((s, i) => {
-                        if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
-                    });
-                }
+            if (state.depth === 0 && state.brain && state.brain.progressLedger && (state.planEdits || 0) !== editsSeen) {
+                // These results answer steps the person has since replaced: they neither mark a new step done nor count
+                // as progress or a stall on it (no replan or escalation rewrites the person's steps for them). The next
+                // turn hears the new steps first.
+                const next = nextGoal(state);
+                state.brain.progressLedger.state.nextGoal = next ? clip(next, 160) : null;
+                state.brain.progress = state.brain.progressLedger.snapshot();
+                await emitPlan(state, ctx);
+            } else if (state.depth === 0 && state.brain && state.brain.progressLedger) {
+                state.plan.steps.forEach((s, i) => {
+                    if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
+                });
                 const upd = state.brain.progressLedger.update({
                     okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
                     nextGoal: nextGoal(state),
@@ -1094,16 +1113,57 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      */
     async function saveCheckpoint(state, ctx) {
         if (!checkpoints || !checkpoints.enabled || !state || state.depth > 0 || !state.taskId) return null;
+        let snap;
         try {
-            return await checkpoints.save({
-                taskId: state.taskId,
-                step: state.calls,
-                state: snapshotState(state, { spent: ctx.spent ? ctx.spent() : 0, now }),
-            });
+            snap = snapshotState(state, { spent: ctx.spent ? ctx.spent() : 0, now });
         } catch (err) {
             if (log && log.warn) log.warn('[Actor] checkpoint not written (the task goes on):', (err && err.message) || err);
             return null;
         }
+        const step = state.calls;
+        return writeCheckpoint(state, () => ({ step, state: snap }));
+    }
+
+    /**
+     * Every checkpoint write of a run, one after another: a step edit's write (persistEdit) and the run's own never
+     * overtake each other, so an older snapshot can never replace a newer one at the same step. The last snapshot
+     * written stays on the run (not in the checkpoint) as the base an edit is written onto.
+     */
+    function writeCheckpoint(state, make) {
+        const job = (state.checkpointChain || Promise.resolve()).then(async () => {
+            const next = make();
+            if (!next) return null;
+            try {
+                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state });
+                if (n != null) state.savedCheckpoint = { step: n, state: next.state };
+                return n;
+            } catch (err) {
+                if (log && log.warn) log.warn('[Actor] checkpoint not written (the task goes on):', (err && err.message) || err);
+                return null;
+            }
+        });
+        state.checkpointChain = job.catch(() => null);
+        return job;
+    }
+
+    /**
+     * A step edit, written into the checkpoint a restart would resume from before the person is told it was taken
+     * (plan 247). The run's live state may be in the middle of a turn, so it is not saved as is: the last written
+     * checkpoint gets the person's steps, the note the model has not heard yet and the plan's revision. A checkpoint
+     * already written after the edit holds it, and is left alone. With no checkpoint yet there is nothing to resume
+     * from: a restart then interrupts the task, it does not run the old plan.
+     */
+    async function persistEdit(state, ctx) {
+        if (!checkpoints || !checkpoints.enabled || state.depth > 0 || !state.taskId) return null;
+        const rev = state.planEdits || 0;
+        const steps = JSON.parse(JSON.stringify(state.plan.steps));
+        const note = state.planNote || null;
+        return writeCheckpoint(state, () => {
+            const base = state.savedCheckpoint;
+            if (!base || !base.state || (Number(base.state.planEdits) || 0) >= rev) return null;
+            const plan = { ...(base.state.plan || { assumptions: [] }), steps, quick: false };
+            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev } };
+        });
     }
 
     /** Does this tool change something outside the model's own reasoning? The module says `acts: true`. */
@@ -1254,6 +1314,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!models.resolve(baseTier).available) throw Object.assign(new Error(models.resolve(baseTier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
         const artifacts = createArtifactStore({ store, config, taskId, requester, log, now });
         const state = restored;
+        // A resume continues from this checkpoint: a step edit before the run's next save is written onto it.
+        if (resume && resume.state && Number.isInteger(Number(resume.step))) state.savedCheckpoint = { step: Number(resume.step), state: resume.state };
         state.task = String(task);
         state.requester = requester;
         state.taskId = taskId;

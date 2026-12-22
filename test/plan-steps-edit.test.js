@@ -6,7 +6,10 @@
  *   - only the task's owner, from openvibe.actor itself, while the task runs; an empty list changes nothing;
  *   - the person's latest edit wins, through the queue an early edit waits in, a tool result that was asked for under
  *     the old steps, a final answer written meanwhile, and a checkpoint taken before the run heard it;
- *   - the page's steps box keeps what the person typed, focused or not.
+ *   - an acknowledged edit is in the checkpoint a restart resumes from, and a turn's results belong to the plan it heard;
+ *   - each step is kept as written; the page's steps box keeps what the person typed, focused or not, and a box they
+ *     did not change catches up with the plan when it loses focus;
+ *   - the form's own POST comes back to the steps form, open, saying what happened.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -29,7 +32,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 const lookup = (id) => ({ id, type: 'function', function: { name: 'lookup', arguments: JSON.stringify({ q: id }) } });
 const PLAN = { kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the facts', 'their sources'], derive: [] }, assumptions: ['a stand-in assumption'], steps: [{ goal: 'Find the facts' }, { goal: 'Answer the person' }] };
 
-function harness({ smart, fast = async () => PLAN, tool = async () => ({ ok: true }), checkpoints = null }) {
+function harness({ smart, fast = async () => PLAN, tool = async () => ({ ok: true }), checkpoints = null, stats = null }) {
     const chats = [];
     const events = [];
     const h = { chats, events, onEmit: null, control: { pending: [] } };
@@ -47,11 +50,11 @@ function harness({ smart, fast = async () => PLAN, tool = async () => ({ ok: tru
         definitions: () => [{ type: 'function', function: { name: 'lookup', description: 'look up', parameters: { type: 'object', properties: {} } } }],
         run: async (name, input) => {
             const out = await tool(input);
-            return { text: JSON.stringify(out), data: out, sources: [{ url: `https://example.org/${input.q}`, title: input.q }] };
+            return { text: JSON.stringify(out), data: out, sources: [{ url: `https://example.org/${input.q}`, title: input.q }], ...(out && out.isError ? { isError: true } : {}) };
         },
     };
     const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
-    h.loop = createLoop({ config, models, registry, checkpoints, log: { warn() {}, log() {} } });
+    h.loop = createLoop({ config, models, registry, checkpoints, stats, log: { warn() {}, log() {} } });
     h.args = (extra = {}) => ({
         task: 'Find the facts and answer', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ',
         mode: 'balanced', emit: async (e) => { events.push(e); if (h.onEmit) await h.onEmit(e); }, meter: async () => {}, budgetLeft: () => 1,
@@ -60,6 +63,56 @@ function harness({ smart, fast = async () => PLAN, tool = async () => ({ ok: tru
     h.goals = () => h.control.plan().steps.map((st) => `${st.state}:${st.goal}`);
     return h;
 }
+// A checkpoint table in memory: one row per step, the newest step is what a restart resumes from.
+function checkpointRows() {
+    const rows = new Map();
+    return {
+        rows,
+        enabled: true,
+        save: async ({ step, state }) => { rows.set(step, JSON.parse(JSON.stringify(state))); return step; },
+        last: () => { const step = Math.max(...rows.keys()); return Number.isFinite(step) ? { step, state: JSON.parse(JSON.stringify(rows.get(step))) } : null; },
+    };
+}
+// The task page's script (public/js/task.js) on a stand-in document: the plan card's steps box and the live stream.
+function taskPage() {
+    const nodes = new Map();
+    const node = (props = {}) => {
+        const n = { children: [], dataset: {}, classList: { add() {}, remove() {} }, hidden: false, handlers: {}, ...props };
+        n.appendChild = (c) => { n.children.push(c); return c; };
+        n.removeChild = (c) => { n.children.splice(n.children.indexOf(c), 1); return c; };
+        Object.defineProperty(n, 'firstChild', { get: () => n.children[0] || null });
+        n.setAttribute = () => {}; n.getAttribute = () => null;
+        n.addEventListener = (type, fn) => { (n.handlers[type] = n.handlers[type] || []).push(fn); };
+        return n;
+    };
+    nodes.set('plan-card', node());
+    nodes.set('plan-steps', node());
+    nodes.set('attempts', node({ lastElementChild: null }));
+    const box = node({ value: 'Do the task', defaultValue: 'Do the task' });
+    nodes.set('steps-text', box);
+    const attrs = { 'data-task': 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ', 'data-open': '1', 'data-last': '0' };
+    const art = node({ className: 'task state-running', getAttribute: (k) => (k in attrs ? attrs[k] : null) });
+    const listeners = {};
+    const document = {
+        readyState: 'complete', activeElement: null,
+        documentElement: node(),
+        addEventListener() {},
+        querySelector: (sel) => (/^article\.task/.test(sel) ? art : null),
+        querySelectorAll: () => [],
+        getElementById: (id) => nodes.get(id) || null,
+        createElement: () => node(),
+        createTextNode: (text) => ({ text }),
+    };
+    class EventSource { constructor() { this.readyState = 1; } addEventListener(type, fn) { listeners[type] = fn; } close() {} }
+    const sandbox = { document, EventSource, location: { hash: '' }, history: {}, fetch: async () => ({ ok: false }), setTimeout, OpenVibeTaskEvents: taskEvents, addEventListener() {} };
+    sandbox.window = sandbox;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'task.js'), 'utf8'), sandbox);
+    const plan = (goals) => listeners.output({ data: JSON.stringify({ step: 'plan', text: planText({ assumptions: [], steps: goals.map((goal, i) => ({ goal, state: i ? 'pending' : 'active' })) }) }) });
+    const focus = () => { document.activeElement = box; };
+    const blur = () => { document.activeElement = null; (box.handlers.blur || []).forEach((fn) => fn({ type: 'blur', target: box })); };
+    return { box, plan, focus, blur };
+}
+
 const heard = (chat) => chat.messages.filter((m) => m.role === 'user' && NOTE.test(String(m.content || ''))).map((m) => m.content);
 
 const taskIdOf = (res) => String(res.headers.get('location') || '').split('#')[0].split('/').filter(Boolean).pop();
@@ -214,51 +267,146 @@ const SAME = { origin: 'https://openvibe.actor' };
     });
 
     await check('the page\'s steps box follows the plan until the person changes it, focused or not', async () => {
-        const nodes = new Map();
-        const node = (props = {}) => {
-            const n = { children: [], dataset: {}, classList: { add() {}, remove() {} }, hidden: false, ...props };
-            n.appendChild = (c) => { n.children.push(c); return c; };
-            n.removeChild = (c) => { n.children.splice(n.children.indexOf(c), 1); return c; };
-            Object.defineProperty(n, 'firstChild', { get: () => n.children[0] || null });
-            n.setAttribute = () => {}; n.getAttribute = () => null;
-            return n;
-        };
-        nodes.set('plan-card', node());
-        nodes.set('plan-steps', node());
-        nodes.set('attempts', node({ lastElementChild: null }));
-        const box = node({ value: 'Do the task', defaultValue: 'Do the task' });
-        nodes.set('steps-text', box);
-        const attrs = { 'data-task': 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ', 'data-open': '1', 'data-last': '0' };
-        const art = node({ className: 'task state-running', getAttribute: (k) => (k in attrs ? attrs[k] : null) });
-        const listeners = {};
-        const document = {
-            readyState: 'complete', activeElement: null,
-            documentElement: node(),
-            addEventListener() {},
-            querySelector: (sel) => (/^article\.task/.test(sel) ? art : null),
-            querySelectorAll: () => [],
-            getElementById: (id) => nodes.get(id) || null,
-            createElement: () => node(),
-            createTextNode: (text) => ({ text }),
-        };
-        class EventSource { constructor() { this.readyState = 1; } addEventListener(type, fn) { listeners[type] = fn; } close() {} }
-        const sandbox = { document, EventSource, location: { hash: '' }, history: {}, fetch: async () => ({ ok: false }), setTimeout, OpenVibeTaskEvents: taskEvents, addEventListener() {} };
-        sandbox.window = sandbox;
-        vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'task.js'), 'utf8'), sandbox);
-        const plan = (goals) => listeners.output({ data: JSON.stringify({ step: 'plan', text: planText({ assumptions: [], steps: goals.map((goal, i) => ({ goal, state: i ? 'pending' : 'active' })) }) }) });
-
+        const { box, plan, focus, blur } = taskPage();
         plan(['Search two shops', 'Compare the prices']);
         assert.strictEqual(box.value, 'Search two shops\nCompare the prices', 'an untouched box follows the plan');
-        document.activeElement = box;
+        focus();
         box.value = 'My own step';
         plan(['Search three shops']);
         assert.strictEqual(box.value, 'My own step', 'not while the person types');
-        document.activeElement = null;
+        blur();
         plan(['Search four shops']);
         assert.strictEqual(box.value, 'My own step', 'nor after the box loses focus with their words in it');
         box.value = 'Search two shops\nCompare the prices';
         plan(['Search five shops']);
         assert.strictEqual(box.value, 'Search five shops', 'a box back to what the page put there follows again');
+    });
+
+    await check('literal-clean-dirty: a step is kept as written; a clean box catches up on blur, a changed one stays the person\'s', async () => {
+        // Literal: the box shows each goal on its own line, so a goal that starts like a list mark goes back unchanged.
+        const literal = editedSteps([], '2) Read the 3.5 GHz note\n- -v flag check\n1. Answer\n -\n 3)\n');
+        assert.deepStrictEqual(literal.map((st) => st.goal), ['2) Read the 3.5 GHz note', '- -v flag check', '1. Answer'], 'the steps as written; a bare list mark is no step');
+        const steps = [{ goal: '2) Compare the two offers', state: 'active' }, { goal: '- Answer with links', state: 'pending' }];
+        const again = editedSteps([], steps.map((st) => st.goal).join('\n'));
+        assert.deepStrictEqual(again.map((st) => st.goal), steps.map((st) => st.goal), 'sending the box unchanged keeps every goal');
+
+        // Clean: focused but unchanged while the plan moved on, it takes the newest plan once it loses focus.
+        const page = taskPage();
+        page.plan(['Search two shops', 'Compare the prices']);
+        page.focus();
+        page.plan(['Search three shops']);
+        assert.strictEqual(page.box.value, 'Search two shops\nCompare the prices', 'a focused box is not changed under the cursor');
+        page.blur();
+        assert.strictEqual(page.box.value, 'Search three shops', 'a clean box takes the newest plan on blur');
+        page.plan(['Search four shops']);
+        assert.strictEqual(page.box.value, 'Search four shops', 'and goes on following it');
+
+        // Dirty: the person's words stay through a plan change and the blur after it.
+        const dirty = taskPage();
+        dirty.plan(['Search two shops']);
+        dirty.focus();
+        dirty.box.value = 'Search two shops\nAsk the person';
+        dirty.plan(['Search five shops']);
+        dirty.blur();
+        assert.strictEqual(dirty.box.value, 'Search two shops\nAsk the person', 'a changed box stays the person\'s on blur');
+        dirty.plan(['Search six shops']);
+        assert.strictEqual(dirty.box.value, 'Search two shops\nAsk the person', 'and after it');
+    });
+
+    // An edit lands at each moment of a turn: while the tier is chosen, during the model call, during its tool. The
+    // turn's results, a success or an error, were asked for under the old steps: they mark no new step done and count
+    // as no progress or stall on them. The next turn hears the new steps; its own results count.
+    for (const moment of ['tier', 'model', 'tool']) {
+        for (const outcome of ['ok', 'error']) {
+            await check(`tier-model-result-orders: an edit during the ${moment} binds the turn's ${outcome} to the old plan`, async () => {
+                const at = gate();
+                const release = gate();
+                let tierCalls = 0;
+                let inDrive = false;
+                const seen = [];
+                const stats = {
+                    tools: async () => [],
+                    forModel: async () => {
+                        tierCalls += 1;
+                        if (moment === 'tier' && tierCalls === 1) { at.open(); await release.promise; }
+                        return null;
+                    },
+                };
+                const h = harness({
+                    stats,
+                    smart: async (req, n) => {
+                        inDrive = true;
+                        seen.push(h.goals());
+                        if (n === 0) {
+                            if (moment === 'model') { at.open(); await release.promise; }
+                            return { tools: [lookup('old')] };
+                        }
+                        if (n === 1) return { tools: [lookup('new')] };
+                        return { text: 'Done [E1].' };
+                    },
+                    tool: async (input) => {
+                        if (moment === 'tool' && input.q === 'old') { at.open(); await release.promise; }
+                        return outcome === 'error' ? { error: 'not found', isError: true } : { ok: true };
+                    },
+                });
+                const running = h.loop.run(h.args());
+                await at.promise;
+                if (moment === 'tier') assert.strictEqual(inDrive, false, 'the edit lands before the first model call');
+                assert.strictEqual((await h.control.editSteps('Search two shops\nCompare the prices')).ok, true);
+                release.open();
+                await running;
+                assert.strictEqual(heard(h.chats[0]).length, 0, 'the first turn was asked under the old steps');
+                assert.deepStrictEqual(seen[1], ['active:Search two shops', 'pending:Compare the prices'], 'its result advanced none of the new steps');
+                assert.strictEqual(heard(h.chats[1]).length, 1, 'the next turn hears the new steps');
+                assert.deepStrictEqual(seen[2], ['done:Search two shops', 'active:Compare the prices'], 'the turn that heard them moves them on, and no replan rewrote them');
+            });
+        }
+    }
+
+    await check('ack-restart: a restart right after an acknowledged step edit resumes with it, once', async () => {
+        const table = checkpointRows();
+        const inTool = gate();
+        const release = gate();
+        const h = harness({
+            checkpoints: table,
+            smart: async (req, n) => (n < 2 ? { tools: [lookup(`q${n}`)] } : { text: 'Done [E1].' }),
+            tool: async (input) => { if (input.q === 'q1') { inTool.open(); await release.promise; } return { ok: true }; },
+        });
+        const running = h.loop.run(h.args());
+        await inTool.promise;
+        const before = table.last();
+        assert.ok(before && !before.state.planNote, 'a checkpoint was written before the edit');
+        assert.strictEqual((await h.control.editSteps('Search two shops\nCompare the prices')).ok, true);
+        // The process stops here: the run never reaches its next checkpoint.
+        const cut = table.last();
+        assert.strictEqual(cut.step, before.step, 'the checkpoint a restart resumes from');
+        assert.deepStrictEqual(cut.state.plan.steps.map((st) => `${st.state}:${st.goal}`), ['done:Find the facts', 'active:Search two shops', 'pending:Compare the prices'], 'holds the acknowledged steps, the done one kept');
+        assert.match(String(cut.state.planNote), /1\. Search two shops\n2\. Compare the prices$/, 'and the note the model has not heard yet');
+        assert.deepStrictEqual(cut.state.messages, before.state.messages, 'the turn in flight is not saved half-done');
+        const again = harness({ checkpoints: checkpointRows(), smart: async () => ({ text: 'Done after the restart.' }) });
+        await again.loop.run(again.args({ resume: cut }));
+        assert.strictEqual(heard(again.chats[0]).length, 1, 'the resumed run hears the edit once');
+        assert.deepStrictEqual(again.control.plan().steps.map((st) => st.goal), ['Find the facts', 'Search two shops', 'Compare the prices']);
+        release.open();
+        await running;
+        const final = table.last();
+        assert.strictEqual(final.state.messages.filter((m) => NOTE.test(String(m.content || ''))).length, 1, 'the original run\'s later checkpoints say it once');
+        assert.strictEqual(final.state.planNote, null);
+
+        // A resumed run edited before its first save: the checkpoint it resumed from takes the edit.
+        const table2 = checkpointRows();
+        await table2.save({ step: before.step, state: before.state });
+        const inCall = gate();
+        const hold = gate();
+        const resumed = harness({ checkpoints: table2, smart: async () => { inCall.open(); await hold.promise; return { text: 'Done.' }; } });
+        const going = resumed.loop.run(resumed.args({ resume: table2.last() }));
+        await inCall.promise;
+        assert.strictEqual((await resumed.control.editSteps('Only the new step')).ok, true);
+        const cut2 = table2.last();
+        assert.deepStrictEqual(cut2.state.plan.steps.map((st) => st.goal), ['Find the facts', 'Only the new step'], 'a resumed run\'s edit is in its checkpoint too');
+        assert.match(String(cut2.state.planNote), /1\. Only the new step$/);
+        hold.open();
+        await going;
     });
 
     const t = await boot();
@@ -269,7 +417,7 @@ const SAME = { origin: 'https://openvibe.actor' };
 
         await check('an edit keeps the done steps, takes the person\'s lines for the rest, and caps them', async () => {
             const steps = [{ goal: 'Read the page', state: 'done' }, { goal: 'Compare', state: 'active' }, { goal: 'Answer', state: 'pending' }];
-            const out = editedSteps(steps, '- Check the shop\n\n2. Compare prices\n  ');
+            const out = editedSteps(steps, 'Check the shop\n\nCompare prices\n  ');
             assert.deepStrictEqual(out, [
                 { goal: 'Read the page', state: 'done' },
                 { goal: 'Check the shop', state: 'active' },
@@ -300,14 +448,26 @@ const SAME = { origin: 'https://openvibe.actor' };
             assert.strictEqual(foreign.status, 403, 'only from openvibe.actor itself');
             const other = await t.get(`/tasks/${id}/steps`, { as: cy, form: { steps: 'Other' }, headers: SAME });
             assert.strictEqual(other.status, 404, 'only the task\'s owner');
+            // native-post-stays-on-details: the form's own POST (no script) comes back to the steps form, open, with
+            // what happened said inside it.
+            const inForm = (text) => (text.match(/<details class="steps-edit" id="steps-edit"( open)?>\n<summary>Change the steps<\/summary>\n([\s\S]*?)<form method="post" action="\/tasks\/[^"]+\/steps"/) || []);
             const empty = await t.get(`/tasks/${id}/steps`, { as: bea, form: { steps: '  ' }, headers: SAME });
-            assert.match(String(empty.headers.get('location')), /steps=gone/, 'an empty list is refused');
+            assert.strictEqual(empty.headers.get('location'), `/tasks/${id}?steps=empty#steps-edit`, 'an empty list is refused, back on the steps form');
             const refused = await t.get(String(empty.headers.get('location')).replace(/#.*$/, ''), { as: bea });
-            assert.match(refused.text, /Those steps could not be changed/);
+            const [, openRefused, saidRefused] = inForm(refused.text);
+            assert.strictEqual(openRefused, ' open', 'the steps form is open');
+            assert.match(String(saidRefused), /class="notice warn"[^>]*>Those steps could not be changed: write at least one step\./, 'and says why inside it');
+            assert.strictEqual((refused.text.match(/Those steps could not be changed/g) || []).length, 1, 'once');
+            const plain = await t.get(`/tasks/${id}`, { as: bea });
+            assert.strictEqual(inForm(plain.text)[1], undefined, 'a plain visit keeps the form folded');
 
             const edited = await t.get(`/tasks/${id}/steps`, { as: bea, form: { steps: 'Search two shops\nCompare the prices\nAnswer with links' }, headers: SAME });
             assert.strictEqual(edited.status, 303);
-            assert.ok(!String(edited.headers.get('location')).includes('steps=gone'), 'the running plan accepts the edit');
+            const took = String(edited.headers.get('location'));
+            assert.match(took, new RegExp(`^/tasks/${id}\\?steps=(done|queued)#steps-edit$`), 'the running plan accepts the edit, and says whether it is taken or waiting');
+            const [, openTook, saidTook] = inForm((await t.get(took.replace(/#.*$/, ''), { as: bea })).text);
+            assert.strictEqual(openTook, ' open');
+            assert.match(String(saidTook), /steps=done/.test(took) ? /Your steps are in the plan/ : /Your steps are waiting for the agent/);
             let plan = null;
             for (const until = Date.now() + 30000; !plan && Date.now() < until;) {
                 const events = await store.eventsAfter(s, id, 0);

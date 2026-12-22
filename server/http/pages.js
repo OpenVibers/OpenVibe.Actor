@@ -31,6 +31,14 @@ const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
 const { MAX_EDITED_STEPS } = require('../runtime/loop');
+
+/** What a step edit did (plan 247), said in the steps form after the form's own POST. */
+const STEPS_NOTICE = {
+    done: { text: 'Your steps are in the plan: the agent works through them from its next step.', tone: 'ok' },
+    queued: { text: 'Your steps are waiting for the agent to finish getting ready; the plan shows them once it takes them. If the task restarts before then, send them again.', tone: 'info' },
+    empty: { text: 'Those steps could not be changed: write at least one step.', tone: 'warn' },
+    gone: { text: 'Those steps could not be changed: the task is no longer working through its plan.', tone: 'warn' },
+};
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
@@ -850,7 +858,9 @@ ${raw(foldBlock({
         const raw = req.body && req.body.steps;
         const text = String(Array.isArray(raw) ? raw[0] : raw || '').slice(0, 2000);
         const out = await engine.editSteps(row.id, text);
-        return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?steps=gone'}#plan-card`);
+        // Back to the steps form, open, with what happened in it: taken, waiting for the run, or refused and why.
+        const said = out && out.ok ? (out.queued ? 'queued' : 'done') : (out && out.reason === 'no steps were given' ? 'empty' : 'gone');
+        return res.redirect(303, `/tasks/${row.id}?steps=${said}#steps-edit`);
     });
 
     /** The evidence item and the claim a Challenge would re-check, from a finished task's result. */
@@ -1136,8 +1146,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
-        const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.'
-            : req.query.steps === 'gone' ? 'Those steps could not be changed: write at least one, while the task is running.' : null;
+        const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
+        // A step edit's outcome (plan 247), said inside the open steps form the person sent it from.
+        const stepsNotice = !shared && Object.prototype.hasOwnProperty.call(STEPS_NOTICE, req.query.steps) ? STEPS_NOTICE[req.query.steps] : null;
+        const stepsEditable = !shared && (live || (waiting && !(question && question.kind === 'acting')));
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
         const kind = cls ? CLASS_TEXT[cls[1]] || cls[1] : null;
         const desk = !shared && open ? store.deskFrom(events) : null;
@@ -1192,7 +1204,8 @@ ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
-${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}
+${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
+${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice }) : ''}
 ${!shared && open ? html`<section class="desk-card" id="desk-card" aria-live="polite"${desk ? '' : raw(' hidden')}>
 <p><strong>Your agent is working on a desk of its own</strong><span id="desk-kind">${desk && desk.kind === 'browser' ? ' (a browser)' : ''}</span>. Watch it live, and take it over whenever you like: while you use it, the agent waits; when you stop, it goes on.</p>
 <a class="sc-btn sc-primary" id="desk-link" href="${desk ? desk.url : linkPages}" rel="noopener" target="_blank">Watch and take over</a>
@@ -1266,8 +1279,9 @@ ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumpt
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
 <button class="sc-btn" type="submit">Update assumptions</button>
 </form>
-<details class="steps-edit" id="steps-edit">
+<details class="steps-edit" id="steps-edit"${opts.stepsNotice ? raw(' open') : ''}>
 <summary>Change the steps</summary>
+${opts.stepsNotice ? notice(opts.stepsNotice.text, opts.stepsNotice.tone) : ''}
 <form method="post" action="/tasks/${opts.taskId}/steps" class="assume-form">
 <label for="steps-text">Steps still to do, one per line (up to ${MAX_EDITED_STEPS}). Done steps stay.</label>
 <textarea id="steps-text" name="steps" rows="4" maxlength="2000">${steps.filter((st) => st.state !== 'done').map((st) => st.goal).join('\n')}</textarea>
