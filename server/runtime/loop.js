@@ -953,10 +953,6 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function runChild(parent, ctx, args, childTrace = null) {
         const goal = clip(String((args && args.goal) || '').replace(/\s+/g, ' ').trim(), 600);
         if (!goal) return { delegate: true, error: 'a sub-agent needs a goal' };
-        // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
-        // decides whether it may start at all.
-        const node = typeof ctx.assign === 'function' ? await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running' }) : null;
-        if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
         const want = Array.isArray(args.tools) && args.tools.length ? new Set(args.tools.map(String)) : null;
         // Never wider than the parent: its offered tools, narrowed by the call, and never `delegate` (depth 1).
         // A child never gets an acting tool (stage V2-9): it has no checkpoint of its own, so a crash inside it could
@@ -967,6 +963,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const share = config.loop && config.loop.subAgentShare != null ? config.loop.subAgentShare : 0.25;
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
         const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
+        // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
+        // decides whether it may start at all, and the node records the tools and budget slice the child holds,
+        // checked as a subset of its parent's (plan 246).
+        const grant = { tools: tools.map((t) => t.function.name), budget_usd: Number.isFinite(slice) ? Math.floor(slice * 1e6) / 1e6 : null };
+        const node = typeof ctx.assign === 'function' ? await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running', grant }) : null;
+        if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
         let spent = 0;
         const cctx = {
             ...ctx,

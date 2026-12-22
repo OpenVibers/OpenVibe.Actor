@@ -128,6 +128,55 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.strictEqual(after, before, 'nothing was added');
         });
 
+        await check('a child holds a subset of its parent\'s tools, files and budget, or it is not opened', async () => {
+            state.hang = true;
+            const r = await create({ task: 'Grant work', level: 'ask' });
+            const row = await t.waitFor(r.json().id, ['running']);
+            const root = await rootOf(row.id);
+            const remaining = Number(root.budget_usd);
+            assert.ok(remaining > 0.02, `the root has a budget to share (${remaining})`);
+            const child = await assignments.openChild(s, { owner, parent: root, mode: 'work', state: 'running',
+                grant: { tools: ['read_page', 'search_web'], files: ['src/', './docs'], budget_usd: 0.02 } });
+            assert.ok(child && child.id, JSON.stringify(child));
+            assert.deepStrictEqual([child.grant_tools, child.grant_files, child.grant_budget_usd], [['read_page', 'search_web'], ['src', 'docs'], 0.02]);
+            validNode(assignments.wire(child));
+
+            const count = async () => Number(await s.db.value('SELECT count(*) FROM actor_assignments WHERE parent = $1', [child.id]));
+            for (const [grant, what] of [
+                [{ tools: ['read_page', 'computer_run'] }, 'tool computer_run'],
+                [{ files: ['src/app.js', 'secrets'] }, 'file secrets'],
+                [{ files: ['.'] }, 'file .'],
+                [{ budget_usd: 0.03 }, 'budget $0.03'],
+            ]) {
+                const out = await assignments.openChild(s, { owner, parent: child, mode: 'consult', grant });
+                assert.strictEqual(out.code, 'actor.assignment.wider', JSON.stringify(out));
+                assert.strictEqual(out.status, 403);
+                assert.ok(out.error.includes(what), out.error);
+            }
+            const tooMuch = await assignments.openChild(s, { owner, parent: root, mode: 'work', grant: { budget_usd: remaining + 1 } });
+            assert.strictEqual(tooMuch.code, 'actor.assignment.wider', 'never more than the root has left');
+            for (const grant of [{ files: ['../etc/passwd'] }, { files: ['/etc'] }, { tools: ['no spaces'] }, { budget_usd: -1 }, ['read_page']]) {
+                const out = await assignments.openChild(s, { owner, parent: child, mode: 'consult', grant });
+                assert.strictEqual(out.code, 'actor.assignment.grant', JSON.stringify(grant));
+                assert.strictEqual(out.status, 422);
+            }
+            assert.strictEqual(await count(), 0, 'nothing wider or malformed was opened');
+
+            const narrower = await assignments.openChild(s, { owner, parent: child, mode: 'consult',
+                grant: { tools: ['read_page'], files: ['src/app.js'], budget_usd: 0.01 } });
+            assert.deepStrictEqual([narrower.grant_tools, narrower.grant_files, narrower.grant_budget_usd], [['read_page'], ['src/app.js'], 0.01]);
+            const inherits = await assignments.openChild(s, { owner, parent: narrower, mode: 'consult' });
+            assert.deepStrictEqual([inherits.grant_tools, inherits.grant_files, inherits.grant_budget_usd], [['read_page'], ['src/app.js'], 0.01], 'asking nothing is the parent\'s grant, not more');
+            assert.strictEqual(inherits.depth, 3);
+
+            const full = (await contacts.create(s, t.config, owner, { name: 'Bold', level: 'full' })).row;
+            const bold = await assignments.openChild(s, { owner, parent: root, mode: 'consult', agentId: full.id });
+            assert.strictEqual(bold.level, 'full', 'the agent keeps its own level on the node');
+            assert.strictEqual(bold.effective_level, 'ask', 'but never runs above the level its line was granted');
+            await t.ctx.engine.cancel(row.id, owner);
+            state.hang = false;
+        });
+
         await check('a cancel cascades down the tree and stops the tasks below it', async () => {
             state.hang = true;
             const a = await create({ task: 'Long work A' });

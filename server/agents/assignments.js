@@ -8,8 +8,10 @@
  *
  * The fields are actor.assignment@1. The effective level is the higher of the agent's own and the one
  * inherited from the parent, and only a person's or a routine's line passes a level down: outside work
- * never does. The root's budget is the tree's budget; a child is refused once it is spent. A cancel
- * cascades down the tree, and the tasks the nodes ran are stopped by the API.
+ * never does. A child never runs above its parent's effective level, so no hand-off approves more than the
+ * root was granted. The root's budget is the tree's budget; a child is refused once it is spent. A child's
+ * grant (its tools, files and own budget cap, server/agents/grants.js) is a subset of its parent's or the
+ * child is not opened. A cancel cascades down the tree, and the tasks the nodes ran are stopped by the API.
  *
  *   ensureForTask(s, config, task, { origin })  → the task's root node (created lazily)
  *   openChild(s, { owner, parent, ... })       → one hand-off below a node | { error, status, code }
@@ -22,6 +24,7 @@
 
 const levels = require('./levels');
 const contacts = require('./contacts');
+const grants = require('./grants');
 
 const ID = /^asg_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ORIGINS = ['person', 'routine', 'outside'];
@@ -132,29 +135,36 @@ async function ensureForTask(s, config, task, { origin = null, level = null } = 
     return row;
 }
 
-/** One hand-off below a node. Refused when the root's budget is spent. */
-async function openChild(s, { owner, parent, origin = null, mode = 'work', reply = 'resume', agentId = null, taskId = null, level = null, state = 'queued' }) {
+/** One hand-off below a node. Refused when the root's budget is spent or the child asks for more than its parent holds. */
+async function openChild(s, { owner, parent, origin = null, mode = 'work', reply = 'resume', agentId = null, taskId = null, level = null, state = 'queued', grant = null }) {
     if (!parent || parent.owner !== owner) return { error: 'no such assignment of yours', status: 404, code: 'actor.assignment.not_found' };
     if (TERMINAL.has(parent.state)) return { error: 'that assignment has ended', status: 409, code: 'actor.assignment.ended' };
     const root = await rootOf(s, parent);
     if (!root) return { error: 'the root of that assignment is gone', status: 409, code: 'actor.assignment.ended' };
     const budget = await budgetOf(s, root);
     if (budget.limit_usd > 0 && budget.remaining_usd <= 0) return { error: 'the assignment tree has spent its budget', status: 429, code: 'actor.assignment.budget' };
+    const asked = grants.parse(grant);
+    if (asked.error) return { error: asked.error, status: 422, code: 'actor.assignment.grant' };
+    const given = grants.narrow(grants.ofRow(parent), asked.grant, { remainingUsd: budget.limit_usd > 0 ? budget.remaining_usd : Infinity });
+    if (given.wider) return { error: `the child asked for more than its parent holds: ${given.wider.join(', ')}`, status: 403, code: 'actor.assignment.wider' };
     let agentLevel = 'ask';
     if (agentId) {
         const row = await s.db.maybe('SELECT level FROM actor_agents WHERE id = $1 AND owner = $2', [agentId, owner]);
         if (row) agentLevel = row.level;
     }
     const own = levels.LEVELS.includes(level) ? level : agentLevel;
-    const effective = effectiveLevel(own, agentLevel, parent);
+    // Never above the parent: an agent's own standing level does not lift a hand-off over what its line was granted.
+    const effective = levels.minLevel(effectiveLevel(own, agentLevel, parent), parent.effective_level);
     const now = s.iso();
     const stateNow = STATES.includes(state) ? state : 'queued';
     const row = await s.db.maybe(`INSERT INTO actor_assignments
-        (id, owner, root, parent, depth, origin, mode, reply, agent_id, task_id, level, effective_level, budget_usd, budget_spent_usd, state, created_at, updated_at, started_at, ended_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,$14,$15,$15,$16,NULL) RETURNING *`,
+        (id, owner, root, parent, depth, origin, mode, reply, agent_id, task_id, level, effective_level, budget_usd, budget_spent_usd, state, created_at, updated_at, started_at, ended_at,
+         grant_tools, grant_files, grant_budget_usd)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,$14,$15,$15,$16,NULL,$17::jsonb,$18::jsonb,$19) RETURNING *`,
     [s.newId('asg'), owner, root.id, parent.id, Number(parent.depth) + 1, ORIGINS.includes(origin) ? origin : parent.origin,
         MODES.includes(mode) ? mode : 'work', REPLIES.includes(reply) ? reply : 'resume', agentId || null, taskId || null, own, effective,
-        round(root.budget_usd), stateNow, now, stateNow === 'running' || stateNow === 'waiting' ? now : null]);
+        round(root.budget_usd), stateNow, now, stateNow === 'running' || stateNow === 'waiting' ? now : null,
+        given.grant.tools ? JSON.stringify(given.grant.tools) : null, given.grant.files ? JSON.stringify(given.grant.files) : null, given.grant.budget_usd]);
     return row;
 }
 

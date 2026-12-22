@@ -118,6 +118,32 @@ const toolMessages = (chats) => {
         assert.ok(/^Sub-agent: 2 steps, 1 finding\. B is/.test(shown[1].text));
     });
 
+    await ok('the sub-agent\'s node on the assignment tree records the tools and budget slice it holds, and a refusal stops it', async () => {
+        const asked = [];
+        const closed = [];
+        const m = make({
+            config: { ACTOR_LOOP_SUB_AGENT_SHARE: '0.25' },
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of A', tools: ['lookup'] })] } : { text: 'Done.' }),
+            child: () => ({ text: 'A is 42.' }),
+        });
+        m.args.assign = async (spec) => { asked.push(spec); return { id: 'asg_01JAB2C3D4E5F6G7H8J9K0MNPR' }; };
+        m.args.closeAssignment = async (id, state) => { closed.push([id, state]); };
+        await m.loop.run(m.args);
+        assert.strictEqual(asked.length, 1);
+        assert.deepStrictEqual(asked[0].grant.tools, ['lookup'], 'exactly the narrowed tools');
+        assert.ok(asked[0].grant.budget_usd > 0 && asked[0].grant.budget_usd <= 0.25, `a quarter of what was left at most (${asked[0].grant.budget_usd})`);
+        assert.deepStrictEqual(closed, [['asg_01JAB2C3D4E5F6G7H8J9K0MNPR', 'succeeded']]);
+
+        const refused = make({
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' }),
+            child: () => ({ text: 'B is 42.' }),
+        });
+        refused.args.assign = async () => ({ error: 'the child asked for more than its parent holds: tool fetch', status: 403, code: 'actor.assignment.wider' });
+        await refused.loop.run(refused.args);
+        assert.strictEqual(refused.chats.filter(isChild).length, 0, 'the child never ran');
+        assert.ok(toolMessages(refused.chats).some((x) => /not started: the child asked for more/.test(x.error || '')), 'the parent is told why');
+    });
+
     await ok(`at most ${MAX_SUB_AGENTS} sub-agents at once`, async () => {
         const m = make({
             parent: (n) => (n === 0 ? { tools: ['a', 'b', 'c', 'd', 'e'].map((g) => call('delegate', { goal: `Part ${g}` })) } : { text: 'Done.' }),
