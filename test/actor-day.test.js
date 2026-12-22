@@ -2,6 +2,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { boot, done } = require('./helpers/boot');
+const { assertAnswerReached } = require('./helpers/ask-answer');
 const tasks = require('../server/tasks/store');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 async function until(fn) {
@@ -66,7 +67,8 @@ async function until(fn) {
         assert.equal(end.state, 'succeeded', end.error_detail);
         assert.ok(Number(end.timeout_ms) < Number(runBeforeAnswer.reserved_ms), 'answering retains only the unused time');
         assert.ok((await t.ctx.day.usage(a.id)).cost_usd > 0, 'actual spend reaches today’s Actor balance');
-        assert.ok(t.providers.requests.some((r) => JSON.stringify(r).includes('Berlin')), 'the durable answer reaches the resumed model');
+        // The durable answer reaches the resumed model as this Ask's answer, not just as one of its choices.
+        assertAnswerReached(t.providers.requests, ask.id, 'Berlin', 'Paris');
         assert.equal((await t.ctx.day.asks(owner)).length, 0);
         const journal = (await api(bea, '/journal')).json();
         assert.ok(journal.items.length > 0);

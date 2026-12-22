@@ -378,7 +378,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 if (!a.enabled || a.active_task !== q.task_id) return false;
                 const w = await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
                 if (!w) return false;
-                return s.db.maybe("UPDATE tasks SET state='queued',resumes=resumes+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
+                return s.db.maybe("UPDATE tasks SET state='queued',resumes=COALESCE(resumes,0)+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
             });
             if (queued) engine.submit(q.task_id);
         }
