@@ -117,7 +117,8 @@ const toolMessages = (chats) => {
         const shown = m.events.filter((e) => e.tool === 'delegate');
         assert.deepStrictEqual(shown.map((e) => e.step), ['tool_call', 'tool_result'], 'one step on the page');
         assert.ok(/^Sub-agent: 1 step, 1 finding\. B is/.test(shown[1].text), shown[1].text);
-        assert.deepStrictEqual(shown[1].sub_steps, { list: [{ title: 'Used lookup', full: 'Used lookup', ok: true }], more: 0 });
+        assert.deepStrictEqual(shown[1].sub_steps, { list: [{ title: 'Used lookup', full: 'Used lookup \u2014 in full: q: B', ok: true }], more: 0 }, 'the full description names what it was given');
+        assert.ok(shown[0].call_id && shown[1].call_id === shown[0].call_id, 'the delegate result names its own call');
     });
 
     await ok('plan 126: the delegate result carries each of the sub-agent\'s steps as a list beside its text, failed ones marked', async () => {
@@ -154,6 +155,38 @@ const toolMessages = (chats) => {
         assert.strictEqual(stepStatus(null), 'No result was recorded for this step.');
         assert.strictEqual(stepStatus(true), 'Done.');
         assert.strictEqual(stepStatus(false), 'Failed.');
+    });
+
+    await ok('runtime-subagents::duplicate-and-details: an old callback marks nothing else done; the detail names every target, bounded', async () => {
+        const rec = stepRecorder();
+        await rec.emit({ step: 'tool_call', tool: 'search_web', call_id: 'c1', args: { query: 'first' } });
+        await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: 'c1', text: 'ok' });
+        await rec.emit({ step: 'tool_call', tool: 'search_web', call_id: 'c2', args: { query: 'second' } });
+        await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: 'c1', text: 'late repeat', is_error: true });
+        await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: 'c9', text: 'unknown call' });
+        assert.deepStrictEqual(rec.steps().list.map((st) => st.ok), [true, null], 'the repeat for c1 and an unknown id leave c2 not known');
+        await rec.emit({ step: 'tool_result', tool: 'search_web', call_id: 'c2', is_error: true });
+        assert.deepStrictEqual(rec.steps().list.map((st) => st.ok), [true, false], 'c2 settles on its own result');
+        // A result with no id (an older loop) still settles the oldest open call of its tool.
+        const legacy = stepRecorder();
+        await legacy.emit({ step: 'tool_call', tool: 'lookup', args: { q: 'a' } });
+        await legacy.emit({ step: 'tool_result', tool: 'lookup', call_id: 'r1', text: 'ok' });
+        assert.strictEqual(legacy.steps().list[0].ok, true);
+
+        const det = stepRecorder();
+        const urls = ['https://a.example/one', 'https://b.example/two', 'https://c.example/three', 'https://d.example/four'];
+        await det.emit({ step: 'tool_call', tool: 'read_pages', call_id: 'p1', args: { urls } });
+        await det.emit({ step: 'tool_call', tool: 'weather_now', call_id: 'p2', args: { place: 'Lisbon', days: 3 } });
+        await det.emit({ step: 'tool_call', tool: 'search_web', call_id: 'p3', args: { query: 'B price', site: 'shop.example', limit: 5 } });
+        await det.emit({ step: 'tool_call', tool: 'run_tool', call_id: 'p4', args: { tool: 'calculate', input: { expression: '6*7' } } });
+        await det.emit({ step: 'tool_call', tool: 'lookup', call_id: 'p5', args: { q: 'z'.repeat(3000) } });
+        const [pages, weather, search, calc, huge] = det.steps().list;
+        assert.ok(urls.every((u) => pages.full.includes(u)), `every page, not only the first three hosts: ${pages.full}`);
+        assert.strictEqual(weather.full, 'Checked the weather in Lisbon \u2014 in full: place: Lisbon; days: 3');
+        assert.strictEqual(search.full, 'Searched the web for B price \u2014 in full: B price; site: shop.example; limit: 5');
+        assert.strictEqual(calc.full, 'Calculated 6*7 \u2014 in full: expression: 6*7', 'a run_tool call is described by what it gave the tool');
+        assert.ok(huge.full.length <= 160 + 12 + 1000 && huge.full.endsWith('\u2026'), 'bounded, and says it was cut');
+        assert.deepStrictEqual(subSteps({ list: [huge] }).list[0].full, huge.full, 'the page keeps the bounded full description whole');
     });
 
     await ok('plan 126: a long sub-agent run lists its first steps and counts the rest; no tool output is copied', async () => {

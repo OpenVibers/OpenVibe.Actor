@@ -658,7 +658,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const skippedArgs = eventArgs(p.name, p.args);
                 await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: skippedArgs, input: summarize(skippedArgs) });
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ error: p.skipped, tool: p.name }) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: p.skipped, is_error: true });
+                await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, text: p.skipped, is_error: true });
                 errorResults += 1;
                 continue;
             }
@@ -674,7 +674,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
                 // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                // The result names its call (call_id, private detail like the call's own): two sub-agents given the same
+                // goal each settle their own row, whatever order they finish in.
+                await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -698,8 +700,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.acting = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize({}) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: s.why, is_error: true });
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: s.skipped.id, input: summarize({}) });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: s.skipped.id, text: s.why, is_error: true });
             state.messages.push({ role: 'tool', tool_call_id: s.skipped.id, content: JSON.stringify({ error: s.why }) });
             errorResults += 1;
         }

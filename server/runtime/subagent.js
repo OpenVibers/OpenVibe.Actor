@@ -68,21 +68,53 @@ const MAX_STEPS_SHOWN = 12;
 const TITLE_MAX = 160;
 const FULL_MAX = 1000;
 
-/** A step's words: its short title (what the row shows) and its full description (what the row opens to). */
+const scalar = (x) => x == null || typeof x !== 'object';
+const flat = (x) => {
+    if (x == null) return '';
+    if (typeof x !== 'object') return String(x);
+    if (Array.isArray(x) && x.every(scalar)) return x.filter((y) => y != null && y !== '').join(', ');
+    try { return JSON.stringify(x); } catch { return ''; }
+};
+
+/**
+ * Every target a call named, as one line: its main one first (the page, the query, the path), then each other field it
+ * was given as "name: value" (all the pages of a read_pages, a place, a symbol, an expression), so the row that opens
+ * says exactly what the step was asked, never only the first of it.
+ */
+function targetsOf(inner) {
+    let v = inner;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch { return v; } }
+    if (v == null) return '';
+    if (typeof v !== 'object' || Array.isArray(v)) return flat(v);
+    const main = flat(target(v));
+    const parts = main ? [main] : [];
+    let named = false;   // the field the main target came from is not said twice
+    for (const [k, x] of Object.entries(v)) {
+        const said = flat(x);
+        if (!said) continue;
+        if (!named && said === main) { named = true; continue; }
+        parts.push(`${k}: ${said}`);
+    }
+    return parts.join('; ');
+}
+
+/** A step's words: its short title (what the row shows) and its full description (what the row opens to), bounded. */
 function describe(name, args, clean) {
     const said = titleFor(name, args);
     const title = oneLine(clean((said && said.title) || toolWords(name, args)), TITLE_MAX);
     const inner = name === 'run_tool' && args && typeof args === 'object' ? args.input : args;
     let what = '';
-    try { what = oneLine(clean(String(target(inner) || '')), FULL_MAX); } catch { what = ''; }
+    try { what = oneLine(clean(targetsOf(inner)), FULL_MAX + 1); } catch { what = ''; }
+    if (what.length > FULL_MAX) what = `${what.slice(0, FULL_MAX - 1)}\u2026`;   // bounded, and says it was cut
     return { title, full: what && !title.includes(what) ? `${title} \u2014 in full: ${what}` : title };
 }
 
 /**
  * Records a sub-agent's own steps from the events it would emit. Only the tool name and its already stripped event
- * arguments are read, through clean() (the loop's redactText); a tool's output never is. A result finds its call by
- * call_id, else the oldest open call of the same tool (a refused call's result carries no id). A step whose result
- * never came stays ok: null (not known), never a success.
+ * arguments are read, through clean() (the loop's redactText); a tool's output never is. A result that names its call
+ * (call_id) settles that call or nothing: a second result for a call already settled (an old callback) never marks
+ * another step. A result with no id, or one naming a call the recorder never saw, settles the oldest open call of the
+ * same tool that has no id of its own. A step whose result never came stays ok: null (not known), never a success.
  */
 function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
     const calls = [];
@@ -92,12 +124,15 @@ function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
             if (e.step === 'tool_call') {
                 const name = String(e.tool || '');
                 const args = e.args !== undefined ? e.args : e.input;
-                calls.push({ id: e.call_id || null, tool: name, ...describe(name, args, clean), ok: null });
+                calls.push({ id: e.call_id ? String(e.call_id) : null, tool: name, ...describe(name, args, clean), ok: null });
                 return;
             }
             if (e.step !== 'tool_result') return;
-            const open = calls.filter((c) => c.ok === null);
-            const hit = (e.call_id && open.find((c) => c.id === e.call_id)) || open.find((c) => c.tool === String(e.tool || ''));
+            const tool = String(e.tool || '');
+            const id = e.call_id ? String(e.call_id) : null;
+            const named = id ? calls.find((c) => c.id === id) : null;
+            const hit = named ? (named.ok === null ? named : null)
+                : calls.find((c) => c.ok === null && c.tool === tool && !(id && c.id));
             if (hit) hit.ok = !e.is_error;
         },
         steps: () => ({ list: calls.slice(0, max).map((c) => ({ title: c.title, full: c.full, ok: c.ok })), more: Math.max(0, calls.length - max) }),
