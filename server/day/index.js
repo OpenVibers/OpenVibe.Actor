@@ -175,7 +175,7 @@ function createDay(ctx) {
             minutes: v.minutes + Math.max(0, Number(r.reserved_ms) - Number(r.active_ms)) / 60000,
             cost_usd: v.cost_usd }), { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
     }
-    // The daily ledger: spend and active time on the UTC day they happened, and (0090) each run's start and each
+    // The daily ledger: spend and active time on the UTC day they happened, and (0092) each run's start and each
     // model switch on its own day, kept when the task is pruned so the scorecard's counts stay with its spend.
     async function addUsage(r, day, usd, ms, { runs = 0, switches = 0 } = {}) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms,runs,model_switches) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -231,9 +231,14 @@ function createDay(ctx) {
     // later journal row happened to carry it, and pruning a task keeps its run and switches counted beside its spend.
     // The journal (kept too: pruning only clears its task_id) gives the row count; an active day is one with a charge,
     // active time, a run, a switch or a journal row.
+    // Runs and switches pruned before the counts existed (0092) left their spend but no count: an actor that existed at
+    // that upgrade has `counts_from`, and a window starting before it reports `counts_complete: false` (its tasks and
+    // switches are a lower bound), never zero counts passed off as complete beside the spend.
     async function scorecard(owner, days = 30) {
         const span = Math.min(365, Math.max(1, Math.trunc(Number(days)) || 30));
         const from = dayOf(s.now() - (span - 1) * 86400000);
+        const actor = await s.db.maybe('SELECT counts_from FROM actors WHERE owner=$1', [owner]);
+        const countsFrom = (actor && actor.counts_from) || null;
         const ledger = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd, COALESCE(sum(runs),0) AS runs,
             COALESCE(sum(model_switches),0) AS switches FROM actor_day_usage WHERE owner=$1 AND day>=$2`, [owner, from]);
         const rows = await s.db.maybe(`SELECT count(*) AS n FROM actor_day_journal WHERE owner=$1 AND created_at>=$2`, [owner, from + 'T00:00:00.000Z']);
@@ -241,7 +246,8 @@ function createDay(ctx) {
             SELECT day FROM actor_day_usage WHERE owner=$1 AND day>=$2 AND (usd>0 OR active_ms>0 OR runs>0 OR model_switches>0)
             UNION SELECT left(created_at,10) FROM actor_day_journal WHERE owner=$1 AND created_at>=$3) d`, [owner, from, from + 'T00:00:00.000Z']);
         return { owner, days: span, from, tasks: Number(ledger.runs || 0), journal_rows: Number(rows.n || 0),
-            recorded_usd: Number(ledger.usd || 0), model_switches: Number(ledger.switches || 0), active_days: Number(active.n || 0) };
+            recorded_usd: Number(ledger.usd || 0), model_switches: Number(ledger.switches || 0), active_days: Number(active.n || 0),
+            counts_complete: !countsFrom || from >= countsFrom, counts_from: countsFrom };
     }
     async function now(owner) {
         const a = await ensure(owner);

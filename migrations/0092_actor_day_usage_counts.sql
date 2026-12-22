@@ -13,3 +13,9 @@ INSERT INTO actor_day_usage (actor_id, goal_id, owner, day, usd, active_ms, mode
     FROM actor_day_runs r, jsonb_array_elements(CASE WHEN jsonb_typeof(r.model_switches) = 'array' THEN r.model_switches ELSE '[]'::jsonb END) e
     WHERE e->>'at' IS NOT NULL GROUP BY r.actor_id, r.goal_id, r.owner, left(e->>'at', 10)
     ON CONFLICT (goal_id, day) DO UPDATE SET model_switches = EXCLUDED.model_switches;
+-- A run or a switch pruned before this upgrade left its spend in the ledger but no count, and a parked task's switch
+-- may sit on any day up to its prune: for every actor that existed here, runs and switches are only complete from the
+-- UTC day after the upgrade. The scorecard marks a window starting earlier as incomplete. An actor made after this
+-- has no pruned past: NULL, complete.
+ALTER TABLE actors ADD COLUMN counts_from text COLLATE "C";
+UPDATE actors SET counts_from = to_char((now() AT TIME ZONE 'UTC') + interval '1 day', 'YYYY-MM-DD');

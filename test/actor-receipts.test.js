@@ -9,10 +9,13 @@
  * journalled just after stays on the day it was charged. Pruning the older task (the real store.prune,
  * which SETs its journal rows' task_id NULL and deletes its run row) keeps its run, switch and spend in
  * the scorecard, and must not fold it into a null-ID receipt ahead of the live ones or end cursor
- * pagination early. Another person's ledger stays empty (owner-scoped).
+ * pagination early. Another person's ledger stays empty (owner-scoped). A run pruned before the counts existed
+ * (the upgrade, replayed with the real migration file) keeps its spend, and the scorecard marks its counts incomplete.
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { boot, done } = require('./helpers/boot');
 const tasks = require('../server/tasks/store');
 const SAME = { 'sec-fetch-site': 'same-origin' };
@@ -152,6 +155,53 @@ const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
         const otherCard = (await api(other, '/scorecard')).json();
         assert.equal(otherCard.tasks, 0, 'another person scorecard is empty');
         assert.equal(otherCard.recorded_usd, 0);
+
+        // An upgrade over pruned history: cal's only run was 40 days ago, switched models, and was pruned BEFORE the
+        // counts existed. The ledger keeps its spend but nothing can count the run or the switch, so a window reaching
+        // back past the upgrade must say its counts are incomplete instead of showing zero tasks beside real spend.
+        const cal = t.network.addUser('cal');
+        const calOwner = 'user:' + cal.subject;
+        await api(cal);
+        await api(cal, '/goals', { text: 'Check the weather', lane: 'brief_me' });
+        await api(cal, '/resume', {});
+        t.providers.state.script = [{ content: 'Sunny.' }];
+        const started = await t.ctx.day.tick();
+        for (const x of started) await t.waitFor(x);
+        const calRun = await t.ctx.s.db.maybe('SELECT * FROM actor_day_runs WHERE owner=$1', [calOwner]);
+        assert.ok(calRun && started.includes(calRun.task_id), 'cal ran one task');
+        const old = new Date(today - 40 * DAY).toISOString();
+        await t.ctx.s.db.query('UPDATE tasks SET created_at=$2 WHERE id=$1', [calRun.task_id, old]);
+        await t.ctx.s.db.query('UPDATE actor_day_runs SET day=$2,created_at=$3,model_switches=$4::jsonb WHERE task_id=$1',
+            [calRun.task_id, old.slice(0, 10), old, JSON.stringify([{ model: 'openvibe', at: old, effective: 'next_step' }])]);
+        await t.ctx.s.db.query('UPDATE actor_day_usage SET day=$2 WHERE owner=$1', [calOwner, old.slice(0, 10)]);
+        await t.ctx.s.db.query('UPDATE actor_day_usage SET usd=usd+0.003 WHERE owner=$1', [calOwner]);
+        await t.ctx.s.db.query('UPDATE actor_day_journal SET created_at=$2 WHERE owner=$1', [calOwner, old]);
+        // Back to the schema before the counts migration, prune, then apply the real migration file as the upgrade.
+        await t.ctx.s.db.query('ALTER TABLE actor_day_usage DROP COLUMN runs');
+        await t.ctx.s.db.query('ALTER TABLE actor_day_usage DROP COLUMN model_switches');
+        await t.ctx.s.db.query('ALTER TABLE actors DROP COLUMN IF EXISTS counts_from');
+        assert.ok((await tasks.prune(t.ctx.s)) >= 1, 'cal\'s run is pruned before the upgrade');
+        const dir = path.join(__dirname, '..', 'migrations');
+        const file = fs.readdirSync(dir).find((f) => /^\d{4}_actor_day_usage_counts\.sql$/.test(f));
+        await t.ctx.s.db.query(fs.readFileSync(path.join(dir, file), 'utf8'));
+        const tomorrow = new Date(today + DAY).toISOString().slice(0, 10);
+        const calCard = (await api(cal, '/scorecard?days=90')).json();
+        assert.ok(calCard.recorded_usd >= 0.003 - 1e-9, 'the pruned run\'s spend stays in the ledger');
+        assert.equal(calCard.tasks, 0, 'nothing is left to count the pruned run from');
+        assert.equal(calCard.model_switches, 0);
+        assert.equal(calCard.counts_complete, false, 'zero tasks beside real spend is marked incomplete, not passed off as complete');
+        assert.equal(calCard.counts_from, tomorrow, 'counts are complete from the day after the upgrade');
+        assert.equal((await api(cal, '/scorecard?days=1')).json().counts_complete, false, 'the upgrade day itself may have lost a switch');
+        // The backfill still counts what survived: bea's live run.
+        const beaCard = (await api(bea, '/scorecard?days=90')).json();
+        assert.equal(beaCard.tasks, 1, 'the surviving run is backfilled');
+        assert.equal(beaCard.counts_complete, false, 'every actor that existed at the upgrade is marked');
+        // Someone who arrives after the upgrade has no pruned past: complete.
+        const dee = t.network.addUser('dee');
+        await api(dee);
+        const deeCard = (await api(dee, '/scorecard?days=365')).json();
+        assert.equal(deeCard.counts_complete, true, 'an actor made after the upgrade is complete');
+        assert.equal(deeCard.counts_from, null);
 
         console.log('actor receipts: early answer resumes, spend on its charge day, prune-safe scorecard and pagination, owner-scoped');
     } finally { await t.close(); }
