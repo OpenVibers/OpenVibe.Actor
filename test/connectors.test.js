@@ -244,6 +244,66 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         });
     });
 
+    await check('plan 380: blank is no limit, a positive number is that many calls, and 0 is refused, never unlimited', async () => {
+        const { readCap } = require('../server/http/owner-pages');
+        assert.deepStrictEqual(readCap(''), { cap: null });
+        assert.deepStrictEqual(readCap('3'), { cap: 3 });
+        assert.match(readCap('0').error, /0 is not a limit/);
+        assert.match(readCap('000').error, /0 is not a limit/);
+        assert.ok(readCap('-1').error && readCap('2.5').error && readCap('abc').error && readCap('100001').error);
+
+        // The owner's form as the page sends it: every connector on, with a limit for one of them.
+        const form = (caps) => {
+            const out = {};
+            for (const c of connectors.manifest()) { out[`o_${c.id}`] = '1'; out[`cap_${c.id}`] = caps[c.id] || ''; }
+            return out;
+        };
+        const post = (caps) => t.get('/owner/connectors', { as: owner, method: 'POST', form: form(caps), headers: SAME_SITE });
+        const capOf = async () => (await t.get('/api/v1/admin/connectors', { as: owner })).json().connectors.find((c) => c.id === 'tools').daily_cap;
+
+        // A positive number: saved, read back, said in words, and counted for each person.
+        const three = await post({ tools: '3' });
+        assert.strictEqual(three.status, 303, three.text.slice(0, 300));
+        assert.strictEqual(await capOf(), 3);
+        const page3 = await t.get('/owner/connectors', { as: owner });
+        assert.match(page3.text, /name="cap_tools"[^>]*value="3"/);
+        assert.match(page3.text, /Up to 3 calls a day for each person/);
+        assert.match(page3.text, /name="cap_tools"[^>]*min="1"/, 'the input itself asks for 1 or more');
+        const norasDay = await connectors.load(s, { requester: noraReq });
+        assert.strictEqual(norasDay.connectors.tools.cap, 3);
+        const settings3 = await t.get('/chat/settings', { as: nora });
+        assert.match(settings3.text, /0 of 3 calls used today/, 'the person reads the limit that counts for them');
+
+        // Zero: refused with the reason, nothing saved, the limit before it still counts.
+        const zero = await post({ tools: '0', openvibe: '5' });
+        assert.strictEqual(zero.status, 422, zero.text.slice(0, 300));
+        assert.match(zero.text, /0 is not a limit/);
+        assert.match(zero.text, /Nothing was saved/);
+        assert.match(zero.text, /name="cap_tools"[^>]*value="0"[^>]*aria-invalid="true"/, 'what the owner typed stays, marked');
+        assert.strictEqual(await capOf(), 3, 'a refused 0 did not become no limit');
+        const openvibeCap = (await t.get('/api/v1/admin/connectors', { as: owner })).json().connectors.find((c) => c.id === 'openvibe').daily_cap;
+        assert.notStrictEqual(openvibeCap, 5, 'one wrong limit saves nothing');
+        assert.strictEqual((await connectors.load(s, { requester: noraReq })).connectors.tools.cap, 3);
+        const apiZero = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', json: { connectors: [{ id: 'tools', daily_cap: 0 }] }, headers: SAME_SITE,
+        });
+        assert.strictEqual(apiZero.status, 422, apiZero.text.slice(0, 300));
+        assert.match(apiZero.json().detail, /enabled to false/);
+        assert.strictEqual(await capOf(), 3);
+
+        // Blank: no limit, said so on both pages, and not counted against anybody.
+        const blank = await post({});
+        assert.strictEqual(blank.status, 303, blank.text.slice(0, 300));
+        assert.strictEqual(await capOf(), null);
+        const pageBlank = await t.get('/owner/connectors', { as: owner });
+        assert.match(pageBlank.text, /No daily limit/);
+        assert.strictEqual((await connectors.load(s, { requester: noraReq })).connectors.tools.cap, null);
+        assert.match((await t.get('/chat/settings', { as: nora })).text, /no daily limit/);
+
+        // None of this turned a connector on for a person: spending is still off until they turn it on.
+        assert.strictEqual((await connectors.load(s, { requester: noraReq })).connectors.money.enabled, false);
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });

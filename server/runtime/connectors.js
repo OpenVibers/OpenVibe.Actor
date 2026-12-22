@@ -252,7 +252,8 @@ async function load(s, { requester = null, now = null } = {}) {
             personEnabled,
             enabled,
             offForEveryone: !ownerEnabled,
-            cap: Number.isFinite(cap) && cap > 0 ? cap : null,
+            // A stored limit is always 1 or more (the table's check); anything else fails closed, never open.
+            cap: cap == null ? null : (Number.isFinite(cap) && cap > 0 ? cap : 0),
             calls: callsById.get(c.id) || 0,
             tools: [],
         };
@@ -299,7 +300,7 @@ async function ownerSwitch(s, id, { now = Date.now() } = {}) {
     };
 }
 
-/** The owner's switch, saved. `dailyCap` null means no cap. */
+/** The owner's switch, saved. `dailyCap` null means no cap; otherwise 1 or more (0 is refused before it gets here). */
 async function setOwnerSwitch(s, id, { enabled = null, dailyCap = undefined, who = null, now = Date.now() } = {}) {
     const at = new Date(now).toISOString();
     const row = await s.db.maybe('SELECT connector_id FROM actor_connector_settings WHERE connector_id = $1', [id]);

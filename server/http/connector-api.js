@@ -143,8 +143,9 @@ function createConnectorApi(ctx) {
             }
             if (item.daily_cap !== undefined && item.daily_cap !== null) {
                 const cap = Number(item.daily_cap);
-                if (!Number.isInteger(cap) || cap < 0 || cap > 100000) {
-                    return problem(req, res, 422, 'actor.connector.invalid', 'daily_cap is a whole number of calls a day, or null for no limit.');
+                // Zero is refused, never read as "no limit": no calls at all is `enabled: false`.
+                if (!Number.isInteger(cap) || cap < 1 || cap > 100000) {
+                    return problem(req, res, 422, 'actor.connector.invalid', 'daily_cap is a whole number of calls a day from 1 to 100000, or null for no limit. To allow no calls, set enabled to false.');
                 }
             }
         }
