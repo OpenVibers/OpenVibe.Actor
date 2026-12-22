@@ -139,7 +139,9 @@ async function lookAtScreen(person, a, ctx, core) {
     // invoking the saver, and journals the label (or clears an old one) even when no picture can be stored.
     // The capture is named by its bytes: a genuine repeat (the same picture under the same name) folds into its row,
     // a different picture of the same window does not.
-    const artifact = ctx.day && await ctx.day.screen(ctx.taskId, {
+    // The picture is the owner's alone (their own Day journal row): it never rides the result, its data or its event,
+    // which a shared run's page, the stream and the task result carry.
+    if (ctx.day) await ctx.day.screen(ctx.taskId, {
         label: shot[WATCHING]?.label,
         capture: crypto.createHash('sha256').update(String(shot.content_b64 || '')).digest('hex'),
         saveThumbnail: ctx.artifacts?.available ? async () => {
@@ -149,7 +151,7 @@ async function lookAtScreen(person, a, ctx, core) {
         } : null,
     });
     // The window's name stays under its symbol: the tool hands it to the owner's journal, never to the JSON.
-    return withWatching({ ...result, ...(artifact ? { artifacts: [artifact] } : {}), answer }, shot[WATCHING]);
+    return withWatching({ ...result, answer }, shot[WATCHING]);
 }
 
 /**

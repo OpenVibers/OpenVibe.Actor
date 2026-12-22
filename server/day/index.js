@@ -383,7 +383,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (!r) return;
         // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
         if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
-        // The screen tool journals directly, before publishing its optional artifact and result. Other looks use
+        // The screen tool journals directly, with its picture kept in this owner-only row (never on the result). Other looks use
         // the result only, never its raw input. An error can record generic progress, but names nothing.
         if (e.step === 'tool_result' && e.tool !== 'computer_screen' && LOOKING_TEXT[e.tool]) {
             const named = e.is_error ? '' : namedLooking(e);

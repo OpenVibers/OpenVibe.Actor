@@ -44,6 +44,7 @@ module.exports = {
             }
         }
         const data = await lookAtScreen(person, a, ctx, core);
-        return { text: json(data), data, sources: [], watching: (data && data[WATCHING]) || null, artifacts: Array.isArray(data && data.artifacts) ? data.artifacts : [] };
+        // No artifacts: the look's thumbnail is kept in the owner's own journal only, never on a shareable result.
+        return { text: json(data), data, sources: [], watching: (data && data[WATCHING]) || null };
     },
 };

@@ -145,6 +145,17 @@ async function findArtifact(db, taskId, id) {
 }
 
 /**
+ * Whether an artifact is the picture of a Day journal row (a look at the owner's screen, item 16): the owner's alone,
+ * never opened by a person the task is shared with, even one who learns its id.
+ */
+async function isJournalPicture(db, taskId, id) {
+    if (!db || typeof db.maybe !== 'function' || !ID.test(String(id || ''))) return false;
+    const row = await db.maybe(`SELECT 1 AS hit FROM actor_day_journal WHERE task_id = $1
+        AND (thumbnail->>'media_id' = $2 OR right(thumbnail->>'url', length($2) + 7) = '/files/' || $2) LIMIT 1`, [taskId, id]);
+    return Boolean(row);
+}
+
+/**
  * The bytes of one artifact, as the answer to a request for it: the file's own type, never sniffed, in a sandbox with
  * nothing allowed to load, and a download unless it is a raster image (which a browser may show in place).
  */
@@ -160,6 +171,6 @@ function sendArtifact(res, row) {
 }
 
 module.exports = {
-    createArtifactStore, findArtifact, artifactUrl, sendArtifact, journalThumbnailPath,
+    createArtifactStore, findArtifact, artifactUrl, sendArtifact, journalThumbnailPath, isJournalPicture,
     MAX_ARTIFACTS, NAME, ID, KINDS, personOf,
 };

@@ -95,18 +95,24 @@ async function until(fn) {
         const capture = async (label, { reply = answer, store = artifactStore, shotError, bytes = png } = {}) => {
             const shot = { format: 'png', width: 32, height: 32, content_b64: bytes.toString('base64'),
                 ...(label == null ? {} : { [WATCHING]: { surface: 'window', label, detail: 'Fixture detail must not be journaled' } }) };
+            // The picture a look keeps goes to the owner's journal row only: read it there, not off the result.
+            let picture = null;
+            const day = { ...t.ctx.day, screen: async (...args) => (picture = await t.ctx.day.screen(...args)) };
             const result = await lookAtScreen(bea.subject, { machine: 'fixture', question: 'Fixture question must not be the label' }, {
-                taskId: id, day: t.ctx.day, artifacts: store, meter, budgetLeft: () => 1, models: { chat: async () => {
+                taskId: id, day, artifacts: store, meter, budgetLeft: () => 1, models: { chat: async () => {
                     if (reply instanceof Error) throw reply;
                     return { text: reply, cost_usd: 0.004 };
                 } },
             }, { pcs: { screen: async () => shotError ? { error: shotError } : shot } });
             // As computer_screen hands it on: the window's name never in the JSON (text, event, script value).
             if (label) assert.ok(!JSON.stringify(result).includes(label), 'the screen result\'s JSON names no window');
-            const out = normalize({ data: result, watching: result[WATCHING], artifacts: result.artifacts, sources: [] });
+            // Nor the picture of the owner's desk: the result, its data and its event carry no file (a shared run shows them).
+            assert.ok(!('artifacts' in result) && !JSON.stringify(result).includes('/files/'), 'the screen result carries no picture');
+            const out = normalize({ data: result, watching: result[WATCHING], sources: [] });
+            assert.deepEqual(out.artifacts, []);
             await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_screen',
-                artifacts: out.artifacts, ...(out.watching ? { [WATCHING]: out.watching } : {}), ui_sources: out.sources, is_error: out.isError });
-            return out;
+                ...(out.watching ? { [WATCHING]: out.watching } : {}), ui_sources: out.sources, is_error: out.isError });
+            return { ...out, pictures: picture ? [picture] : [] };
         };
         const first = await capture(editor);
         assert.equal(first.data.answer, answer);
@@ -114,7 +120,7 @@ async function until(fn) {
         assert.equal(first.watching.label, editor);
         assert.equal(await looking(), editor);
         assert.equal((await pictures()).length, 1);
-        const image = new URL(first.artifacts[0].url).pathname;
+        const image = new URL(first.pictures[0].url).pathname;
         const bytes = await t.get(image, { as: bea });
         assert.equal(bytes.status, 200);
         assert.match(bytes.headers.get('content-type'), /^image\/webp/);
@@ -141,7 +147,7 @@ async function until(fn) {
 
         // The already-held row and file stay singular, and all actual model calls still count once.
         const repeated = [await capture(editor), ...(await Promise.all([capture(editor), capture(editor)]))];
-        assert.ok(repeated.every(e => e.data.answer === answer && e.artifacts.length === 0));
+        assert.ok(repeated.every(e => e.data.answer === answer && e.pictures.length === 0));
         assert.equal((await pictures()).length, 1);
         assert.equal((await artifactStore.used()).files, 1);
         assert.equal((await screenSteps()).length, 1);
@@ -152,7 +158,7 @@ async function until(fn) {
         const blank = await capture('Blank Vision', { reply: '   ' });
         assert.equal(blank.data.answer, 'The vision model gave no answer.');
         assert.equal(blank.watching, null);
-        assert.equal(blank.artifacts.length, 0);
+        assert.equal(blank.pictures.length, 0);
         assert.equal(await looking(), editor);
         assert.equal((await screenSteps()).length, 1);
         assert.deepEqual(meters, Array(5).fill(0.004));
@@ -183,21 +189,21 @@ async function until(fn) {
         try {
             const unknown = await capture(null);
             assert.equal(unknown.data.answer, answer);
-            assert.equal(unknown.artifacts.length, 1);
+            assert.equal(unknown.pictures.length, 1);
             assert.equal(await looking(), null, 'a good unnamed capture clears an unrelated stale window');
-            assert.equal((await capture(editor)).artifacts.length, 1, 'returning to the earlier window is another step');
+            assert.equal((await capture(editor)).pictures.length, 1, 'returning to the earlier window is another step');
             assert.equal(await looking(), editor);
             const unavailable = await capture('No Storage Window', { store: { available: false } });
             assert.equal(unavailable.data.answer, answer);
-            assert.equal(unavailable.artifacts.length, 0);
+            assert.equal(unavailable.pictures.length, 0);
             assert.equal(await looking(), 'No Storage Window');
             // A malformed synthetic image can still have a valid provider answer; no thumbnail is fabricated.
             const failed = await capture('Preview unavailable', { bytes: Buffer.from('not a fixture image') });
             assert.equal(failed.data.answer, answer);
-            assert.equal(failed.artifacts.length, 0);
+            assert.equal(failed.pictures.length, 0);
             assert.equal(await looking(), 'Preview unavailable');
             const recovered = await capture('Preview unavailable');
-            assert.equal(recovered.artifacts.length, 1, 'a different picture of the same window is kept');
+            assert.equal(recovered.pictures.length, 1, 'a different picture of the same window is kept');
             assert.equal((await screenSteps()).filter(j => j.looking_at === 'Preview unavailable').length, 2, 'as a step of its own');
         } finally { t.ctx.s.now = wallClock; t.ctx.s.newId = newId; }
 
@@ -206,20 +212,20 @@ async function until(fn) {
         const otherPng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#a63179' } }).png().toBuffer();
         const filesAt = (await artifactStore.used()).files;
         const stepsAt = (await screenSteps()).length;
-        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 1);
+        assert.equal((await capture(null, { bytes: otherPng })).pictures.length, 1);
         assert.equal(await looking(), null);
         const unnamedAgain = [await capture(null, { bytes: otherPng }), ...(await Promise.all([capture(null, { bytes: otherPng }), capture(null, { bytes: otherPng })]))];
-        assert.ok(unnamedAgain.every(o => o.data.answer === answer && o.artifacts.length === 0), 'a genuine unnamed repeat saves no file');
+        assert.ok(unnamedAgain.every(o => o.data.answer === answer && o.pictures.length === 0), 'a genuine unnamed repeat saves no file');
         assert.equal((await screenSteps()).length, stepsAt + 1, 'nor adds a row');
         assert.equal((await artifactStore.used()).files, filesAt + 1);
-        assert.equal((await capture(null)).artifacts.length, 1, 'a different unnamed picture is kept');
+        assert.equal((await capture(null)).pictures.length, 1, 'a different unnamed picture is kept');
         assert.equal((await screenSteps()).length, stepsAt + 2);
-        assert.equal((await capture('Same Window')).artifacts.length, 1);
-        assert.equal((await capture('Same Window', { bytes: otherPng })).artifacts.length, 1, 'a new picture of the same window is kept');
+        assert.equal((await capture('Same Window')).pictures.length, 1);
+        assert.equal((await capture('Same Window', { bytes: otherPng })).pictures.length, 1, 'a new picture of the same window is kept');
         assert.equal((await screenSteps()).filter(j => j.looking_at === 'Same Window').length, 2);
-        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 1, 'the same picture, now unnamed, is its own step');
+        assert.equal((await capture(null, { bytes: otherPng })).pictures.length, 1, 'the same picture, now unnamed, is its own step');
         assert.equal(await looking(), null, 'and does not revive the window\'s name');
-        assert.equal((await capture(null, { bytes: otherPng })).artifacts.length, 0);
+        assert.equal((await capture(null, { bytes: otherPng })).pictures.length, 0);
         assert.equal(await looking(), null);
         assert.equal((await screenSteps()).length, stepsAt + 5);
         assert.equal((await artifactStore.used()).files, filesAt + 5);
@@ -232,11 +238,11 @@ async function until(fn) {
         const usedBefore = await artifactStore.used();
         const interrupted = await capture('Interrupted Preview', { store: failedStore });
         assert.equal(interrupted.data.answer, answer);
-        assert.equal(interrupted.artifacts.length, 0);
+        assert.equal(interrupted.pictures.length, 0);
         assert.deepEqual(await artifactStore.used(), usedBefore, 'failed optional write rolls back instead of keeping an orphan');
         assert.equal(await looking(), 'Interrupted Preview');
         const refilled = await capture('Interrupted Preview');
-        assert.equal(refilled.artifacts.length, 1, 'a genuine repeat fills the picture its row could not keep');
+        assert.equal(refilled.pictures.length, 1, 'a genuine repeat fills the picture its row could not keep');
         assert.equal((await screenSteps()).filter(j => j.looking_at === 'Interrupted Preview').length, 1, 'in the same row');
 
         const smallStore = createArtifactStore({ store: t.ctx.s, config: { ...t.config, artifacts: { maxFileBytes: 1024, maxTaskBytes: 1024 } }, taskId: id, requester: owner });
@@ -244,7 +250,7 @@ async function until(fn) {
         await smallStore.save({ name: 'fixture-near-byte-cap.txt', mime: 'text/plain', bytes: Buffer.alloc(left - 1, 32) });
         const byteLimit = await capture('Byte Limit', { store: smallStore });
         assert.equal(byteLimit.data.answer, answer);
-        assert.equal(byteLimit.artifacts.length, 0);
+        assert.equal(byteLimit.pictures.length, 0);
         assert.equal((await smallStore.used()).bytes, 1023);
         assert.equal(await looking(), 'Byte Limit');
 
@@ -253,7 +259,7 @@ async function until(fn) {
         }
         const quota = await capture('File Limit');
         assert.equal(quota.data.answer, answer);
-        assert.equal(quota.artifacts.length, 0);
+        assert.equal(quota.pictures.length, 0);
         assert.equal((await artifactStore.used()).files, 20);
         assert.equal(await looking(), 'File Limit');
         assert.equal(meters.length, 23, 'every usable or blank paid answer is metered exactly once');
@@ -276,6 +282,9 @@ async function until(fn) {
         assert.equal(sharedRun.status, 200, 'the shared run opens for another person');
         assert.ok(sharedRun.text.includes('task-events'));
         assert.ok(!sharedRun.text.includes(privateWindow), 'a shared run\'s page names no window');
+        assert.ok(!sharedRun.text.includes(image) && !sharedRun.text.includes(artId), 'nor shows or links a picture of the owner\'s desk');
+        assert.equal((await t.get(image, { as: other })).status, 404, 'and its file is refused to a share viewer');
+        assert.equal((await t.get(image, { as: bea })).status, 200, 'while the owner still opens it');
 
         // End by pausing (cancels the parked run): the named steps stay in the owner's journal.
         await api(bea, '/pause', {});
