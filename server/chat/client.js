@@ -31,7 +31,7 @@ function createChatClient({ config, fetchImpl = globalThis.fetch, tokens: tokens
     async function post({ key, room, text, replyTo = null }) {
         if (!enabled) return { ok: false, status: 0, error: 'chat replies are off here (ACTOR_CHAT_URL)' };
         const where = room && room.type === 'channel'
-            ? { channel_user_id: room.channel_user_id, ...(room.stream_id ? { stream_id: room.stream_id } : {}) }
+            ? { channel_user_id: Number(room.channel_user_id), ...(room.stream_id ? { stream_id: room.stream_id } : {}) }
             : { is_global: true };
         const body = {
             key, username: NAME, message: text, message_type: 'chat', ...where,
