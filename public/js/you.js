@@ -34,6 +34,13 @@
         } finally { refreshing = false; }
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { notice(err.message, true); } };
+    // An answer can say what became of the Actor's screen (AW-02: it had already closed, or the sign-in was saved but the
+    // screen closed before it was taken back). The Ask leaves the page, so its note is shown here.
+    async function answer(path, body) {
+        const out = await request(path, body);
+        await refresh();
+        if (out && out.answered && out.answered.note) notice(out.answered.note);
+    }
     async function take() {
         await request('/computer/take', {});
         controlling = true;
@@ -73,7 +80,7 @@
         if (b.dataset.action) { await request('/' + b.dataset.action, {}); await refresh(); }
         else if (b.hasAttribute('data-rename')) { const name = window.prompt('Your Actor’s name', $('.ay-name-button').textContent); if (name) { await request('', { name }, 'PATCH'); await refresh(); } }
         else if (b.dataset.jump) document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior:'smooth' });
-        else if (b.dataset.answer || b.dataset.decline) { controlling = false; await request('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); await refresh(); }
+        else if (b.dataset.answer || b.dataset.decline) { controlling = false; await answer('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); }
         else if (b.hasAttribute('data-sign-in') || b.hasAttribute('data-take')) await take();
         else if (b.hasAttribute('data-back')) { await request('/computer/back', {}); controlling = false; notice('Your Actor has the screen again.'); await refresh(); }
         else if (b.hasAttribute('data-fullscreen')) await $('.ay-screen')?.requestFullscreen();
@@ -107,7 +114,7 @@
         else if (f.getAttribute('id') === 'ay-earn') { await request('/earnings',{text:fields.get('text'),usd:Number(fields.get('usd')),confirmed:fields.get('confirmed')==='on'}); f.reset(); notice('Earnings added.'); location.reload(); }
         else if (f.getAttribute('id') === 'ay-computer-form') { const kind=fields.get('kind'); await request('',{computer:{kind,...(kind==='link'?{machine_id:fields.get('machine_id')}:{})}},'PATCH'); notice('Computer saved.'); await refresh(); }
         else if (f.getAttribute('id') === 'ay-type' && controlling) { const text=fields.get('text'); f.reset(); await input({action:'type',text}); }
-        else if (f.dataset.answerForm) { await request('/asks/' + f.dataset.answerForm + '/answer',{text:fields.get('text')}); await refresh(); }
+        else if (f.dataset.answerForm) await answer('/asks/' + f.dataset.answerForm + '/answer',{text:fields.get('text')});
     }));
     document.addEventListener('click', handle(async ev => {
         if (ev.target.id !== 'ay-screen' || !controlling) return;

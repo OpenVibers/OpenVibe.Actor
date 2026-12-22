@@ -282,8 +282,13 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             await s.db.query("UPDATE actors SET status='working' WHERE id=$1 AND enabled", [r.actor_id]);
         }
         if (!ended) return;
+        // Only a screen Run says was opened for this task is ended with it (AW-02): the model names an Ask's screen, so it
+        // could be another task's. One Run cannot confirm is left to its own idle limit rather than ended unchecked.
         const held = await s.db.many('SELECT DISTINCT session_id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL', [task.id]);
-        for (const h of held) await ctx.computers.endSession(r.owner.slice(5), 'run:' + h.session_id).catch(() => {});
+        for (const h of held) {
+            const seen = await ctx.computers.sessionOf(r.owner.slice(5), h.session_id).catch((err) => { ctx.log.warn('[Actor] day screen check:', err.message); return null; });
+            if (seen && seen.task_id === task.id && seen.state !== 'ended') await ctx.computers.endSession(r.owner.slice(5), 'run:' + h.session_id).catch(() => {});
+        }
         await segmentEnd(task.id);
         await s.db.query('UPDATE actor_day_runs SET finished_at=$2 WHERE task_id=$1 AND finished_at IS NULL', [task.id, s.iso()]);
         await s.db.query(`UPDATE actors SET active_task=NULL,status=CASE WHEN enabled THEN 'resting' ELSE 'paused' END,next_due_at=$2 WHERE id=$1 AND active_task=$3`, [r.actor_id, date(s.now() + 60000), task.id]);
@@ -356,35 +361,106 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (claimed) await journal(await run(q.task_id), q.text);
         if (claimed && notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: q.text, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
     }
+    // Why an Ask can no longer take an answer, in the person's words, or null while it still can: the Actor is on, this
+    // is still its current task, and the Ask's wait is open and in time. Checked when an answer starts, before each step
+    // on the screen and when it is kept, so a Pause or the end of the wait in between stops it (AW-02).
+    function ended(a, q) {
+        if (!a || !a.enabled) return 'Your Actor is paused, so this Ask ended and your answer was not sent. Resume your Actor to carry on.';
+        if (q.wait_status === 'timed_out' || q.deadline_at <= s.iso()) return 'This Ask ran out of time, so your answer was not sent.';
+        if (a.active_task !== q.task_id || q.wait_status !== 'waiting') return 'Your Actor has finished that task, so this Ask ended and your answer was not sent.';
+        return null;
+    }
+    const locked = (id) => s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+        WHERE q.id=$1 FOR UPDATE OF q,w`, [id]);
+    const CLAIM_MS = 120000;
+    const held = (q, token) => q.answering && q.answering.token === token;
     async function answer(owner, id, body, decline = false) {
-        const q = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
-        if (!q) fail('Ask not found.', 404);
-        if (q.answered) return askView(q);
-        if (q.wait_status !== 'waiting' || q.deadline_at <= s.iso()) fail('This ask has ended.', 409);
+        const first = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
+        if (!first) fail('Ask not found.', 404);
+        if (first.answered) return askView(first);
         const text = plain(body && body.text, 4000);
-        if (!decline && q.kind === 'answer_question' && !text) fail('Write your answer.');
-        const screen = q.session_id && !decline ? await handBack(owner, q) : null;
-        const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}),
-            ...(screen === 'closed' ? { screen, note: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.' } : {}) };
-        const row = await s.db.maybe('UPDATE actor_day_asks SET answered=$3::jsonb WHERE id=$1 AND owner=$2 AND answered IS NULL RETURNING *', [id, owner, JSON.stringify(answered)]);
+        if (!decline && first.kind === 'answer_question' && !text) fail('Write your answer.');
+        // One answer at a time: the first takes the Ask (a token, kept a short while so a crash cannot hold it for good); a
+        // second answer or a decline meanwhile is refused instead of saving or handing back the screen again.
+        const token = crypto.randomUUID();
+        const q = await s.tx(async () => {
+            const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [first.actor_id]);
+            const row = await locked(id);
+            if (row.answered) return row;
+            const why = ended(a, row);
+            if (why) fail(why, 409);
+            if (row.answering && row.answering.token && Date.parse(row.answering.at) > s.now() - CLAIM_MS) fail('This Ask is being answered already. Look again in a moment.', 409);
+            return s.db.maybe(`UPDATE actor_day_asks SET answering=COALESCE(answering,'{}'::jsonb) || $2::jsonb WHERE id=$1 RETURNING *`, [id, JSON.stringify({ token, at: s.iso() })]);
+        });
+        if (q.answered) return askView(q);
+        let row;
+        try {
+            const screen = q.session_id && !decline ? await handBack(owner, q, token) : null;
+            const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}), ...(screen ? { screen } : {}),
+                ...(screen === 'closed' ? { note: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.' } : {}),
+                ...(screen === 'saved' ? { note: 'Your sign-in on that screen was saved, but the screen closed before your Actor could take it back.' } : {}) };
+            // Kept once, and only while the Ask still holds: the Actor on, the same task, the wait open, this answer's token.
+            row = await s.tx(async () => {
+                const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
+                const cur = await locked(id);
+                if (cur.answered) return cur;
+                if (!held(cur, token)) fail('This Ask is being answered already. Look again in a moment.', 409);
+                const why = ended(a, cur);
+                if (why) fail(why, 409);
+                return s.db.maybe(`UPDATE actor_day_asks SET answered=$2::jsonb,answering=answering - 'token' - 'at' WHERE id=$1 AND answered IS NULL RETURNING *`, [id, JSON.stringify(answered)]);
+            });
+        } catch (err) {
+            // What already happened on the screen stays recorded; only the hold is let go, so the person can try again.
+            await s.db.query(`UPDATE actor_day_asks SET answering=answering - 'token' - 'at' WHERE id=$1 AND answering->>'token'=$2`, [id, token]);
+            throw err;
+        }
         await resumeAnswers();
         return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));
     }
-    // A sign-in Ask gives its screen back to the Actor only while that screen is still open and is this task's own, and
-    // the task is still the Actor's current one (AW-02). A closed, missing or other screen is neither saved to the Actor's
-    // sign-ins nor taken back: the answer is kept and says so. When the screen cannot be reached, nothing is kept and the
-    // person is told to try again.
-    async function handBack(owner, q) {
+    // The screen an Ask named is the Actor's to use only while Run says it is running and was opened for this task, and
+    // that task is still the Actor's current one with the Actor on (AW-02). The answer, the screen controls and their
+    // picture use this one check. Run that cannot be reached throws (502), so the caller can say it may be retried.
+    async function liveScreen(owner, sessionId, taskId) {
+        const seen = await ctx.computers.sessionOf(owner.slice(5), sessionId)
+            .catch(() => fail('Your Actor’s screen could not be reached. Try again.', 502));
+        if (!seen || seen.state !== 'running' || seen.task_id !== taskId) return false;
+        const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE owner=$1', [owner]);
+        return !!(a && a.enabled && a.active_task === taskId);
+    }
+    // A sign-in Ask gives its screen back to the Actor only through liveScreen. Save, then hand back, each at most once:
+    // a step that worked is recorded on the Ask, so trying again after a failure does only what is left, and a sign-in
+    // saved before the screen closed is kept and said ('saved'). A closed, missing or other screen is neither saved to
+    // the Actor's sign-ins nor taken back ('closed'). Before each step the Ask is checked again, so a Pause or the end of
+    // the wait meanwhile stops it there.
+    async function handBack(owner, q, token) {
         const subject = owner.slice(5);
-        const retry = () => fail('Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502);
-        const seen = await ctx.computers.sessionOf(subject, q.session_id).catch(retry);
-        const a = await s.db.maybe('SELECT active_task FROM actors WHERE id=$1', [q.actor_id]);
-        if (!seen || seen.state !== 'running' || seen.task_id !== q.task_id || !a || a.active_task !== q.task_id) return 'closed';
-        try {
-            await ctx.computers.personSession(subject, q.session_id, 'save');
-            await ctx.computers.personSession(subject, q.session_id, 'back');
-        } catch { retry(); }
+        const done = { ...(q.answering || {}) };
+        const live = await liveScreen(owner, q.session_id, q.task_id).catch((err) => {
+            if (err.status === 502) fail(done.saved_at ? 'Your sign-in was saved, but your Actor’s screen could not be reached, so your answer was not sent yet. Try again.'
+                : 'Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502);
+            throw err;
+        });
+        if (!live) {
+            await fence(q, token);
+            return done.saved_at ? 'saved' : 'closed';
+        }
+        for (const [action, key] of [['save', 'saved_at'], ['back', 'returned_at']]) {
+            if (done[key]) continue;
+            await fence(q, token);
+            try { await ctx.computers.personSession(subject, q.session_id, action); }
+            catch { fail(done.saved_at ? 'Your sign-in was saved, but your Actor could not take its screen back, so your answer was not sent yet. Try again.'
+                : 'Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502); }
+            done[key] = s.iso();
+            await s.db.query(`UPDATE actor_day_asks SET answering=answering || $2::jsonb WHERE id=$1 AND answering->>'token'=$3`, [q.id, JSON.stringify({ [key]: done[key] }), token]);
+        }
         return 'returned';
+    }
+    async function fence(q, token) {
+        const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1', [q.actor_id]);
+        const cur = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1', [q.id]);
+        if (!cur || cur.answered || !held(cur, token)) fail('This Ask is being answered already. Look again in a moment.', 409);
+        const why = ended(a, cur);
+        if (why) fail(why, 409);
     }
     async function resumeAnswers() {
         const pending = await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
@@ -395,15 +471,27 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 if (!a.enabled || a.active_task !== q.task_id) return false;
                 const w = await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
                 if (!w) return false;
-                return s.db.maybe("UPDATE tasks SET state='queued',resumes=resumes+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
+                // resumes starts NULL: NULL+1 stayed NULL, so the engine saw no resume and ran the task again from its
+                // beginning, where the answer never reached it (AW-02). Counted as the engine's own wake does.
+                return s.db.maybe("UPDATE tasks SET state='queued',resumes=COALESCE(resumes,0)+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
             });
             if (queued) engine.submit(q.task_id);
         }
     }
+    // What the person answered, for the woken run (AW-02). The latest answer comes first, with what became of its screen
+    // in the notice too: the run clips the event's data, so an earlier long answer can never push the latest one out.
     async function wakePayload(taskId) {
-        const rows = await s.db.many('SELECT id,kind,text,answered FROM actor_day_asks WHERE task_id=$1 AND answered IS NOT NULL ORDER BY created_at', [taskId]);
-        return rows.length ? { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.',
-            event: { event_type: 'actor.ask.answered', payload: { answers: rows } } } : null;
+        const rows = await s.db.many('SELECT id,kind,text,session_id,answered FROM actor_day_asks WHERE task_id=$1 AND answered IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 4', [taskId]);
+        if (!rows.length) return null;
+        const view = (r, n) => ({ id: r.id, kind: r.session_id ? 'sign_in' : r.kind, asked: plain(r.text, 200), decision: r.answered.decision,
+            ...(r.answered.screen ? { screen: r.answered.screen } : {}), ...(r.answered.note ? { note: r.answered.note } : {}),
+            ...(r.answered.text ? { text: plain(r.answered.text, n) } : {}) });
+        const screen = rows[0].answered.screen;
+        const told = { closed: ' The screen you handed over had already closed when they answered: nothing on it was saved and you do not have it back. Open a new one if you still need it.',
+            saved: ' Their sign-in on the screen you handed over was saved, but that screen closed before you could take it back. Open a new one; the sign-in is kept.',
+            returned: ' They gave the screen back to you: look at it again before you go on.' }[screen] || '';
+        return { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.' + told,
+            event: { event_type: 'actor.ask.answered', at: rows[0].answered.at, payload: { latest: view(rows[0], 600), earlier: rows.slice(1).map((r) => view(r, 150)) } } };
     }
     async function guardTool(taskId, name, input, tool) {
         const r = await run(taskId);
@@ -446,8 +534,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (config.drill || config.nodeEnv === 'test') return [];
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage, liveScreen });
     return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
-        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
+        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };
