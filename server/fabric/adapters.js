@@ -21,6 +21,7 @@ const contracts = require('openvibe-contracts');
 const { createHash } = require('node:crypto');
 const contacts = require('../agents/contacts');
 const personal = require('../agents/personal');
+const { standing } = require('./policy');
 
 const ROUTER_HANDLERS = ['route', 'assess', 'launch', 'input', 'end', 'reply'];
 const ASSESS_SYSTEM = `You assess one incoming message for an agent's work rules. Return one JSON object and nothing else.
@@ -113,10 +114,10 @@ function replyTransportKey(agentId, rawKey) {
 const assignmentKey = (agentId, workKey) => 'fabric:' + createHash('sha256').update(agentId + '\0' + workKey).digest('hex');
 
 /** The trigger text a run starts from, with the pointer rather than a pasted page (plan W6.7). */
-function inputFor(trigger, ticket, recoveryNote = null) {
+function inputFor(trigger, ticket, recoveryNote = null, budgetUsd = null) {
     const who = trigger.actor && trigger.actor.kind === 'person' ? 'A person' : trigger.actor && trigger.actor.kind === 'bot' ? 'A bot' : 'A system';
     const scope = clip(ticket && ticket.mandate && ticket.mandate.scope, 400);
-    const budget = ticket && ticket.mandate && ticket.mandate.budget ? ticket.mandate.budget : {};
+    const budget = { ...(ticket && ticket.mandate && ticket.mandate.budget ? ticket.mandate.budget : {}), ...(budgetUsd != null ? { usd: budgetUsd } : {}) };
     return [
         `${who} asked through ${trigger.source} (${trigger.source_scope}):`,
         clip(trigger.text, 4000),
@@ -172,9 +173,14 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
     async function snapshot(owner, agent) { return (await fabric.snapshot(owner, agent)).state; }
 
     function sourceOf(state, id) { return state.sources[id] || null; }
+    /** May this Ticket start one more run right now? Asked from fresh state, right before the run starts. */
+    function standNow(state, ticket) {
+        if (!ticket || ticket.state !== 'open') return { ok: false, reason: 'The job has ended, so nothing more was run.' };
+        return standing(ticket, state.meta[ticket.id], state.policy);
+    }
 
     /** The executor port: one run of the owner's agent for the Ticket, its task id bound to the Ticket. */
-    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null, workId = null) {
+    async function assign(owner, agentId, ticket, trigger, parentId = null, workKey = null, recoveryNote = null, workId = null, stand = null) {
         // A lease can expire after the task committed but before its work item settled. Replaying the
         // same stored work must recover that task, including after a process restart.
         const idempotencyKey = workKey ? assignmentKey(agentId, workKey) : null;
@@ -193,13 +199,16 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         };
         const prior = await existing();
         if (prior) return bind(prior);
+        // A task already started for this work binds above; a new one starts only while the mandate still stands.
+        if (!stand || !stand.ok) throw Object.assign(new Error((stand && stand.reason) || 'The job has no mandate now, so nothing was run.'), { permanent: true });
         const agent = await agentOf(owner, agentId);
-        const budgetUsd = ticket.mandate && ticket.mandate.budget ? Number(ticket.mandate.budget.usd) : null;
-        if (budgetUsd != null && budgetUsd <= 0) {
+        if (ticket.mandate && ticket.mandate.budget && Number(ticket.mandate.budget.usd) <= 0) {
             throw Object.assign(new Error('The mandate has a zero budget, so nothing was run.'), { permanent: true });
         }
+        // Each run gets what is left of the mandate's budget, never the whole budget again.
+        const budgetUsd = ticket.mandate && ticket.mandate.budget ? stand.budget_usd : null;
         let out;
-        try { out = await run(ctx, agent, inputFor(trigger, ticket, recoveryNote), {
+        try { out = await run(ctx, agent, inputFor(trigger, ticket, recoveryNote, budgetUsd), {
             budgetUsd,
             idempotencyKey,
             origin: trigger.actor && trigger.actor.kind === 'person' ? 'person' : 'routine',
@@ -283,11 +292,13 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         },
 
         async launch(payload, { idempotency_key: workKey, work_id: workId } = {}) {
-            const ticket = payload.ticket;
+            // Read the Ticket again now: the stored copy is from when the work was queued, and the owner may have
+            // stopped it, demoted its lane or spent its budget since.
             const state = await snapshot(owner, agentId);
+            const ticket = state.tickets[payload.ticket.id] || payload.ticket;
             const trigger = state.triggers[ticket.trigger_id];
             if (!trigger) throw new Error('The Ticket has no originating Trigger');
-            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery, workId); }
+            try { await assign(owner, agentId, ticket, trigger, null, workKey, payload.recovery, workId, standNow(state, ticket)); }
             catch (err) { return reportFailure(ticket, err); }
         },
 
@@ -299,7 +310,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             if (!ticket || !trigger) return;
             const meta = state.meta[ticket.id] || {};
             const parentId = meta.task_id || null;
-            try { await assign(owner, agentId, ticket, trigger, parentId, workKey, null, workId); }
+            try { await assign(owner, agentId, ticket, trigger, parentId, workKey, null, workId, standNow(state, ticket)); }
             catch (err) { return reportFailure(ticket, err); }
         },
 
