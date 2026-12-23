@@ -166,6 +166,23 @@ async function setup(env = { ACTOR_HARNESS_SESSION_VIEW: "1" }) {
         } finally { await x.close(); }
     });
 
+    await check("a stored key that cannot be opened: the agent is not asked without it", async () => {
+        const x = await setup();
+        try {
+            // The agent tells anyone who asks without a key that the session is finished.
+            x.fake.answer = (m) => task(m.params.id, "completed");
+            // ACTOR_CONNECTOR_KEY changed since the person added the agent: their key is sealed under the old one.
+            const { createSealer } = require("../server/connections/seal");
+            const old = createSealer({ config: { connectors: { key: "b".repeat(64) } } }).seal(KEY, x.conn.id);
+            await x.t.ctx.s.db.exec("UPDATE actor_connections SET token_enc = $2 WHERE id = $1", [x.conn.id, old]);
+            const res = await x.look("task-5");
+            assert.strictEqual(res.status, 200, res.text.slice(0, 300));
+            assert.deepStrictEqual(lede(res.text), ["unreadable", "Could not read it"], "never the answer an anonymous caller gets");
+            assert.ok(main(res.text).includes("could not open the key"), "the page says why");
+            assert.strictEqual(x.fake.calls.length, 0, "nothing was sent to the agent without the person's key");
+        } finally { await x.close(); }
+    });
+
     await check("another person's connection, a cross-site form and a bad session id are refused", async () => {
         const x = await setup();
         try {

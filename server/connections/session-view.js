@@ -7,7 +7,8 @@
  *
  * What it is not: Actor does not take the session over. It asks `tasks/get` once and never sends, stops or changes
  * anything there (no message/send, no tasks/cancel, no write to Actor's own tables either), so the view carries no
- * actions. Only the person's own switched-on A2A connection is asked, with their own sealed key.
+ * actions. Only the person's own switched-on A2A connection is asked, with their own sealed key; when that key is stored
+ * but cannot be opened, the agent is not asked at all (never without it).
  *
  * An answer is never read as more than it says: an agent that cannot be reached is "not connected", one without
  * tasks/get is "not supported", a refusal is "could not read it", and a state the agent names that A2A does not is
@@ -78,7 +79,14 @@ function createSessionViewer({ store: s, connectors, config = {} }) {
         const id = String(sessionId == null ? '' : sessionId).trim();
         if (!SESSION_ID.test(id)) return { error: 'A session id is letters, digits and . _ : ~ -, up to 200 of them.' };
         if (!conn.enabled) return viewOf({ conn, sessionId: id, state: 'disconnected', detail: 'This connection is switched off.' });
-        const token = await connectors.tokenFor(owner, conn.id);
+        // The person's key for this agent. One that is stored but cannot be opened (ACTOR_CONNECTOR_KEY changed or
+        // unset) is not "no key": asking without it would show what the agent tells anyone, as if it were their session.
+        const sealed = await store.tokenOf(s, owner, conn.id);
+        let token = null;
+        if (sealed) {
+            try { token = connectors.sealer.open(sealed, conn.id); } catch { token = null; }
+            if (!token) return viewOf({ conn, sessionId: id, state: 'unreadable', detail: 'Actor could not open the key you gave for this agent, so it did not ask. Add the agent again with its key.' });
+        }
         let view;
         try {
             const out = await a2a.sessionStatus(conn.url, { sessionId: id, token, headerName: conn.headerName, timeoutMs: TIMEOUT_MS, ...connectors.guardOpts() });
