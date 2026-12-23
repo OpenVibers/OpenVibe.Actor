@@ -1157,9 +1157,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const noteWords = handoffNote ? ` It reads a note of ${endings.length === 1 ? 'that attempt' : `the ${endings.length} earlier attempts`} after the task.` : '';
                 await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}${noteWords}` });
                 let out;
+                // The tools this attempt called, as its steps say: an attempt that stops has no evidence of its own, and one
+                // that read the person's own things must not pass its words on (agents/attempt-end.js readPrivate).
+                const toolsUsed = [];
                 try {
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
-                    out = await adapters.run[agentId]({ task: row.task, ...(handoffNote ? { handoffNote } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                    out = await adapters.run[agentId]({ task: row.task, ...(handoffNote ? { handoffNote } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment,
+                        emit: (e) => { if (e && e.step === 'tool_call') toolsUsed.push({ tool: String(e.tool || '') }); return emit(id, { kind: 'output', agent: agentId, ...e }); },
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
                         ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}) });
                 } catch (err) {
@@ -1170,7 +1174,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (err && err.code === 'actor.budget.exceeded') {
                         return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: `The task used its whole $${budget.toFixed(3)} budget before an agent finished.`, finished_at: iso() });
                     }
-                    await endAttempt(placement, { agent: agent.name, model: catalog.modelOf(agent, config) || null, end, detail: why });
+                    await endAttempt(placement, { agent: agent.name, model: catalog.modelOf(agent, config) || null, end, detail: why, evidence: toolsUsed });
                     tried.set(agentId, why);
                     raise(agent);
                     continue;
@@ -1205,7 +1209,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 }
                 // The refused answer, right after its failed check: the task page shows it folded away, never as the answer.
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: out.text.slice(0, 8000), is_error: true });
-                await endAttempt(placement, { agent: agent.name, model: out.model || catalog.modelOf(agent, config) || null, end: attemptEnd.ofAnswer(out), detail: verdict.reason, sources: out.sources, evidence: out.evidence });
+                await endAttempt(placement, { agent: agent.name, model: out.model || catalog.modelOf(agent, config) || null, end: attemptEnd.ofAnswer(out), detail: verdict.reason, sources: out.sources, evidence: [...(Array.isArray(out.evidence) ? out.evidence : []), ...toolsUsed] });
                 tried.set(agentId, `its answer failed the check: ${verdict.reason}`);
                 raise(agent);
                 await setState(id, 'running');

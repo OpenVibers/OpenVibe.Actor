@@ -30,6 +30,9 @@ const TOKEN = 'sk-abcdefghijklmnopqrstuvwxyz0123456789';
         assert.strictEqual(of(new ProviderError('the agent finished without an answer', { code: 'actor.agent.no_answer' })), 'no answer');
         assert.strictEqual(of(new ProviderError('the model provider answered with something that is not JSON')), 'no answer');
         assert.strictEqual(of(new Error('the repository could not be cloned')), 'error');
+        // A refused connection is an outage, not the provider refusing the request.
+        assert.strictEqual(of(new ProviderError('The task failed: connect ECONNREFUSED 127.0.0.1:5432. https://openvibe.codes/tasks/t1', { code: 'actor.agent.failed' })), 'rate limit or outage');
+        assert.strictEqual(of(new Error('the search service could not be reached (connection refused)')), 'rate limit or outage');
         assert.strictEqual(attemptEnd.ofAnswer({ text: 'An answer.' }).label, 'failed check');
         assert.strictEqual(attemptEnd.ofAnswer({ text: '  ' }).label, 'no answer');
     });
@@ -52,6 +55,7 @@ const TOKEN = 'sk-abcdefghijklmnopqrstuvwxyz0123456789';
         calls.push({ agentId, task: args.task, handoffNote: args.handoffNote });
         const step = script.shift();
         if (!step) throw new Error('no more script');
+        for (const tool of step.tools || []) await args.emit({ step: 'tool_call', tool, input: '' });
         if (step.throws) throw step.throws;
         return { text: step.text, sources: step.sources || [], evidence: step.evidence || [], model: step.model || `${agentId}-model` };
     };
@@ -142,6 +146,25 @@ const TOKEN = 'sk-abcdefghijklmnopqrstuvwxyz0123456789';
             assert.match(note, /Attempt 1: [^\n]+ ended with a failed check\.\n {2}It read the person's own things, so what it found stays with Actor\./);
             assert.ok(!note.includes('secret-plan'), 'the check\'s words about a private read stay');
             assert.ok(!note.includes('private.example'), 'and so do its links');
+        });
+
+        await check('switch on, an attempt that read the person\'s own things and then stopped: its error words stay', async () => {
+            const { row, calls: made } = await runTask(on, [
+                { tools: ['computer_read'], throws: new ProviderError('HTTP 400: Invalid tool arguments {"path":"/home/me/diagnosis.txt"}', { status: 400 }) },
+                { text: 'A mutex guards shared state.' },
+            ]);
+            assert.strictEqual(row.state, 'succeeded', row.error_detail);
+            const note = made[1].handoffNote;
+            assert.match(note, /Attempt 1: [^\n]+ ended with an error\.\n {2}It read the person's own things, so what it found stays with Actor\./);
+            assert.ok(!note.includes('diagnosis'), 'the error words of a private read stay');
+        });
+
+        await check('switch on, a public attempt that stopped still passes its error words', async () => {
+            const { calls: made } = await runTask(on, [
+                { tools: ['search_openvibe'], throws: new ProviderError('HTTP 400: Invalid tool arguments {"q":"mutex"}', { status: 400 }) },
+                { text: 'A mutex guards shared state.' },
+            ]);
+            assert.match(made[1].handoffNote, /ended with an error: HTTP 400: Invalid tool arguments/);
         });
 
         await check('switch off: a rate limit is named, and the next agent gets the task alone as before', async () => {

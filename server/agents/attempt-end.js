@@ -38,6 +38,9 @@ const PUBLIC_TOOLS = new Set(['search_openvibe', 'search_web', 'web_search', 'we
 const OUTAGE_CODES = new Set(['actor.provider.rate_limited', 'actor.provider.unreachable', 'actor.model.unavailable', 'ai.model_unavailable', 'ai.allowance_spent']);
 const OUTAGE_RE = /rate.?limit|too many requests|overloaded|quota|did not answer in time|timed? ?out|could not be reached|temporarily unavailable|service unavailable|bad gateway|ECONNRE(SET|FUSED)|ETIMEDOUT/i;
 const REFUSAL_RE = /refus|content[ _-]?(filter|policy|management)|safety (system|policy)|policy violation|flagged/i;
+// A refused connection is an outage (the service is down), never the provider refusing the request.
+const CONN_REFUSED_RE = /ECONNREFUSED|connection refused|refused (the |to )?connect(ion)?/gi;
+const refusalIn = (text) => REFUSAL_RE.test(String(text).replace(CONN_REFUSED_RE, ''));
 const NO_ANSWER_RE = /not JSON|without an answer|gave no answer|no answer|empty (answer|reply|response)|blank (answer|reply)/i;
 
 const end = (reason) => ({ reason, label: LABELS[reason] });
@@ -48,7 +51,7 @@ function ofError(err) {
     const upstream = String((err && err.upstreamCode) || '');
     const status = Number(err && err.status) || 0;
     const message = String((err && err.message) || err || '');
-    if (status === 451 || REFUSAL_RE.test(upstream) || (REFUSAL_RE.test(message) && (!status || status === 400 || status === 403))) return end('refused');
+    if (status === 451 || refusalIn(upstream) || (refusalIn(message) && (!status || status === 400 || status === 403))) return end('refused');
     if (OUTAGE_CODES.has(code) || status === 429 || status >= 500 || OUTAGE_RE.test(message)) return end('unavailable');
     if (code === 'actor.agent.no_answer' || NO_ANSWER_RE.test(message)) return end('no_answer');
     return end('error');
