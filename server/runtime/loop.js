@@ -232,13 +232,15 @@ function planText(plan, brain = null) {
 /**
  * Each evidence item belongs to the plan step that was in hand when it was gathered (plan 247): the ids not yet on a
  * step go on the step in hand (else the first one still to do, else the last). A step keeps its ids across a replan,
- * and the result and the checkpoint carry them with the plan, so the task page shows them under that step.
+ * and the result and the checkpoint carry them with the plan, so the task page shows them under that step. The items
+ * before `from` were gathered when no step kept ids (a checkpoint of an earlier release): which step found them is
+ * not known, so they go on none rather than on the step in hand.
  */
-function linkStepEvidence(plan, ledger) {
+function linkStepEvidence(plan, ledger, from = 0) {
     const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
     if (!steps.length || !ledger || !Array.isArray(ledger.items)) return;
     const linked = new Set(steps.flatMap((s) => (Array.isArray(s.evidence) ? s.evidence : [])));
-    const fresh = ledger.items.map((e) => e.id).filter((id) => !linked.has(id));
+    const fresh = ledger.items.slice(Math.max(0, Number(from) || 0)).map((e) => e.id).filter((id) => !linked.has(id));
     if (!fresh.length) return;
     const at = steps.findIndex((s) => s.state === 'active');
     const todo = steps.findIndex((s) => s.state !== 'done');
@@ -760,7 +762,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function resultOf(state) {
-        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger);
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
         const text = withoutMeta(state.lastText);
         const cits = state.ledger.citations(text);
         return {
@@ -948,7 +950,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
             // What this turn found belongs to the step in hand, before the plan moves on.
-            if (state.depth === 0) linkStepEvidence(state.plan, state.ledger);
+            if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
                 state.plan.steps.forEach((s, i) => {
                     if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
@@ -1604,6 +1606,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push(r.message);
             if (r.toolCalls && r.toolCalls.length) {
                 await act(state, ctx, r.toolCalls);
+                // What the revision fetched belongs to the step in hand as well (the last one: the plan is done).
+                linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
                 state.messages.push({ role: 'user', content: 'Give the final answer now from the evidence you have, citing [E#] for every live fact, and remove anything still unsupported.' });
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {

@@ -3,6 +3,8 @@
  * Plan 247: each plan step carries the evidence gathered while it was the step in hand, and the task page shows those
  * items under that step as chips that open the same Evidence fold as the answer's citations.
  *   - the loop: two parallel reads on step 1 and one read on step 2 land on their own steps, in the result's plan;
+ *     what the check's revision fetches lands on the step in hand (the last); a checkpoint written before step
+ *     evidence existed resumes without claiming its earlier items for the step in hand;
  *   - the page: a finished task shows "Found" chips under each step, only for ids the result's evidence has, escaped;
  *     a task that did not succeed (no Evidence fold to open) shows none.
  */
@@ -18,12 +20,8 @@ const reply = ({ text = '', tools = [] } = {}) => ({
     text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake',
 });
 
-async function loopRun() {
-    const smart = [
-        { tools: [call('lookup', { q: 'a' }, 'c1'), call('lookup', { q: 'b' }, 'c2')] },
-        { tools: [call('lookup', { q: 'c' }, 'c3')] },
-        { text: 'A and B [E1][E2], then C [E3].' },
-    ];
+// A loop on a scripted model (the planner names two steps) and one read-only tool; `checkpoints` keeps what it saves.
+function loopWith(smart, checkpoints = null) {
     let n = 0;
     const models = {
         resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
@@ -31,7 +29,9 @@ async function loopRun() {
             const sys = String((req.messages[0] || {}).content || '');
             if (/You read one task before an agent runs it/.test(sys)) return reply({ text: JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }) });
             if (/You plan one task/.test(sys)) return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Read A and B' }, { goal: 'Read C' }] }) });
-            return reply(smart[Math.min(n++, smart.length - 1)]);
+            const next = smart[Math.min(n++, smart.length - 1)];
+            if (next instanceof Error) throw next;
+            return reply(next);
         },
     };
     const registry = {
@@ -39,11 +39,28 @@ async function loopRun() {
         run: async (name, input) => ({ text: JSON.stringify({ name, input }), data: null, sources: [] }),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
-    const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} }, store: null, stats: null });
-    const out = await loop.run({
-        task: 'Read A, B and C', requester: 'user:usr_01JZ0000000000000000000AAA', taskId: 'tsk_01JZ0000000000000000000AAA',
-        mode: 'balanced', signal: undefined, emit: async () => {}, meter: async () => {}, budgetLeft: () => 1,
-    });
+    return createLoop({ config: cfg, models, registry, checkpoints, log: { warn() {}, log() {} }, store: null, stats: null });
+}
+const runArgs = (extra = {}) => ({
+    task: 'Read A, B and C', requester: 'user:usr_01JZ0000000000000000000AAA', taskId: 'tsk_01JZ0000000000000000000AAA',
+    mode: 'balanced', signal: undefined, emit: async () => {}, meter: async () => {}, budgetLeft: () => 1, ...extra,
+});
+// The keys a checkpoint had before plan 247 (server/runtime/checkpoint-state.js snapshot at v4.491.0).
+const OLD_KEYS = Object.fromEntries(['v', 'saved_at', 'task', 'mode', 'tier', 'baseTier', 'model', 'family', 'provider', 'calls', 'lastText',
+    'dayMessageIds', 'answered', 'acting', 'seen', 'stopped', 'selfReflections', 'fixedTier', 'readOutside', 'work', 'workHeld', 'context',
+    'plan', 'messages', 'ledger', 'counts', 'allow', 'tools', 'brain', 'spent'].map((k) => [k, true]));
+const checkpointStore = () => {
+    const rows = [];
+    return { rows, enabled: true, async save({ step, state }) { rows.push({ step, state: JSON.parse(JSON.stringify(state)) }); return step; } };
+};
+
+async function loopRun() {
+    const loop = loopWith([
+        { tools: [call('lookup', { q: 'a' }, 'c1'), call('lookup', { q: 'b' }, 'c2')] },
+        { tools: [call('lookup', { q: 'c' }, 'c3')] },
+        { text: 'A and B [E1][E2], then C [E3].' },
+    ]);
+    const out = await loop.run(runArgs());
     await loop.close(out.state);
     return out;
 }
@@ -55,6 +72,51 @@ async function loopRun() {
         assert.deepStrictEqual(out.plan.steps.map((s) => s.goal), ['Read A and B', 'Read C']);
         assert.deepStrictEqual(out.plan.steps[0].evidence, ['E1', 'E2'], 'both reads of the first turn are step 1\'s');
         assert.deepStrictEqual(out.plan.steps[1].evidence, ['E3'], 'the second turn\'s read is step 2\'s');
+    });
+
+    await check('what the check\'s revision fetches goes on the step in hand too (the last one), not on none', async () => {
+        const loop = loopWith([
+            { tools: [call('lookup', { q: 'a' }, 'c1')] },
+            { tools: [call('lookup', { q: 'c' }, 'c2')] },
+            { text: 'A [E1], C [E2], and D.' },
+            { tools: [call('lookup', { q: 'd' }, 'c3')] },
+            { text: 'A [E1], C [E2], and D [E3].' },
+        ]);
+        const out = await loop.run(runArgs());
+        const revised = await loop.revise(out, ['D']);
+        await loop.close(out.state);
+        assert.deepStrictEqual(revised.evidence.map((e) => e.id), ['E1', 'E2', 'E3'], 'the revision read D');
+        assert.deepStrictEqual(revised.citations, ['E1', 'E2', 'E3']);
+        assert.deepStrictEqual(revised.plan.steps.map((s) => s.evidence), [['E1'], ['E2', 'E3']], 'E3 is under the last step');
+    });
+
+    await check('a checkpoint from the release before step evidence: its earlier items go on no step, the new ones on theirs', async () => {
+        const cps = checkpointStore();
+        const first = loopWith([
+            { tools: [call('lookup', { q: 'a' }, 'c1')] },
+            { tools: [call('lookup', { q: 'b' }, 'c2')] },
+            new Error('the process stopped'),
+        ], cps);
+        await assert.rejects(first.run(runArgs()), /the process stopped/);
+        const saved = cps.rows[cps.rows.length - 1];
+        assert.deepStrictEqual(saved.state.plan.steps.map((s) => s.evidence), [['E1'], ['E2']], 'this release saves the ids with the steps');
+        // The previous release wrote the same checkpoint without the ids on the steps (and without anything new).
+        const legacy = JSON.parse(JSON.stringify(saved.state));
+        legacy.plan.steps.forEach((s) => { delete s.evidence; });
+        for (const k of Object.keys(legacy)) if (!(k in OLD_KEYS)) delete legacy[k];
+        const second = loopWith([{ tools: [call('lookup', { q: 'c' }, 'c3')] }, { text: 'A [E1], B [E2], C [E3].' }]);
+        const out = await second.run(runArgs({ resume: { step: saved.step, state: legacy } }));
+        await second.close(out.state);
+        assert.deepStrictEqual(out.evidence.map((e) => e.id), ['E1', 'E2', 'E3']);
+        const placed = out.plan.steps.flatMap((s) => s.evidence || []);
+        assert.deepStrictEqual(placed, ['E3'], 'only what the resumed run found has a step; E1 and E2 are not said to be step 2\'s');
+        assert.deepStrictEqual(out.plan.steps[1].evidence, ['E3']);
+
+        // And a checkpoint of this release resumes with its ids where they were.
+        const third = loopWith([{ tools: [call('lookup', { q: 'c' }, 'c3')] }, { text: 'A [E1], B [E2], C [E3].' }]);
+        const again = await third.run(runArgs({ resume: { step: saved.step, state: saved.state } }));
+        await third.close(again.state);
+        assert.deepStrictEqual(again.plan.steps.map((s) => s.evidence), [['E1'], ['E2', 'E3']]);
     });
 
     const t = await boot();

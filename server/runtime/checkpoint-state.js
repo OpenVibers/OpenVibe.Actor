@@ -153,6 +153,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         workHeld: clone(state.workHeld || null),
         context: clone(Array.isArray(state.context) ? state.context : []),
         plan: clone(state.plan || { assumptions: [], steps: [] }),
+        // The plan's steps keep their evidence ids (plan 247); `from` is the first ledger item a step may claim.
+        stepEvidence: { from: Math.max(0, Number(state.stepEvidenceFrom) || 0) },
         messages: (() => {
             const all = Array.isArray(state.messages) ? state.messages : [];
             // Keep the system prompt at the head even on a very long run; the newest messages are what continue.
@@ -212,6 +214,11 @@ function restore(snap) {
         calls: Number(snap.calls) || 0,
         ledger: createLedger(),
         plan: clone(snap.plan || { assumptions: [], steps: [] }),
+        // A checkpoint from before plan 247 has items no step kept: which step found them is not known, so none claims
+        // them on the resumed run (the loop's linkStepEvidence starts after them).
+        stepEvidenceFrom: snap.stepEvidence && typeof snap.stepEvidence === 'object'
+            ? Math.max(0, Number(snap.stepEvidence.from) || 0)
+            : (Array.isArray(snap.ledger) ? snap.ledger.length : 0),
         counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
