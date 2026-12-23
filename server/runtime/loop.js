@@ -381,7 +381,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy, ...(o.refused ? { refused_connector: o.refused } : {}) });
             if (o.isError) return { ok: false, error: clip(o.text, 400) };
             if (o.secret === true) return { ok: true, value: '[a secret: it is not handed to a script]' };
             let value = o.data != null ? o.data : o.text;
@@ -706,7 +706,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
             if (state.brain) {
                 state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -1119,7 +1119,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };

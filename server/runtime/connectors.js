@@ -210,29 +210,16 @@ function capMessage(id, cap) {
 }
 
 /**
- * The connector a refused tool call names, from the text of its tool_result (`{"error": "<offMessage|capMessage>"}`,
- * possibly cut short), or null when the text is not a connector refusal. The words are the ones above, so a change to
- * them is a change here too (test/connectors.test.js builds every one of them).
+ * The connectors a run's events show Actor refused a call of, in order, each once. Only the registry's own refusal
+ * counts: it marks its tool_result with `refused_connector` (kept beside the event, off the wire). The words alone are
+ * never read, so a tool or a connected server that answers an error in the same words is not taken for a refusal.
  */
-function refusalOf(text) {
-    let said = String(text == null ? '' : text);
-    try { const j = JSON.parse(said); if (j && typeof j.error === 'string') said = j.error; } catch { /* plain, or cut */ }
-    said = said.replace(/^\{"error":"/, '');
-    for (const c of CONNECTORS) {
-        if (!said.startsWith(`${c.name} `)) continue;
-        const rest = said.slice(c.name.length + 1);
-        if (/^(?:has had all \d+ calls|is off for your agent|is off for everyone on this Actor|did not run: the connector switches)/.test(rest)) return c.id;
-    }
-    return null;
-}
-
-/** The connectors a run's events show a refused call of, in order, each once (task events: step tool_result). */
 function refusedIn(events) {
     const out = [];
     for (const e of events || []) {
         if (!e || e.step !== 'tool_result' || !e.is_error) continue;
-        const id = refusalOf(e.text);
-        if (id && !out.includes(id)) out.push(id);
+        const id = e.refused_connector;
+        if (isConnectorId(id) && !out.includes(id)) out.push(id);
     }
     return out;
 }
@@ -433,7 +420,6 @@ module.exports = {
     get,
     offMessage,
     capMessage,
-    refusalOf,
     refusedIn,
     callsLeft,
     load,

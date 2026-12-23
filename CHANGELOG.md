@@ -8,6 +8,8 @@
   of every connector the owner gave a daily limit ("2 of 3 left", "none of 4 left"), that the counts start again at
   midnight UTC, and a link to Settings → Connectors. It shows only to the turn's own person (never on a shared view),
   and only on a turn that had a refusal. Nothing is turned on and no limit changes. Test: `test/connectors.test.js`.
+  A refusal is the one Actor's registry wrote: it marks the step beside the event (off the wire), so a tool or a
+  connected server whose error uses the same words shows no box.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
