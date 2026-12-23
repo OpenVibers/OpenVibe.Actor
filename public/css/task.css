@@ -275,3 +275,6 @@
 .rel-what b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .rel-cmp { min-height: 36px; }
 html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="off"] .rel-fold > summary::after { transition: none; }
+/* What this run read and did (plan 18, AW-06) */
+.account-total { margin: .2rem 0; font-weight: 650; }
+.account-attempts { margin: .35rem 0 0; padding-left: 1.1rem; }

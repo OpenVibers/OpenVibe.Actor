@@ -120,6 +120,27 @@ function seenAccount(seen, { task_id: taskId, attempt } = {}) {
     return out;
 }
 
+/**
+ * One session's account for its own page (plan 18, AW-06): the finished reads and actions the checkpoint credits to
+ * this task, in total and by attempt (oldest first, an unrecorded attempt last), and apart from them what it holds but
+ * does not credit here: work of the task it was forked from, and work whose task is not known. Nothing is guessed.
+ *
+ *   sessionAccount(seen, taskId) → { total, attempts: [{ attempt | null, reads, actions }], inherited, unknown }
+ */
+function sessionAccount(seen, taskId) {
+    const list = Array.isArray(seen) ? seen.map(seenRecord).filter(Boolean) : [];
+    const id = given(taskId) ? String(taskId) : null;
+    const total = id === null ? { reads: 0, actions: 0 } : seenAccount(list, { task_id: id });
+    const mine = [...new Set(list.filter((e) => id !== null && e.task_id === id).map((e) => e.attempt))]
+        .sort((a, b) => (a === null) - (b === null) || a - b);
+    const attempts = mine.map((attempt) => ({ attempt, ...seenAccount(list, { task_id: id, attempt }) }))
+        .filter((a) => a.reads || a.actions);
+    const unknown = seenAccount(list, { task_id: null });
+    const all = seenAccount(list);
+    const inherited = { reads: all.reads - total.reads - unknown.reads, actions: all.actions - total.actions - unknown.actions };
+    return { total, attempts, inherited, unknown };
+}
+
 /** The loop's state as a checkpoint. `spent` is what the task has spent so far (the loop does not know the budget). */
 function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
     if (!state) return null;
@@ -271,4 +292,4 @@ function restore(snap) {
     return state;
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, VERSION, MAX_MESSAGES, MAX_SEEN };
+module.exports = { snapshot, restore, noteSeen, seenAccount, sessionAccount, ownerOf, attemptOf, VERSION, MAX_MESSAGES, MAX_SEEN };

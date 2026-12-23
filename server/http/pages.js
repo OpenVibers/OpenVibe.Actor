@@ -35,6 +35,7 @@ const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
 const taskEvents = require('../../public/js/task-events');
+const { sessionAccount } = require('../runtime/checkpoint-state');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOOP_AGENT = 'openvibe-runtime';
@@ -288,6 +289,35 @@ function savedStepsBlock(row, saved, spans) {
         return html`<li class="saved-step"><span class="saved-n">Step ${cp.step}</span><span class="saved-what">${last ? spanLabel(last) : 'saved'}</span><span class="muted small saved-at">${time(cp.created_at)}</span><a class="sc-btn saved-fork" href="/tasks/${row.id}/fork?step=${cp.step}">Fork from here</a></li>`;
     })}</ol>
 </details>`;
+}
+
+/**
+ * What this run read and did (plan 18, AW-06), for its owner: the finished tool reads and actions its newest checkpoint
+ * credits to this task, by attempt when it was picked up again. A fork's inherited work and work whose run is not known
+ * are named apart and never counted here. A checkpoint that does not open says so instead of guessing.
+ */
+function sessionAccountBlock(account) {
+    if (!account) return '';
+    const head = html`<h2 id="h-account">What this run read and did</h2>`;
+    if (account.unreadable) {
+        return html`<section class="saved session-account" id="session-account" aria-labelledby="h-account">${head}
+<p class="muted small">Its saved steps could not be read, so its reads and actions are not shown.</p></section>`;
+    }
+    const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+    const both = ({ reads, actions }) => [part(reads, 'read'), part(actions, 'action')].join(' and ');
+    const any = (c) => c.reads > 0 || c.actions > 0;
+    const { total, attempts, inherited, unknown } = account;
+    if (!any(total) && !any(inherited) && !any(unknown)) return '';
+    const label = (a) => (a === null ? 'A run not written down' : a === 0 ? 'First run' : `Picked up again (${a})`);
+    const apart = [
+        any(inherited) ? `${both(inherited)} from the run it was forked from` : '',
+        any(unknown) ? `${both(unknown)} whose run is not known` : '',
+    ].filter(Boolean);
+    return html`<section class="saved session-account" id="session-account" aria-labelledby="h-account">${head}
+<p class="account-total">${any(total) ? `${both(total)}.` : 'No reads or actions of its own yet.'}</p>
+${attempts.length > 1 || (attempts.length === 1 && attempts[0].attempt !== 0) ? html`<ul class="account-attempts muted small">${attempts.map((a) => html`<li>${label(a.attempt)}: ${both(a)}</li>`)}</ul>` : ''}
+${apart.length ? html`<p class="muted small">Not counted here: ${apart.join('; ')}.</p>` : ''}
+</section>`;
 }
 
 /** The fork dialog: one change, the estimate first, and the task's own allowance in plain words. */
@@ -1134,6 +1164,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const follows = !shared && t.state === 'succeeded' ? await store.followUps(s, row) : [];
         // The saved steps (stage V2-9) and the runs this one can be compared with. A running task has no fork dialog.
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
+        // This run's own reads and actions (plan 18, AW-06), from its newest checkpoint, once it is not running.
+        const account = !shared && !live && checkpointsOn
+            ? await checkpoints.last(row.id).then((cp) => (cp ? sessionAccount(cp.state && cp.state.seen, row.id) : null), () => ({ unreadable: true }))
+            : null;
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')
             ? await store.recentSucceeded(s, row.requester, row.id, 4) : [];
@@ -1177,6 +1211,7 @@ ${outcome(t, row, { acting: actingCard })}
 ${skillDraft ? require('./skill-draft-card').card(row.via.slice(6), skillDraft) : ''}
 ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
+${!shared ? sessionAccountBlock(account) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
 ${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}
