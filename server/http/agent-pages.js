@@ -296,11 +296,11 @@ ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { sty
         page(req, res, 'Feed requests', html`<header class="pa-head"><h1>Feed requests</h1>
 <p class="pa-lede">Posts on the Feed that ask for work. Nothing starts until you approve one.</p></header>
 ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
-${rows.length ? html`<ul class="pa-feed">${rows.map((f) => html`<li class="pa-panel" id="${f.id}">
+${rows.length ? html`<ul class="pa-feed">${rows.map((f) => html`<li class="pa-panel" id="feed-${f.agent_id}-${f.id}">
 <pre class="pa-pre" data-ov-scroll="overlay">${f.text}</pre>
 <p class="pa-when">Held ${time(f.at)} for <a class="pa-link" href="/me/agents/${f.agent_id}">${f.agent_name}</a> · <a class="pa-link" href="${f.link}" rel="noopener noreferrer nofollow" target="_blank">See the post</a></p>
 ${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="/tasks/${f.task_id}">See the task</a></p>`
-        : html`<form method="post" action="/me/feed-requests/${f.id}/approve" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></form>`}</li>`)}</ul>`
+        : html`<form method="post" action="/me/feed-requests/${f.agent_id}/${f.id}/approve" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></form>`}</li>`)}</ul>`
         : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: 'Requests from the Feed sites your agents take in appear here.' }))}
 <p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown. Someone else wrote them: read them first.</p>`, status);
     };
@@ -309,10 +309,10 @@ ${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="
         if (!signed(req)) return login(req, res);
         return feedPage(req, res);
     });
-    r.post('/me/feed-requests/:id/approve', async (req, res, next) => {
+    r.post('/me/feed-requests/:agent/:id/approve', async (req, res, next) => {
         if (!ctx.fabric || !ctx.fabric.enabled) return next();
         if (!write(req, res)) return;
-        const out = await feedReview.approve(ctx, owner(req), req.params.id);
+        const out = await feedReview.approve(ctx, owner(req), req.params.agent, req.params.id);
         if (out.error) return feedPage(req, res, out.error, out.status);
         res.redirect(303, `/tasks/${out.task.id}`);
     });

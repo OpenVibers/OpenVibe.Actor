@@ -133,5 +133,9 @@ Account export/deletion includes the fabric aggregate, the task-to-Ticket bindin
 A request from a Feed Source is held as an observe record with `review: { source: "feed", links: [post] }` and never
 starts work on its own. `/me/feed-requests` (only while `ACTOR_WORK_FABRIC` is on) lists an owner's held requests,
 newest first, each with its words and its post link. **Approve and start it** starts the words as the owner's own
-coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0092, keyed by owner and record). A request
-the fabric removed (its Source turned off, or its review window ended) is not listed and cannot be approved.
+coding task on the `codes` agent, once: the task's idempotency key is the agent and the record, so a second click or a
+retry after a cut-off approve returns the same task, and `actor_feed_approvals` (migration 0092, keyed by owner, agent
+and record) links it. A record's id is numbered per agent, so a request is always named by its agent and its id
+(`/me/feed-requests/<agent>/<record>/approve`); the list reads the agent's aggregate and its SQL mirror, which drops a
+record whose id another agent's record already took. A request the fabric removed (its Source turned off, or its review
+window ended) is not listed and cannot be approved.
