@@ -20,7 +20,7 @@ const config = {
 const tokens = { authHeaders: async () => ({ Authorization: 'Bearer svc-token' }) };
 
 /** A fake OpenVibe.Codes: `states` is what each read answers, in turn (the last one repeats). */
-function fakeCodes({ start = 201, startBody = null, states = ['running', 'succeeded'] } = {}) {
+function fakeCodes({ start = 201, startBody = null, states = ['running', 'succeeded'], cancel = () => ['cancelled', 200] } = {}) {
     const calls = [];
     let reads = 0;
     const page = `https://openvibe.codes/run/tasks/${TASK}`;
@@ -53,7 +53,7 @@ function fakeCodes({ start = 201, startBody = null, states = ['running', 'succee
             const page = lines.slice(0, after === 0 ? 3 : 500);
             return reply(200, { task_id:TASK, source:'session', after, lines:page, next_after:page.at(-1)?.seq || after, has_more:page.at(-1)?.seq !== all.at(-1).seq, complete:true });
         }
-        if (u.pathname === `/api/v1/tasks/${TASK}/cancel`) return reply(200, task('cancelled'));
+        if (u.pathname === `/api/v1/tasks/${TASK}/cancel`) { const [state, status] = cancel(); return reply(status, task(state)); }
         return reply(404, { code: 'not_found' });
     };
     return { calls, fetchImpl };
@@ -154,6 +154,33 @@ const run = (codes, extra = {}) => {
         const sleep = async () => { ac.abort(); };
         await assert.rejects(run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep, pollMs: 0 }), { signal: ac.signal }), (e) => e.code === 'actor.task.cancelled');
         assert.ok(codes.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel` && c.subject === ME));
+    });
+
+    // Codes answers a cancel 200 with the task even when the job on the machine could not be stopped (tasks-api.js).
+    await check('a cancel Codes refuses is not a cancel: the run ends saying the machine may still be working', async () => {
+        for (const refusal of [() => ['running', 200], () => ['running', 429]]) {
+            const codes = fakeCodes({ states: ['running'], cancel: refusal });
+            const ac = new AbortController();
+            const sleep = async () => { ac.abort(); };
+            await assert.rejects(run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep, pollMs: 0 }), { signal: ac.signal }),
+                (e) => e.code === 'actor.agent.cancel_refused' && /may still be working/.test(e.message)
+                    && e.handoff.task_id === TASK && e.handoff.state === 'running' && e.handoff.url === `https://openvibe.codes/run/tasks/${TASK}`);
+        }
+        // A cancel whose answer was lost is checked with a read of the task: if it ended, it was stopped.
+        const lost = fakeCodes({ states: ['cancelled'], cancel: () => ['running', 502] });
+        const ac = new AbortController();
+        await assert.rejects(run(createCodes({ config, fetchImpl: lost.fetchImpl, tokens, sleep: async () => { ac.abort(); }, pollMs: 0 }), { signal: ac.signal }), (e) => e.code === 'actor.task.cancelled');
+    });
+
+    await check('the owner\'s own stop of a Codes task says whether it ended', async () => {
+        const stopped = createCodes({ config, fetchImpl: fakeCodes().fetchImpl, tokens, sleep: async () => {}, pollMs: 0 });
+        assert.deepStrictEqual(await stopped.cancel({ requester: `user:${ME}`, task_id: TASK }), { stopped: true, state: 'cancelled', url: `https://openvibe.codes/run/tasks/${TASK}` });
+        const refusing = fakeCodes({ states: ['running'], cancel: () => ['running', 200] });
+        const refused = await createCodes({ config, fetchImpl: refusing.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }).cancel({ requester: `user:${ME}`, task_id: TASK });
+        assert.strictEqual(refused.stopped, false);
+        assert.ok(refusing.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel` && c.subject === ME));
+        assert.strictEqual((await stopped.cancel({ requester: 'svc:other', task_id: TASK })).stopped, false, 'only a person\'s task');
+        assert.strictEqual((await stopped.cancel({ requester: `user:${ME}`, task_id: '../x' })).stopped, false, 'only a Codes task id');
     });
 
     await check('a named harness rides to Codes; a bad name is refused here', async () => {

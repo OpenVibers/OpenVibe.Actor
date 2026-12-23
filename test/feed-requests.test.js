@@ -14,15 +14,23 @@ const { repoIn } = require('../server/agents/codes');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const POST = 'https://openvibe.community/p/post_01';
 const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
+// Codes' own task ids, as the adapter's hand-off carries them.
+const HANDOFF = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+const STUBBORN = 'tsk_01M4XENCR31NXDJQYDCCW2J9RA';
+const codesPage = (id) => `https://codes.example.test/run/tasks/${id}`;
+// The Feed card the fabric takes in (feed.item@1), as the Feed Source reads it from Network's one feed.
+const POSTER = 'usr_01JZ0000000000000000000AAA';
 
 (async () => {
     const codesCalls = [];
+    const codesCancels = [];
+    const codesStops = [];
     const finish = new Map();
     // The one agent loop: a model there would read the stranger's words and write codes_task's instruction itself.
     const loopCalls = [];
     const t = await boot({
         // Unified code runs as production has them (config.js: on unless self-hosted).
-        env: { ACTOR_WORK_FABRIC: '1', ACTOR_CODES_URL: 'http://127.0.0.1:9' },
+        env: { ACTOR_WORK_FABRIC: '1', ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_CODES_PUBLIC_URL: 'https://codes.example.test' },
         loop: {
             async run(args) {
                 loopCalls.push(args.task);
@@ -31,6 +39,8 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
             async close() {},
         },
         adapters: {
+            // What Codes answers an owner's own stop of a task Actor no longer runs: { stopped } says whether it ended.
+            codes: { cancel: async (args) => { codesCancels.push(args); return { stopped: codesStops.shift() !== false, state: 'cancelled' }; } },
             checkers: { openai: async () => ({ text: '{"ok":true,"reason":"reports the change"}', cost_usd: 0 }) },
             run: {
                 codes: async ({ task, requester, taskId, signal }) => {
@@ -43,6 +53,16 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
                             if (signal.aborted) return stop();
                             signal.addEventListener('abort', stop, { once: true });
                         });
+                    }
+                    // Actor's own time ran out while the machine still works: the answer is a follow link, not a result.
+                    if (repoIn(task).startsWith('https://github.com/ada/handoff')) {
+                        return { text: 'Your machine is working on it. Follow it live.', sources: [], model: 'openvibe-codes', handoff: { state: 'running', task_id: HANDOFF, url: codesPage(HANDOFF) } };
+                    }
+                    // Codes refuses the stop: the adapter ends the run with the hand-off the machine still holds.
+                    if (repoIn(task).startsWith('https://github.com/ada/stubborn')) {
+                        await new Promise((ok) => { finish.set('stubborn', ok); if (signal.aborted) return ok(); signal.addEventListener('abort', ok, { once: true }); });
+                        throw Object.assign(new Error(`OpenVibe.Codes did not stop the job on your machine, so it may still be working: ${codesPage(STUBBORN)}`),
+                            { code: 'actor.agent.cancel_refused', handoff: { state: 'running', task_id: STUBBORN, url: codesPage(STUBBORN) } });
                     }
                     return { text: '**Done on your machine**.\n\nAdded the toggle.', sources: [], model: 'deepseek' };
                 },
@@ -62,6 +82,9 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
         state.triggers.trigger_b = trigger('trigger_b', 'Fix the typo on the home page', 'https://openvibe.community/p/post_02');
         state.triggers.trigger_c = trigger('trigger_c', 'Tidy both READMEs', 'https://openvibe.community/p/post_05');
         state.triggers.trigger_d = trigger('trigger_d', 'Bump the version', 'https://openvibe.community/p/post_06');
+        state.triggers.trigger_e = trigger('trigger_e', 'Rebuild the docs site', 'https://openvibe.community/p/post_07');
+        state.triggers.trigger_f = trigger('trigger_f', 'Fix the slow start by deleting the old cache file', 'https://openvibe.community/p/post_08');
+        state.triggers.trigger_g = trigger('trigger_g', 'Rewrite the build script', 'https://openvibe.community/p/post_09');
         await t.ctx.s.db.query('INSERT INTO actor_work_fabric (agent_id, owner, state) VALUES ($1, $2, $3::jsonb)', [agent.id, owner, JSON.stringify(state)]);
         const held = (seq, ids, links, extra = {}) => ({ id: `obs_${seq}`, seq, at: `2026-12-22T10:0${seq}:00.000Z`, thread: `thread_${ids[0] || 'gone'}`, mode: 'observe', trigger_ids: ids, rule_ids: [],
             gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false,
@@ -73,6 +96,9 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
             held(4, ['trigger_gone'], ['https://openvibe.community/p/post_04']),
             held(5, ['trigger_c'], ['https://openvibe.community/p/post_05']),
             held(6, ['trigger_d'], ['https://openvibe.community/p/post_06']),
+            held(7, ['trigger_e'], ['https://openvibe.community/p/post_07']),
+            held(8, ['trigger_f'], ['https://openvibe.community/p/post_08']),
+            held(9, ['trigger_g'], ['https://openvibe.community/p/post_09']),
         ];
         for (const r of records) {
             await t.ctx.s.db.query(`INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, thread, rule_ids, record, created_at)
@@ -182,7 +208,10 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
             assert.strictEqual(took.status, 303);
             assert.strictEqual((await t.waitFor(id)).state, 'cancelled');
             const page = await t.get('/me/feed-requests', { as: ada });
-            assert.ok(page.text.includes('You took it over') && page.text.includes('/run" rel="noopener">Carry on in OpenVibe.Codes'));
+            assert.ok(page.text.includes('You took it over'));
+            // Where the link goes is the configured OpenVibe.Codes (config.services.codesPublicUrl), never "undefined/run".
+            assert.ok(page.text.includes('href="https://codes.example.test/run" rel="noopener">Carry on in OpenVibe.Codes'), 'the link leads to Codes');
+            assert.ok(!page.text.includes('undefined'));
             assert.ok(!page.text.includes('/take-over/'));
         });
 
@@ -229,6 +258,118 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
             assert.ok(!(await runsOf('obs_6'))[0].taken_over_at, 'not recorded as taken over');
             const page = await t.get('/me/feed-requests', { as: ada });
             assert.strictEqual((page.text.match(/You took it over/g) || []).length, 3, 'no new take-over is shown');
+        });
+        const page = async () => (await t.get('/me/feed-requests', { as: ada })).text;
+        // One request's panel: from its id to the next panel (or the page's end).
+        const rowOf = (text, obs) => { const at = text.indexOf(`id="${obs}"`); const next = text.indexOf('<li class="pa-panel"', at); return text.slice(at, next > at ? next : undefined); };
+        const taskOf = async (obs) => (await runsOf(obs))[0].task_id;
+        const resultOf = (row) => (typeof row.result === 'string' ? JSON.parse(row.result) : row.result);
+
+        // Actor's run ended with Codes still working: Actor records it as succeeded, but it is not done.
+        await check('a task Codes still works on is shown as working, with Take over, not as done', async () => {
+            const res = await t.get('/me/feed-requests/obs_7/approve', { as: ada, form: { repos: 'https://github.com/ada/handoff' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const id = await taskOf('obs_7');
+            const row = await t.waitFor(id);
+            assert.strictEqual(row.state, 'succeeded', 'Actor\'s own run is over');
+            assert.strictEqual(resultOf(row).unfinished, true);
+            const html = rowOf(await page(), 'obs_7');
+            assert.ok(html.includes('data-state="running">Working<'), html);
+            assert.ok(!html.includes('>Done<'), 'not done');
+            assert.ok(html.includes(`action="/me/feed-requests/obs_7/take-over/${id}"`), 'Take over stays');
+        });
+
+        await check('taking over work Codes still holds needs Codes to say it stopped', async () => {
+            const id = await taskOf('obs_7');
+            codesStops.push(false);
+            const refused = await t.get(`/me/feed-requests/obs_7/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
+            assert.strictEqual(refused.status, 409);
+            assert.ok(refused.text.includes('role="alert">OpenVibe.Codes did not confirm') && !rowOf(refused.text, 'obs_7').includes('You took it over'));
+            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, task_id: HANDOFF }, 'Codes is asked to stop its own task, as the owner');
+            assert.ok(!(await runsOf('obs_7'))[0].taken_over_at, 'not recorded as taken over');
+            assert.ok((await page()).includes(`action="/me/feed-requests/obs_7/take-over/${id}"`), 'it can be tried again');
+            const took = await t.get(`/me/feed-requests/obs_7/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
+            assert.strictEqual(took.status, 303);
+            assert.strictEqual(typeof (await runsOf('obs_7'))[0].taken_over_at, 'string');
+            assert.ok(rowOf(await page(), 'obs_7').includes('You took it over'));
+        });
+
+        // The cancel went to Codes and Codes did not stop the job: the machine can keep editing after the owner resumes.
+        await check('a refused stop is not "You took it over", and it can be tried again', async () => {
+            const res = await t.get('/me/feed-requests/obs_9/approve', { as: ada, form: { repos: 'https://github.com/ada/stubborn' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const id = await taskOf('obs_9');
+            await t.waitFor(id, ['running']);
+            const refused = await t.get(`/me/feed-requests/obs_9/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
+            assert.strictEqual(refused.status, 409, JSON.stringify(await t.ctx.s.db.maybe('SELECT state, error_code, result FROM tasks WHERE id = $1', [id])));
+            assert.ok(refused.text.includes('role="alert">OpenVibe.Codes did not stop the job on your machine') && !rowOf(refused.text, 'obs_9').includes('You took it over'));
+            const row = await t.waitFor(id);
+            assert.strictEqual(row.state, 'cancelled', 'Actor\'s run is over');
+            assert.strictEqual(row.error_code, 'actor.agent.cancel_refused');
+            assert.strictEqual(resultOf(row).handoff.task_id, STUBBORN, 'the task keeps where the machine still works');
+            assert.ok(!(await runsOf('obs_9'))[0].taken_over_at);
+            const html = rowOf(await page(), 'obs_9');
+            assert.ok(html.includes('data-state="running">Working<') && !html.includes('You took it over'), html);
+            assert.ok(html.includes(`action="/me/feed-requests/obs_9/take-over/${id}"`), 'Take over stays until Codes stops it');
+            codesStops.push(true);
+            const again = await t.get(`/me/feed-requests/obs_9/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
+            assert.strictEqual(again.status, 303);
+            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, task_id: STUBBORN });
+            assert.ok(rowOf(await page(), 'obs_9').includes('You took it over'));
+        });
+
+        // A pending mandatory approval ends Actor's task as succeeded too, before anything has started.
+        let asked;
+        await check('a task that waits for its owner\'s approval is not done, and approving keeps it in the request', async () => {
+            const before = codesCalls.length;
+            const res = await t.get('/me/feed-requests/obs_8/approve', { as: ada, form: { repos: 'https://github.com/ada/floor' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const first = await taskOf('obs_8');
+            const row = await t.waitFor(first);
+            asked = resultOf(row).approval;
+            assert.ok(asked && asked.id, JSON.stringify(row.result));
+            assert.strictEqual(codesCalls.length, before, 'nothing reached Codes');
+            const html = rowOf(await page(), 'obs_8');
+            assert.ok(html.includes('data-state="approval">Needs your approval<') && !html.includes('>Done<'), html);
+            assert.ok(html.includes(`href="/me/approvals/${asked.id}"`), 'it leads to the approval');
+            assert.ok(!html.includes('/take-over/'), 'nothing runs yet');
+            // Approving it starts the work as another task. It stays a Feed task (no model picks the repository from
+            // the stranger's words) and takes the old one's place, so the owner keeps seeing its progress.
+            const approved = await t.get(`/me/approvals/${asked.id}`, { as: ada, form: { decision: 'approve' }, headers: SAME });
+            assert.strictEqual(approved.status, 303);
+            const next = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(approved.headers.get('location'))[1];
+            assert.notStrictEqual(next, first);
+            assert.strictEqual((await t.ctx.s.db.maybe('SELECT via FROM tasks WHERE id = $1', [next])).via, 'feed');
+            const [run] = await runsOf('obs_8');
+            assert.strictEqual(run.task_id, next, 'the request follows the new task');
+            assert.strictEqual(run.repo, 'https://github.com/ada/floor');
+            assert.strictEqual((await t.ctx.s.db.maybe('SELECT task_id FROM actor_feed_approvals WHERE owner = $1 AND observe_id = $2', [owner, 'obs_8'])).task_id, next);
+            assert.ok((await page()).includes(`href="/tasks/${next}"`));
+            assert.strictEqual(loopCalls.length, 0, 'no model read the stranger\'s words');
+        });
+
+        // A real Feed post, as the fabric takes it in, reaches the same page: no record is written by hand.
+        await check('a Feed post taken in by a Feed Source reaches the page and can be approved', async () => {
+            const scout = (await personal.create(t.ctx.s, t.config, owner, { name: 'Scout', instructions: 'Watch the Feed.', mode: 'balanced', budget_per_run_usd: 0.02, daily_runs_max: 5, schedule: 'off', status: 'active' })).row;
+            const fabric = t.ctx.fabric;
+            const configure = { sources: { feed: { kind: 'feed', enabled: true, self: 'agent', scopes: ['feed:community'], receive_all: ['feed:community'] } },
+                policy: { mode: 'auto', rules: [{ id: 'fix', enabled: true, instruction: 'Build requested features', mode: 'auto' }],
+                    sources: { feed: { allowed: [POSTER], bots: [], admission: {} } }, budget: { usd: 5, tokens: 1000, wall_minutes: 10 } } };
+            await fabric.command(owner, scout.id, 'configure', configure);
+            const card = { id: 'f:community:post:real', kind: 'post', url: 'https://openvibe.community/p/real', title: 'A light theme for the overlay', text: 'Please add a light theme to https://github.com/ada/overlay',
+                at: new Date(Date.now() + 60_000).toISOString(), site: 'community', site_name: 'Community', actor: { name: 'Alex', avatar: null }, subject: POSTER, media: null, counts: { likes: 0, comments: 0 } };
+            assert.deepStrictEqual((await fabric.onFeedItems([card])).map((x) => x.status), ['stored']);
+            await fabric.command(owner, scout.id, 'tick');
+            const text = await page();
+            assert.ok(text.includes('Please add a light theme') && text.includes('href="https://openvibe.community/p/real"'), 'the post reaches the page');
+            const obs = /id="(observe_\d+)"/.exec(text.slice(text.indexOf('Please add a light theme') - 600));
+            assert.ok(obs, 'its record id');
+            const before = codesCalls.length;
+            const res = await t.get(`/me/feed-requests/${obs[1]}/approve`, { as: ada, form: { repos: 'https://github.com/ada/overlay' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            await t.waitFor(await taskOf(obs[1]));
+            assert.strictEqual(codesCalls.length, before + 1);
+            assert.strictEqual(repoIn(codesCalls.at(-1).task), 'https://github.com/ada/overlay');
         });
     } finally {
         await t.close();

@@ -21,6 +21,7 @@
  *   KINDS, EXPIRES_DAYS
  */
 const { createTask } = require('../tasks/create');
+const feedReview = require('../fabric/feed-review');
 const levels = require('./levels');
 const kinds = require('./kinds');
 const allows = require('./allows');
@@ -179,8 +180,14 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+    // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
+    // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
+    // request, so the owner keeps seeing its progress there.
+    const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
+    const fromFeed = !!origin && origin.via === feedReview.VIA;
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
     if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };
     const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",

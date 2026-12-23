@@ -185,7 +185,7 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         runtime: own ? chatClient({ baseUrl: own.url, apiKey: own.apiKey, model: own.model, rates: ownRates, fetchImpl, timeoutMs: 120_000 }) : null,
     };
 
-    return { run, checkers, tools: ovTools };
+    return { run, checkers, tools: ovTools, codes };
 }
 
 module.exports = { createAdapters, MAX_TURNS };

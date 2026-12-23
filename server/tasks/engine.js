@@ -103,6 +103,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
+    const finished = new Map();     // id → the promise of its run, until the run has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -335,9 +336,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            execute(id, ac.signal)
+            const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); pump(); });
+                .finally(() => { running.delete(id); finished.delete(id); pump(); });
+            finished.set(id, run);
         }
     }
 
@@ -1207,7 +1209,17 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         } catch (err) {
             if (signal.aborted) {
                 if (signal.reason === 'shutdown') return undefined;    // stop() records it as interrupted
-                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso() });
+                if (signal.reason === 'cancelled') {
+                    // The agent could not stop the work it started elsewhere (Codes refused the cancel): this run is
+                    // over, so the task is cancelled, but it says the job may still be working and where, as the same
+                    // hand-off an unfinished Codes task keeps.
+                    if (err && err.code === 'actor.agent.cancel_refused') {
+                        const handoff = handoffs.unfinishedOf({ handoff: err.handoff });
+                        return await setState(id, 'cancelled', { finished_at: iso(), error_code: 'actor.agent.cancel_refused', error_detail: String(err.message).slice(0, 2000),
+                            ...(handoff ? { result: { answer: String(err.message).slice(0, 2000), sources: [handoff.url], agent: 'codes', unfinished: true, handoff } } : {}) });
+                    }
+                    return await setState(id, 'cancelled', { finished_at: iso() });
+                }
                 return await setState(id, 'failed', { error_code: 'actor.task.timeout', error_detail: `The task ran longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`, finished_at: iso() });
             }
             log.error('[Actor] task failed unexpectedly:', id, err && err.message);
@@ -1219,6 +1231,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (receiptCalls.length && receiptCalls.written !== receiptCalls.length) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
+
+    /** The end of a task's run in this process: resolved when it is over (at once for a task that is not running here). */
+    const settled = (id) => finished.get(id) || Promise.resolve();
 
     /** Cancel: a queued task ends at once; a running one is aborted and ends cancelled when its call returns. */
     async function cancel(id, by) {
@@ -1351,7 +1366,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

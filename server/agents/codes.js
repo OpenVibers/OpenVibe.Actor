@@ -109,6 +109,27 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const data = await res.json().catch(() => null);
         return { status: res.status, ok: res.ok, data };
     }
+    /**
+     * Stop a Codes task and say whether it is stopped. Codes answers a cancel with 200 and the task even when the job on
+     * the machine could not be stopped, so the task's own state is the proof: a reply that is not ok, or a task that is
+     * not in an end state (checked once more with a read), means the machine may still be working.
+     * → { stopped, state, url }
+     */
+    async function stopTask(subject, id) {
+        const asked = await call('POST', `/tasks/${id}/cancel`, subject).catch(() => null);
+        let t = asked && asked.ok && asked.data ? asked.data : null;
+        if (!t || !TERMINAL.has(t.state)) {
+            const read = await call('GET', `/tasks/${id}`, subject).catch(() => null);
+            if (read && read.ok && read.data) t = read.data;
+        }
+        return { stopped: !!t && TERMINAL.has(t.state), state: t && t.state ? String(t.state) : 'unknown', url: t && typeof t.url === 'string' ? t.url : null };
+    }
+    /** The owner's own stop of a Codes task Actor started for them (Feed requests' Take over): { stopped, state } or an error. */
+    async function cancel({ requester, task_id: id }) {
+        const subject = personOf(requester);
+        if (!enabled || !subject || !USER_SUBJECT.test(subject) || !TASK_ID.test(String(id))) return { stopped: false, state: 'unknown', url: null };
+        return stopTask(subject, id);
+    }
     async function sessionPage(taskId, subject, signal) {
         const lines = [];
         let after = 0, complete = false;
@@ -180,6 +201,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
+        let refused = null;
         try {
             while (!TERMINAL.has(t.state) && now() < deadline) {
                 await sleep(pollMs, signal);
@@ -195,10 +217,19 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
             }
         } finally {
             if (signal && signal.aborted && !TERMINAL.has(t.state)) {
-                await call('POST', `/tasks/${t.id}/cancel`, subject).catch(() => null);
+                const stop = await stopTask(subject, t.id);
+                if (!stop.stopped) refused = { state: stop.state, task_id: t.id, url: stop.url || t.url };
             }
         }
-        if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'actor.task.cancelled' });
+        if (signal && signal.aborted) {
+            // Codes did not stop the job: Actor's run ends, but the machine may keep editing, and the answer says so.
+            if (refused) {
+                const err = new ProviderError(`OpenVibe.Codes did not stop the job on your machine, so it may still be working: ${refused.url}`, { code: 'actor.agent.cancel_refused' });
+                err.handoff = refused;
+                throw err;
+            }
+            throw new ProviderError('cancelled', { code: 'actor.task.cancelled' });
+        }
         const sources = [t.url];
         if (!TERMINAL.has(t.state)) {
             return { text: `${LABEL[t.state] || t.state}, and it is not done yet. Follow it live, and see the change when it ends: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes', handoff: { state: t.state, task_id: t.id, url: t.url } };
@@ -224,7 +255,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     }
 
     // call: the same service token for the person, for the other /api/v1 routes a tool reaches (spare_usage).
-    return { enabled, adapter, call };
+    return { enabled, adapter, call, cancel };
 }
 
 module.exports = { REPO, createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };

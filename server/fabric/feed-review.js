@@ -15,9 +15,14 @@
  *   list(s, owner, { limit })                      → [{ id, agent_id, agent_name, at, link, text, task_id, suggested, runs }]
  *   approve(ctx, owner, observeId, { repos })      → { tasks, task } | { error, status }
  *   takeOver(ctx, owner, observeId, taskId)        → { ok } | { error, status }
+ *   follow(s, owner, fromTaskId, toTaskId)         → the request's run that was task `fromTaskId` is now `toTaskId`
+ *
+ * A run's progress is what is true on the owner's machine, not only what Actor's own task says: a task Actor ended
+ * while Codes still works (an unfinished hand-off), or ended by asking its owner first (a pending approval), is not done.
  */
 const { createTask } = require('../tasks/create');
 const { REPO } = require('../agents/codes');
+const handoffs = require('../tasks/handoff');
 
 const MAX_REPOS = 3;
 const WHOLE_REPO = new RegExp(`^${REPO.source}$`);
@@ -42,6 +47,8 @@ function parseRepos(input) {
 }
 
 const HTTPS = /^https:\/\/[^\s<>"]+$/;
+const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const REFUSED = 'actor.agent.cancel_refused';
 const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v) || {};
 
 /** The held Feed requests of one owner, newest first; each with its post link and its words. */
@@ -68,11 +75,38 @@ async function list(s, owner, { limit = 50, id = null } = {}) {
         const runs = Array.isArray(parse(r.tasks)) ? parse(r.tasks) : (r.task_id ? [{ repo: null, task_id: r.task_id }] : []);
         out.push({ id: r.id, agent_id: r.agent_id, agent_name: r.agent_name, at: r.created_at, link, text, task_id: r.task_id || null, suggested: reposIn(text), runs });
     }
-    // Each started task's progress: its state now, read from the owner's own tasks only.
+    // Each started task's progress: its state now, read from the owner's own tasks only, and what its result says
+    // about the work (a hand-off still on the machine, an approval still pending).
     const ids = out.flatMap((f) => f.runs.map((x) => x.task_id)).filter(Boolean);
-    const state = new Map(ids.length ? (await s.db.many('SELECT id, state FROM tasks WHERE requester = $1 AND id = ANY($2::text[])', [owner, ids])).map((t) => [t.id, t.state]) : []);
-    for (const f of out) f.runs = f.runs.map((x) => ({ repo: x.repo || null, task_id: x.task_id, taken_over_at: x.taken_over_at || null, state: state.get(x.task_id) || null }));
+    const taskRows = new Map(ids.length ? (await s.db.many('SELECT id, state, result, error_code FROM tasks WHERE requester = $1 AND id = ANY($2::text[])', [owner, ids])).map((t) => [t.id, t]) : []);
+    const askIds = [...new Set([...taskRows.values()].map((t) => (parse(t.result).approval || {}).id).filter((id) => APPROVAL.test(String(id))))];
+    const asked = new Map(askIds.length ? (await s.db.many('SELECT id, state FROM actor_approvals WHERE owner = $1 AND id = ANY($2::text[])', [owner, askIds])).map((a) => [a.id, a.state]) : []);
+    for (const f of out) f.runs = f.runs.map((x) => ({ repo: x.repo || null, task_id: x.task_id, taken_over_at: x.taken_over_at || null, ...progressOf(taskRows.get(x.task_id), asked) }));
     return out;
+}
+
+/**
+ * Where one started task stands for its owner → { state, open, actor_state, actor_open, codes_task, url, approval }.
+ *   state     the page's word: an Actor state, or approval / approved / not_started / placed / unknown
+ *   open      the work may still be running, so Take over is offered
+ *   actor_open  Actor's own task still runs (Take over stops it); else the work is Codes' alone (Take over cancels there)
+ */
+function progressOf(task, approvalStates) {
+    if (!task) return { state: null, open: false, actor_state: null, actor_open: false, codes_task: null, url: null, approval: null };
+    const result = parse(task.result);
+    const base = { actor_state: task.state, actor_open: OPEN.has(task.state), codes_task: null, url: null, approval: null };
+    // Actor ended this task by asking its owner first: nothing has started, and nothing is done.
+    if (task.state === 'succeeded' && result.approval && APPROVAL.test(String(result.approval.id))) {
+        const a = approvalStates.get(result.approval.id);
+        return { ...base, state: a === 'approved' ? 'approved' : (a === 'pending' ? 'approval' : 'not_started'), open: false, approval: result.approval.id };
+    }
+    // Actor's own time ran out, or Codes' cancel was refused: the work may still be going on the owner's machine.
+    const handed = (task.state === 'succeeded' && handoffs.isUnfinished(result)) || (task.state === 'cancelled' && task.error_code === REFUSED && handoffs.isUnfinished(result));
+    if (handed) {
+        const h = result.handoff;
+        return { ...base, state: ['queued', 'placed', 'running'].includes(h.state) ? h.state : 'unknown', open: true, codes_task: h.task_id || null, url: h.url };
+    }
+    return { ...base, state: task.state, open: base.actor_open };
 }
 
 /**
@@ -125,18 +159,45 @@ async function approve(ctx, owner, observeId, { repos: input = '' } = {}) {
     return { tasks: started.map((x) => x.task), task: started[0].task, partial };
 }
 
-/** The owner takes one started task over: the agent stops (and with it the job on their machine), and it says so. */
+/** One request's run, read again from the owner's own rows: { request, run }. */
+const runOf = async (s, owner, observeId, taskId) => {
+    const [request] = await list(s, owner, { id: String(observeId || '').slice(0, 120), limit: 1 });
+    return { request, run: request && request.runs.find((x) => x.task_id === String(taskId || '')) };
+};
+
+/**
+ * The owner takes one started task over: the work stops (Actor's task, and the job on their machine with it), and it
+ * says so only when it did. Actor signals its runner and Codes may refuse, so the page waits for the run to end, and
+ * for Codes to confirm it, before it says "You took it over".
+ */
 async function takeOver(ctx, owner, observeId, taskId) {
     const { s, engine } = ctx;
-    const [request] = await list(s, owner, { id: String(observeId || '').slice(0, 120), limit: 1 });
-    const run = request && request.runs.find((x) => x.task_id === String(taskId || ''));
+    const { request, run } = await runOf(s, owner, observeId, taskId);
     if (!run) return { error: 'No such task of this request.', status: 404 };
     if (run.taken_over_at) return { ok: true };
-    if (!OPEN.has(run.state)) return { error: 'This task has already stopped.', status: 409 };
-    // A task that ended between the page's reading and this click (it succeeded or failed) was not taken over: its
-    // result stands, and the page must not send the owner to redo it.
-    const after = await engine.cancel(run.task_id, owner);
-    if (!after || !(OPEN.has(after.state) || after.state === 'cancelled')) return { error: 'This task has already stopped.', status: 409 };
+    if (!run.open) return { error: run.state === 'approval' ? 'This task has not started: it waits for your approval.' : 'This task has already stopped.', status: 409 };
+    let now = run;
+    if (run.actor_open) {
+        await engine.cancel(run.task_id, owner);
+        // The runner ends after Codes has answered its cancel: only then is it known whether the machine stopped.
+        if (typeof engine.settled === 'function') await engine.settled(run.task_id);
+        now = (await runOf(s, owner, observeId, taskId)).run;
+        if (!now) return { error: 'No such task of this request.', status: 404 };
+        // A task that ended between the page's reading and this click (it succeeded or failed) was not taken over: its
+        // result stands, and the page must not send the owner to redo it. One still running here could not be stopped.
+        if (now.actor_open) return { error: 'The task could not be stopped just now. Try again.', status: 409 };
+        // Codes refused the stop just now: the run ended, but the machine may still be working, so it is not taken over.
+        if (now.actor_state === 'cancelled' && now.open) return { error: `OpenVibe.Codes did not stop the job on your machine, so it may still be working.${now.url ? ` Stop it at ${now.url}, or try Take over again.` : ' Try Take over again.'}`, status: 409 };
+        if (!now.open && now.actor_state !== 'cancelled') return { error: 'This task has already stopped.', status: 409 };
+    }
+    if (now.open) {
+        // Actor's task is over but the work is still on the machine: only Codes can stop that, and it must say it did.
+        const codes = ctx.adapters && ctx.adapters.codes;
+        const where = now.url ? ` Stop it at ${now.url}.` : '';
+        if (!now.codes_task) return { error: `Actor does not know which OpenVibe.Codes task this is, so it cannot stop it.${where}`, status: 409 };
+        const out = codes && typeof codes.cancel === 'function' ? await codes.cancel({ requester: owner, task_id: now.codes_task }).catch(() => null) : null;
+        if (!out || !out.stopped) return { error: `OpenVibe.Codes did not confirm that it stopped the job on your machine, so it may still be working.${where}`, status: 409 };
+    }
     // Marked in place, in one statement: two take-overs of a request's tasks at once must both be kept (a list read
     // before and written after would put back the other's copy without its mark). A row from before migration 0093
     // has only task_id.
@@ -147,4 +208,16 @@ async function takeOver(ctx, owner, observeId, taskId) {
     return { ok: true };
 }
 
-module.exports = { list, approve, takeOver, workOf, reposIn, parseRepos, MAX_REPOS };
+/**
+ * The owner approved what a Feed task asked first (agents/approvals.js): the work now runs as a new task, which takes
+ * the old one's place in the request, so the page keeps following it. Only the owner's own request rows are touched.
+ */
+async function follow(s, owner, fromTaskId, toTaskId) {
+    await s.db.query(`UPDATE actor_feed_approvals SET
+            task_id = CASE WHEN task_id = $2 THEN $3 ELSE task_id END,
+            tasks = (SELECT jsonb_agg(CASE WHEN e->>'task_id' = $2 THEN jsonb_set(e, '{task_id}', to_jsonb($3::text)) ELSE e END ORDER BY n)
+                FROM jsonb_array_elements(tasks) WITH ORDINALITY AS x(e, n))
+        WHERE owner = $1 AND (task_id = $2 OR (tasks IS NOT NULL AND tasks @> jsonb_build_array(jsonb_build_object('task_id', $2::text))))`, [owner, fromTaskId, toTaskId]);
+}
+
+module.exports = { list, approve, takeOver, follow, progressOf, VIA, workOf, reposIn, parseRepos, MAX_REPOS };

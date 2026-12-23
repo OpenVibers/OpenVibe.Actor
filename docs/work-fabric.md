@@ -143,6 +143,16 @@ the request's words for the owner to check. Each gets its own Codes task, whose 
 works there and nowhere the stranger's words name. Each task carries `via: 'feed'`, so it goes straight to the Codes
 adapter and no model reads the stranger's words to choose the repository (the unified loop's `codes_task` would take
 the first address in the instruction it writes). The tasks are kept in `actor_feed_approvals.tasks` (migration 0093,
-`[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) and,
-while one runs, **Take over**: it stops that task, which stops its job on the owner's machine, and the page then points
-to OpenVibe.Codes to carry on.
+`[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) as it is
+on the owner's machine, not only as Actor's task says it: a task Actor ended while Codes still works (an unfinished
+hand-off) shows as working, and one that ended by asking its owner first shows as "Needs your approval" with a link to
+the approval, since nothing has started. Approving that ask starts the work as a new task that stays a Feed task and takes
+the old one's place in the request. While work runs, **Take over** stops it: Actor's task, and its job on the owner's
+machine. "You took it over" is said only when it did: Actor waits for the run to end, and for Codes to answer its cancel
+with a task in an end state (a refused cancel ends Actor's task as cancelled with `actor.agent.cancel_refused` and the
+hand-off to where the machine still works, and Take over stays). Work that Actor no longer runs is stopped at Codes
+itself, as the owner, and must be confirmed the same way. The page then points to OpenVibe.Codes (`ACTOR_CODES_PUBLIC_URL`)
+to carry on.
+
+Feed requests exist only because a Feed Source can be configured (`kind: "feed"`, plan new 124, #894): a post the Source
+takes in is held for review before any model reads it, and appears here.

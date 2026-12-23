@@ -292,13 +292,17 @@ ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { sty
     // What the work fabric held from a Feed Source: each request with its post, and one approve that starts it as a
     // coding task on the owner's own machine. Only while the work fabric is on; otherwise the page does not exist.
     // Each started task's progress, and Take over while it runs: the agent stops, and the owner carries on in Codes.
-    const FEED_STATE = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Stopped' };
+    // approval: Actor asked its owner first, so nothing has started; placed/unknown: Actor's own run is over but the work
+    // is still on the machine (an unfinished Codes hand-off), so it is not done and Take over stays.
+    const FEED_STATE = { queued: 'Waiting to start', placed: 'Sent to your machine', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', unknown: 'Not known whether it finished',
+        approval: 'Needs your approval', approved: 'Approved', not_started: 'Not started', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Stopped' };
     const feedRuns = (f) => html`<p class="pa-hint">You approved it.</p><ul class="pa-feed-runs">${f.runs.map((x) => html`<li>
 <b>${x.repo ? x.repo.replace(/^https:\/\//, '') : 'Your repository'}</b>
 <span class="pa-when" data-state="${x.state || 'gone'}">${x.taken_over_at ? 'You took it over' : (FEED_STATE[x.state] || 'Gone')}</span>
 ${x.state ? html`<a class="pa-link" href="/tasks/${x.task_id}">See the task</a>` : ''}
-${x.taken_over_at ? html`<a class="pa-link" href="${config.codesPublicUrl}/run" rel="noopener">Carry on in OpenVibe.Codes</a>`
-        : ['queued', 'running', 'verifying', 'needs_you'].includes(x.state) ? html`<form method="post" action="/me/feed-requests/${f.id}/take-over/${x.task_id}"><button type="submit" class="pa-btn">Take over</button></form>` : ''}</li>`)}</ul>`;
+${x.approval ? html`<a class="pa-link" href="/me/approvals/${x.approval}">Review the approval</a>` : ''}
+${x.taken_over_at ? html`<a class="pa-link" href="${config.services.codesPublicUrl}/run" rel="noopener">Carry on in OpenVibe.Codes</a>`
+        : x.open ? html`<form method="post" action="/me/feed-requests/${f.id}/take-over/${x.task_id}"><button type="submit" class="pa-btn">Take over</button></form>` : ''}</li>`)}</ul>`;
     const feedPage = async (req, res, notice = null, status = 200) => {
         const rows = await feedReview.list(s, owner(req));
         page(req, res, 'Feed requests', html`<header class="pa-head"><h1>Feed requests</h1>
