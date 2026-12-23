@@ -117,9 +117,13 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
 
     async function call(method, path, subject, { body, signal } = {}) {
         const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000);
+        // Actor's own service token comes first: when it cannot be had, nothing has left Actor (`unsent`), so nothing
+        // can have reached Codes either.
+        let auth;
+        try { auth = await tokens.authHeaders(); } catch (err) { throw Object.assign(new Error(`no service token for OpenVibe.Codes: ${(err && err.message) || err}`), { unsent: true }); }
         const res = await fetchImpl(`${base}/api/v1${path}`, {
             method,
-            headers: { Accept: 'application/json', 'X-OV-Subject': subject, ...(body ? { 'Content-Type': 'application/json' } : {}), ...(await tokens.authHeaders()) },
+            headers: { Accept: 'application/json', 'X-OV-Subject': subject, ...(body ? { 'Content-Type': 'application/json' } : {}), ...auth },
             body: body ? JSON.stringify(body) : undefined, signal: sig,
         });
         const data = await res.json().catch(() => null);
@@ -221,10 +225,11 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
-        const start = () => call('POST', '/tasks', subject, { body: startBody }).catch(() => ({ status: 0, ok: false, data: null }));
+        // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
+        const start = () => call('POST', '/tasks', subject, { body: startBody }).catch((err) => ({ status: 0, ok: false, data: null, unsent: !!(err && err.unsent) }));
         const took = (r) => !!(r.ok && r.data && r.data.task && TASK_ID.test(String(r.data.task.id)));
         // No answer, a 5xx, or a success whose body was lost or unreadable: Codes may have taken the task.
-        const lost = (r) => r.status === 0 || r.status >= 500 || (r.ok && !took(r));
+        const lost = (r) => !r.unsent && (r.status === 0 || r.status >= 500 || (r.ok && !took(r)));
         let started = await start();
         let unknown = lost(started);
         // Asked again with the same key, Codes answers the task it already has (200), so this never starts a second one.
@@ -246,7 +251,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
             if (stopAsked(signal)) {
                 throw await stopped(`Asked to stop, but it is not known whether your machine got the task, so the stop could not be passed on. Check your tasks: ${pages}/run`, handoff);
             }
-            throw withHandoff(new ProviderError(`It is not known whether your machine got the task: OpenVibe.Codes did not confirm it.${taskId ? ' Sending this task again never starts a second one.' : ''} Your tasks: ${pages}/run`, { code: 'actor.agent.failed' }), handoff);
+            // Asking again is a new Actor task, so a new key: it would start a second Codes task if the first one landed.
+            throw withHandoff(new ProviderError(`It is not known whether your machine got the task: OpenVibe.Codes did not confirm it. Check your tasks there before you ask again, because asking again starts a new task: ${pages}/run`, { code: 'actor.agent.failed' }), handoff);
         }
         // Codes answered and took nothing: a Stop given meanwhile has nothing to stop.
         if (!took(started) && stopAsked(signal)) throw await stopped('Stopped: OpenVibe.Codes did not take the task, so nothing ran on your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
@@ -256,6 +262,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (started.status === 422 && started.data && started.data.code === 'codes.agent_unknown') {
             throw new ProviderError(harnessSetup(harness, pages, started.data.detail), { code: 'actor.agent.unavailable' });
         }
+        if (started.unsent) throw new ProviderError('Actor could not sign in to OpenVibe.Codes, so nothing was sent to your machine. Try again in a minute.', { code: 'actor.agent.failed' });
         if (!took(started)) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         let t = started.data.task;
         await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });

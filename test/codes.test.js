@@ -206,6 +206,45 @@ const run = (codes, extra = {}) => {
         }
     });
 
+    await check('Actor\'s own sign-in to Codes failing sends nothing, so it is never "not known whether your machine got the task"', async () => {
+        // The service token could not be had (Network down): no request left Actor, so nothing can have reached Codes.
+        const down = { authHeaders: async () => { throw new Error('token endpoint answered 503'); } };
+        for (const taskId of ['act_task_01', null]) {
+            const codes = fakeCodes();
+            const err = await run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens: down, sleep: async () => {}, pollMs: 0 }), { taskId }).then(() => null, (e) => e);
+            assert.ok(err, 'it fails');
+            assert.strictEqual(codes.calls.length, 0, 'nothing was sent');
+            assert.strictEqual(err.handoff, undefined, 'no hand-off: a failure the router may hand on, not an open link');
+            assert.strictEqual(err.code, 'actor.agent.failed');
+            assert.doesNotMatch(err.message, /not known/);
+            assert.match(err.message, /nothing was sent to your machine/);
+        }
+        // The first ask lost on the way back, the second one never sent: the first may have landed, so it stays not known.
+        const took = fakeCodes();
+        let asks = 0;
+        const flaky = { authHeaders: async () => { if (++asks === 2) throw new Error('token endpoint answered 503'); return {}; } };
+        const lostThenUnsent = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST') { await took.fetchImpl(url, init); throw new TypeError('fetch failed'); }
+            return took.fetchImpl(url, init);
+        };
+        const err = await run(createCodes({ config, fetchImpl: lostThenUnsent, tokens: flaky, sleep: async () => {}, pollMs: 0 })).then(() => null, (e) => e);
+        assert.ok(err && /not known whether your machine got the task/.test(err.message), err && err.message);
+        assert.strictEqual(err.handoff.state, 'unknown');
+    });
+
+    await check('a start never confirmed does not say that sending it again is safe: asking again is a new task, with a new key', async () => {
+        const keys = [];
+        for (const taskId of ['act_task_01', 'act_task_02']) {
+            const down = fakeCodes({ start: 503, startBody: { title: 'upstream unavailable' } });
+            const err = await run(createCodes({ config, fetchImpl: down.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { taskId }).then(() => null, (e) => e);
+            assert.ok(err && /not known whether your machine got the task/.test(err.message), err && err.message);
+            assert.doesNotMatch(err.message, /never starts a second one/);
+            assert.match(err.message, /before you ask again/);
+            keys.push(...down.calls.filter((c) => c.path === '/api/v1/tasks').map((c) => c.body.idempotency_key));
+        }
+        assert.deepStrictEqual([...new Set(keys)], ['act_task_01', 'act_task_02'], 'each Actor task is its own key, so asking again can start a second Codes task');
+    });
+
     await check('a dropped read does not end the follow; Codes silent at the deadline is "not known", not "working"', async () => {
         const blip = fakeCodes({ states: ['running', 'succeeded'] });
         let gets = 0;
