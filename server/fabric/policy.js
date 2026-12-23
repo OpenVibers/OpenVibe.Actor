@@ -43,8 +43,8 @@ function gate(t, p, source, followup = false) {
         else if (admission === 'inferred') { strength = 'inferred'; basis = 'table'; }
         else return null;
     }
-    // The Feed grants no authority: a listed person's follow-up there is still only inferred (engine.js holds it).
-    if (source.kind === 'feed') strength = 'inferred';
+    // Review-only sources grant no authority: a listed person's follow-up there is still only inferred (engine.js holds it).
+    if (['feed', 'comments', 'notifications'].includes(source.kind)) strength = 'inferred';
     return strength === 'inferred' && p.mode === 'off' ? null : { strength, basis };
 }
 function revalidate(ticket, meta, original, p, sources) {

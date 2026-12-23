@@ -872,7 +872,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     }
 
     /** One model call. The caller checks the budget first and meters cost_usd after; this layer only prices it. */
-    async function chat({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false } = {}) {
+    async function chat({ tier = 'smart', messages = null, tools = null, json = false, maxTokens = 4000, signal, avoidFamily = null, provider = null, model = null, onDelta = null, latency = null, subject = null, policy = null, taskEnd = false, via = null } = {}) {
         // The person's own key (plan L55 C3): every model call of this run goes to OpenVibe.AI with it. That path has
         // no latency class: the classes live on AI's router.
         const choice = currentChoice();
@@ -902,14 +902,16 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         }
         // The router (the AI layer): the tier names a policy on AI and the person's allowance pays. No provider key.
         if (routerOn() || (choice && choice.model && !choice.provider)) {
-            const args = { tier, messages, tools, json, maxTokens, signal, onDelta, subject: subject || (choice && choice.subject), target: choice && choice.target, latency, policy: policyOf };
+            const args = { tier, messages, tools, json, maxTokens, signal, onDelta, subject: subject || (choice && choice.subject), target: choice && choice.target, latency, policy: policyOf, via };
             // OpenVibe.AI records every call it serves (ai.call.recorded@1) itself: Actor reporting it too would count
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
             args.onDelta = watchFirstToken(call, onDelta);
             let r;
             try {
-                r = routerOn() && ai.exchangeRouter && !args.target && !args.latency
+                // `via: 'exchange'` is for a model call that must use Exchange's compatible API (the work fabric's
+                // assessor); ordinary turns follow ACTOR_EXCHANGE_ROUTER and keep the runs API for slow/targeted calls.
+                r = routerOn() && (ai.exchangeRouter || via === 'exchange') && !args.target && !args.latency
                     ? await chatViaExchange(args)
                     : await chatViaRouter(args);
             } catch (err) {

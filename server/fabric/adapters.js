@@ -247,6 +247,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         async assess(payload) {
             const evaluation = payload.evaluation;
             const triggers = payload.triggers || [];
+            const ownerSubject = typeof owner === 'string' && /^user:usr_[A-Za-z0-9]{6,40}$/.test(owner) ? owner.slice(5) : null;
             const rules = ((payload.policy && payload.policy.rules) || []).filter((r) => r.enabled);
             if (!rules.length) {
                 await fabric.command(owner, agentId, 'decide', { evaluation: evaluation.id, decision: 'ignore', reason: 'No enabled rule to assess against.' });
@@ -265,7 +266,11 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
             ].join('\n');
             let assessment;
             try {
-                const r = await models.chat({ tier: 'check', json: true, maxTokens: 1200, messages: [{ role: 'system', content: ASSESS_SYSTEM }, { role: 'user', content: prompt }] });
+                // The gate's model call goes through OpenVibe.Exchange's compatible API on the owner's behalf; it
+                // is not a task turn, so no provider key and no direct provider call. A fake models.chat in unit
+                // tests receives `via: 'exchange'` and the owner subject; no model reads a held review request.
+                const r = await models.chat({ tier: 'check', json: true, maxTokens: 1200, via: 'exchange', ...(ownerSubject ? { subject: ownerSubject } : {}),
+                    messages: [{ role: 'system', content: ASSESS_SYSTEM }, { role: 'user', content: prompt }] });
                 assessment = JSON.parse(stripFences(r && r.text));
             } catch (err) {
                 log.warn && log.warn('[Actor] fabric assessment unavailable:', (err && err.message) || err);

@@ -6,25 +6,40 @@ const own = (map, key) => Object.hasOwn(map, key) ? map[key] : undefined;
 const emptyDirection = () => ({ implementation_requested: false, target_basis: 'undetermined', requires_design_decision: false, evidence: [] });
 const NO_ESTIMATE = Object.freeze({ low_usd: null, high_usd: null, basis: 'no data yet' });
 const NOTHING_RUNS = Object.freeze({ low_usd: 0, high_usd: 0, basis: 'nothing would run' });
-const FEED_REVIEW = 'A request from the Feed waits for your review: nothing was started and no model has read it. Feed requests never start work on their own.';
-// A Feed request waits for review this long at most; then its text, its link and its Thread go, as when the owner
-// stops taking that site in. What stays is a minimal audit row: when a request was held and why it was removed.
+const REVIEW_KINDS = Object.freeze(['feed', 'comments', 'notifications']);
+const REVIEW_WORDS = Object.freeze({
+    feed: { what: 'request from the Feed', site: 'site' },
+    comments: { what: 'comment', site: 'source' },
+    notifications: { what: 'notification', site: 'source' },
+});
+const reviewKind = (kind) => (REVIEW_KINDS.includes(kind) ? kind : null);
+const REVIEW_TEXT = Object.freeze({
+    feed: 'A request from the Feed waits for your review: nothing was started and no model has read it. Feed requests never start work on their own.',
+    comments: 'A comment waits for your review: nothing was started and no model has read it. Comments never start work on their own.',
+    notifications: 'A notification waits for your review: nothing was started and no model has read it. Notifications never start work on their own.',
+});
+const FEED_REVIEW = REVIEW_TEXT.feed;
+// A held request waits for review this long at most; then its text, its link and its Thread go, as when the owner
+// stops taking that source in. What stays is a minimal audit row: when a request was held and why it was removed.
 const FEED_REVIEW_RETENTION_DAYS = 14;
 const FEED_REVIEW_RETENTION_MS = FEED_REVIEW_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-const FEED_REMOVED = Object.freeze({
-    source_turned_off: 'A request from the Feed was removed unread: you stopped taking that site in.',
-    expired: `A request from the Feed was removed unread after ${FEED_REVIEW_RETENTION_DAYS} days.`,
-});
+const reviewRemoved = (kind, why) => {
+    const w = REVIEW_WORDS[kind] || REVIEW_WORDS.feed;
+    return why === 'expired'
+        ? `A ${w.what} was removed unread after ${FEED_REVIEW_RETENTION_DAYS} days.`
+        : `A ${w.what} was removed unread: you stopped taking that ${w.site} in.`;
+};
 /**
- * The audit row left of a held Feed request once its text is gone: the same shape as any observe record, with no
- * Thread, no Trigger id, no link and no words from the post, only when it was held, when it went and why.
+ * The audit row left of a held request once its text is gone: the same shape as any observe record, with no
+ * Thread, no Trigger id, no link and no words from the request, only when it was held, when it went and why.
  */
 function minimalReview(record, why, at) {
-    const reason = FEED_REMOVED[why] || FEED_REMOVED.source_turned_off;
+    const source = reviewKind(record && record.review && record.review.source) || 'feed';
+    const reason = reviewRemoved(source, why);
     return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
         gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false, scope: null,
         direction: emptyDirection(), rule_assessments: [], would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS },
-        demoted_rules: [], reason, review: { source: 'feed', links: [], removed: why in FEED_REMOVED ? why : 'source_turned_off', removed_at: at } };
+        demoted_rules: [], reason, review: { source, links: [], removed: why === 'expired' ? 'expired' : 'source_turned_off', removed_at: at } };
 }
 const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
@@ -51,15 +66,15 @@ class Engine {
         this.s.observe ||= []; this.s.observe_seq ||= 0; this.s.lane_changes ||= []; this.s.lane_seq ||= 0;
         this.s.reads ||= []; this.s.read_seq ||= 0;
         this.s.review_only ||= {}; this.s.review_until ||= {};
-        for (const [id, t] of Object.entries(this.s.triggers || {})) if (this.s.sources[t.source]?.kind === 'feed') this.s.review_only[id] ||= 'feed';
+        for (const [id, t] of Object.entries(this.s.triggers || {})) { const kind = reviewKind(this.s.sources[t.source]?.kind); if (kind) this.s.review_only[id] ||= kind; }
         // Every held Feed request has an end; one kept before the bound existed gets the full window from now.
         for (const id of Object.keys(this.s.review_only)) if (!Number.isFinite(this.s.review_until[id])) this.s.review_until[id] = this.now + FEED_REVIEW_RETENTION_MS;
         // The held requests this command removed, with why (not stored): service.js trims their SQL audit rows too.
         this.droppedReview = new Map();
     }
-    /** The Trigger ids among these that only the owner may take further (the Feed); no assessor or worker reads them. */
+    /** The Trigger ids among these that only the owner may take further (Feed, comments, notifications); no assessor or worker reads them. */
     reviewOnly(ids) {
-        return ids.filter(id => Object.hasOwn(this.s.review_only, id) || this.s.sources[this.s.triggers[id]?.source]?.kind === 'feed');
+        return ids.filter(id => Object.hasOwn(this.s.review_only, id) || Boolean(reviewKind(this.s.sources[this.s.triggers[id]?.source]?.kind)));
     }
     /**
      * Finish an evaluation that holds a review-only Trigger before any model or worker sees it: an ignore decision and
@@ -67,20 +82,23 @@ class Engine {
      */
     holdForReview(th, thread) {
         const e = th.evaluation;
-        const links = [...new Set(this.reviewOnly(e.ids).map(id => this.s.triggers[id]?.read_pointer).filter(Boolean))];
+        const held = this.reviewOnly(e.ids);
+        const source = reviewKind(this.s.review_only[held[0]] || this.s.sources[this.s.triggers[held[0]]?.source]?.kind) || 'feed';
+        const reason = REVIEW_TEXT[source];
+        const links = [...new Set(held.map(id => this.s.triggers[id]?.read_pointer).filter(Boolean))];
         th.expiries = 0;
         const decision = this.finish(th, 'ignore', { reason: 'review_required' });
         const observe = this.recordObserve({
             thread, mode: 'observe', trigger_ids: e.ids, rule_ids: [],
             gate: { admitted: true, strength: e.strength, basis: e.basis || null, decision: 'review' },
             decision: 'ignore', would_accept: false, scope: null, direction: emptyDirection(), rule_assessments: [],
-            would_do: { action: 'review', summary: FEED_REVIEW }, estimate: { ...NOTHING_RUNS }, demoted_rules: [], reason: FEED_REVIEW,
-            review: { source: 'feed', links },
+            would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS }, demoted_rules: [], reason,
+            review: { source, links },
         });
         return { decision, observe };
     }
     /**
-     * A Feed request's text is kept only while its Source still takes that site in, and never past its review window:
+     * A held request's text is kept only while its Source still takes that scope in, and never past its review window:
      * when the owner turns the Source off, removes it or the site, or the request waited FEED_REVIEW_RETENTION_DAYS,
      * the Trigger goes with its pending places, any work that carries it, its decisions, its Thread and the link in
      * its observe record. What is left is the minimal audit row (minimalReview).
@@ -88,7 +106,7 @@ class Engine {
     dropLapsedReview() {
         const optedIn = (t) => {
             const src = t && this.s.sources[t.source];
-            return !!src && src.kind === 'feed' && src.enabled === true && src.scopes.includes(t.source_scope) && (src.receive_all || []).includes(t.source_scope);
+            return !!src && Boolean(reviewKind(src.kind)) && src.enabled === true && src.scopes.includes(t.source_scope) && (src.receive_all || []).includes(t.source_scope);
         };
         const why = new Map();
         for (const id of Object.keys(this.s.review_only)) {
@@ -218,7 +236,7 @@ class Engine {
     configure({ sources, policy: next }) {
         if (sources) {
             for (const [id, s] of Object.entries(sources)) {
-                assert(/^[a-zA-Z0-9_-]{1,80}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id) && ['chat', 'mail', 'time', 'feed'].includes(s.kind) && Array.isArray(s.scopes) && s.scopes.every(text) && Array.isArray(s.receive_all || []) && (s.receive_all || []).every(x => s.scopes.includes(x)), 'Invalid Source configuration');
+                assert(/^[a-zA-Z0-9_-]{1,80}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id) && ['chat', 'mail', 'time', ...REVIEW_KINDS].includes(s.kind) && Array.isArray(s.scopes) && s.scopes.every(text) && Array.isArray(s.receive_all || []) && (s.receive_all || []).every(x => s.scopes.includes(x)), 'Invalid Source configuration');
                 assert(text(s.self), 'Source needs its own bot identity');
                 assert(typeof s.enabled === 'boolean', 'Source needs enabled flag');
             }
@@ -251,9 +269,9 @@ class Engine {
         if (!source || !source.enabled || !source.scopes.includes(t.source_scope) || t.actor.id === source.self) return { status: 'filtered' };
         if (Object.hasOwn(this.s.triggers, t.id)) return { status: 'duplicate' };
         this.s.triggers[t.id] = copy(t);
-        // The Feed grants no authority: its Triggers are marked for the owner's review for as long as they are kept.
-        const held = source.kind === 'feed';
-        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = this.now + FEED_REVIEW_RETENTION_MS; }
+        // Review-only sources grant no authority: their Triggers stay marked for the owner's review as long as kept.
+        const held = reviewKind(source.kind);
+        if (held) { this.s.review_only[t.id] = held; this.s.review_until[t.id] = this.now + FEED_REVIEW_RETENTION_MS; }
         const reached = new Map();
         for (const key of t.threads) {
             const th = this.thread(key);
@@ -307,7 +325,7 @@ class Engine {
             });
             return null;
         }
-        // A Feed request waits for the owner before any model reads it: no assessment, no routing.
+        // A held request waits for the owner before any model reads it: no assessment, no routing.
         if (this.reviewOnly(ids).length) { this.holdForReview(th, thread); return null; }
         const e = copy(th.evaluation);
         // Explicit candidates go to the deterministic routing port, never the assessor.
@@ -326,7 +344,7 @@ class Engine {
         const th = Object.values(this.s.threads).find(t => t.evaluation?.id === evaluation);
         assert(th, 'Evaluation is no longer current');
         const e = th.evaluation;
-        // An evaluation that holds a Feed request is never decided by an assessment, whatever the answer says.
+        // An evaluation that holds a review-only request is never decided by an assessment, whatever the answer says.
         if (this.reviewOnly(e.ids).length) return this.holdForReview(th, Object.keys(this.s.threads).find(key => this.s.threads[key] === th) || null);
         assert(e.policy_version === this.s.policy.version, 'Policy changed');
         assert(['accept', 'ignore', 'unavailable'].includes(decision), 'Invalid routing decision');
@@ -652,7 +670,7 @@ class Engine {
         const pending = this.s.work.filter(w => !['done', 'dropped'].includes(w.state));
         for (const w of pending) {
             if (!kinds.includes(w.kind) || w.due > this.now || (w.state === 'running' && w.lease_until > this.now)) continue;
-            // Work that would hand a Feed request to the assessor or the router is never handed out: it is held.
+            // Work that would hand a held request to the assessor or the router is never handed out: it is held.
             if (['assess', 'route'].includes(w.kind) && this.reviewOnly((w.payload.triggers || []).map(t => t.id)).length) {
                 const key = Object.keys(this.s.threads).find(k => this.s.threads[k].evaluation?.id === w.payload.evaluation?.id);
                 if (key) this.holdForReview(this.s.threads[key], key);
@@ -725,4 +743,4 @@ class Engine {
         return w;
     }
 }
-module.exports = { Engine, initial, minimalReview, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS, FEED_REVIEW_RETENTION_MS };
+module.exports = { Engine, initial, minimalReview, REPORT_STAGES, MAX_DELIVERY_ATTEMPTS, FEED_REVIEW_RETENTION_MS, REVIEW_KINDS, REVIEW_TEXT, FEED_REVIEW };

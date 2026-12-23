@@ -2,7 +2,7 @@
 const { createHash } = require('node:crypto');
 const { assert, text } = require('./policy');
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-const TOPICS = ['chat.message.created', 'chat.dm.created', 'mail.agent_inbox.received'];
+const TOPICS = ['chat.message.created', 'chat.dm.created', 'mail.agent_inbox.received', 'community.comment.created', 'network.notification.created'];
 // Plugins consume verified Events envelopes only. Source instance bindings are owner configuration, never
 // inferred from arbitrary event text. The cursor and resulting Trigger commit in the same transaction.
 const plugins = {
@@ -42,6 +42,39 @@ const plugins = {
         if (!text(since) || !(Date.parse(c.at) > Date.parse(since))) return null;
         const words = [c.title, c.text].map(x => String(x || '').trim()).filter(Boolean).join('\n');
         return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(/^https:\/\//.test(c.url || '') ? { pointer: c.url } : {}) };
+    },
+    // A Community comment is a request to review, never an order. The Events payload carries ids, visibility, the
+    // author and the public URL, never the comment body; the owner reviews it from the linked thread. Scope is
+    // comments:<service> (the service whose item the thread belongs to), and the site must be taken in (receive_all).
+    comments(event, source) {
+        if (event.event_type !== 'community.comment.created') return null;
+        const p = event.payload || {}, ref = p.ref || {}, scope = `comments:${ref.service}`;
+        if (!/^[a-z][a-z0-9-]{1,39}$/.test(String(ref.service || '')) || !source.scopes.includes(scope) || !(source.receive_all || []).includes(scope)) return null;
+        if (!['public', 'locked'].includes(p.visibility) || !/^\d{1,15}$/.test(String(p.comment_id == null ? '' : p.comment_id))) return null;
+        if (typeof p.thread_access_id !== 'string' || !/^cth_[A-Za-z0-9_-]{22}$/.test(p.thread_access_id)) return null;
+        const author = p.author && p.author.type === 'user' ? p.author.id : null;
+        if (!/^usr_[A-Za-z0-9]{6,40}$/.test(author || '')) return null;
+        const where = [ref.service, ref.type, String(ref.id || '').slice(0, 100)].filter(Boolean).join(' ');
+        const url = typeof p.url === 'string' && /^https:\/\//.test(p.url) ? p.url : `https://openvibe.community/c/${encodeURIComponent(p.thread_access_id)}`;
+        return { event_id: `comment:${p.comment_id}`, scope, thread: p.thread_access_id, actor: author, kind: 'person', address: 'none',
+            text: `A new comment on ${where || 'an OpenVibe item'}. Open the comment to read it.`, pointer: url };
+    },
+    // A Network notification is a request to review for its recipient, never an order. The event carries only badge
+    // facts (id, type, category, service), never the notification's title, message or link, so the Trigger holds those
+    // facts and the recipient's notifications page. Scope is notifications:<category>; the recipient must be the Source's
+    // owner (stamped by service.js from the signed-in owner), so one person's notifications never become another's request.
+    notifications(event, source) {
+        if (event.event_type !== 'network.notification.created') return null;
+        const p = event.payload || {}, who = event.subject && event.subject.type === 'user' ? event.subject.id : null;
+        if (!/^usr_[A-Za-z0-9]{6,40}$/.test(who || '') || who !== source.owner_subject) return null;
+        const category = String(p.category || ''), scope = `notifications:${category}`;
+        if (!/^[a-z][a-z0-9_]{1,31}$/.test(category) || !source.scopes.includes(scope) || !(source.receive_all || []).includes(scope)) return null;
+        if (typeof p.notification_id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(p.notification_id)) return null;
+        const type = /^[A-Z][A-Z0-9_]{1,63}$/.test(String(p.type || '')) ? String(p.type) : 'GENERIC';
+        const service = /^[a-z][a-z0-9-]{1,39}$/.test(String(p.service || '')) ? String(p.service) : '';
+        return { event_id: `notification:${p.notification_id}`, scope, thread: p.notification_id, actor: who, kind: 'person', address: 'none',
+            text: `A ${type} notification${service ? ` from ${service}` : ''} (${category}). Open your notifications to read it.`,
+            pointer: `https://openvibe.network/notifications#${encodeURIComponent(p.notification_id)}` };
     },
     time(event, source) {
         if (event.event_type !== 'actor.fabric.time' || !source.scopes.includes(event.payload.scope)) return null;
