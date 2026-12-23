@@ -26,6 +26,20 @@ const LETTERS = 'ABCDEF';
 const jsonOf = (v) => { if (v == null) return null; if (typeof v !== 'string') return v; try { return JSON.parse(v); } catch { return null; } };
 const ms = (a, b) => { const x = Date.parse(a), y = Date.parse(b); return Number.isFinite(x) && Number.isFinite(y) ? Math.max(0, y - x) : null; };
 
+/** The best of the scores { task_id: { score } }: the winner, and a tie when the top two are within 0.05. */
+function rank(scores) {
+    const ranked = Object.entries(scores).sort((a, b) => b[1].score - a[1].score);
+    return { winner: ranked.length ? ranked[0][0] : null, tie: ranked.length > 1 && Math.abs(ranked[0][1].score - ranked[1][1].score) < 0.05 };
+}
+
+/** A grading as it counts now: one stored before unfinished hand-offs were left out (the previous release) may score
+ *  one, or make it the best; that score is dropped and the best is read again from the answers that finished. */
+function gradingOf(judged, unfinished) {
+    if (!judged || !judged.scores || !Object.keys(judged.scores).some((id) => unfinished.has(id))) return judged;
+    const scores = Object.fromEntries(Object.entries(judged.scores).filter(([id]) => !unfinished.has(id)));
+    return { ...judged, scores, ...rank(scores) };
+}
+
 function createComparisons({ s, config, engine, models = null, log = console }) {
     async function create({ principal, task, engines, personToken = null, timezone = null }) {
         const text = String(task || '').trim();
@@ -84,9 +98,8 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
                 const d = await models.decide({ input, questions, kind: 'grading', model: 'auto' });
                 const scores = {};
                 answered.forEach((x, i) => { const a = d.answers && d.answers[`a${i}`]; if (a) scores[x.task_id] = { score: Math.round(Number(a.score) * 1000) / 1000, confidence: Number(a.confidence) || null }; });
-                const ranked = Object.entries(scores).sort((a, b) => b[1].score - a[1].score);
                 const r = d.receipt || {};
-                judged = { state: 'judged', scores, winner: ranked.length ? ranked[0][0] : null, tie: ranked.length > 1 && Math.abs(ranked[0][1].score - ranked[1][1].score) < 0.05,
+                judged = { state: 'judged', scores, ...rank(scores),
                     by: [r.provider, r.model].filter(Boolean).join('/') || 'decisions', calibrated: Boolean(d.calibrated), cost_usd: Number(r.cost_usd) || 0, out_of: RUBRIC.length - 1, rubric: RUBRIC };
             } catch (err) {
                 log.warn('[Actor] comparison judge:', (err && err.message) || err);
@@ -105,6 +118,7 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
         let judged = jsonOf(row.judged);
         const done = sides.length > 0 && sides.every((x) => TERMINAL.has(x.state));
         if (done && !judged) judged = await judge(row, sides) || { state: 'judging' };
+        judged = gradingOf(judged, new Set(sides.filter((x) => x.unfinished).map((x) => x.task_id)));
         if (judged && judged.scores) for (const x of sides) if (judged.scores[x.task_id]) { x.score = judged.scores[x.task_id].score; x.won = judged.winner === x.task_id && !judged.tie; }
         return { id: row.id, task: row.task, engines: jsonOf(row.engines), done, sides, judged: judged || null, created_at: new Date(row.created_at).toISOString(),
             url: `${String(config.baseUrl || '').replace(/\/+$/, '')}/compare/${row.id}` };
@@ -122,12 +136,14 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
             FROM actor_comparisons c JOIN tasks t ON t.comparison_id = c.id
             WHERE c.judged_at IS NOT NULL${requester ? ' AND c.requester = $2' : ''} ORDER BY c.judged_at DESC LIMIT $1`, requester ? [limit * MAX, requester] : [limit * MAX]);
         const by = new Map();
+        const open = new Map();   // per comparison: its sides that are unfinished hand-offs
+        for (const r of rows) if (r.unfinished === true) open.set(r.id, (open.get(r.id) || new Set()).add(r.task_id));
         for (const r of rows) {
             const e = jsonOf(r.engine);
             const k = keyOf(e);
             if (!by.has(k)) by.set(k, { engine: e, label: label(e), runs: 0, finished: 0, wins: 0, scores: [], seconds: [], costs: [] });
             const b = by.get(k);
-            const j = jsonOf(r.judged) || {};
+            const j = gradingOf(jsonOf(r.judged), open.get(r.id) || new Set()) || {};
             b.runs += 1;
             const ended = r.state === 'succeeded' && r.unfinished !== true;   // an unfinished Codes hand-off did not finish
             if (ended) b.finished += 1;

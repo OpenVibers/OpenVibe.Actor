@@ -67,9 +67,11 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
         assert.ok(yes.status < 400, yes.text);
         codesCalls = 0;
         graded.length = 0;
+        let handed = null;   // the comparison whose coding way handed on: { cmp, coding, model }
 
         await check('the ways page: a side Actor did not see end says "Not finished" with its follow link, and is not graded', async () => {
             const [cmp, [coding, model]] = await compare();
+            handed = { cmp, coding, model };
             assert.deepStrictEqual([coding.state, coding.result.unfinished, model.result.unfinished], ['succeeded', true, undefined], coding.error_detail || coding.error_code);
             assert.strictEqual(codesCalls, 1, 'one hand-off');
             const got = (await t.get(`/api/v1/comparisons/${cmp.id}`, { as: person })).json();
@@ -94,6 +96,25 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             const model = b.engines.find((x) => x.engine && x.engine.kind === 'model');
             assert.deepStrictEqual([coding.runs, coding.finished], [2, 1], 'the asking run ended; the hand-off did not');
             assert.deepStrictEqual([model.runs, model.finished], [2, 2]);
+        });
+
+        await check('a grading the previous release stored (it scored the hand-off line and made it best) shows no score, no "Best" and counts nowhere', async () => {
+            const board = async () => (await t.get('/api/v1/engines/leaderboard?mine=1', { as: person })).json().engines;
+            const before = await board();
+            const { cmp, coding, model } = handed;
+            // What the release running now writes: every succeeded side with an answer is graded, the hand-off line too.
+            const now = (await t.get(`/api/v1/comparisons/${cmp.id}`, { as: person })).json().judged;
+            assert.deepStrictEqual(Object.keys(now.scores), [model.id]);
+            const old = { ...now, scores: { ...now.scores, [coding.id]: { score: 3.9, confidence: 0.9 } }, winner: coding.id, tie: false };
+            await t.ctx.s.db.query('UPDATE actor_comparisons SET judged = $2::jsonb WHERE id = $1', [cmp.id, JSON.stringify(old)]);
+            const got = (await t.get(`/api/v1/comparisons/${cmp.id}`, { as: person })).json();
+            const side = got.sides.find((x) => x.task_id === coding.id);
+            assert.deepStrictEqual([side.unfinished, side.score, side.won], [true, undefined, undefined], 'no score, never the best');
+            assert.deepStrictEqual([got.judged.winner, Object.keys(got.judged.scores), got.sides.find((x) => x.task_id === model.id).won], [model.id, [model.id], true], 'the best is read again from the answers that finished');
+            const page = (await t.get(`/compare/${cmp.id}`, { as: person })).text;
+            const card = /<article class="cmp-side[^"]*is-unfinished">[\s\S]*?<\/article>/.exec(page)[0];
+            assert.ok(!/is-best|cmp-best|cmp-score/.test(card), card);
+            assert.deepStrictEqual(await board(), before, 'its old score and win count nowhere');
         });
 
         await check('the two-runs page: "Not finished" with its follow link, and the state in words', async () => {
