@@ -203,7 +203,10 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (sends) seen.delivery = 'unknown';
         // A start that throws (a timeout, a dropped connection) may still have reached Codes: the delivery stays unknown.
         const started = await call('POST', '/tasks', subject, { body: { repo, prompt, ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
-        if (sends) seen.delivery = started.ok && started.data && started.data.task && TASK_ID.test(String(started.data.task.id)) ? 'delivered' : started.status >= 400 && started.status < 500 ? 'refused' : 'unknown';
+        // A repeated start (the same Actor task id, e.g. a resumed task) answers with the task the first start made
+        // (created: false), whose prompt may hold an older note or none: that is not proof this note reached Codes.
+        const made = started.ok && started.data && started.data.task && TASK_ID.test(String(started.data.task.id));
+        if (sends) seen.delivery = made ? (started.data.created === false ? 'unknown' : 'delivered') : started.status >= 400 && started.status < 500 ? 'refused' : 'unknown';
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
         }

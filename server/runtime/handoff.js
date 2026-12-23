@@ -20,7 +20,8 @@
  * the content or input of a private result or an action (the person's computer, files, mail, memory, a send: only
  * its evidence id and tool, an opaque handle Actor keeps), anything secret-shaped (openvibe-sdk/redact) and the
  * model's draft. Once the run has read anything private or acted, the model's own words that could repeat it stay
- * with Actor too: the plan's goals, the next step and every query written after the first private result.
+ * with Actor too: the plan's goals, the next step, and the query and sources of every read after the first private
+ * result (a page's address is the model's words; a search's results answer its query).
  *
  * Actions keep their explicit confirmation: an action that started and never confirmed is named as not known, never
  * to be done by the next engine (only the person decides, on Actor, as the resume card asks them); an action that ran
@@ -105,13 +106,17 @@ function fromCheckpoint(snap, { because = '' } = {}) {
             unverified.push({ id: e.id, tool });
             continue;
         }
+        // A read made after the run saw something private may repeat it, in its query and in its sources alike (a page's
+        // address is the model's own words, and a search's results answer its query): both stay here, only its id goes.
+        if (privateSeen) {
+            queriesWithheld += 1;
+            proof.push({ id: e.id, tool, input: '', sources: [] });
+            continue;
+        }
         const sources = (Array.isArray(e.sources) ? e.sources : [])
             .map((s) => s && s.url).filter((u) => typeof u === 'string' && /^https?:\/\//.test(u))
             .slice(0, 4).map((u) => safe(u, 300));
-        // A query written after the run read something private may repeat it: the query stays here, its sources go.
-        let input = '';
-        if (privateSeen) { if (inputOf(e.input)) queriesWithheld += 1; } else input = safe(inputOf(e.input), 160);
-        proof.push({ id: e.id, tool, input, sources });
+        proof.push({ id: e.id, tool, input: safe(inputOf(e.input), 160), sources });
     }
     const unresolved = [...new Set((Array.isArray(snap.acting) ? snap.acting : []).filter((a) => a && a.tool).map((a) => clip(a.tool, 60)))];
     if (unresolved.length) privateSeen = true;
@@ -164,7 +169,7 @@ function render(note, take) {
     const kept = [];
     if (note.planWithheld) kept.push('its plan');
     if (note.nextWithheld) kept.push('its next step');
-    if (note.queriesWithheld) kept.push(plural(note.queriesWithheld, 'query', 'queries'));
+    if (note.queriesWithheld) kept.push(`the query and sources of ${plural(note.queriesWithheld, 'later result')}`);
     if (kept.length) lines.push(`- Kept with Actor because the run read private things or acted: ${kept.join(', ')}.`);
     const left = omittedOf(note, take);
     const out = [];

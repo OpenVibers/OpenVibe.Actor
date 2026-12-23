@@ -83,6 +83,12 @@ function floorOf(row) {
     } catch { stored = []; }
     let payload = null;
     try { payload = typeof row.payload === 'string' ? JSON.parse(row.payload || '{}') : row.payload; } catch { payload = null; }
+    // A frozen hand-off note rides beside the work (engine.js askBeforeCodesTask) but is never part of what was decided:
+    // its words (a public query about deleting a branch) must not add a floor the ask itself never had.
+    if (payload && typeof payload === 'object' && !Array.isArray(payload) && 'handoff_note' in payload) {
+        payload = { ...payload };
+        delete payload.handoff_note;
+    }
     // What the request stored, what its words say, and a command that deletes by its argv (rm, shred …).
     const argvDeletes = payload && Array.isArray(payload.argv) && require('./actions').deletes(payload.argv);
     const floor = new Set([...stored, ...levels.classify({ summary: row.summary, payload }), ...(argvDeletes ? ['delete'] : [])]);

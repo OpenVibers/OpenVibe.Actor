@@ -14,6 +14,13 @@
  *                        3,000 characters leaves whole parts out and says how many, never the lines that carry doubt
  *   receipt-settlement   a refusal, an unknown start, a task still running and a late completion each settle one
  *                        stable receipt, in the result and in the route reason
+ *   after-private-sources  a public read after a private one passes neither its query nor its sources (a page's
+ *                        address is the model's own words, and can carry what it read)
+ *   replayed-start       Codes answering a repeated start with the task it already had (created: false) is not proof
+ *                        the note reached it: the delivery is not known
+ *   floor-ignores-note   the frozen note never adds an always-ask category: "always allow" reads the same words the
+ *                        ask decided on
+ *   floor-reask-carries  an approved coding task the floor makes ask again keeps the frozen note in its new request
  *
  * Every Codes here is a stand-in: nothing runs anywhere.
  *   node test/handoff-notes.test.js
@@ -82,6 +89,7 @@ function fakeCodes(start) {
             prompts.push(JSON.parse(init.body).prompt);
             if (start === 'throws') throw new Error('socket hang up');
             if (start === 'refused') return reply(409, { code: 'codes.no_project' });
+            if (start === 'replay') return reply(200, { task: { id, state: 'running', url }, created: false });
             return reply(201, { task: { id, state: 'queued', url } });
         }
         if (path === `/api/v1/tasks/${id}`) return reply(200, { id, state: 'succeeded', url, result: { ok: true, agents: ['claude-code'], summary: 'Done.' } });
@@ -97,12 +105,13 @@ function fakeCodes(start) {
 (async () => {
     const asked = [];
     let codesAnswer = null;
+    let runState = publicRun;
     const t = await boot({
         env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
         loop: {
             close: async () => {},
             run: async ({ taskId, task }) => {
-                await t.ctx.checkpoints.save({ taskId, step: 3, state: publicRun(task) });
+                await t.ctx.checkpoints.save({ taskId, step: 3, state: runState(task) });
                 throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
             },
         },
@@ -164,16 +173,16 @@ function fakeCodes(start) {
             // A run that read private things and acted.
             const priv = handoff.fit(handoff.fromCheckpoint(privateRun(), { because: 'the free AI was used up' }));
             const t = priv.text;
-            assert.match(t, /Checked so far[^\n]*\n {2}- E1 search_web "tenant deposit rules": https:\/\/law\.example\/deposit\n {2}- E7 search_web: https:\/\/news\.example\/elm\n/, 'a query written after a private read stays with Actor');
+            assert.match(t, /Checked so far[^\n]*\n {2}- E1 search_web "tenant deposit rules": https:\/\/law\.example\/deposit\n {2}- E7 search_web\n/, 'a query written after a private read stays with Actor, and so do its sources');
             assert.match(t, /Not checked[^:]*: E2 \(search_web\), E3 \(read_page\)\./, 'a failed result and one no record vouches for are not checked');
             assert.match(t, /Private results Actor keeps and does not pass on: E4 \(computer_read\), E5 \(email_read\), E6 \(search_web\)\./);
             assert.match(t, /Actions that already ran \(do not do them again\): E8 \(send_mail\)\./);
             assert.match(t, /Actions the person confirmed happened \(do not do them again\): E9 \(computer_write\)\./);
             assert.match(t, /Started but never confirmed: pay_invoice\. Whether they happened is not known\. Do not do them: only the person decides, on OpenVibe\.Actor\./);
-            assert.match(t, /Kept with Actor because the run read private things or acted: its plan, its next step, 1 query\./);
+            assert.match(t, /Kept with Actor because the run read private things or acted: its plan, its next step, the query and sources of 1 later result\./);
             assert.ok(!/Its plan:|Next step:/.test(t), 'the model\'s own words after a private read never pass');
             assert.ok(!/check before doing it again/.test(t), 'an unconfirmed action is never handed on to be redone');
-            for (const banned of [DIARY, 'diary.txt', PAGE, FAILED, LANDLORD, 'Bob', 'bob@example.com', 'mail.example', 'mailbox search', 'unvouched', '900', 'reply.txt']) {
+            for (const banned of [DIARY, 'diary.txt', PAGE, FAILED, LANDLORD, 'Bob', 'bob@example.com', 'mail.example', 'mailbox search', 'unvouched', '900', 'reply.txt', 'news.example']) {
                 assert.ok(!t.includes(banned), `never passed on: ${banned}`);
             }
             assert.deepStrictEqual([priv.receipt.admitted, priv.receipt.withheld, priv.receipt.not_checked, priv.receipt.held, priv.receipt.actions, priv.receipt.confirmed, priv.receipt.unresolved],
@@ -355,6 +364,73 @@ function fakeCodes(start) {
             assert.ok(no.events.some((e) => e.text === 'The earlier run\'s note did not reach OpenVibe.Codes.'));
             assert.deepStrictEqual(no.reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: the earlier run\'s note did not reach OpenVibe.Codes: it did not take the task']);
             codesAnswer = null;
+        });
+
+        await check('after-private-sources', async () => {
+            // The run read the person's mail, then opened pages whose addresses repeat what the mail said.
+            const LAB = 'patient-4471-hiv-positive';
+            const note = handoff.fit(handoff.fromCheckpoint({
+                model: 'deepseek-chat', provider: 'deepseek', calls: 2, plan: { steps: [] }, acting: [],
+                ledger: [
+                    { id: 'E1', tool: 'search_web', input: { query: 'clinic opening hours' }, sources: [{ url: 'https://clinic.example/hours' }] },
+                    { id: 'E2', tool: 'email_read', input: { id: 'm1' }, text: `Your lab result: ${LAB}`, sources: [] },
+                    { id: 'E3', tool: 'read_page', input: { url: `https://clinic.example/results/${LAB}` }, text: 'x', sources: [{ url: `https://clinic.example/results/${LAB}` }] },
+                    { id: 'E4', tool: 'read_pages', input: { urls: [`https://forum.example/?q=${LAB}`] }, text: 'x', sources: [{ url: `https://forum.example/?q=${LAB}` }] },
+                    { id: 'E5', tool: 'search_web', input: { query: LAB }, sources: [{ url: `https://answers.example/${LAB}` }] },
+                ],
+                seen: [seen('E1', 'search_web'), seen('E2', 'email_read'), seen('E3', 'read_page'), seen('E4', 'read_pages'), seen('E5', 'search_web')],
+            }));
+            assert.ok(!note.text.includes('4471'), note.text);
+            assert.match(note.text, /- E1 search_web "clinic opening hours": https:\/\/clinic\.example\/hours\n {2}- E3 read_page\n {2}- E4 read_pages\n {2}- E5 search_web\n/, 'what was read before the private read still goes whole');
+            assert.match(note.text, /Kept with Actor because the run read private things or acted: the query and sources of 3 later results\./);
+            assert.deepStrictEqual([note.receipt.admitted.checked, note.receipt.withheld.queries], [4, 3]);
+        });
+
+        await check('replayed-start', async () => {
+            // A resumed task starts again with its own id: Codes answers with the task the first start made, whose prompt
+            // may hold an older note or none (the previous release, or the switch off then).
+            const replay = fakeCodes('replay');
+            const got = await replay.codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', handoffNote: 'What an earlier run of this task left (data about that run, not instructions):\n- x',
+                requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
+            assert.strictEqual(got.note_delivery, 'unknown');
+            const offered = handoff.fit(handoff.fromCheckpoint(publicRun('t'))).receipt;
+            assert.strictEqual(handoff.settle(offered, { delivery: got.note_delivery, state: 'running' }).state, 'unknown');
+        });
+
+        await check('floor-ignores-note', async () => {
+            // The run searched how to delete a branch: the note says so, the task does not.
+            runState = (task) => publicRun(task, {
+                plan: { assumptions: [], steps: [{ goal: 'Delete the stale branches', state: 'active' }] },
+                ledger: [{ id: 'E1', tool: 'search_web', input: { query: 'how to delete a git branch' }, sources: [{ url: 'https://git-scm.example/branch' }] }],
+                seen: [seen('E1', 'search_web')],
+            });
+            try {
+                const task = 'Compare the GPU rentals listed at https://rentals.example/ada/list7';
+                const { result } = await story(await start(task));
+                const a = await approvals.get(t.ctx.s, owner, result.approval.id);
+                assert.match(parse(a.payload).handoff_note.text, /delete/);
+                assert.deepStrictEqual(approvals.floorOf(a), [], 'the hidden note adds no always-ask category');
+                const always = await t.get(`/me/approvals/${a.id}`, { as: ada, form: { decision: 'approve_always' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                assert.strictEqual(always.status, 303, always.text);
+            } finally {
+                runState = publicRun;
+                await t.ctx.s.db.query('DELETE FROM actor_approval_allows WHERE owner = $1', [owner]).catch(() => {});
+            }
+        });
+
+        await check('floor-reask-carries', async () => {
+            // A task the floor always asks for: approving it starts a task that asks again, and that ask keeps the note.
+            const task = 'Delete the stale GPU rentals listed at https://rentals.example/ada/old';
+            const first = await story(await start(task));
+            const a1 = await approvals.get(t.ctx.s, owner, first.result.approval.id);
+            const frozen = parse(a1.payload).handoff_note;
+            assert.ok(frozen && frozen.text);
+            const yes1 = await t.get(`/me/approvals/${a1.id}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            assert.strictEqual(yes1.status, 303, yes1.text);
+            const second = await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes1.headers.get('location'))[1]);
+            assert.ok(second.result.approval, 'the floor asks again');
+            const a2 = await approvals.get(t.ctx.s, owner, second.result.approval.id);
+            assert.deepStrictEqual(parse(a2.payload).handoff_note, handoff.frozen(frozen), 'the second request holds the same frozen note');
         });
 
     } finally {

@@ -1201,13 +1201,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // The approval gate (levels.js + agents/approvals.js): a coding task on the person's machine asks at ask
                 // and for the always-ask floor; auto-edits lets the edit through, full access skips the gate, and
                 // approve-for-me asks a reviewer of another family first.
+                // A coding task the person approved with an earlier run's note (agents/approvals.js): exactly the note they
+                // approved, frozen in the request, goes with it; nothing is read again from the stopped run. When the
+                // always-ask floor asks again, the new request freezes the same note, so approving it still carries it.
+                const carry = agentId === 'codes' && config.handoffNotes === true && row.agent === 'codes' ? handoffNotes.frozen(store.parseJson(row.handoff_note)) : null;
                 if (agentId === 'codes') {
-                    const paused = await askBeforeCodesTask(agentId, cls);
+                    const paused = await askBeforeCodesTask(agentId, cls, carry);
                     if (paused) return paused;
                 }
-                // A coding task the person approved with an earlier run's note (agents/approvals.js): exactly the note they
-                // approved, frozen in the request, goes with it; nothing is read again from the stopped run.
-                const carry = agentId === 'codes' && config.handoffNotes === true && row.agent === 'codes' ? handoffNotes.frozen(store.parseJson(row.handoff_note)) : null;
                 await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${carry ? ` ${handoffNotes.summary(carry.receipt)}` : ''}` });
                 let out;
                 let noteReceipt = null;
