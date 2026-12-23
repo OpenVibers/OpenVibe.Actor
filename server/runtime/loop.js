@@ -45,6 +45,7 @@ const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
+const { RECEIPT_CALL } = require('./models');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
 const MAX_ANSWER_TOKENS = 5000;
@@ -565,6 +566,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.family = r.family;
         state.provider = r.provider;
         state.offer = r.offer || null;
+        // This call's note on the task's receipt (runtime/models.js), so a check that turns its answer down marks it.
+        state.lastCall = (r[RECEIPT_CALL] && typeof r[RECEIPT_CALL] === 'object') ? r[RECEIPT_CALL] : null;
         state.calls += 1;
         return r;
     }
@@ -1570,6 +1573,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function revise(prev, claims) {
         const state = prev.state;
         if (!state || !state.ctx) return prev;
+        checkTurnedDown(state);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return prev;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
@@ -1602,6 +1606,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
     }
 
+    /** The call whose answer the check turned down says so on the task's receipt: that call, not the next one. */
+    function checkTurnedDown(state) {
+        if (state.lastCall && !state.lastCall.failed) state.lastCall.ended = 'failed_check';
+    }
+
     /**
      * A failed check's escalation (stage V2-8): one tier up for the same step, never the identical call. The engine
      * calls this once before its normal revision passes; the caps live in brain/escalate.js (one per step, two per
@@ -1610,6 +1619,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function escalate(prev, claims) {
         const state = prev && prev.state;
         if (!state || !state.ctx || !state.brain) return null;
+        checkTurnedDown(state);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return null;
         if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
@@ -1620,10 +1630,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             triedTiers: state.brain.triedTiers, triedTools: state.brain.triedTools,
         });
         if (!esc || esc.kind !== 'model') return null;
+        // The step-up says why the call before it ended (plan 249): the check turned that model's answer down.
+        const from = state.model ? ` from ${clip(state.model, 120)}` : '';
         state.tier = esc.tier;
         state.brain.triedTiers.push(esc.tier);
         await state.brain.escalations.span(ctx.trace, esc, { step: state.calls, name: state.model || 'escalation', date: () => new Date(now()).toISOString() });
-        await ctx.emit({ step: 'escalation', text: esc.text });
+        await ctx.emit({ step: 'escalation', text: `The check turned down the answer${from}. ${esc.text}` });
         return await revise(prev, claims);
     }
 

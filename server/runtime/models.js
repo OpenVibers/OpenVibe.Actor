@@ -118,6 +118,31 @@ function reasoningAteAnswer(r) {
     return !String(r.text || '').trim();
 }
 
+/**
+ * Why one model call ended, on the task's receipt (plan 249, "Preserve task evidence when switching models"), so a
+ * switch of model or rung says why the call before it stopped. A call that answered: `tool_calls`, `answered`,
+ * `refused` (an explicit refusal or the provider's content filter), `cut` (it ran out of room before any answer) or
+ * `no_answer`. A call that threw: `unavailable` (a rate limit, an outage, the spent free allowance: another road may
+ * answer), `refused`, `cancelled` or `error`. The loop marks a call whose answer the check turned down `failed_check`.
+ * Only these words go on the receipt, never the provider's message.
+ */
+const RECEIPT_CALL = Symbol.for('openvibe.actor.receipt-call');
+function endOfCall(r) {
+    if (Array.isArray(r.toolCalls) && r.toolCalls.length) return 'tool_calls';
+    const refusal = r.message && r.message.refusal;
+    if (r.finish === 'content_filter' || (typeof refusal === 'string' && refusal.trim())) return 'refused';
+    if (String(r.text || '').trim()) return 'answered';
+    return r.finish === 'length' ? 'cut' : 'no_answer';
+}
+const OUTAGE_CODES = ['actor.provider.rate_limited', 'actor.provider.unreachable', 'ai.model_unavailable'];
+function endOfFailure(err, signal) {
+    const code = String((err && err.code) || ''), upstream = String((err && err.upstreamCode) || ''), status = Number(err && err.status) || 0;
+    if ((signal && signal.aborted) || (err && err.name === 'AbortError') || code === 'actor.task.cancelled') return 'cancelled';
+    if (code === 'actor.provider.refused' || status === 451 || /content[_-]?filter|refus/.test(upstream)) return 'refused';
+    if (allowanceSpent(err) || status === 429 || status >= 500 || OUTAGE_CODES.includes(code) || OUTAGE_CODES.includes(upstream)) return 'unavailable';
+    return 'error';
+}
+
 /** An answer worth giving: a tool call, or text that is neither blank nor a refusal (nor cut by a content filter). */
 function usableAnswer(r) {
     if (!r) return false;
@@ -387,16 +412,36 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
      * notes nothing, and a note never delays or fails a call.
      */
     const PROVIDER_RE = /^[a-z][a-z0-9_-]{0,40}$/;
-    function noteReceipt(r, rung, provider, at) {
+    const TIER_RE = /^[a-z][a-z0-9_-]{0,20}$/;
+    // Each note also says the call's tier and why it ended (plan 249, endOfCall/endOfFailure), and the answer carries
+    // its own note (RECEIPT_CALL), so the loop can mark the call whose answer the check turned down.
+    function noteReceipt(r, rung, provider, at, tier = null) {
         const m = currentMetering();
         if (!m || !Array.isArray(m.receipt) || !r) return;
         try {
             const u = r.usage || {};
             const tokens = Math.max(0, Math.round(Number(u.input) || 0)) + Math.max(0, Math.round(Number(u.output) || 0));
             const p = String(provider || '').toLowerCase();
-            m.receipt.push({
+            const entry = {
                 rung, provider: PROVIDER_RE.test(p) ? p : null, model: String(r.resolved_model || r.model || '').slice(0, 200),
                 tokens, usd: Math.max(0, Number(r.cost_usd) || 0), ms: Math.max(0, now() - at),
+                tier: TIER_RE.test(String(tier || '')) ? tier : null, ended: endOfCall(r),
+            };
+            m.receipt.push(entry);
+            r[RECEIPT_CALL] = entry;
+            if (m.receipt.length > 500) m.receipt.shift();
+        } catch { /* a receipt never fails a call */ }
+    }
+
+    /** A call that threw is noted too, with why it ended; it took nothing the receipt's totals count (receiptOf). */
+    function noteFailed(err, signal, rung, provider, model, at, tier) {
+        const m = currentMetering();
+        if (!m || !Array.isArray(m.receipt)) return;
+        try {
+            const p = String(provider || '').toLowerCase();
+            m.receipt.push({
+                rung, provider: PROVIDER_RE.test(p) ? p : null, model: String(model || '').slice(0, 200), tokens: 0, usd: 0,
+                ms: Math.max(0, now() - at), tier: TIER_RE.test(String(tier || '')) ? tier : null, ended: endOfFailure(err, signal), failed: true,
             });
             if (m.receipt.length > 500) m.receipt.shift();
         } catch { /* a receipt never fails a call */ }
@@ -957,10 +1002,11 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 r = await chatViaAi({ choice, messages, tools, json, maxTokens, signal, onDelta: watchFirstToken(call, onDelta), policy: policyOf });
             } catch (err) {
                 failMetered(call, err, signal);
+                noteFailed(err, signal, choice.provider === 'link' ? 'machine' : 'key', choice.provider === 'link' ? 'machine' : choice.provider, choice.model, callAt, tier);
                 throw err;
             }
             endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
-            noteReceipt(r, choice.provider === 'link' ? 'machine' : 'key', choice.provider === 'link' ? 'machine' : choice.provider, callAt);
+            noteReceipt(r, choice.provider === 'link' ? 'machine' : 'key', choice.provider === 'link' ? 'machine' : choice.provider, callAt, tier);
             return { ...r, tier, provider: AI_PROVIDER, family: AI_PROVIDER, latency_class: null };
         }
         // The router (the AI layer): the tier names a policy on AI and the person's allowance pays. No provider key.
@@ -981,14 +1027,16 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 // instead, once, before the run fails. A provider key first; their own computer (link) after.
                 const automatic = autoRoute(tier, choice, routerModel(tier));
                 const own = automatic && allowanceSpent(err) && !(signal && signal.aborted) ? await ownKeyFor(args.subject) : null;
+                noteFailed(err, signal, 'allowance', null, args.target || (choice && choice.model) || routerModel(tier), callAt, tier);
                 if (own) {
                     try {
                         r = await chatViaAi({ choice: { provider: own.provider, subject: own.subject, model: null }, messages, tools, json, maxTokens, signal, onDelta: args.onDelta, policy: policyOf });
                         endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
-                        noteReceipt(r, own.provider === 'link' ? 'machine' : 'key', own.provider === 'link' ? 'machine' : own.provider, callAt);
+                        noteReceipt(r, own.provider === 'link' ? 'machine' : 'key', own.provider === 'link' ? 'machine' : own.provider, callAt, tier);
                         return { ...r, tier, provider: AI_PROVIDER, family: AI_PROVIDER, own_key: own.provider };
                     } catch (err2) {
                         failMetered(call, err2, signal);
+                        noteFailed(err2, signal, own.provider === 'link' ? 'machine' : 'key', own.provider === 'link' ? 'machine' : own.provider, null, callAt, tier);
                         throw err2;
                     }
                 }
@@ -996,7 +1044,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 throw err;
             }
             endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd });
-            noteReceipt(r, 'allowance', null, callAt);
+            noteReceipt(r, 'allowance', null, callAt, tier);
             return { ...r, tier, provider: AI_PROVIDER, family: AI_PROVIDER };
         }
         await warm();
@@ -1021,11 +1069,12 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 r = await client({ messages, tools, json, maxTokens: allowance, signal, onDelta: watchFirstToken(call, onDelta) });
             } catch (err) {
                 failMetered(call, err, signal);
+                noteFailed(err, signal, 'allowance', d.provider, d.model, at, tier);
                 throw err;
             }
             endMetered(call, { usage: r.usage, toolCalls: r.toolCalls, taskEnd: end && !reasoningAteAnswer(r) });
             const priced = { ...r, cost_usd: r.cost_usd || priceUsage(d.rates, r.usage || {}), tier, provider: d.provider, family: d.family };
-            noteReceipt(priced, 'allowance', d.provider, at);
+            noteReceipt(priced, 'allowance', d.provider, at, tier);
             return priced;
         };
         const first = await once(maxTokens, callAt, taskEnd);
@@ -1113,4 +1162,4 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     };
 }
 
-module.exports = { connect, createModels, reasoningAteAnswer, usableAnswer, answerRoomFor, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };
+module.exports = { connect, createModels, reasoningAteAnswer, usableAnswer, endOfCall, endOfFailure, RECEIPT_CALL, answerRoomFor, MAX_ALLOWANCE, ANSWER_ROOM, ModelError, parsePin, PREFERRED, PREFERRED_CHECKED, TIERS, PROVIDERS, AI_PROVIDER, LATENCY_CLASSES };

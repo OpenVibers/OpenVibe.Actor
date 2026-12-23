@@ -79,13 +79,20 @@ function parseTurnTools(value) {
 
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
- * (allowance, key, machine), and the model that wrote the answer (the last call that named one).
+ * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
+ * counts in none of them. `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model, rung
+ * and why it ended (runtime/models.js endOfCall), so every switch of model or rung says why the call before it
+ * stopped; `calls_more` counts the earlier ones. Notes from before a call said why it ended list nothing.
  */
+const RECEIPT_CALLS = 40;
 function receiptOf(calls) {
     const by = {};
     let tokens = 0, usd = 0, ms = 0, model = null;
+    const ends = [];
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
+        if (typeof c.ended === 'string' && c.ended) ends.push({ ...(c.tier ? { tier: c.tier } : {}), model: c.model || null, rung: c.rung, ended: c.ended });
+        if (c.failed) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
@@ -93,7 +100,12 @@ function receiptOf(calls) {
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
-    return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    if (ends.length) {
+        out.calls = ends.slice(-RECEIPT_CALLS);
+        if (ends.length > RECEIPT_CALLS) out.calls_more = ends.length - RECEIPT_CALLS;
+    }
+    return out;
 }
 
 function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
@@ -560,7 +572,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
-            receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
+            receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt), ended: 'answered' });
             const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
@@ -1354,4 +1366,4 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
-module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
+module.exports = { createEngine, MAX_ATTEMPTS, receiptOf, RECEIPT_CALLS };
