@@ -38,6 +38,15 @@ const TURN_TOOL = /^[a-z][a-z0-9_]{1,63}$/;
 // The content tiers a turn may answer under. The uncensored one is only for a task that names the person it is
 // for, and OpenVibe.AI checks that person's 18+ confirmation on the account before it answers on that tier.
 const TIERS = ['standard', 'uncensored'];
+const MODEL_SOURCES = ['openvibe', 'keys', 'machines', 'plans'];
+
+/** The chip's payment source and display name for a model, kept only when a model was chosen. */
+function modelMeta(model, source, name) {
+    if (!model) return { model_source: null, model_name: null };
+    const model_source = MODEL_SOURCES.includes(source) ? source : null;
+    const model_name = typeof name === 'string' ? (name.replace(/\s+/g, ' ').trim().slice(0, 200) || null) : null;
+    return { model_source, model_name };
+}
 
 /**
  * A product conversation turn (one-engine slice): which product conversation this task answers, the
@@ -89,7 +98,7 @@ async function replayTask(s, requester, key, hash) {
     return { status: 200, task: prior };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, handoffNote = null }) {
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, handoffNote = null }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
@@ -100,6 +109,9 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     if (!v.valid) return { status: 422, code: 'actor.task.invalid', detail: (v.errors || []).map((e) => `${e.path || e.instancePath || ''} ${e.message}`.trim()).join('; ').slice(0, 500) || 'invalid request' };
     const turn = turnFields(turnTools, turnConversation, turnModel, turnTier);
     if (turn.error) return turn.error;
+    const storedModel = (chosenEngine && chosenEngine.kind === 'agent' && chosenEngine.model) || turn.model;
+    const modelFields = storedModel && storedModel === turn.model
+        ? modelMeta(turn.model, modelSource, modelName) : { model_source: null, model_name: null };
     const tier = config.allowance;
     // A trigger's run is linked to its card. A Watch path validates the original binding under lock below.
     const triggerOwner = String(principal.requester).replace(/^user:/, '');
@@ -166,7 +178,7 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     }
     const ownSecret = webhooks.some((h) => !h.secret_ref);
 
-    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(chosenEngine ? { engine: chosenEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
+    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(modelFields.model_source ? { model_source: modelFields.model_source } : {}), ...(modelFields.model_name ? { model_name: modelFields.model_name } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(chosenEngine ? { engine: chosenEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
     if (body.idempotency_key && !watchDelivery) {
         const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
         if (prior) return prior;
@@ -238,7 +250,8 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
             agent_id: agentId, level,
             // A product conversation turn (one-engine slice): which conversation it answers, the tools it may
             // call, the model it asked for, and the content tier it answers under.
-            conversation: turn.conversation, tools: turn.tools, model: (chosenEngine && chosenEngine.kind === 'agent' && chosenEngine.model) || turn.model, tier: turn.tier,
+            conversation: turn.conversation, tools: turn.tools, model: storedModel,
+            model_source: modelFields.model_source, model_name: modelFields.model_name, tier: turn.tier,
             run_settings: runSettings,
             // An approved coding task's frozen hand-off note (agents/approvals.js): only on work for the person's own machine.
             handoff_note: own && handoffNote ? handoffNote : null,
