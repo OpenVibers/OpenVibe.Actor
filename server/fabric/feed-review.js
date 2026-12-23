@@ -23,6 +23,7 @@ const MAX_REPOS = 3;
 const WHOLE_REPO = new RegExp(`^${REPO.source}$`);
 const ANY_REPO = new RegExp(REPO.source, 'g');
 const OPEN = new Set(['queued', 'running', 'verifying', 'needs_you']);
+const VIA = 'feed';
 const clean = (url) => url.replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
 
 /** The repositories the request's words mention, to fill the approval in: only suggestions, which the owner checks. */
@@ -101,7 +102,11 @@ async function approve(ctx, owner, observeId, { repos: input = '' } = {}) {
         try {
             // The owner just approved these exact words, so the task does not ask again (as approvals.js does for a
             // codes.task); the always-ask floor still applies (the words may still ask for a deletion or a payment).
-            out = await createTask({ s, config, engine, webhooks, principal: { requester: owner, via: null, project: null }, body: { task: workOf(request, repo), agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+            // via 'feed': the words are a stranger's, so no model reads them to choose the work. A task with a via goes
+            // straight to the Codes adapter, which takes the owner's repository (the first line); the unified loop
+            // (engine.js unifiedCode, on in production) would let a model call codes_task with an instruction whose
+            // first address is the one the stranger named. It also keeps the words out of the person's own text.
+            out = await createTask({ s, config, engine, webhooks, principal: { requester: owner, via: VIA, project: null }, body: { task: workOf(request, repo), agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
         } catch (err) {
             out = { detail: 'The task could not start.', status: 500, err };
         }
@@ -128,9 +133,17 @@ async function takeOver(ctx, owner, observeId, taskId) {
     if (!run) return { error: 'No such task of this request.', status: 404 };
     if (run.taken_over_at) return { ok: true };
     if (!OPEN.has(run.state)) return { error: 'This task has already stopped.', status: 409 };
-    await engine.cancel(run.task_id, owner);
-    const tasks = request.runs.map((x) => ({ repo: x.repo, task_id: x.task_id, ...(x.task_id === run.task_id ? { taken_over_at: s.iso() } : x.taken_over_at ? { taken_over_at: x.taken_over_at } : {}) }));
-    await s.db.query('UPDATE actor_feed_approvals SET tasks = $3::jsonb WHERE owner = $1 AND observe_id = $2', [owner, request.id, JSON.stringify(tasks)]);
+    // A task that ended between the page's reading and this click (it succeeded or failed) was not taken over: its
+    // result stands, and the page must not send the owner to redo it.
+    const after = await engine.cancel(run.task_id, owner);
+    if (!after || !(OPEN.has(after.state) || after.state === 'cancelled')) return { error: 'This task has already stopped.', status: 409 };
+    // Marked in place, in one statement: two take-overs of a request's tasks at once must both be kept (a list read
+    // before and written after would put back the other's copy without its mark). A row from before migration 0093
+    // has only task_id.
+    await s.db.query(`UPDATE actor_feed_approvals SET tasks = (
+            SELECT jsonb_agg(CASE WHEN e->>'task_id' = $3 AND NOT (e ? 'taken_over_at') THEN e || jsonb_build_object('taken_over_at', $4::text) ELSE e END ORDER BY n)
+            FROM jsonb_array_elements(COALESCE(tasks, jsonb_build_array(jsonb_build_object('repo', NULL, 'task_id', task_id)))) WITH ORDINALITY AS x(e, n))
+        WHERE owner = $1 AND observe_id = $2`, [owner, request.id, run.task_id, s.iso()]);
     return { ok: true };
 }
 

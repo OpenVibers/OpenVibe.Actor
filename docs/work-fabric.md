@@ -138,7 +138,9 @@ the fabric removed (its Source turned off, or its review window ended) is not li
 
 The approval names the repositories the work touches: one to three https addresses, filled in from the addresses in
 the request's words for the owner to check. Each gets its own Codes task, whose first line is that repository, so Codes
-works there and nowhere the stranger's words name. The tasks are kept in `actor_feed_approvals.tasks` (migration 0093,
+works there and nowhere the stranger's words name. Each task carries `via: 'feed'`, so it goes straight to the Codes
+adapter and no model reads the stranger's words to choose the repository (the unified loop's `codes_task` would take
+the first address in the instruction it writes). The tasks are kept in `actor_feed_approvals.tasks` (migration 0093,
 `[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) and,
 while one runs, **Take over**: it stops that task, which stops its job on the owner's machine, and the page then points
 to OpenVibe.Codes to carry on.
