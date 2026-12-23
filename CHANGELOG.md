@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — calls left today, in the chat (plan 380)
+
+- **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
+  the finished turn now shows its person a short box: which connector was not used, how many calls they have left today
+  of every connector the owner gave a daily limit ("2 of 3 left", "none of 4 left"), that the counts start again at
+  midnight UTC, and a link to Settings → Connectors. It shows only to the turn's own person (never on a shared view),
+  and only on a turn that had a refusal. Nothing is turned on and no limit changes. Test: `test/connectors.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

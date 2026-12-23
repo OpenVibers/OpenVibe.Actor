@@ -209,6 +209,49 @@ function capMessage(id, cap) {
     return `${name} has had all ${cap} calls of today. Ask the owner to raise the limit, or wait for tomorrow.`;
 }
 
+/**
+ * The connector a refused tool call names, from the text of its tool_result (`{"error": "<offMessage|capMessage>"}`,
+ * possibly cut short), or null when the text is not a connector refusal. The words are the ones above, so a change to
+ * them is a change here too (test/connectors.test.js builds every one of them).
+ */
+function refusalOf(text) {
+    let said = String(text == null ? '' : text);
+    try { const j = JSON.parse(said); if (j && typeof j.error === 'string') said = j.error; } catch { /* plain, or cut */ }
+    said = said.replace(/^\{"error":"/, '');
+    for (const c of CONNECTORS) {
+        if (!said.startsWith(`${c.name} `)) continue;
+        const rest = said.slice(c.name.length + 1);
+        if (/^(?:has had all \d+ calls|is off for your agent|is off for everyone on this Actor|did not run: the connector switches)/.test(rest)) return c.id;
+    }
+    return null;
+}
+
+/** The connectors a run's events show a refused call of, in order, each once (task events: step tool_result). */
+function refusedIn(events) {
+    const out = [];
+    for (const e of events || []) {
+        if (!e || e.step !== 'tool_result' || !e.is_error) continue;
+        const id = refusalOf(e.text);
+        if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+}
+
+/**
+ * The calls one person has left today of every connector with a daily limit, from load()'s state: the connectors the
+ * owner left on and capped, in the manifest's order. → [{ id, name, cap, calls, left }]
+ */
+function callsLeft(state) {
+    const out = [];
+    for (const c of manifest()) {
+        const row = state && state.connectors ? state.connectors[c.id] : null;
+        if (!row || row.offForEveryone || row.cap == null || row.cap < 1) continue;
+        const calls = Math.max(0, Number(row.calls) || 0);
+        out.push({ id: c.id, name: c.name, cap: row.cap, calls, left: Math.max(0, row.cap - calls) });
+    }
+    return out;
+}
+
 const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
 
 /**
@@ -390,6 +433,9 @@ module.exports = {
     get,
     offMessage,
     capMessage,
+    refusalOf,
+    refusedIn,
+    callsLeft,
     load,
     unknown,
     ownerSwitch,

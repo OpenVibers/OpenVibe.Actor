@@ -472,6 +472,76 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual([...counts.values()][0], 1);
     });
 
+    await check('plan 380: a refused connector call shows the person the calls left today of every capped connector', async () => {
+        // Every refusal the runtime writes is read back as its connector, whole or cut short; other errors are not.
+        for (const c of connectors.manifest()) {
+            for (const said of [connectors.capMessage(c.id, 3), connectors.offMessage(c.id), connectors.offMessage(c.id, 'everyone'), connectors.offMessage(c.id, 'unknown')]) {
+                const text = JSON.stringify({ error: said });
+                assert.strictEqual(connectors.refusalOf(text), c.id, said);
+                assert.strictEqual(connectors.refusalOf(text.slice(0, c.name.length + 50)), c.id, `cut: ${said}`);
+            }
+        }
+        assert.strictEqual(connectors.refusalOf(JSON.stringify({ error: 'timed out after 20000 ms' })), null);
+        assert.strictEqual(connectors.refusalOf('OpenVibe search found nothing'), null);
+
+        // The owner caps two connectors; kim has used one call of OpenVibe.Tools today.
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE,
+            json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 4 }, { id: 'tools', enabled: true, daily_cap: 3 }, { id: 'files', enabled: true, daily_cap: null }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        const used = await connectors.load(s, { requester: kimReq });
+        await used.take('tools');
+        for (let i = 0; i < 4; i++) await used.take('openvibe');
+        const left = connectors.callsLeft(await connectors.load(s, { requester: kimReq }));
+        assert.deepStrictEqual(left.map((c) => [c.id, c.left, c.cap]), [['openvibe', 0, 4], ['tools', 2, 3]], 'files has no limit, so it is not listed');
+
+        const store = require('../server/tasks/store');
+        const turn = async (events) => {
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: kimReq, task: 'What is the weather in Berlin?', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+            for (const e of events) await store.appendEvent(s, id, { kind: 'output', ...e });
+            await store.updateTask(s, id, { state: 'cancelled', finished_at: s.iso() });
+            return id;
+        };
+        const refused = await turn([
+            { step: 'tool_call', tool: 'weather_now', input: 'Berlin' },
+            { step: 'tool_result', tool: 'weather_now', text: JSON.stringify({ error: connectors.capMessage('openvibe', 4) }), is_error: true },
+        ]);
+        const page = await t.get(`/chat/turn/${refused}`, { as: kim });
+        assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+        const box = (page.text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+        assert.ok(box, 'the turn shows the calls left');
+        assert.match(box, /Not used in this turn: OpenVibe search\. Calls left today:/);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 4 left<\/span>/);
+        assert.match(box, /<b>OpenVibe\.Tools<\/b><span>2 of 3 left<\/span>/);
+        assert.ok(!/Files/.test(box), 'a connector with no limit is not listed');
+        assert.match(box, /href="\/chat\/settings#ct-set-connectors">Settings → Connectors</);
+
+        // Nobody else sees it: another person gets nothing, and the whole chat page shows it to kim only.
+        assert.strictEqual((await t.get(`/chat/turn/${refused}`, { as: nora })).status, 404);
+        assert.match((await t.get(`/chat/${refused}`, { as: kim })).text, /class="ct-limits"/);
+
+        // A turn whose tools ran shows no box; a refusal with no capped connector says so.
+        const fine = await turn([
+            { step: 'tool_call', tool: 'weather_now', input: 'Berlin' },
+            { step: 'tool_result', tool: 'weather_now', text: '{"temp_c":4}' },
+        ]);
+        assert.ok(!/class="ct-limits"/.test((await t.get(`/chat/turn/${fine}`, { as: kim })).text));
+        await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }, { id: 'tools', daily_cap: null }] },
+        });
+        const off = await turn([
+            { step: 'tool_call', tool: 'files_list', input: '' },
+            { step: 'tool_result', tool: 'files_list', text: JSON.stringify({ error: connectors.offMessage('files') }), is_error: true },
+        ]);
+        const offPage = await t.get(`/chat/turn/${off}`, { as: kim });
+        assert.match(offPage.text, /Not used in this turn: Files\./);
+        assert.match(offPage.text, /None of your connectors has a daily limit\./);
+        assert.match(offPage.text, /Settings → Connectors/);
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
