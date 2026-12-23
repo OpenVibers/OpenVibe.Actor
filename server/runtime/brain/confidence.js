@@ -26,6 +26,7 @@
  */
 
 const { adjudicate: judgeClaims } = require('../adjudicate');
+const { failedData } = require('../evidence');
 
 const DIRECT_TOOLS = new Set([
     'calculate', 'run_code', 'market_quote', 'currency_convert', 'weather_now', 'sports_scores',
@@ -110,6 +111,7 @@ async function challenge({
         input: { query },
         text: clip((found && found.text) || JSON.stringify((found && found.data) || {}), 4000),
         sources: Array.isArray(found && found.sources) ? found.sources.filter((s) => s && s.url).slice(0, 8) : [],
+        ...(found && (found.isError || failedData(found.data)) ? { error: true } : {}),
         at: new Date(now()).toISOString(),
     };
     // The counter-search is evidence for the page: the claim cites it only for the challenge, never in the answer.

@@ -5,6 +5,8 @@
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { reliabilityOf } = require('../server/tasks/reliability');
+const { createLedger } = require('../server/runtime/evidence');
+const confidence = require('../server/runtime/brain/confidence');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const CHECKED = { by: 'deepseek:deepseek-flash', cross_family: true, reason: 'ok', claims: 3, grounded: 3, confidence: { sure: 1, likely: 1, unverified: 1, unsure: 0 } };
@@ -63,6 +65,65 @@ const EVIDENCE = [{ id: 'E1', tool: 'read_page', input: { url: 'https://a.exampl
             const line = checkLine((await t.get(`/tasks/${created.id}`, { as: kim })).text);
             assert.ok(line.includes('class="checked-line is-unchecked"') && line.includes('Not checked: shown as it was written.'), line);
             assert.ok(!line.includes('<svg') && !line.includes('Checked'), 'never a green "Checked" for an unchecked answer');
+        });
+
+        await check('an answer waiting for its owner\'s yes (checked.by "none"): no tick, and it says it was not checked', async () => {
+            const none = { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' };
+            assert.strictEqual(reliabilityOf({ checked: none, evidence: EVIDENCE }).checked, false, '"none" names no checker');
+            await setResult({ checked: none, evidence: [] });
+            const line = checkLine((await t.get(`/tasks/${created.id}`, { as: kim })).text);
+            assert.ok(line.includes('class="checked-line is-unchecked"') && line.includes('Not checked: shown as it was written.'), line);
+            assert.ok(!line.includes('<svg') && !/Checked by/.test(line), 'never a green "Checked by None"');
+        });
+
+        await check('the compare page counts claims only for the run whose check had tool results', async () => {
+            t.providers.state.script = [{ content: 'B is cheapest.' }];
+            const other = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Which offer is cheapest, again?' }, headers: SAME })).json();
+            await t.waitFor(other.id);
+            const detail = [{ claim: 'A is cheapest', kind: 'fact', confidence: 'sure', evidence: ['E1'] }];
+            await setResult({ checked: { ...CHECKED, claims: 1, grounded: 1, claims_detail: detail }, evidence: EVIDENCE });
+            await s.db.query('UPDATE tasks SET result = $2::jsonb WHERE id = $1', [other.id, JSON.stringify({ ...base, answer: 'B is cheapest.',
+                checked: { ...CHECKED, claims: 1, grounded: 1, claims_detail: [{ claim: 'B is cheapest', kind: 'fact', confidence: 'unverified', evidence: [] }] }, evidence: [] })]);
+            const page = await t.get(`/tasks/${created.id}/compare/${other.id}`, { as: kim });
+            assert.strictEqual(page.status, 200);
+            const counts = page.text.match(/\d+ claims? checked[^<]*grounded/g) || [];
+            assert.strictEqual(counts.length, 1, `one count, for the run with evidence: ${JSON.stringify(counts)}`);
+            assert.ok(counts[0].includes('1 claim checked by DeepSeek Flash'), counts[0]);
+        });
+
+        await check('a run whose only tool call failed (a tool Tools no longer lists, or Search answering 5xx) has no tool results behind it', async () => {
+            const ledger = createLedger();
+            ledger.add({ tool: 'search_web', input: { query: 'offers' }, text: '{"error":"Search answered 502"}', data: { error: 'Search answered 502' } });
+            ledger.add({ tool: 'run_tool', input: {}, text: 'stand-in timed out', error: true });
+            assert.ok(ledger.forResult().every((e) => e.error === true), 'both failures are marked in the evidence log');
+            assert.strictEqual(reliabilityOf({ checked: CHECKED, evidence: ledger.forResult() }).show, false);
+            assert.strictEqual(reliabilityOf({ checked: CHECKED, evidence: [...ledger.forResult(), ...EVIDENCE] }).show, true, 'one real result is enough');
+            // The counter-evidence search (runtime/brain/confidence.js) adds its own item: one Search answered 502 backs nothing.
+            const models = { chat: async () => ({ text: '{"verdict":"unclear","why":"nothing"}', family: 'openai', cost_usd: 0 }) };
+            const down = await confidence.challenge({ claim: { claim: 'A costs €4.51', confidence: 'unverified' }, evidence: [], models,
+                search: async () => ({ text: '{"error":"Search answered 502"}', data: { error: 'Search answered 502' }, sources: [], isError: false }) });
+            assert.strictEqual(down.item.error, true, JSON.stringify(down.item));
+            assert.strictEqual(reliabilityOf({ checked: CHECKED, evidence: [down.item] }).show, false);
+            const up = await confidence.challenge({ claim: { claim: 'A costs €4.51', confidence: 'unverified' }, evidence: [], models,
+                search: async () => ({ text: 'A · €4.51/month', data: { results: [{ title: 'A' }] }, sources: [], isError: false }) });
+            assert.ok(!up.item.error && reliabilityOf({ checked: CHECKED, evidence: [up.item] }).show, 'a counter-search that answered is a tool result');
+            t.providers.state.script = [
+                { content: 'Looking it up.', tool_calls: [{ id: 'f1', type: 'function', function: { name: 'run_tool', arguments: JSON.stringify({ tool: 'gone', input: { target: 'a.example' } }) } }] },
+                { content: 'A is cheapest.' },
+            ];
+            t.providers.state.checkClaims = () => [{ claim: 'A is cheapest', kind: 'general', evidence: [], supported: true }];
+            try {
+                const failed = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Which offer is cheapest today?' }, headers: SAME })).json();
+                await t.waitFor(failed.id);
+                const task = (await t.get(`/api/v1/tasks/${failed.id}`, { as: kim })).json();
+                assert.strictEqual(task.state, 'succeeded', JSON.stringify(task.error));
+                assert.ok(task.result.evidence.length >= 1 && task.result.evidence.every((e) => e.error === true), JSON.stringify(task.result.evidence));
+                assert.strictEqual(reliabilityOf(task.result).show, false, 'an error is not a tool result to ground a claim in');
+                const line = checkLine((await t.get(`/tasks/${failed.id}`, { as: kim })).text);
+                assert.ok(line.includes('no tool results, so no reliability shown') && !/grounded/.test(line), line);
+                const turn = await t.get(`/chat/turn/${failed.id}`, { as: kim });
+                assert.ok(!turn.text.includes('claim checked'), 'the chat does not count it either');
+            } finally { t.providers.state.checkClaims = null; }
         });
     } finally {
         await t.close();
