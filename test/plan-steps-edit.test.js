@@ -363,6 +363,25 @@ const SAME = { origin: 'https://openvibe.actor' };
         }
     }
 
+    await check('stopped: a step edit sent after Stop is refused, not told it is in the plan', async () => {
+        const inTool = gate();
+        const release = gate();
+        const ac = new AbortController();
+        const h = harness({
+            smart: async (req, n) => (n === 0 ? { tools: [lookup('q0')] } : { text: 'Done [E1].' }),
+            tool: async () => { inTool.open(); await release.promise; return { ok: true }; },
+        });
+        const running = h.loop.run(h.args({ signal: ac.signal })).catch((err) => err);
+        await inTool.promise;
+        ac.abort('cancelled');
+        const before = h.events.length;
+        const out = await h.control.editSteps('Search two shops');
+        assert.strictEqual(out.ok, false, 'the run is stopping: the edit is refused');
+        assert.ok(!h.events.slice(before).some((e) => e.step === 'plan' && /Search two shops/.test(e.text)), 'and no plan with the new steps is shown');
+        release.open();
+        await running;
+    });
+
     await check('ack-restart: a restart right after an acknowledged step edit resumes with it, once', async () => {
         const table = checkpointRows();
         const inTool = gate();
@@ -496,6 +515,33 @@ const SAME = { origin: 'https://openvibe.actor' };
             assert.strictEqual(gone.headers.get('location'), `/tasks/${id}`, 'a finished task\'s plan is not edited');
             const closed = await t.get(`/tasks/${id}`, { as: bea });
             assert.ok(!closed.text.includes('id="steps-text"'), 'and its page has no steps form');
+        });
+
+        await check('stopped-page: an edit posted after Stop, while the run is still winding down, is refused on both plan forms', async () => {
+            // The run is held in a step that does not hear the abort (here the attachments read, before the loop is
+            // ready, where edits queue): Stop has been asked, the row is still open, and the plan forms still post.
+            const inputs = require('../server/tasks/inputs');
+            const forRun = inputs.forRun;
+            const entered = gate();
+            const held = gate();
+            inputs.forRun = async () => { entered.open(); await held.promise; return []; };
+            try {
+                t.providers.state.understand = null;
+                t.providers.state.runtime = 'hang';
+                const created = await t.get('/tasks', { as: bea, form: { task: 'Find two offers under five euros', mode: 'balanced' }, headers: SAME });
+                const id = taskIdOf(created);
+                await entered.promise;
+                await t.ctx.engine.cancel(id, bea.sub || null);
+                const row = await store.getTask(s, id);
+                assert.ok(['running', 'queued'].includes(row.state), 'the task is still winding down');
+                const steps = await t.get(`/tasks/${id}/steps`, { as: bea, form: { steps: 'Search two shops' }, headers: SAME });
+                assert.strictEqual(steps.headers.get('location'), `/tasks/${id}?steps=gone#steps-edit`, 'the step edit is refused, not said to be waiting');
+                const assumed = await t.get(`/tasks/${id}/assumptions`, { as: bea, form: { assumptions: 'Prices in euros' }, headers: SAME });
+                assert.match(String(assumed.headers.get('location')), /\?assume=gone#plan-card$/, 'and so is an assumption edit');
+            } finally {
+                held.open();
+                inputs.forRun = forRun;
+            }
         });
     } finally {
         await t.close();

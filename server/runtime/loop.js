@@ -540,6 +540,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function applySteps(state, ctx, text) {
         // Once the run is answering, an edit would be acknowledged and never heard: refuse it, the page says so.
         if (state.answered || state.closing) return { ok: false, reason: 'the run is already answering' };
+        // A stopped run (Stop, a timeout, a shutdown) takes no other turn: an edit is refused, not shown as the plan.
+        if (state.signal && state.signal.aborted) return { ok: false, reason: 'the task is stopping' };
         const steps = editedSteps(state.plan.steps, text);
         if (!steps) return { ok: false, reason: 'no steps were given' };
         const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);

@@ -310,10 +310,18 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return true;
     }
 
+    /**
+     * A run that was stopped (Stop, a timeout, a shutdown) keeps its control until it has wound down, and its row stays
+     * open meanwhile: a plan edit then would be acknowledged, queued or applied for a run that will not take another
+     * turn. Refused instead, on both plan forms, whatever the run is doing when it arrives.
+     */
+    const stopping = (id) => Boolean(running.get(id) && running.get(id).signal.aborted);
+
     /** An assumption edit on a live task's page is a follow-up turn in the same run (stage V2-8). */
     async function assume(id, text) {
         const control = controls.get(id);
         if (!control || typeof control.assume !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
         return await control.assume(text);
     }
 
@@ -321,6 +329,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function editSteps(id, text) {
         const control = controls.get(id);
         if (!control || typeof control.editSteps !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
         return await control.editSteps(text);
     }
 
