@@ -65,6 +65,20 @@
         } finally { refreshing = false; }
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { fail(err, ev.target); } };
+    // The Computer card's Save (plan 55) is outside its form, out of the shared picker's reach: that picker rests every
+    // submit in its form while you have no Link computer, which held Save for the two choices that need none. Save rests
+    // only while "Your computer" is chosen and the picker has none to offer, and while a save is on its way.
+    function computerSave() {
+        const f = $('#ay-computer-form'), save = $('[data-computer-save]'); if (!f || !save) return;
+        const kind = f.querySelector('input[name="kind"]:checked'), host = f.querySelector('[data-ov-machines]');
+        save.disabled = save.hasAttribute('data-saving') || Boolean(kind && kind.value === 'link' && host && host.dataset.state === 'none');
+    }
+    if ($('#ay-computer-form')) {
+        $('#ay-computer-form').addEventListener('change', computerSave);
+        const host = $('#ay-computer-form [data-ov-machines]');
+        if (host) new MutationObserver(computerSave).observe(host, { attributes: true, attributeFilter: ['data-state'] });
+        computerSave();
+    }
     async function take() {
         await request('/computer/take', {});
         controlling = true;
@@ -153,7 +167,15 @@
             await request('/goals' + (id ? '/' + id : ''),body,id?'PATCH':'POST'); $('#ay-goal-editor').close(); await refresh();
         } else if (f.getAttribute('id') === 'ay-run-model') { await request('/runs/' + encodeURIComponent(f.dataset.task) + '/model',{model:fields.get('model')}); notice('The next step will use that model.'); await refresh(); }
         else if (f.getAttribute('id') === 'ay-earn') { await request('/earnings',{text:fields.get('text'),usd:Number(fields.get('usd')),confirmed:fields.get('confirmed')==='on'}); f.reset(); notice('Earnings added.'); location.reload(); }
-        else if (f.getAttribute('id') === 'ay-computer-form') { const kind=fields.get('kind'); await request('',{computer:{kind,...(kind==='link'?{machine_id:fields.get('machine_id')}:{})}},'PATCH'); notice('Computer saved.'); await refresh(); }
+        else if (f.getAttribute('id') === 'ay-computer-form') {
+            const save = $('[data-computer-save]'); if (save && save.hasAttribute('data-saving')) return;
+            const kind=fields.get('kind');
+            if (save) { save.setAttribute('data-saving', ''); computerSave(); }
+            notice(''); // an earlier "Computer saved." never stands beside this save's own error
+            try { await request('',{computer:{kind,...(kind==='link'?{machine_id:fields.get('machine_id')}:{})}},'PATCH'); }
+            finally { if (save) { save.removeAttribute('data-saving'); computerSave(); } }
+            notice('Computer saved.'); await refresh();
+        }
         else if (f.getAttribute('id') === 'ay-type' && controlling) { const text=fields.get('text'); f.reset(); await input({action:'type',text}); }
         else if (f.dataset.answerForm) { await request('/asks/' + f.dataset.answerForm + '/answer',{text:fields.get('text')}); await refresh(); }
     }));
