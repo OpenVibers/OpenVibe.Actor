@@ -15,6 +15,7 @@
 
 const { createTask } = require('../tasks/create');
 const { parseEngine, keyOf, label } = require('../engines');
+const handoffs = require('../tasks/handoff');
 
 const MIN = 2;
 const MAX = 6;
@@ -55,8 +56,12 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
 
     function sideOf(t) {
         const result = jsonOf(t.result) || {};
+        // A side whose Codes hand-off Actor did not see end (tasks/handoff.js) is not finished: said so, with where to
+        // follow it, and never graded as an answer (a deadline is not success).
+        const unfinished = t.state === 'succeeded' && handoffs.isUnfinished(result);
         return {
             task_id: t.id, engine: jsonOf(t.engine), label: label(jsonOf(t.engine)), state: t.state,
+            ...(unfinished ? { unfinished: true, handoff: result.handoff } : {}),
             answer: result.answer || null, model: result.model || null, decision: result.decision || null,
             error: t.error_code ? { code: t.error_code, detail: t.error_detail || null } : null,
             cost_usd: Number(t.cost_usd) || 0, seconds: t.finished_at ? Math.round((ms(t.created_at, t.finished_at) || 0) / 100) / 10 : null,
@@ -68,7 +73,7 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
     async function judge(row, sides) {
         const claimed = await s.db.maybe(`UPDATE actor_comparisons SET judged = '{"state":"judging"}'::jsonb, updated_at = $2 WHERE id = $1 AND judged IS NULL RETURNING id`, [row.id, s.iso()]);
         if (!claimed) return null;
-        const answered = sides.filter((x) => x.state === 'succeeded' && x.answer);
+        const answered = sides.filter((x) => x.state === 'succeeded' && !x.unfinished && x.answer);
         let judged;
         if (!answered.length) judged = { state: 'none', reason: 'No way finished with an answer.' };
         else if (!models || typeof models.decide !== 'function') judged = { state: 'unavailable', reason: 'The Decisions API is not reachable from this server, so the answers are not graded.' };
@@ -112,7 +117,8 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
 
     /** Per engine, over graded comparisons (the person's own, or everyone's when requester is null): only numbers. */
     async function leaderboard({ requester = null, limit = 500 } = {}) {
-        const rows = await s.db.many(`SELECT c.id, c.judged, t.id AS task_id, t.engine, t.state, t.cost_usd, t.created_at, t.finished_at
+        const rows = await s.db.many(`SELECT c.id, c.judged, t.id AS task_id, t.engine, t.state, t.cost_usd, t.created_at, t.finished_at,
+            COALESCE(t.state = 'succeeded' AND t.result->>'unfinished' = 'true', false) AS unfinished
             FROM actor_comparisons c JOIN tasks t ON t.comparison_id = c.id
             WHERE c.judged_at IS NOT NULL${requester ? ' AND c.requester = $2' : ''} ORDER BY c.judged_at DESC LIMIT $1`, requester ? [limit * MAX, requester] : [limit * MAX]);
         const by = new Map();
@@ -123,11 +129,12 @@ function createComparisons({ s, config, engine, models = null, log = console }) 
             const b = by.get(k);
             const j = jsonOf(r.judged) || {};
             b.runs += 1;
-            if (r.state === 'succeeded') b.finished += 1;
+            const ended = r.state === 'succeeded' && r.unfinished !== true;   // an unfinished Codes hand-off did not finish
+            if (ended) b.finished += 1;
             if (j.winner === r.task_id && !j.tie) b.wins += 1;
             if (j.scores && j.scores[r.task_id]) b.scores.push(j.scores[r.task_id].score);
             const took = ms(r.created_at, r.finished_at);
-            if (took != null && r.state === 'succeeded') b.seconds.push(took / 1000);
+            if (took != null && ended) b.seconds.push(took / 1000);
             b.costs.push(Number(r.cost_usd) || 0);
         }
         const mean = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 1000) / 1000 : null);

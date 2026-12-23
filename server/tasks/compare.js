@@ -9,9 +9,12 @@
  * the same fact differently still count as different, which is honest: the comparison is between answers, not a
  * semantic diff. The rows themselves are private: the caller has already checked that both tasks are the person's.
  *
- *   summary(row, { spans, offer, now }) → the run's half of the comparison
+ *   summary(row, { spans, offer, now }) → the run's half of the comparison (unfinished + handoff: a Codes hand-off
+ *                                         Actor did not see end)
  *   compare(rowA, rowB, { spansA, spansB, offerA, offerB, now }) → { a, b, claims }
  */
+
+const handoffs = require('./handoff');
 
 const parse = (value) => (value == null ? null : typeof value === 'string' ? JSON.parse(value) : value);
 const ms = (row, now) => {
@@ -32,10 +35,14 @@ function summary(row, { spans = [], offer = null, now = Date.now() } = {}) {
     const result = parse(row.result);
     const checked = (result && result.checked) || {};
     const spansList = Array.isArray(spans) ? spans : [];
+    // A run whose Codes hand-off Actor did not see end (tasks/handoff.js) is not finished: the page says so, never "Done".
+    const unfinished = row.state === 'succeeded' && handoffs.isUnfinished(result);
     return {
         id: row.id,
         task: String(row.task || ''),
         state: row.state,
+        unfinished,
+        handoff: unfinished ? result.handoff : null,
         answer: result && result.answer ? String(result.answer) : null,
         cost_usd: Number(row.cost_usd) || 0,
         time_ms: ms(row, now),

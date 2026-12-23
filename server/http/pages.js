@@ -347,7 +347,9 @@ function relatedRunsBlock(row, { forks = [], others = [] } = {}) {
  * screen shows all three. Every panel is server-rendered and works without JavaScript.
  */
 function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
-    const answer = (run) => html`<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
+    // A run handed to the person's machine that Actor did not see end: "Not finished" and where to follow it, never "Done".
+    const unfinished = (run) => (run.unfinished ? html`<div class="cmp-unfinished" role="status"><p><b>Not finished.</b> ${handoffs.words(run.handoff)} Actor has stopped following it here.</p><a class="sc-btn" href="${run.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div>` : '');
+    const answer = (run) => html`${unfinished(run)}<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
 ${run.claims.length ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
@@ -386,7 +388,7 @@ ${[['a', cmp.a, rowA], ['b', cmp.b, rowB]].map(([side, run, row]) => html`<secti
 <tr><th>Cost</th><td>${usd(run.cost_usd)} of ${usd(Number(row.budget_task) || 0)}</td></tr>
 <tr><th>Time</th><td>${msText(run.time_ms)}</td></tr>
 <tr><th>Steps</th><td>${run.turns} model turn${run.turns === 1 ? '' : 's'} · ${run.tool_calls} tool call${run.tool_calls === 1 ? '' : 's'}</td></tr>
-<tr><th>State</th><td>${run.state}</td></tr>
+<tr><th>State</th><td>${run.unfinished ? 'Not finished' : (TASK_STATE_WORD[run.state] || run.state)}</td></tr>
 <tr><th>Bench</th><td>${bench(run)}</td></tr>
 </tbody></table></section>`)}
 </div>
