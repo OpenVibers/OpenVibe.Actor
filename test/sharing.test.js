@@ -91,6 +91,8 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.ok(!/@\w/.test(words), 'it names no agent: the one chosen in the Dock stays');
             assert.ok(guest.text.includes('Ask your agent'));
             assert.match(guest.text, /<script src="\/js\/ask-keep-draft\.js\?v=[^"]+" defer><\/script>/, 'an unsent draft in the reader\'s box is kept (test/ask-keep-draft.test.js)');
+            // The script hears the chip only inside the note (public/js/ask-keep-draft.js CHIP): the one chip is there.
+            assert.match(guest.text, /<div class="ct-shared-note"><p>[^<]*<\/p><button [^>]*data-ov-ask="[^"]*"/, 'the chip sits in the shared note');
             const mine = await t.get(`/chat/${taskId}`, { as: kim });
             assert.ok(!mine.text.includes('data-ov-ask'), 'its owner talks to Actor right there');
             assert.ok(!mine.text.includes('ask-keep-draft.js'), 'no chip, no script');
@@ -134,6 +136,27 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.ok(!stranger.text.includes('Hetzner CX22'), 'the gate never reveals an answer');
             const details = await t.get(`/tasks/${taskId}?view=details`, { as: cy });
             assert.strictEqual(details.status, 404);
+            // The chip is the page's head and nothing more: whoever cannot read the chat gets no chip, no title, no link.
+            assert.strictEqual((member.text.match(/data-ov-ask=/g) || []).length, 1, 'one chip for a person on the list');
+            assert.ok(!stranger.text.includes('data-ov-ask') && !stranger.text.includes('ask-keep-draft.js'), 'no chip at the gate');
+            assert.ok(!stranger.text.includes('cheapest Hetzner'), 'the gate never names the chat');
+        });
+
+        await check('a share taken back, or a share lookup that fails, leaves no chip: the chat and its link stay its owner\'s', async () => {
+            assert.strictEqual((await setShare(taskId, { audience: 'link' }, kim)).status, 200);
+            assert.ok((await t.get(`/chat/${taskId}`)).text.includes('data-ov-ask'), 'shared: the chip is there');
+            assert.strictEqual((await setShare(taskId, { audience: 'private' }, kim)).status, 200);
+            const after = await t.get(`/chat/${taskId}`);
+            assert.strictEqual(after.status, 404);
+            assert.ok(!after.text.includes('data-ov-ask') && !after.text.includes('cheapest Hetzner'), 'taken back: no chip, no title');
+            assert.strictEqual((await setShare(taskId, { audience: 'link' }, kim)).status, 200);
+            const canView = t.ctx.sharing.canView;
+            t.ctx.sharing.canView = async () => { throw new Error('shares are down'); };
+            try {
+                const failed = await t.get(`/chat/${taskId}`);
+                assert.notStrictEqual(failed.status, 200, 'a failed lookup is not a yes');
+                assert.ok(!failed.text.includes('data-ov-ask') && !failed.text.includes('cheapest Hetzner'), 'a failed lookup shows no chip and no title');
+            } finally { t.ctx.sharing.canView = canView; }
         });
 
         await check('the default applies to the next run, and "apply to all" moves the existing one', async () => {

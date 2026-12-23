@@ -217,7 +217,9 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Mounted ' + width + ' ' + theme + ' ...\n');
                 const [initial] = await Promise.all([
                     page.goto(t.base + '/chat/' + root, { waitUntil: 'domcontentloaded' }),
-                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok()),
+                    // chat.js opens the stream at DOMContentLoaded, so it gets the navigation's time, not the 8.5 s for a
+                    // step: a cold first load (every Shared script through the route above) can take longer than 8.5 s.
+                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: 20000 }),
                 ]);
                 assert.equal(initial.status(), 200);
                 await painted('Canvas');
