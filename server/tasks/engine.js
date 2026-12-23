@@ -988,7 +988,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         if (!brain || !brain.progressLedger || !out.plan) return;
                         const progress = brain.progressLedger.finish({ done: false, stopped });
                         brain.progress = progress;
-                        await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: loop.planText(out.plan, { ledger: brain.ledger, progress }) });
+                        await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: loop.planText(out.plan, { ledger: brain.ledger, progress }, { evidence: true }) });
                     };
                     // A live claim with no evidence never reaches the person: the loop gets one turn to fetch it or
                     // drop it, then the check runs again (at most config.loop.checkReflections passes by another family).
