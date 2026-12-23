@@ -1,6 +1,7 @@
 'use strict';
 const contracts = require('openvibe-contracts');
-const { Engine, initial, minimalReview } = require('./engine');
+const { Engine, initial } = require('./engine');
+const { trimReviewCopies } = require('./review-retention');
 const sources = require('./sources');
 const { assert } = require('./policy');
 const COMMANDS = new Set(['configure', 'start', 'decide', 'subscribe', 'attach', 'unsubscribe', 'handBack', 'read', 'end', 'stop', 'reply', 'claim', 'settle', 'delivered', 'bind', 'report', 'promote', 'demote']);
@@ -51,23 +52,6 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
         }
     }
 
-    /**
-     * The SQL copies of the observe records of Feed requests this command removed (engine.js dropLapsedReview) keep
-     * only the minimal audit row, including copies older than the aggregate's newest 500.
-     */
-    async function trimReviewCopies(db, agent, owner, dropped) {
-        if (!dropped || !dropped.size) return;
-        const ids = [...dropped.keys()];
-        const rows = await db.many(`SELECT id, record FROM actor_fabric_observe WHERE agent_id = $1 AND owner = $2
-            AND jsonb_exists(record, 'review') AND jsonb_exists_any(record->'trigger_ids', $3::text[])`, [agent, owner, ids]);
-        for (const r of rows) {
-            const record = typeof r.record === 'string' ? JSON.parse(r.record) : r.record;
-            const why = dropped.get((record.trigger_ids || []).find(id => dropped.has(id)));
-            await db.query('UPDATE actor_fabric_observe SET thread = NULL, record = $3::jsonb WHERE agent_id = $1 AND id = $2',
-                [agent, r.id, JSON.stringify(minimalReview(record, why, s.iso()))]);
-        }
-    }
-
     async function transact(owner, agent, command, options = {}) {
         enabledCheck();
         return s.db.tx(async db => {
@@ -80,7 +64,8 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
             const result = command(engine);
             assert(!result || typeof result.then !== 'function', 'Engine commands must be synchronous');
             await mirror(db, agent, owner, engine.s);
-            await trimReviewCopies(db, agent, owner, engine.droppedReview);
+            // The stored observe rows of the Feed requests this command removed keep only the minimal audit row.
+            await trimReviewCopies(db, agent, owner, engine.droppedReview, s.iso());
             await db.query('UPDATE actor_work_fabric SET state = $3::jsonb, revision = revision + 1, updated_at = $4 WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(engine.s), s.iso()]);
             return structuredClone(result ?? null);
         });
