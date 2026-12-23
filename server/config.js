@@ -90,6 +90,8 @@ function load(env = process.env) {
             perTaskLifetime: int(env.ACTOR_WAIT_PER_TASK_LIFETIME, 5),
             deadlineMs: int(env.ACTOR_WAIT_DEADLINE_MS, 6 * 60 * 60_000),
             filterClauses: int(env.ACTOR_WAIT_FILTER_CLAUSES, 4),
+            // Plan 377: time waits end through openvibe-sdk/events createPgWaits (server/waits/sdk.js). Off by default.
+            sdk: env.ACTOR_WAITS_SDK === '1',
         },
 
         // OpenVibe.Network: SSO (OAuth2 authorization server with PKCE) and its JWKS.
