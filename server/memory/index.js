@@ -273,11 +273,30 @@ async function forget(s, owner, { id = null, agentId = null } = {}) {
     if (id != null && !MEM_ID.test(String(id))) return [];
     if (id == null && !agentId) return [];
     return s.tx(async () => {
+        // The agent's lock first, as the night's tidy takes it (server/memory/tidy.js applyProposal): a merge the night
+        // makes while this waits is committed before this deletes, so Forget everything deletes it too.
+        if (agentId) await s.db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agentId, owner]);
         const gone = (await s.db.many(`DELETE FROM actor_agent_memory WHERE owner = $1 AND ($2::text IS NULL OR id = $2) AND ($3::text IS NULL OR agent_id = $3)
             RETURNING id`, [owner, id, agentId])).map((r) => r.id);
         await scrubTraces(s, owner, gone);
         return gone;
     });
+}
+
+/**
+ * The cleaning migrations/0092_actor_memory_forgotten.sql did once, again: the previous release deletes notes without
+ * clearing these words, while it runs beside this one during a deploy or after a rollback. Run by the tidy's jobs
+ * (server/memory/tidy.js startJobs); returns how many changes it cleaned.
+ */
+async function scrubForgotten(s) {
+    const rows = await s.db.many(`UPDATE actor_memory_changes c SET detail = NULL
+         WHERE c.detail IS NOT NULL
+           AND ((c.result_id IS NOT NULL AND c.undone_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = c.result_id))
+             OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.note_ids) = 'array' THEN c.note_ids ELSE '[]'::jsonb END) AS n(id)
+                         WHERE NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = n.id)))
+        RETURNING c.id`);
+    return rows.length;
 }
 
 async function remove(s, owner, id) {
@@ -349,6 +368,6 @@ async function recallLocal(s, owner, query, { limit = MAX_RECALL, now = Date.now
 module.exports = {
     KINDS, STATUSES, SOURCES, MAX_TEXT, MAX_PER_AGENT, MAX_PER_PERSON, MAX_RECALL, MEM_ID,
     norm, looksLikeSecret, instructionWidens, whyRefused, luhn,
-    add, get, own, forAgent, forRun, list, edit, decide, remove, forget, scrubTraces, recall, pin, unpin, MOVES,
+    add, get, own, forAgent, forRun, list, edit, decide, remove, forget, scrubTraces, scrubForgotten, recall, pin, unpin, MOVES,
     setPersonStore, usesPersonStore, rememberForPerson: (...a) => personStore.remember(...a),
 };

@@ -10,6 +10,11 @@
   note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
   note. `migrations/0092_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
   `test/memory-forget.test.js`.
+- **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
+  as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
+  written over a note deleted or rewritten meanwhile. Forget everything and the night take the agent's lock, so a
+  merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
+  words of notes the previous release deleted while it ran beside this one, or after a rollback.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

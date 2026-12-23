@@ -45,7 +45,8 @@ function fakeModels() {
     await tidy.setEnabled(s, own, true, Date.now());
 
     let n = 0;
-    const makeAgent = async () => (await personal.create(s, t.ctx.config, own, {
+    // Each check has its own agent; the ones before it go, so the owner's agent cap is never reached.
+    const makeAgent = async () => (await s.db.query('DELETE FROM actor_agents WHERE owner = $1 AND NOT is_vibe', [own]), await personal.create(s, t.ctx.config, own, {
         name: `Helper ${++n}`, instructions: 'Help with the day.', mode: 'balanced', budget_per_run_usd: 0.01, daily_runs_max: 1, schedule: 'off', status: 'active',
     })).row;
     const note = async (agent, text) => {
@@ -156,6 +157,98 @@ function fakeModels() {
             assert.strictEqual(rows.filter((r) => /MARKER-CHARLIE/.test(r.text)).length, 1, 'no merged note carries the deleted words');
             assert.strictEqual(rows.find((r) => r.id === b).status, 'active', 'the other note is untouched');
             assert.strictEqual((await tidy.changes(s, own, { agentId: agent.id })).length, 0, 'no change was made');
+        });
+
+        await check('a note rewritten while the night\'s model is thinking is not merged: its old words do not come back', async () => {
+            const agent = await makeAgent();
+            const a = await note(agent, 'MARKER-FOXTROT the person walks the dog at six.');
+            const b = await note(agent, 'The dog walk is at six.');
+            await note(agent, 'The person likes trains.');
+            let edited = false;
+            models.set(async () => {
+                if (!edited) { edited = true; assert.ok(!(await memory.edit(s, own, a, { text: 'The person walks the dog.' })).error, 'the person rewrites it while the call is out'); }
+                return { changes: [{ kind: 'merge', sources: [a, b], text: 'MARKER-FOXTROT the dog walk is at six.' }] };
+            });
+            await s.db.query('UPDATE actor_memory_tidy SET next_due_at = $1 WHERE owner = $2', [PAST, own]);
+            await tidy.runDue(t.ctx, { now: Date.now() });
+            const rows = await memory.forAgent(s, own, agent.id);
+            assert.strictEqual(rows.filter((r) => /MARKER-FOXTROT/.test(r.text)).length, 0, 'the words the person took out stay out');
+            assert.strictEqual(rows.find((r) => r.id === a).status, 'active', 'the rewritten note is untouched');
+            assert.strictEqual((await tidy.changes(s, own, { agentId: agent.id })).length, 0, 'no change was made');
+        });
+
+        await check('a note pinned by hand while the night\'s model is thinking is left alone', async () => {
+            const agent = await makeAgent();
+            const a = await note(agent, 'The person takes the train at eight.');
+            await note(agent, 'The person likes trains.');
+            await note(agent, 'The person drinks tea.');
+            let pinned = false;
+            models.set(async () => {
+                if (!pinned) { pinned = true; assert.ok(await memory.pin(s, own, a, { by: 'person' }), 'the person pins it while the call is out'); }
+                return { changes: [{ kind: 'retire', id: a, reason: 'stale' }] };
+            });
+            await s.db.query('UPDATE actor_memory_tidy SET next_due_at = $1 WHERE owner = $2', [PAST, own]);
+            await tidy.runDue(t.ctx, { now: Date.now() });
+            const row = await memory.get(s, own, a);
+            assert.strictEqual(row.status, 'active', 'a note the person pinned is never retired');
+            assert.strictEqual((await tidy.changes(s, own, { agentId: agent.id })).length, 0, 'no change was made');
+        });
+
+        await check('a night whose notes were deleted while the model was thinking writes no diary from them', async () => {
+            const agent = await makeAgent();
+            const a = await note(agent, 'MARKER-GOLF the person takes insulin at eight.');
+            await note(agent, 'The person likes trains.');
+            await note(agent, 'The person drinks tea.');
+            let deleted = false;
+            models.set(async () => {
+                if (!deleted) { deleted = true; assert.strictEqual((await memory.forget(s, own, { agentId: agent.id })).length, 3, 'Forget everything while the call is out'); }
+                return { changes: [], diary: 'I learned MARKER-GOLF the person takes insulin at eight. I also learned they like trains.' };
+            });
+            await s.db.query('UPDATE actor_memory_tidy SET next_due_at = $1 WHERE owner = $2', [PAST, own]);
+            await tidy.runDue(t.ctx, { now: Date.now() });
+            assert.strictEqual(await memory.get(s, own, a), null);
+            assert.strictEqual((await tidy.diary(s, own, { agentId: agent.id })).length, 0, 'no diary entry carries the forgotten words');
+            const night = await tidy.lastRun(s, own, { agentId: agent.id });
+            assert.ok(!night || !night.diary, 'nor does the night\'s record');
+        });
+
+        await check('Forget everything and the night take the agent\'s lock first, so a merge made meanwhile is deleted too', async () => {
+            const agent = await makeAgent();
+            const a = await note(agent, 'The person walks the dog at six.');
+            const b = await note(agent, 'The dog walk is at six.');
+            const seen = [];
+            const orig = { query: s.db.query, maybe: s.db.maybe, many: s.db.many };
+            for (const k of Object.keys(orig)) s.db[k] = function (sql, ...rest) { seen.push(String(sql).replace(/\s+/g, ' ')); return orig[k].call(this, sql, ...rest); };
+            const firstLock = () => seen.findIndex((q) => /FROM actor_agents WHERE id = \$1 AND owner = \$2 FOR UPDATE/.test(q));
+            try {
+                const notes = await tidy.candidateNotes(s, own, agent.id);
+                seen.length = 0;
+                await s.tx(() => tidy.applyProposal(s, { owner: own, agentId: agent.id, notes, proposal: { changes: [] } }));
+                const notesRead = seen.findIndex((q) => /FROM actor_agent_memory/.test(q));
+                assert.ok(firstLock() >= 0 && firstLock() < notesRead, 'the night locks the agent before it reads its notes');
+                seen.length = 0;
+                await memory.forget(s, own, { agentId: agent.id });
+                const del = seen.findIndex((q) => /^DELETE FROM actor_agent_memory/.test(q));
+                assert.ok(firstLock() >= 0 && firstLock() < del, 'Forget everything waits on the same lock before it deletes');
+            } finally {
+                Object.assign(s.db, orig);
+            }
+            assert.strictEqual(await memory.get(s, own, a), null);
+            assert.strictEqual(await memory.get(s, own, b), null);
+        });
+
+        await check('a note the previous release deleted after the migration ran is cleaned by the sweep', async () => {
+            const agent = await makeAgent();
+            const kept = await note(agent, 'The person likes trains.');
+            const gone = await note(agent, 'MARKER-HOTEL the person lives on Elm street.');
+            await s.db.query(`INSERT INTO actor_memory_changes (id, owner, agent_id, kind, note_ids, result_id, detail, before_state, created_at)
+                VALUES ('mch_prev_release', $1, $2, 'retire', $3::jsonb, NULL, 'MARKER-HOTEL moved', '[]'::jsonb, $4)`, [own, agent.id, JSON.stringify([gone]), s.iso()]);
+            await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1', [gone]); // the previous release: no scrub
+            assert.strictEqual(await memory.scrubForgotten(s), 1);
+            assert.strictEqual((await s.db.maybe("SELECT detail FROM actor_memory_changes WHERE id = 'mch_prev_release'")).detail, null);
+            assert.ok(await memory.get(s, own, kept));
+            const stops = tidy.startJobs({ ...t.ctx, config: { ...t.ctx.config, nodeEnv: 'production', drill: false } }, { log: { warn() {} } });
+            try { assert.strictEqual(stops.length, 2, 'the sweep runs beside the night in production'); } finally { for (const stop of stops) stop(); }
         });
 
         await check('the migration cleans changes made before this release, and keeps an undone merge', async () => {
