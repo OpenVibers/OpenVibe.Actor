@@ -15,7 +15,7 @@
  *   runtime      'tool' (default: one run_tool mx call, then the answer), 'answer' (answer at once), 'fail' (HTTP 500),
  *                'hang' (never answers)
  *   openai       'ok' (default) | 'fail' (HTTP 429) | 'refuse' (a completed response that is an explicit refusal)
- *   local        'ok' (default) | 'fail'
+ *   local        'ok' (default) | 'fail' | 'refuse' (an explicit refusal: no content, only `refusal`)
  * `p.requests` lists { path, body } for every call, so a test can prove where a task's text went.
  */
 const http = require('http');
@@ -134,6 +134,7 @@ async function startProviders() {
                 const j = judge(body, res, 'local');
                 if (j !== null) return j;
                 if (state.local === 'fail') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{}'); }
+                if (state.local === 'refuse') return chatReply(res, { content: null, refusal: 'I can\u2019t help with that request.' }, usage(100, 8));
                 return chatReply(res, { content: `Local answer to: ${userText(body)}` }, usage(100, 50));
             }
             if (url.pathname === '/tools/api/v1/tools') {

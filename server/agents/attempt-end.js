@@ -42,7 +42,9 @@ function ofError(err) {
     const message = String((err && err.message) || err || '');
     // A provider that answered with an explicit refusal (agents/adapters.js: OpenAI's Responses `refusal` item).
     if (code === 'actor.provider.refused' || status === 451 || refusalIn(upstream) || (refusalIn(message) && (!status || status === 400 || status === 403))) return end('refused');
-    if (OUTAGE_CODES.has(code) || status === 429 || status >= 500 || OUTAGE_RE.test(message)) return end('unavailable');
+    // OpenVibe.AI's own code (ai.allowance_spent, ai.model_unavailable) rides as upstreamCode on the router and Exchange
+    // paths (runtime/models.js), under Actor's generic actor.provider.error.
+    if (OUTAGE_CODES.has(code) || OUTAGE_CODES.has(upstream) || status === 429 || status >= 500 || OUTAGE_RE.test(message)) return end('unavailable');
     if (code === 'actor.agent.no_answer' || NO_ANSWER_RE.test(message)) return end('no_answer');
     return end('error');
 }

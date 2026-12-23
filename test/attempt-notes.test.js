@@ -18,6 +18,8 @@ const { ProviderError } = require('../server/agents/providers');
 const { createAdapters } = require('../server/agents/adapters');
 const catalog = require('../server/agents/catalog');
 const attemptEnd = require('../server/agents/attempt-end');
+const configLib = require('../server/config');
+const { createModels } = require('../server/runtime/models');
 
 const TASK = 'Explain what a mutex is and when to use one.';
 const SAME = { 'sec-fetch-site': 'same-origin' };
@@ -107,6 +109,64 @@ const quiet = { log() {}, info() {}, warn() {}, error() {} };
             assert.match(err.message, /^OpenAI refused the request: I can’t help with that request\.$/);
             assert.strictEqual(attemptEnd.ofError(err).label, 'provider refusal');
             assert.ok(metered > 0, 'the refused call still costs what it used');
+        });
+
+        // OpenVibe.AI's own codes reach the attempt as upstreamCode (runtime/models.js: the router and Exchange paths throw
+        // actor.provider.error with AI's code beside it). The real models over a stand-in Exchange, through the real open
+        // model (private mode's agent with the router on): a spent allowance and a model AI has not got are named.
+        await check('an OpenVibe.AI code that rides as upstreamCode is read: a spent allowance is a rate limit or outage', async () => {
+            const env = { NODE_ENV: 'production', OV_NETWORK_INTERNAL_URL: 'https://network.test', OV_OAUTH_CLIENT_SECRET: 'fixture-secret', ACTOR_AI_ROUTER: '1' };
+            const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+            for (const [status, code, message] of [
+                [402, 'ai.allowance_spent', 'The free AI allowance for today is spent (100 of 100 tokens). It resets at midnight UTC, or use your own key.'],
+                [400, 'ai.model_unavailable', 'an exact model id needs the model catalog, which is off'],
+            ]) {
+                const fetchImpl = async (url) => (String(url).endsWith('/oauth/token') ? json(200, { access_token: 'fixture-token', expires_in: 300 }) : json(status, { error: { code, message } }));
+                const config = configLib.load(env);
+                const models = createModels({ config, fetchImpl, log: quiet });
+                const real = createAdapters({ config, rates: catalog.RATES, fetchImpl, tools: { definitions: async () => [] }, models, log: quiet });
+                const err = await real.run['open-model']({ task: TASK, requester: `user:${owner.subject}`, signal: new AbortController().signal, meter: async () => {} }).then(() => null, (e) => e);
+                assert.ok(err, code);
+                assert.strictEqual(err.upstreamCode, code, `${err.code} ${err.upstreamCode}: ${err.message}`);
+                assert.strictEqual(attemptEnd.ofError(err).label, 'rate limit or outage', `${code}: ${err.message}`);
+            }
+        });
+
+        // The open model (private mode's one agent, and a pinned one) reads its provider's explicit refusal, or a stop by
+        // its content filter, as the OpenAI agent does: a provider refusal, never "no answer".
+        await check('the open model\'s explicit refusal or content-filter stop is a provider refusal, metered', async () => {
+            const config = configLib.load({ NODE_ENV: 'test', OV_NETWORK_URL: 'http://network.test', ACTOR_AI_ROUTER: '0', ACTOR_LOCAL_LLM_URL: 'http://local.test/v1', ACTOR_LOCAL_LLM_MODEL: 'tiny-open' });
+            for (const [what, choice, words] of [
+                ['refusal', { message: { role: 'assistant', content: null, refusal: 'I can’t help with that.' }, finish_reason: 'stop' }, /^the open model refused the request: I can’t help with that\.$/],
+                ['content filter', { message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' }, /content filter/],
+                ['blank', { message: { role: 'assistant', content: '' }, finish_reason: 'stop' }, /^the open model gave no answer$/],
+            ]) {
+                const fetchImpl = async () => new Response(JSON.stringify({ model: 'tiny-open', choices: [choice], usage: { prompt_tokens: 100, completion_tokens: 8 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+                const real = createAdapters({ config, rates: catalog.RATES, fetchImpl, tools: { definitions: async () => [] }, log: quiet });
+                let metered = 0;
+                const err = await real.run['open-model']({ task: TASK, signal: new AbortController().signal, meter: async (usd) => { metered += 1 + (Number(usd) || 0); } }).then(() => null, (e) => e);
+                assert.ok(err, what);
+                assert.match(err.message, words, `${what}: ${err.message}`);
+                assert.strictEqual(attemptEnd.ofError(err).label, what === 'blank' ? 'no answer' : 'provider refusal', `${what}: ${err.code}`);
+                assert.ok(metered > 0, `${what}: the call is metered before it stops`);
+            }
+        });
+
+        await check('the shipped app: a private task whose open model refuses says it refused', async () => {
+            t.providers.state.local = 'refuse';
+            try {
+                const made = await t.get('/api/v1/tasks', { as: owner, json: { task: 'Tell me something you will refuse.', mode: 'private' }, headers: SAME });
+                assert.strictEqual(made.status, 201, made.text);
+                const id = made.json().id;
+                const row = await t.waitFor(id);
+                assert.strictEqual(row.state, 'failed');
+                assert.strictEqual(row.error_code, 'actor.agents.exhausted', row.error_detail);
+                assert.match(String(row.error_detail), /^Open model on OpenVibe stopped before it answered \(provider refusal\): the open model refused the request: I can’t help with that request\.$/);
+                const { events, explanation } = await read(id);
+                assert.strictEqual(explanation[0].selected, 'open-model', 'private mode: the open model, on the hand-on path');
+                assert.ok(explanation[0].reasons.includes('this attempt ended: provider refusal'), JSON.stringify(explanation[0].reasons));
+                assert.ok(events.some((e) => e.is_error && /^Open model on OpenVibe stopped \(provider refusal\): /.test(e.text)), 'the stop says why');
+            } finally { t.providers.state.local = 'ok'; }
         });
 
         // Review points 3 and 5: the shipped app (createApp, its loop installed, the real adapters) with the agent pinned,
