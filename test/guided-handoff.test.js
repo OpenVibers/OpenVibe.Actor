@@ -174,6 +174,61 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
         assert.ok(on.calls.some((c) => c.action === 'guide'), 'switch on: outlined');
     });
 
+    await ok('the task is cancelled while the person works: the outline is still taken away (a real fetch, the task signal aborted)', async () => {
+        const http = require('http');
+        const seen = [];
+        const ctl = new AbortController();
+        const server = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (c) => { body += c; });
+            req.on('end', () => {
+                res.setHeader('content-type', 'application/json');
+                if (req.url.includes('/desk-turn')) return res.end(JSON.stringify({ person_driving: true, last_person_at: new Date().toISOString() }));
+                const action = JSON.parse(body).value.action;
+                seen.push(action);
+                // The person is working on the field when the task is cancelled (the Cancel button, or the tool's timeout).
+                if (action === 'guide_check') ctl.abort();
+                return res.end(JSON.stringify({ result: 'ack', data: action === 'guide_end' ? { done: true, was_shown: true } : { state: 'waiting' } }));
+            });
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+            const pcs = createComputers({ config: { ...config, services: { ...config.services, botUrl: `http://127.0.0.1:${server.address().port}` } }, fetchImpl: globalThis.fetch, tokens });
+            const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, { ...ctxFor(run()), signal: ctl.signal }, { pcs });
+            assert.strictEqual(out.done, false);
+            assert.deepStrictEqual(seen, ['guide', 'guide_check', 'guide_end'], 'guide_end reached the machine');
+        } finally {
+            server.close();
+        }
+    });
+
+    await ok('the check fails after the field was ready: the hand-back is not taken as ready on that old answer', async () => {
+        // Ready once; then the person swaps the photo for a wrong one and every later check fails (Bot answers 5xx).
+        const { pcs, calls } = fakePcs({ turns: [DRIVING, BACK], states: [{ state: 'ready', width: 800, height: 800 }] });
+        pcs.guide = async (person, machine, args) => {
+            calls.push({ ...args });
+            if (args.action === 'guide') return { state: 'ready', width: 800, height: 800 };
+            if (args.action === 'guide_end') return { done: true };
+            return { error: 'Bot answered 503 for the browser command' };
+        };
+        const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, { ...ctxFor(run()), waitForPerson: () => 200 }, { pcs });
+        assert.strictEqual(out.done, false, JSON.stringify(out));
+        assert.match(out.note, /could not be checked/);
+        assert.strictEqual(calls.at(-1).action, 'guide_end');
+    });
+
+    await ok('the check failed just before the page changed: the earlier ready does not count', async () => {
+        const { pcs } = fakePcs({ turns: [DRIVING, DRIVING, DRIVING, BACK], states: [{ state: 'ready', width: 800, height: 800 }] });
+        const answers = [{ error: 'the machine did not answer in time' }, { state: 'gone' }];
+        pcs.guide = async (person, machine, args) => {
+            if (args.action === 'guide') return { state: 'ready', width: 800, height: 800 };
+            if (args.action === 'guide_end') return { done: true };
+            return answers.length > 1 ? answers.shift() : answers[0];
+        };
+        const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, ctxFor(run()), { pcs });
+        assert.deepStrictEqual([out.done, out.field.state], [false, 'gone'], JSON.stringify(out));
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();

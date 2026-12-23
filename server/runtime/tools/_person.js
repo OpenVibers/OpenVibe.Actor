@@ -149,6 +149,9 @@ const FIELD_WRONG = {
     other_slot: 'The file went into a different field, not the outlined one',
 };
 const fieldOf = (c) => ({ state: c.state, ...(c.width ? { width: c.width, height: c.height } : {}) });
+// guide_end runs on its own clock: when the task is cancelled or times out, its signal is already aborted and the
+// outline would stay on the desk.
+const GUIDE_END_MS = 10_000;
 
 /**
  * "Hand it to me": the agent asks its person to do one step on its desk themselves. The task says so with a link to
@@ -182,7 +185,9 @@ async function handToPerson(person, a, ctx, core) {
     let refused = null;
     let check = null;   // the field's newest state ({ state, width?, height? })
     let before = null;  // its last state before the page changed
-    const guide = (args) => core.pcs.guide(person, a.machine, { ...args, desk }, { signal: ctx.signal }).catch((err) => ({ error: (err && err.message) || 'the guide failed' }));
+    let known = false;  // the newest check answered (none failed since): check is how the field is
+    let fresh = false;  // check was read in this poll, after the person's latest turn
+    const guide = (args, signal = ctx.signal) => core.pcs.guide(person, a.machine, { ...args, desk }, { signal }).catch((err) => ({ error: (err && err.message) || 'the guide failed' }));
     const pause = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); if (ctx.signal) ctx.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true }); });
     try {
         while (Date.now() < end && !(ctx.signal && ctx.signal.aborted)) {
@@ -190,16 +195,20 @@ async function handToPerson(person, a, ctx, core) {
             if (turn && !turn.error) {
                 const last = turn.last_person_at ? Date.parse(turn.last_person_at) : 0;
                 if (turn.person_driving || last > started) took = true;
+                fresh = false;
                 if (field && took && !guided && !refused) {
                     // The person took the desk: outline the field and say why (Link answers its state at once).
                     const g = await guide({ action: 'guide', field });
                     if (g.error) refused = String(g.error).slice(0, 200);
-                    else { guided = true; check = fieldOf(g); }
+                    else { guided = true; check = fieldOf(g); known = fresh = true; }
                 } else if (guided && check.state !== 'gone') {
                     const c = await guide({ action: 'guide_check' });
-                    if (!c.error) { if (c.state === 'gone') before = check; check = fieldOf(c); }
-                }
-                if (took && !turn.person_driving && last && Date.now() - last >= quietMs) {
+                    // A failed check says nothing of the field now: the person may have changed it since the last answer.
+                    if (c.error) known = false;
+                    else { if (c.state === 'gone') before = known ? check : null; check = fieldOf(c); known = fresh = true; }
+                } else if (guided) fresh = true;   // gone is final: the field left the page
+                // Guided, only a state read after they stopped decides: until Link answers again the wait goes on.
+                if (took && !turn.person_driving && last && Date.now() - last >= quietMs && (!guided || fresh)) {
                     if (!guided) {
                         const why = refused ? ` The field could not be outlined for them (${refused}): check it yourself.` : '';
                         return { done: true, note: `The person used the desk and stopped.${why} Look at it again (computer_browser read or computer_screen) before you go on: things may have changed.`, watch };
@@ -207,7 +216,7 @@ async function handToPerson(person, a, ctx, core) {
                     if (check.state === 'ready') return { done: true, field: check, note: 'The person handed the desk back with the field ready. Look at it again before you go on.', watch };
                     if (check.state === 'gone') {
                         // The page changed (often the person sent the form): it went on only if the field was ready first.
-                        const ok = before && before.state === 'ready';
+                        const ok = Boolean(before && before.state === 'ready');
                         return { done: ok, field: check, note: ok ? 'The field was ready, then the page changed (perhaps the person sent it). Look at the page again before you go on.' : 'The page changed before the field was ready. Look at it again; do not go on until that step is done.', watch };
                     }
                     if (FIELD_WRONG[check.state]) {
@@ -220,8 +229,9 @@ async function handToPerson(person, a, ctx, core) {
             await pause(pollMs);
         }
     } finally {
-        if (guided) await guide({ action: 'guide_end' });
+        if (guided) await guide({ action: 'guide_end' }, AbortSignal.timeout(GUIDE_END_MS));
     }
+    if (guided && !fresh && took) return { done: false, field: check, note: 'The person used the desk, but the field could not be checked after that: look at it yourself (computer_browser read or computer_screen), and do not go on until that step is done.', watch };
     return { done: false, ...(check ? { field: check } : {}), note: took ? 'The person was still using the desk when the wait ended: look at it, and tell them what is left if it is not done.' : `The person did not take the desk in ${Math.round(granted / 60000)} minutes: tell them in your answer what is left for them to do, with the link.`, watch };
 }
 
