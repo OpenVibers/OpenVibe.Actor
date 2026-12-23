@@ -154,7 +154,8 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
         if (forTask >= L.perTaskLifetime) throw Object.assign(new Error('this task has waited enough times'), { code: 'actor.wait.limit' });
         const clauses = Object.keys(filter).length;
         if (clauses > L.filterClauses) throw Object.assign(new Error('the wait needs too many conditions'), { code: 'actor.wait.limit' });
-        const text = String(line || defaultLine(source, target)).replace(/\s+/g, ' ').trim().slice(0, L.lineChars);
+        // One plain line: control characters go too (the SDK's wait refuses a line with one, and a page has no use for them).
+        const text = String(line || defaultLine(source, target)).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, L.lineChars);
         if (!text) throw Object.assign(new Error('a wait needs a line the person can read'), { code: 'actor.wait.line' });
         const fields = {
             taskId, requester, kind: src.topic ? 'event' : 'time', until, filter, deadlineAt,

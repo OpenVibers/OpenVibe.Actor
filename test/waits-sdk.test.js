@@ -149,6 +149,15 @@ const quiet = { warn() {}, log() {}, error() {} };
         assert.deepStrictEqual(callsFor(w3.task_id), [], 'an ended task is not resumed');
     });
 
+    await ok('a line with a control character still makes a wait, the same line in both rows (the switch on and off)', async () => {
+        for (const waits of [on, off]) {
+            const w = await waits.create({ taskId: await mkTask(), requester: A, source: 'time', seconds: 600, line: 'until the build\u0007 is\u001b[31m done\u007f' });
+            assert.strictEqual(w.line, 'until the build is [31m done');
+            if (waits === on) assert.strictEqual((await held(w.id)).line, w.line);
+        }
+        await assert.rejects(on.create({ taskId: await mkTask(), requester: A, source: 'time', seconds: 600, line: '\u0007\u0008' }), (e) => e.code === 'actor.wait.line');
+    });
+
     await ok('an Actor row that cannot be written leaves no open SDK wait behind', async () => {
         await assert.rejects(on.create({ taskId: 'tsk_01JZ00000000000000000NOTASK', requester: A, source: 'time', seconds: 600 }));
         const open = await s.db.many("SELECT * FROM actor_sdk_waits WHERE ref = 'tsk_01JZ00000000000000000NOTASK' AND status = 'waiting'");
@@ -158,10 +167,16 @@ const quiet = { warn() {}, log() {}, error() {} };
     await ok('exported and erased with the person; ended rows pruned with their tasks, open ones kept', async () => {
         const entry = TABLES.find((t) => t.table === 'actor_sdk_waits');
         assert.ok(entry && entry.subject === 'owner' && entry.value('usr_X') === 'user:usr_X' && entry.erase === 'delete');
-        const open = await timeWait(on);
+        // Made with the switch on, then the switch was turned off: the old loop ends the Actor row, the SDK's stays waiting.
+        const stale = await timeWait(on, 'ask', 600);
+        clock += 601_000;
+        await off.runDeadlines();
+        assert.strictEqual((await held(stale.id)).status, 'waiting');
         clock += 31 * 86_400_000;
+        const open = await timeWait(on);
         await sdkWaits.prune(s);
         assert.strictEqual(Number((await s.db.maybe("SELECT count(*)::int AS n FROM actor_sdk_waits WHERE status <> 'waiting'")).n), 0);
+        assert.strictEqual(await held(stale.id), null, 'a wait 30 days past its deadline goes with its task, though nothing ended it');
         assert.ok(await held(open.id), 'an open wait is never pruned');
     });
 

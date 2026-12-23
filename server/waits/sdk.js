@@ -78,7 +78,11 @@ function createSdkTimeWaits({ s, limits: L, now }) {
     };
 }
 
-/** Waits of tasks past the retention window go, as their tasks do (server/tasks/store.js prune). */
-const prune = (s) => s.db.query(`DELETE FROM ${TABLE} WHERE created_at < $1 AND status <> 'waiting'`, [s.now() - RETENTION_MS]);
+/**
+ * Waits of tasks past the retention window go, as their tasks do (server/tasks/store.js prune). One still marked
+ * waiting whose deadline is that far behind (the switch was turned off before the SDK ended it) goes too: its task and
+ * its Actor row are gone, and nothing can end it any more.
+ */
+const prune = (s) => s.db.query(`DELETE FROM ${TABLE} WHERE created_at < $1 AND (status <> 'waiting' OR deadline_ms < $1)`, [s.now() - RETENTION_MS]);
 
 module.exports = { createSdkTimeWaits, prune, TABLE };
