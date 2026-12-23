@@ -4,8 +4,8 @@
 ## Unreleased — every model a run used stays on its receipt (plan 249)
 
 - **Model switches keep their evidence:** a turn's receipt (`tasks.receipt`) now lists every model the run used, in
-  the order each was first called, with its rungs, calls, tokens, dollars and seconds (`models`, at most 20; any more
-  are counted in `models_more`). Before, it named only the last model, so a run that switched mid-way (a fallback, the
+  the order each was first called, with its rungs, calls, tokens, dollars and seconds (`models`, at most 20, always with
+  the model that wrote the answer; how many models were left off is `models_more`). Before, it named only the last model, so a run that switched mid-way (a fallback, the
   person's key, their computer) hid the earlier ones. `model` is still the one that wrote the answer, and the answer
   step (agents.step@1) is unchanged. `GET /api/v1/me/usage` now gives each model its own share of a task instead of
   putting the whole task on the last model; older receipts count as before. Test: `test/model-switch-receipt.test.js`.

@@ -48,6 +48,18 @@ const { receiptStep } = require('../server/http/runs-api');
         assert.strictEqual(r.cost.tokens, 25, 'the totals still count every call');
     });
 
+    await check('past the bound the answer\'s model stays on the list and in usage; models_more counts models, not calls', async () => {
+        const calls = Array.from({ length: 20 }, (_, i) => ({ rung: 'allowance', provider: 'deepseek', model: `m-${i}`, tokens: 10, usd: 0.001, ms: 0 }));
+        for (let k = 0; k < 3; k++) calls.push({ rung: 'key', provider: 'anthropic', model: 'claude-sonnet-5-5', tokens: 1000, usd: 0.1, ms: 0 });
+        const r = receiptOf(calls);
+        assert.deepStrictEqual(r.model, { id: 'claude-sonnet-5-5', provider: 'anthropic' });
+        assert.strictEqual(r.models.length, 20);
+        assert.deepStrictEqual(r.models.map((m) => m.id), [...Array.from({ length: 19 }, (_, i) => `m-${i}`), 'claude-sonnet-5-5']);
+        assert.strictEqual(r.models_more, 1, 'one model was left off, though it made three calls');
+        const u = sumUsage([{ created_at: '2026-12-22T10:00:00Z', receipt: r }], '2026-12-22');
+        assert.deepStrictEqual(u.models[0], { id: 'claude-sonnet-5-5', provider: 'anthropic', usd: 0.3, tokens: 3000, tasks: 1 });
+    });
+
     await check('usage by model: each model a task used gets its own share', async () => {
         const today = '2026-12-22';
         const u = sumUsage([
