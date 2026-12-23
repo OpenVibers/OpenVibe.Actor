@@ -12,6 +12,10 @@
   (a terminal drops the desk tools, no computer drops every computer tool) and the new run is told where to go on.
   Owner-only, same-origin, a plain form. Off unless `ACTOR_DESK_PICKUP=1`, and it needs checkpoints. Test:
   `test/desk-pickup.test.js`.
+- **Before a run that can act again:** when an action was done after the chosen step, or was still running when the
+  run stopped, Resume and Fork first list those actions and start only on "Start it anyway", as the fork dialog warns
+  (which now lists a running action too). A saved step that cannot be read refuses (503) instead of falling back to an
+  older one, and the same pick-up or fork form sent twice starts one run.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

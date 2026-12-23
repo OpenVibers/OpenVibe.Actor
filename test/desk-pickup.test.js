@@ -145,5 +145,91 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
         } finally { await t.close(); }
     });
 
+    await check('an action in flight after the step: the run that could do it again waits for the person to say so', async () => {
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY, ACTOR_DESK_PICKUP: '1' } });
+        try {
+            t.config.loop.selfReflections = 0;
+            const ida = t.network.addUser('ida');
+            const id = await interruptedDeskRun(t, ida);
+            // Actor restarted inside a click: the newest saved step holds the acting call that had not returned.
+            const clean = await t.ctx.checkpoints.last(id);
+            const inFlight = clean.step + 1;
+            await t.ctx.checkpoints.save({ taskId: id, step: inFlight, state: { ...clean.state, acting: [{ call_id: 'call_book', tool: 'computer_input', input: { action: 'click', x: 10, y: 20 }, step: inFlight }] } });
+
+            const page = await t.get(`/tasks/${id}`, { as: ida });
+            assert.match(page.text, new RegExp(`at step ${clean.step}\\b`), 'resume offers the last step that did not stop mid-action');
+            const resume = await t.get(`/tasks/${id}/pick-up`, { as: ida, form: { do: 'resume', placement: 'browser' }, headers: SAME });
+            assert.strictEqual(resume.status, 303);
+            const ask = String(resume.headers.get('location'));
+            assert.match(ask, /pickup=again/, 'a resume that can click again is not started unseen');
+            assert.strictEqual((await t.ctx.s.db.many('SELECT id FROM tasks WHERE parent_id = $1', [id])).length, 0, 'nothing started yet');
+            const confirm = await t.get(ask.replace(/^https?:\/\/[^/]+/, '').split('#')[0], { as: ida });
+            assert.match(confirm.text, /can do these again/);
+            assert.match(confirm.text, /\(computer_input\)/);
+            assert.match(confirm.text, /name="again" value="1"/);
+            const yes = await t.get(`/tasks/${id}/pick-up`, { as: ida, form: { do: 'resume', placement: 'browser', again: '1' }, headers: SAME });
+            assert.strictEqual(yes.status, 303);
+            const row = await t.waitFor(taskIdOf(yes));
+            assert.strictEqual(row.parent_id, id);
+            assert.strictEqual(Number(row.fork_of_step), clean.step);
+
+            // The fork page says the same for the same step (the twin path).
+            const forkPage = await t.get(`/tasks/${id}/fork?step=${clean.step}`, { as: ida });
+            assert.match(forkPage.text, /A fork can do these again:.*\(computer_input\)/s);
+        } finally { await t.close(); }
+    });
+
+    await check('a saved step that cannot be read is not skipped for an older one', async () => {
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY, ACTOR_DESK_PICKUP: '1' } });
+        try {
+            t.config.loop.selfReflections = 0;
+            const jo = t.network.addUser('jo');
+            const id = await interruptedDeskRun(t, jo);
+            const newest = (await t.ctx.checkpoints.last(id)).step;
+            const at = t.ctx.checkpoints.at;
+            t.ctx.checkpoints.at = async (taskId, step) => {
+                if (taskId === id && Number(step) === newest) throw new Error('the database went away');
+                return at(taskId, step);
+            };
+            try {
+                const res = await t.get(`/tasks/${id}/pick-up`, { as: jo, form: { do: 'resume', placement: 'browser' }, headers: SAME });
+                assert.strictEqual(res.status, 503, `answered ${res.status} ${res.headers.get('location') || ''}`);
+                assert.doesNotMatch((await t.get(`/tasks/${id}`, { as: jo })).text, /Pick up this desk run/);
+            } finally { t.ctx.checkpoints.at = at; }
+            const kids = await t.ctx.s.db.many('SELECT id FROM tasks WHERE parent_id = $1', [id]);
+            assert.strictEqual(kids.length, 0, 'no run started from an older step');
+        } finally { await t.close(); }
+    });
+
+    await check('the same form sent twice starts one run, on pick-up and on fork', async () => {
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY, ACTOR_DESK_PICKUP: '1' } });
+        try {
+            t.config.loop.selfReflections = 0;
+            const kim = t.network.addUser('kim');
+            const id = await interruptedDeskRun(t, kim);
+            const page = await t.get(`/tasks/${id}`, { as: kim });
+            const key = (/name="key" value="([A-Za-z0-9_-]+)"/.exec(page.text) || [])[1];
+            assert.ok(key, 'the card carries a one-time key');
+            const send = () => t.get(`/tasks/${id}/pick-up`, { as: kim, form: { do: 'resume', placement: 'browser', key }, headers: SAME });
+            const [a, b] = await Promise.all([send(), send()]);
+            const again = await send();
+            assert.strictEqual(a.status, 303);
+            assert.strictEqual(taskIdOf(a), taskIdOf(b), 'a double click starts one run');
+            assert.strictEqual(taskIdOf(a), taskIdOf(again), 'a retry lands on the same run');
+            await t.waitFor(taskIdOf(a));
+            const step = (await t.ctx.checkpoints.last(id)).step;
+            const dialog = await t.get(`/tasks/${id}/fork?step=${step}`, { as: kim });
+            const forkKey = (/name="key" value="([A-Za-z0-9_-]+)"/.exec(dialog.text) || [])[1];
+            assert.ok(forkKey, 'the fork dialog carries one too');
+            const fork = () => t.get(`/tasks/${id}/fork`, { as: kim, form: { step: String(step), change: 'instruction', instruction: 'Pick the window seat.', key: forkKey }, headers: SAME });
+            const [f1, f2] = await Promise.all([fork(), fork()]);
+            assert.strictEqual(f1.status, 303);
+            assert.strictEqual(taskIdOf(f1), taskIdOf(f2));
+            await t.waitFor(taskIdOf(f1));
+            const kids = await t.ctx.s.db.many('SELECT id FROM tasks WHERE parent_id = $1', [id]);
+            assert.strictEqual(kids.length, 2, 'one resume and one fork');
+        } finally { await t.close(); }
+    });
+
     done();
 })().catch((e) => { console.error(e); process.exit(1); });
