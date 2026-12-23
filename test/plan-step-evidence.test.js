@@ -3,6 +3,8 @@
  * Plan 247: each plan step carries the evidence gathered while it was the step in hand, and the task page shows those
  * items under that step as chips that open the same Evidence fold as the answer's citations.
  *   - the loop: two parallel reads on step 1 and one read on step 2 land on their own steps, in the result's plan;
+ *     a three-step plan moves one step per turn, so the middle step keeps its own read;
+ *     an interrupted action the person confirms on a resume lands on the step that started it, in the checkpoint too;
  *     what the check's revision fetches lands on the step in hand (the last); a checkpoint written before step
  *     evidence existed resumes without claiming its earlier items for the step in hand;
  *   - the page: a finished task shows "Found" chips under each step, only for ids the result's evidence has, escaped;
@@ -20,7 +22,9 @@ const reply = ({ text = '', tools = [] } = {}) => ({
     text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake',
 });
 
-// A loop on a scripted model (the planner names two steps) and one read-only tool; `checkpoints` keeps what it saves.
+// A loop on a scripted model (the planner names three steps), one read-only tool and one acting tool (`act`);
+// `checkpoints` keeps what it saves.
+const GOALS = ['Read A and B', 'Read C', 'Compare'];
 function loopWith(smart, checkpoints = null) {
     let n = 0;
     const models = {
@@ -28,14 +32,15 @@ function loopWith(smart, checkpoints = null) {
         async chat(req) {
             const sys = String((req.messages[0] || {}).content || '');
             if (/You read one task before an agent runs it/.test(sys)) return reply({ text: JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }) });
-            if (/You plan one task/.test(sys)) return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Read A and B' }, { goal: 'Read C' }] }) });
+            if (/You plan one task/.test(sys)) return reply({ text: JSON.stringify({ assumptions: [], steps: GOALS.map((goal) => ({ goal })) }) });
             const next = smart[Math.min(n++, smart.length - 1)];
             if (next instanceof Error) throw next;
             return reply(next);
         },
     };
     const registry = {
-        definitions: () => [{ type: 'function', function: { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } } }],
+        definitions: () => ['lookup', 'act'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        get: (name) => (name === 'act' ? { name, acts: true } : name === 'lookup' ? { name } : null),
         run: async (name, input) => ({ text: JSON.stringify({ name, input }), data: null, sources: [] }),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
@@ -69,9 +74,27 @@ async function loopRun() {
     await check('the loop puts each evidence item on the step that was in hand when it was found', async () => {
         const out = await loopRun();
         assert.deepStrictEqual(out.evidence.map((e) => e.id), ['E1', 'E2', 'E3']);
-        assert.deepStrictEqual(out.plan.steps.map((s) => s.goal), ['Read A and B', 'Read C']);
+        assert.deepStrictEqual(out.plan.steps.map((s) => s.goal), GOALS);
         assert.deepStrictEqual(out.plan.steps[0].evidence, ['E1', 'E2'], 'both reads of the first turn are step 1\'s');
         assert.deepStrictEqual(out.plan.steps[1].evidence, ['E3'], 'the second turn\'s read is step 2\'s');
+        assert.strictEqual(out.plan.steps[2].evidence, undefined, 'the third step found nothing');
+    });
+
+    await check('a three-step plan moves on one step per turn: one read each for A, B and C lands on A, B and C', async () => {
+        const cps = checkpointStore();
+        const loop = loopWith([
+            { tools: [call('lookup', { q: 'a' }, 'c1')] },
+            { tools: [call('lookup', { q: 'b' }, 'c2')] },
+            { tools: [call('lookup', { q: 'c' }, 'c3')] },
+            { text: 'A [E1], B [E2], C [E3].' },
+        ], cps);
+        const out = await loop.run(runArgs());
+        await loop.close(out.state);
+        assert.deepStrictEqual(out.plan.steps.map((s) => s.evidence), [['E1'], ['E2'], ['E3']], 'the middle step is not skipped');
+        // After the first turn the second step is the one in hand, not the third.
+        const afterFirst = cps.rows.find((r) => r.step === 1 || (r.state.ledger || []).length === 1);
+        assert.ok(afterFirst, 'a checkpoint after the first read');
+        assert.deepStrictEqual(afterFirst.state.plan.steps.map((s) => s.state), ['done', 'active', 'pending']);
     });
 
     await check('what the check\'s revision fetches goes on the step in hand too (the last one), not on none', async () => {
@@ -87,7 +110,7 @@ async function loopRun() {
         await loop.close(out.state);
         assert.deepStrictEqual(revised.evidence.map((e) => e.id), ['E1', 'E2', 'E3'], 'the revision read D');
         assert.deepStrictEqual(revised.citations, ['E1', 'E2', 'E3']);
-        assert.deepStrictEqual(revised.plan.steps.map((s) => s.evidence), [['E1'], ['E2', 'E3']], 'E3 is under the last step');
+        assert.deepStrictEqual(revised.plan.steps.map((s) => s.evidence), [['E1'], ['E2'], ['E3']], 'E3 is under the last step; its predecessor keeps E2');
     });
 
     await check('a checkpoint from the release before step evidence: its earlier items go on no step, the new ones on theirs', async () => {
@@ -99,7 +122,7 @@ async function loopRun() {
         ], cps);
         await assert.rejects(first.run(runArgs()), /the process stopped/);
         const saved = cps.rows[cps.rows.length - 1];
-        assert.deepStrictEqual(saved.state.plan.steps.map((s) => s.evidence), [['E1'], ['E2']], 'this release saves the ids with the steps');
+        assert.deepStrictEqual(saved.state.plan.steps.map((s) => s.evidence), [['E1'], ['E2'], undefined], 'this release saves the ids with the steps');
         // The previous release wrote the same checkpoint without the ids on the steps (and without anything new).
         const legacy = JSON.parse(JSON.stringify(saved.state));
         legacy.plan.steps.forEach((s) => { delete s.evidence; });
@@ -109,14 +132,35 @@ async function loopRun() {
         await second.close(out.state);
         assert.deepStrictEqual(out.evidence.map((e) => e.id), ['E1', 'E2', 'E3']);
         const placed = out.plan.steps.flatMap((s) => s.evidence || []);
-        assert.deepStrictEqual(placed, ['E3'], 'only what the resumed run found has a step; E1 and E2 are not said to be step 2\'s');
-        assert.deepStrictEqual(out.plan.steps[1].evidence, ['E3']);
+        assert.deepStrictEqual(placed, ['E3'], 'only what the resumed run found has a step; E1 and E2 are not said to be step 3\'s');
+        assert.deepStrictEqual(out.plan.steps[2].evidence, ['E3']);
 
         // And a checkpoint of this release resumes with its ids where they were.
         const third = loopWith([{ tools: [call('lookup', { q: 'c' }, 'c3')] }, { text: 'A [E1], B [E2], C [E3].' }]);
         const again = await third.run(runArgs({ resume: { step: saved.step, state: saved.state } }));
         await third.close(again.state);
-        assert.deepStrictEqual(again.plan.steps.map((s) => s.evidence), [['E1'], ['E2', 'E3']]);
+        assert.deepStrictEqual(again.plan.steps.map((s) => s.evidence), [['E1'], ['E2'], ['E3']]);
+    });
+
+    await check('an action interrupted on step 1 and confirmed on the resume stays step 1\'s, even when the answer comes next', async () => {
+        const cps = checkpointStore();
+        const first = loopWith([{ tools: [call('act', { what: 'send' }, 'c1')] }, { text: 'Sent [E1].' }], cps);
+        const done1 = await first.run(runArgs());
+        await first.close(done1.state);
+        // The checkpoint written before the action started: what a restart inside the action resumes from.
+        const intent = cps.rows.find((r) => Array.isArray(r.state.acting) && r.state.acting.length);
+        assert.ok(intent, 'the acting intent was checkpointed');
+        assert.deepStrictEqual(intent.state.plan.steps.map((s) => s.state), ['active', 'pending', 'pending']);
+        const resumed = checkpointStore();
+        const second = loopWith([{ text: 'Sent [E1].' }], resumed);
+        const out = await second.run(runArgs({ resume: { step: intent.step, state: intent.state }, askPerson: async () => 'It happened, go on' }));
+        await second.close(out.state);
+        assert.deepStrictEqual(out.evidence.map((e) => e.id), ['E1']);
+        assert.ok(/person said it happened/.test(out.evidence[0].text), 'the person-confirmed result is E1');
+        assert.deepStrictEqual(out.plan.steps.map((s) => s.evidence), [['E1'], undefined, undefined], 'E1 is the first step\'s, not the last');
+        const settled = resumed.rows[0];
+        assert.ok(settled && Array.isArray(settled.state.acting) && !settled.state.acting.length, 'the resume saved its answered action');
+        assert.deepStrictEqual(settled.state.plan.steps[0].evidence, ['E1'], 'the checkpoint after the resume keeps E1 on the first step');
     });
 
     const t = await boot();

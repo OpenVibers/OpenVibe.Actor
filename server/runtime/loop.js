@@ -952,9 +952,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // What this turn found belongs to the step in hand, before the plan moves on.
             if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                state.plan.steps.forEach((s, i) => {
-                    if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
-                });
+                // Only the step that was in hand moves on, once: walking the list would meet the step it just made
+                // active and pass it too, so a three-step plan went from the first to the third (plan 247 review).
+                const at = state.plan.steps.findIndex((s) => s.state === 'active');
+                if (at >= 0 && at < state.plan.steps.length - 1) { state.plan.steps[at].state = 'done'; state.plan.steps[at + 1].state = 'active'; }
                 const upd = state.brain.progressLedger.update({
                     okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
                     nextGoal: nextGoal(state),
@@ -1196,6 +1197,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         if (state.brain) state.brain.withheld = null;
         state.acting = [];
+        // What the resume recorded belongs to the step that was in hand when the action started, and the checkpoint
+        // keeps it there: a final answer next would mark every step done first, and the item would land on the last.
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
         await saveCheckpoint(state, ctx);
     }
 
