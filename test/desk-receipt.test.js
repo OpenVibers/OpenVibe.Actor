@@ -112,6 +112,45 @@ const valid = (receipt) => { const v = contracts.validate('link.desk-receipt@1',
         await assert.rejects(pcsOf(upstream([abort])).input(ME, PC, CLICK, { signal: ctl.signal }), /aborted/);
     });
 
+    await check('the runtime tool\'s own time limit is a lost answer, not a stop: it may have happened (the task\'s Stop still ends it)', async () => {
+        // The registry folds the tool's limit (computer_input: 40 s) into the signal it hands the tool. Its timer is the
+        // registry's own AbortSignal.timeout: here it fires the moment the input reaches Bot, which still holds it.
+        const { createRegistry } = require('../server/runtime/tools');
+        const realTimeout = AbortSignal.timeout;
+        let limit = null;
+        AbortSignal.timeout = (ms) => {
+            if (ms !== computerInput.timeoutMs) return realTimeout.call(AbortSignal, ms);
+            limit = new AbortController();
+            return limit.signal;
+        };
+        const task = new AbortController();
+        const sent = [];
+        const fetchImpl = async (url, init = {}) => {
+            if (new URL(url).pathname === '/oauth/token') return new Response(JSON.stringify({ access_token: 'fixture-jwt', token_type: 'Bearer', expires_in: 3600 }), { status: 200 });
+            const body = init.body ? JSON.parse(init.body) : null;
+            if (!body || body.kind !== 'input') return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+            sent.push(body.value);
+            if (sent.length === 1) limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+            else task.abort('cancelled');   // the engine's own reason on Stop
+            throw init.signal.reason;   // what fetch rejects with once its signal aborts
+        };
+        // A config of its own: the runtime keeps one service per config, so this stand-in never reaches the other checks.
+        const ctx = { config: { ...config }, fetch: fetchImpl, requester: `user:${ME}`, taskId: 'tsk_01M4W5JBFEG3QG9ER8W1A2K0RX', state: {}, signal: task.signal };
+        try {
+            const registry = createRegistry({ fetchImpl, log: { warn() {}, log() {} } });
+            const late = await registry.run('computer_input', { machine: PC, ...CLICK }, ctx);
+            const out = JSON.parse(late.text);
+            assert.strictEqual(sent.length, 1, 'the click reached Bot');
+            assert.strictEqual(out.uncertain, true, late.text);
+            assert.strictEqual(out.receipt, undefined);
+            assert.match(out.error, /may still have happened, so look before you send it again$/);
+            await assert.rejects(registry.run('computer_input', { machine: PC, ...CLICK }, ctx), (err) => err === 'cancelled', 'Stop is not turned into an answer');
+            assert.strictEqual(sent.length, 2);
+        } finally {
+            AbortSignal.timeout = realTimeout;
+        }
+    });
+
     await check('a desk on a desk host (Run): the same receipts across the session boundary', async () => {
         const run = `run:${SESSION}`;
         const ack = await pcsOf(upstream([[200, { result: 'ack', data: { done: true, action: 'click' }, delivery: 'delivered', state: 'running' }]])).input(ME, run, CLICK);

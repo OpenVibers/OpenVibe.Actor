@@ -394,7 +394,10 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         try {
             r = await command(subject, machine, 'input', made.value, { signal, windowMs: ACT_WINDOW_MS });
         } catch (err) {
-            if (signal && signal.aborted) throw err;   // the task was stopped: its caller is gone
+            // The task was stopped (Stop, its end, a shutdown: a reason of the engine's own): its caller is gone. A tool's
+            // own time limit (the runtime's registry folds a TimeoutError into this signal, 40 s for computer_input) is
+            // only a lost answer: the input may still run on the machine.
+            if (signal && signal.aborted && !(signal.reason && signal.reason.name === 'TimeoutError')) throw err;
             r = { error: 'no answer came back from the machine', delivery: 'uncertain' };
         }
         const ms = Math.max(0, Date.now() - started);
