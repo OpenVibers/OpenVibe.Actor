@@ -90,7 +90,9 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
         assert.match(text, /10 actions had started and their results were never recorded \(.* and 7 more\)\. They may or may not have happened, so they were not run again; check them before you ask again\.$/);
         assert.match(text, /The 2 actions it had started \(connector_tool_00_x+ and 1 more\) finished and their results are recorded/, 'four names in all, the unsure ones first');
         assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: text }));
-        assert.ok(!recoveryUnsure({ code: 'actor.task.interrupted', detail: RECOVERY.absent }), 'a stop known to be clear is not unsure');
+        assert.ok(!recoveryUnsure({ code: 'actor.task.interrupted', detail: RECOVERY.fork }), 'a stop known to be clear is not unsure');
+        // A task that had started and saved no step may have acted (a coding run, a step that could not be written).
+        assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: RECOVERY.absent }), 'no saved step is not known to be clear');
         assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: RECOVERY.unreadable }), 'a step that does not open is not known to be clear');
     });
 
@@ -439,7 +441,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             const many = Array.from({ length: 12 }, (_, i) => ({ call_id: `k${i}`, tool: `connector_tool_${String(i).padStart(2, '0')}_${'x'.repeat(60)}` }));
             const detail = recoveryDetail('capped', { state: { acting: many } });
             const unsure = await task('send twelve messages', { state: 'failed', error_code: 'actor.task.interrupted', error_detail: detail, finished_at: s.iso() });
-            const clear = await task('a clear stop', { state: 'failed', error_code: 'actor.task.interrupted', error_detail: RECOVERY.absent, finished_at: s.iso() });
+            const clear = await task('a clear stop', { state: 'failed', error_code: 'actor.task.interrupted', error_detail: RECOVERY.fork, finished_at: s.iso() });
             const checkbox = /<input type="checkbox" name="checked" value="1" required>/;
             for (const path of [`/chat/${unsure}`, `/tasks/${unsure}`]) {
                 const page = await t.get(path, { as: zoe });
@@ -450,7 +452,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             for (const path of [`/chat/${clear}`, `/tasks/${clear}`]) {
                 const page = await t.get(path, { as: zoe });
                 assert.strictEqual(page.status, 200, path);
-                assert.ok(page.text.includes(RECOVERY.absent), path);
+                assert.ok(page.text.includes(RECOVERY.fork), path);
                 assert.match(page.text, /Try again in Best mode/, path);
                 assert.ok(!checkbox.test(page.text), `${path}: a clear stop keeps the one-tap retry`);
             }
@@ -548,16 +550,21 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             const ran = await task('no-key fork that ran', { parent_id: parent, fork_of_step: 1, state: 'running', resumes: 0 });
             const queued = await task('no-key fork never started', { parent_id: parent, fork_of_step: 1, state: 'queued', resumes: 0 });
             const plain = await task('no-key plain task', { state: 'running', resumes: 0 });
+            const waiting = await task('no-key plain task never started', { state: 'queued', resumes: 0 });
             cps.enabled = false;
             let out;
             try { out = await t.ctx.engine.resumeInterrupted(); } finally { cps.enabled = true; }
-            for (const id of [ran, queued, plain]) assert.ok(out.failed.includes(id), id);
+            for (const id of [ran, queued, plain, waiting]) assert.ok(out.failed.includes(id), id);
             assert.strictEqual(out.failed.length, new Set(out.failed).size, 'each task is failed once');
             const ranRow = await store.getTask(s, ran);
             assert.strictEqual(ranRow.error_detail, RECOVERY.forkAbsent);
             assert.ok(recoveryUnsure({ code: ranRow.error_code, detail: ranRow.error_detail }), 'a fork that ran may have acted');
             assert.strictEqual((await store.getTask(s, queued)).error_detail, RECOVERY.fork);
-            assert.strictEqual((await store.getTask(s, plain)).error_detail, 'Actor restarted while this task was running. Nothing was charged after the restart; ask again.', 'any other task keeps the old words');
+            // A task that had started saved no step either (none are saved without a key): it may have acted, as a fork may.
+            const plainRow = await store.getTask(s, plain);
+            assert.strictEqual(plainRow.error_detail, RECOVERY.absent);
+            assert.ok(recoveryUnsure({ code: plainRow.error_code, detail: plainRow.error_detail }), 'a task that ran may have acted');
+            assert.strictEqual((await store.getTask(s, waiting)).error_detail, 'Actor restarted while this task was running. Nothing was charged after the restart; ask again.', 'a task only ever queued keeps the old words');
         });
 
         await check('an answer names its question: a late repeat never answers the next action card', async () => {
@@ -623,7 +630,8 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             assert.deepStrictEqual(items.taskItem(row(RECOVERY.forkAbsent)).actions, ['open'], 'a started fork without its own step');
             assert.deepStrictEqual(items.taskItem(row(recoveryDetail('capped', { state: { acting } }))).actions, ['open'], 'an unrecorded action at the cap');
             assert.match(items.taskItem(row(RECOVERY.forkAbsent)).run_error.next, /check what its last action did/);
-            assert.deepStrictEqual(items.taskItem(row(RECOVERY.absent)).actions, ['open', 'retry'], 'a clear stop keeps Retry');
+            assert.deepStrictEqual(items.taskItem(row(RECOVERY.fork)).actions, ['open', 'retry'], 'a clear stop keeps Retry');
+            assert.deepStrictEqual(items.taskItem(row(RECOVERY.absent)).actions, ['open'], 'a task that ran and saved no step');
 
             const SAME = { 'sec-fetch-site': 'same-origin' };
             // Its own person: this file's other tasks are zoe's, and the free tier counts tasks a day.
@@ -642,6 +650,62 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             const retried = await t.get(`/api/v1/tasks/${unsure}/retry`, { as: yan, json: { checked: true }, headers: SAME });
             assert.strictEqual(retried.status, 201, retried.text);
             assert.strictEqual(await count(), before + 1);
+        });
+
+        // ── The review of 108db98 (plan AW-06): no saved step is not "nothing happened" ──────────────────
+        await check('a restart during a coding run on the person\'s machine is not called clear: its retry asks for a check', async () => {
+            const SAME = { 'sec-fetch-site': 'same-origin' };
+            const real = t.ctx.adapters.run.codes;
+            let calls = 0;
+            let started;
+            const running = new Promise((resolve) => { started = resolve; });
+            // The Codes adapter saves no step of Actor's: the run on the machine has started when Actor restarts.
+            t.ctx.adapters.run.codes = async ({ signal }) => {
+                calls += 1;
+                started();
+                await new Promise((resolve) => { if (signal.aborted) resolve(); else signal.addEventListener('abort', resolve, { once: true }); });
+                throw Object.assign(new Error('stopped'), { code: 'actor.task.cancelled' });
+            };
+            const kim = t.network.addUser('kim');
+            try {
+                const res = await t.get('/api/v1/tasks', { as: kim, json: { task: 'Fix the failing test in my project and push it', engine: { kind: 'harness', harness: 'codex' } }, headers: SAME });
+                assert.strictEqual(res.status, 201, res.text);
+                const id = res.json().id;
+                await Promise.race([running, t.waitFor(id, ['succeeded', 'failed', 'cancelled', 'needs_you'])]);
+                assert.strictEqual(calls, 1, 'the coding run started');
+                assert.strictEqual(Number(await cps.count(id)), 0, 'and no step of Actor\'s was saved');
+
+                const out = await t.ctx.engine.resumeInterrupted();
+                assert.ok(out.failed.includes(id));
+                const row = await store.getTask(s, id);
+                assert.strictEqual(row.error_detail, RECOVERY.absent);
+                assert.match(row.error_detail, /may have happened/);
+                assert.ok(!/Ask again\.$/.test(row.error_detail), row.error_detail);
+                assert.ok(recoveryUnsure({ code: row.error_code, detail: row.error_detail }));
+                assert.deepStrictEqual(items.taskItem(row).actions, ['open'], 'the Action Center offers no one-tap Retry');
+                const before = Number(await s.db.value('SELECT count(*) FROM tasks'));
+                const refused = await t.get(`/api/v1/tasks/${id}/retry`, { as: kim, json: {}, headers: SAME });
+                assert.strictEqual(refused.status, 409, refused.text);
+                assert.strictEqual(refused.json().code, 'actor.task.check_first');
+                assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM tasks')), before, 'no second coding run');
+                assert.strictEqual(calls, 1);
+                const page = await t.get(`/tasks/${id}?view=details`, { as: kim });
+                assert.match(page.text, /<input type="checkbox" name="checked" value="1" required>/, 'the page asks "I checked"');
+            } finally { t.ctx.adapters.run.codes = real; }
+        });
+
+        await check('a saved-step lookup that fails is never read as "nothing happened"', async () => {
+            const id = await task('lookup fails', { state: 'running', resumes: 0 });
+            const { last, count: counted } = cps;
+            const broken = async () => { throw new Error('canceling statement due to statement timeout'); };
+            cps.last = (tid) => (tid === id ? broken() : last(tid));
+            cps.count = (tid) => (tid === id ? broken() : counted(tid));
+            let out;
+            try { out = await t.ctx.engine.resumeInterrupted(); } finally { cps.last = last; cps.count = counted; }
+            assert.ok(out.failed.includes(id));
+            const row = await store.getTask(s, id);
+            assert.ok(recoveryUnsure({ code: row.error_code, detail: row.error_detail }), row.error_detail);
+            assert.deepStrictEqual(items.taskItem(row).actions, ['open']);
         });
     } finally {
         await t.close();

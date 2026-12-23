@@ -384,7 +384,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
-    /** A fork that has run (a running row at boot, or one the boot already resumed), not one only ever queued. */
+    /** A task (or fork) that has run (a running row at boot, or one the boot already resumed), not one only ever queued. */
     function forkStarted(row) {
         return row.state !== 'queued' || Number(row.resumes) > 0;
     }
@@ -1273,16 +1273,17 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * Boot (stage V2-9): what a stopped process left open. A queued task that never ran is started again; a task that
      * was running resumes from its newest checkpoint; a task with no checkpoint (or past the resume cap) is failed as
      * before, with its webhooks told. Without ACTOR_CHECKPOINT_KEY this is the old failInterrupted, except that a fork
-     * says why in its own words (plan AW-06).
+     * and any task that had started say why in their own words (plan AW-06).
      *
      * Returns { resumed, failed, requeued } for the boot log.
      */
     async function resumeInterrupted() {
         const rows = await store.openTasks(s);
         if (!checkpoints || !checkpoints.enabled) {
-            // A fork keeps its own words (plan AW-06): one that had started may have acted, so its retry asks for a check.
+            // A fork keeps its own words (plan AW-06), and any task that had started says it saved no step: either may
+            // have acted, so its retry asks for a check. A task only ever queued keeps the old words: nothing of it ran.
             const failed = [];
-            for (const row of rows.filter((r) => r.fork_of_step != null)) {
+            for (const row of rows.filter((r) => r.fork_of_step != null || forkStarted(r))) {
                 failed.push(...await store.failInterrupted(s, { ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
             }
             failed.push(...await store.failInterrupted(s));

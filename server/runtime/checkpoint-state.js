@@ -287,7 +287,9 @@ function restore(snap) {
  * (RECOVERY_MAX). The loop's resume (below the cap) settles and asks by the same split (loop.js resolveActing).
  */
 const REASONS = {
-    absent: ['Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart.', 'Ask again.'],
+    // A task that had started and saved no step is not known to be clear either: a coding run on the person's machine or
+    // any other agent the task was handed to saves no step, and a step that could not be written does not stop an action.
+    absent: ['Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart, but what it did before the restart may have happened: a run handed to another agent, or a step that could not be saved, leaves no saved step.', 'Check that before you ask again.'],
     unreadable: ['Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened.', 'Check that before you ask again.'],
     fork: ['The step this fork starts from is no longer saved, so it was not started.', 'Fork it again.'],
     // A fork that started and saved no step of its own is not known to be clear: a checkpoint that could not be written
