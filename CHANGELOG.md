@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased — a task waiting for your yes is not done (plan 61)
+
+- **One item for one decision:** in the Action Center feed (`GET /api/v1/actions`), a coding task that the engine
+  stopped at its approval no longer shows as a done item. The row says `succeeded`, but nothing has run: its result
+  names the approval and was never checked. The task is now listed once, as its pending approval (bucket `waiting`,
+  approve, decline or open). That item carries the task's cost and step count, and a `step` that names where the
+  worker stopped ("Stopped at: Start a coding task on your machine in … Nothing has run yet."). The queue's waiting
+  count is one per decision. Once the approval is approved, declined or expired, the task is its own item again. A
+  task whose answer only mentions an approval, a failed task, and an approval for another task are left as they
+  were. Test: `test/actions-approval-stop.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
