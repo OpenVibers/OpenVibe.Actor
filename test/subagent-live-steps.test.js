@@ -121,7 +121,96 @@ function finishedBesideARead() {
     return { ac, events, run, childDone };
 }
 
+/**
+ * A run whose sub-agent makes two reads in one model turn: the lookup comes back, the fetch waits until the task is
+ * stopped. Both run side by side in one batch.
+ */
+function twoReadsInOneTurn() {
+    let parentTurn = 0;
+    let reached;
+    const waiting = new Promise((resolve) => { reached = resolve; });
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
+            if (isChild(req)) return reply({ tools: [call('lookup', { query: 'B price' }), call('fetch', { query: 'B shop' })] });
+            return reply(parentTurn++ === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' });
+        },
+    };
+    const registry = {
+        definitions: () => ['lookup', 'fetch'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        run: async (name, input, ctx) => {
+            if (name === 'lookup') return { text: '42', data: null, sources: [] };
+            reached();
+            await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+            throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        },
+    };
+    const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+    const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
+    const ac = new AbortController();
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best', signal: ac.signal,
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { loop, ac, events, run, waiting };
+}
+
+/** A run whose one turn hands a part to a sub-agent that finishes, then takes an action that rejects. */
+function delegateThenFailedAction() {
+    let childTurn = 0;
+    let parentTurn = 0;
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
+            if (isChild(req)) return reply(childTurn++ === 0 ? { tools: [call('lookup', { query: 'B price' })] } : { text: 'B costs 42 [E1].' });
+            return reply(parentTurn++ === 0 ? { tools: [call('delegate', { goal: 'Price of B' }), call('send_note', { to: 'shop' })] } : { text: 'Done.' });
+        },
+    };
+    const registry = {
+        definitions: () => ['lookup', 'send_note'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        get: (name) => (name === 'send_note' ? { name, acts: true } : name === 'lookup' ? { name } : null),
+        run: async (name) => {
+            if (name === 'lookup') return { text: '42', data: null, sources: [] };
+            throw Object.assign(new Error('the mail service is down'), { code: 'actor.tool.failed' });
+        },
+    };
+    const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+    const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best',
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { events, run };
+}
+
 (async () => {
+    await check('two reads side by side in one sub-agent turn: the one that came back keeps its mark when the other is stopped', async () => {
+        const r = twoReadsInOneTurn();
+        await r.waiting;
+        await new Promise((resolve) => setImmediate(resolve));   // one turn of the event loop: the lookup's own chain settles
+        assert.deepStrictEqual(r.loop.workingSubAgents(TASK)[0].steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]],
+            'the lookup is marked done as it settles, while the fetch beside it still runs');
+        r.ac.abort('cancelled');
+        await r.run.then(() => null, () => null);
+        const res = r.events.find((e) => e.tool === 'delegate' && e.step === 'tool_result');
+        assert.ok(res, 'the delegate has its result');
+        assert.strictEqual(res.text, 'Sub-agent: stopped before it finished.');
+        assert.deepStrictEqual(res.sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]], 'the done read stays done; the cut-off one is not known');
+    });
+
+    await check('a sub-agent that finished keeps its whole report when a later action of the same turn rejects', async () => {
+        const r = delegateThenFailedAction();
+        const thrown = await r.run.then(() => null, (e) => e);
+        assert.ok(thrown && /mail service is down/.test(thrown.message), String(thrown));
+        const row = r.events.filter((e) => e.tool === 'delegate');
+        assert.deepStrictEqual(row.map((e) => e.step), ['tool_call', 'tool_result'], 'its result is written, not only its call');
+        assert.strictEqual(row[1].call_id, row[0].call_id);
+        assert.ok(!row[1].is_error, 'it did finish');
+        assert.ok(/^Sub-agent: 1 step, 1 finding\. B costs 42/.test(row[1].text), row[1].text);
+        assert.deepStrictEqual(row[1].sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true]]);
+    });
+
     await check('the loop knows a sub-agent\'s steps while it works, and its row is up before it ends', async () => {
         const r = stoppable();
         await r.waiting;
@@ -198,10 +287,22 @@ function finishedBesideARead() {
         await t.waitFor(id);
         await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'delegate', call_id: 'd7', input: 'Price of B' });
         await store.updateTask(s, id, { state: 'running' });
-        t.ctx.loop.workingSubAgents = (taskId) => (taskId === id ? [{ call_id: 'd7', goal: 'Price of B', steps: {
+        const live = (taskId) => (taskId === id ? [{ call_id: 'd7', goal: 'Price of B', steps: {
             list: [{ title: 'Searched the web for B price', full: 'Searched the web for B price', ok: true }, { title: 'Read shop.example', full: 'Read shop.example', ok: null }], before: 2 } }] : []);
 
+        await check('before the sub-agent\'s first step, the owner\'s card is already marked to be read again', async () => {
+            t.ctx.loop.workingSubAgents = (taskId) => (taskId === id ? [{ call_id: 'd7', goal: 'Price of B', steps: { list: [], before: 0 } }] : []);
+            const card = (await t.get(`/chat/turn/${id}`, { as: kim })).text;
+            const row = (card.match(ROW) || []).find((r) => /Price of B/.test(r));
+            assert.ok(row, card);
+            assert.match(row, /^<li class="ovt-w-tool is-run" data-ct-sub-live>/, 'the unanswered delegate row itself is live');
+            assert.match(card, /<article class="ovt-card ct-run" data-ct-run="[^"]+" data-ct-sub-live>/, 'and so is the card');
+            t.ctx.loop.workingSubAgents = () => [];
+            assert.match((await t.get(`/chat/turn/${id}`, { as: kim })).text, /data-ct-sub-live/, 'also before the loop has opened its sub-agent at all');
+        });
+
         await check('the owner\'s running card shows the sub-agent\'s newest steps under its row, as they happen', async () => {
+            t.ctx.loop.workingSubAgents = live;
             const card = (await t.get(`/chat/turn/${id}`, { as: kim })).text;
             const rows = card.match(ROW) || [];
             const at = rows.findIndex((r) => /Price of B/.test(r));
