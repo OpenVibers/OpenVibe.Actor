@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — a long run's first model stays on its receipt (plan 249)
+
+- **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a
+  long run lost the model it started on and its receipt undercounted tokens, dollars and seconds. Now the oldest call is
+  folded into a running total for its rung, provider and model (`server/runtime/receipt-calls.js`), kept first in the
+  order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
+  The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
+  Nothing is switched on. Test: `test/receipt-fold.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
