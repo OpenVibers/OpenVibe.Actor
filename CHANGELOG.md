@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — take back a shared photo or location (plan 166)
+
+- **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
+  the approximate location to about 1 km unless precise was asked for and chosen) and has a Take it back button. It
+  deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
+  the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
+  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link. Migration
+  `0092_device_answer_revoke.sql` adds `answer_revoked_at`.
 
 ## Unreleased — room for the answer after the reasoning (plan 258)
 

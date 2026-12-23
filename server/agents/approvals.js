@@ -18,6 +18,7 @@
  *   request(s, { owner, agentId, taskId, kind, summary, payload, target, categories }) → the row (pending)
  *   list(s, owner) / get(s, owner, id)                             → rows, pending past their expiry marked expired
  *   decide(ctx, owner, id, 'approve' | 'approve_always' | 'decline') → { row, task? } | { error, status }
+ *   answer(ctx, owner, id, value) / revokeAnswer(ctx, owner, id) → a one-time photo or location, and taking it back
  *   KINDS, EXPIRES_DAYS
  */
 const { createTask } = require('../tasks/create');
@@ -267,6 +268,34 @@ async function answer(ctx, owner, id, value) {
 }
 
 /**
+ * Take back a one-time photo or location (plan item 166). The photo is deleted from Media and unlinked; the location
+ * is erased from the request. A run that still works is told to stop using it. If Media cannot delete the photo,
+ * nothing changes and the person may try again: the page never says "removed" while the photo is still there.
+ */
+async function revokeAnswer(ctx, owner, id) {
+    const { s } = ctx;
+    const row = await get(s, owner, id);
+    if (!row) return { error: 'No such request of yours.', status: 404 };
+    if (row.kind !== 'device.camera' && row.kind !== 'device.location') return { error: 'Only a shared photo or location can be taken back.', status: 422 };
+    if (row.answer_revoked_at) return { row };
+    const photo = row.kind === 'device.camera'
+        ? await s.db.maybe('SELECT media_id FROM actor_device_photos WHERE approval_id = $1 AND owner = $2', [id, owner]) : null;
+    if (row.answer == null && !photo) return { error: 'Nothing was shared for this request.', status: 409 };
+    if (photo && !(ctx.media && typeof ctx.media.deletePhoto === 'function' && await ctx.media.deletePhoto(photo.media_id))) {
+        return { error: 'The photo could not be deleted just now. Nothing changed. Try again.', status: 503 };
+    }
+    await s.db.query('DELETE FROM actor_device_photos WHERE approval_id = $1 AND owner = $2', [id, owner]);
+    const done = await s.db.maybe('UPDATE actor_approvals SET answer = NULL, answer_revoked_at = $3 WHERE id = $1 AND owner = $2 AND answer_revoked_at IS NULL RETURNING *',
+        [id, owner, s.iso()]);
+    if (!done) return { row: await get(s, owner, id) };
+    if (done.task_id && ctx.engine && typeof ctx.engine.steer === 'function') {
+        const what = done.kind === 'device.camera' ? 'photo' : 'location';
+        await ctx.engine.steer(done.task_id, `I took back the ${what} I shared. Do not use it again and do not keep it in anything you save or send.`).catch(() => null);
+    }
+    return { row: done };
+}
+
+/**
  * A payment, at the person's own approval (plan HO7). The money moves through OpenVibe.Tips' checkout with the
  * person's own token: never a service token, never later from a worker. The approval id is the idempotency key, so a
  * second click (or two clicks at once) never pays twice. A definite refusal from Tips shows its reason and leaves the
@@ -334,4 +363,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, list, get, pendingCount, decide, answer, revokeAnswer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };

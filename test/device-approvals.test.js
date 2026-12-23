@@ -40,6 +40,7 @@ const PHOTO = 'med_01JAB2C3D4E5F6G7H8J9K0MNPS';
         });
 
         let location;
+        let photoId;
         await check('location asks fresh even at full access and cannot be always allowed', async () => {
             const asked = await device.ask(run, 'device.location', { why: 'Find a shelter nearby', device: DEVICE });
             assert.ok(asked.park.wait_id);
@@ -87,6 +88,7 @@ const PHOTO = 'med_01JAB2C3D4E5F6G7H8J9K0MNPS';
         await check('a photo must be uploaded for its own approval before its media id is answered', async () => {
             const asked = await device.ask(run, 'device.camera', { why: 'Read the street sign' });
             const row = await approvals.get(t.ctx.s, owner, asked.data.approval_id);
+            photoId = row.id;
             const page = await t.get(`/me/approvals/${row.id}`, { as: ada });
             assert.match(page.text, /data-photo-picker/);
             assert.match(page.text, /ov-upload\.css/);
@@ -101,6 +103,53 @@ const PHOTO = 'med_01JAB2C3D4E5F6G7H8J9K0MNPS';
             assert.strictEqual((await t.get(`${path}/answer`, { as: ada, headers: SAME, json: answer })).status, 200);
             assert.strictEqual(wakes.at(-1).row.id, row.id);
             assert.match(wakes.at(-1).result.photo_url, /^https:\/\/media\.example\.test\/private-photo/);
+        });
+
+        await check('a shared location is taken back from the page: erased here and the run is told', async () => {
+            const steered = [];
+            t.ctx.engine.steer = async (id, text) => { steered.push({ id, text }); return { ok: true }; };
+            const before = await t.get(`/me/approvals/${location.id}`, { as: ada });
+            assert.match(before.text, /You shared your approximate location \(to about 1 km\) once\./);
+            assert.match(before.text, new RegExp(`action="/me/approvals/${location.id}/revoke"`));
+            const path = `/me/approvals/${location.id}/revoke`;
+            assert.strictEqual((await t.get(path, { as: ada, method: 'POST', headers: { 'sec-fetch-site': 'cross-site' } })).status, 403);
+            assert.strictEqual((await t.get(`/api/v1${path}`, { as: bo, method: 'POST', headers: SAME })).status, 404);
+            assert.ok((await approvals.get(t.ctx.s, owner, location.id)).answer, 'a refused revoke erases nothing');
+            const out = await t.get(path, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(out.status, 303, out.text);
+            const row = await approvals.get(t.ctx.s, owner, location.id);
+            assert.strictEqual(row.answer, null);
+            assert.ok(row.answer_revoked_at);
+            assert.strictEqual(row.state, 'approved');
+            assert.deepStrictEqual(steered.map((x) => x.id), [taskId]);
+            assert.match(steered[0].text, /took back the location/);
+            const after = await t.get(`/me/approvals/${location.id}`, { as: ada });
+            assert.match(after.text, /You took this back/);
+            assert.doesNotMatch(after.text, /Take it back/);
+            assert.doesNotMatch(after.text, /37\.77/);
+            const again = await t.get(`/api/v1${path}`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(steered.length, 1, 'taking it back twice tells the run once');
+            const pending = (await approvals.list(t.ctx.s, owner)).find((a) => a.state === 'pending' && a.kind === 'device.location');
+            assert.strictEqual((await t.get(`/api/v1/me/approvals/${pending.id}/revoke`, { as: ada, method: 'POST', headers: SAME })).status, 409);
+        });
+
+        await check('a shared photo is deleted from Media before it counts as taken back', async () => {
+            const deleted = [];
+            t.ctx.media.deletePhoto = async () => false;
+            const path = `/api/v1/me/approvals/${photoId}/revoke`;
+            const failed = await t.get(path, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(failed.status, 503, failed.text);
+            assert.ok(await t.ctx.s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [photoId]), 'a failed delete keeps the link');
+            assert.strictEqual((await approvals.get(t.ctx.s, owner, photoId)).answer_revoked_at, null);
+            t.ctx.media.deletePhoto = async (id) => { deleted.push(id); return true; };
+            const out = await t.get(path, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(out.status, 200, out.text);
+            assert.ok(out.json().revoked_at);
+            assert.deepStrictEqual(deleted, [PHOTO]);
+            assert.strictEqual(await t.ctx.s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [photoId]), null);
+            assert.strictEqual((await approvals.get(t.ctx.s, owner, photoId)).answer, null);
+            assert.ok((await t.get(`/api/v1/me/approvals/${photoId}`, { as: ada, headers: SAME })).json().revoked_at);
         });
 
         await check('notification consent creates one Action Center item for this agent', async () => {

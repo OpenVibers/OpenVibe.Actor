@@ -38,6 +38,7 @@
 .pa-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border-color, rgba(255,255,255,.15)); font-size: 13px; }
 .pa-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
 .pa-mail-approval .pa-btn { min-width: 44px; min-height: 44px; }
+.pa-revoke .pa-btn, [data-device-approval] .pa-btn { min-height: 44px; }
 
 /* Templates: a first agent in one click (the chosen one stays lit while its form is open below). */
 .pa-templates { list-style: none; padding: 0; margin: .75rem 0 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr)); gap: .6rem; }
