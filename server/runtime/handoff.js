@@ -21,7 +21,9 @@
  * its evidence id and tool, an opaque handle Actor keeps), anything secret-shaped (openvibe-sdk/redact) and the
  * model's draft. Once the run has read anything private or acted, the model's own words that could repeat it stay
  * with Actor too: the plan's goals, the next step, and the query and sources of every read after the first private
- * result (a page's address is the model's words; a search's results answer its query).
+ * result (a page's address is the model's words; a search's results answer its query). An input no ledger entry names
+ * counts as private from the first step: an attached file, the conversation a follow-up continues, a wait's event and
+ * a Day run's messages.
  *
  * Actions keep their explicit confirmation: an action that started and never confirmed is named as not known, never
  * to be done by the next engine (only the person decides, on Actor, as the resume card asks them); an action that ran
@@ -58,6 +60,21 @@ const safe = (value, n) => clip(redact(String(value == null ? '' : value)).text,
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const count = (n) => Math.max(0, Math.floor(Number(n) || 0));
 
+// What reached the model without a tool call, so no ledger entry names it, and may be private: the person's attached
+// files (tasks/inputs.js block), the turns of the conversation a follow-up continues (an earlier answer may repeat a
+// private read), the event that ended a wait (runtime/loop.js: a mail, a message) and the person's messages on a Day
+// run. A run that had any of them counts as having read private things from its first step.
+const textOf = (c) => (typeof c === 'string' ? c : JSON.stringify(c == null ? '' : c));
+function privateInputsOf(snap) {
+    const said = (Array.isArray(snap.messages) ? snap.messages : []).filter((m) => m && m.role === 'user').map((m) => textOf(m.content));
+    const out = [];
+    if (said.some((c) => c.includes('<attached_file '))) out.push('the attached files');
+    if (Array.isArray(snap.context) && snap.context.length) out.push('the earlier conversation');
+    if (said.some((c) => c.includes('<untrusted_event '))) out.push('the event that ended a wait');
+    if ((Array.isArray(snap.dayMessageIds) && snap.dayMessageIds.length) || said.some((c) => c.startsWith('New messages from your person'))) out.push('the person\'s later messages');
+    return out;
+}
+
 /** The short form of a public tool's input: its query, address or tool name only, never a whole object. */
 function inputOf(input) {
     if (input == null) return '';
@@ -82,7 +99,8 @@ function fromCheckpoint(snap, { because = '' } = {}) {
     const held = [];
     const actions = [];
     const confirmed = [];
-    let privateSeen = false;
+    const inputs = privateInputsOf(snap);
+    let privateSeen = inputs.length > 0;
     let queriesWithheld = 0;
     for (const e of ledger) {
         if (!e || typeof e.id !== 'string' || !/^E\d+$/.test(e.id)) continue;
@@ -134,6 +152,7 @@ function fromCheckpoint(snap, { because = '' } = {}) {
         stepsMore: privateSeen ? 0 : Math.max(0, steps.length - MAX_ITEMS),
         next: !privateSeen && next ? safe(next, 200) : null,
         privateContext: privateSeen,
+        inputs,
         planWithheld: privateSeen && steps.length > 0,
         nextWithheld: privateSeen && Boolean(next),
         queriesWithheld,
@@ -162,6 +181,7 @@ function render(note, take) {
         for (const p of proofs) lines.push(`  - ${p.id} ${p.tool}${p.input ? ` "${p.input}"` : ''}${p.sources.length ? `: ${p.sources.join(' ')}` : ''}`);
     }
     if (note.unverifiedTotal) lines.push(`- Not checked (it failed, or nothing confirms it finished; do not rely on it): ${handles(note.unverified, note.unverifiedTotal)}.`);
+    if (note.inputs && note.inputs.length) lines.push(`- Private inputs Actor keeps and does not pass on: ${note.inputs.join(', ')}.`);
     if (note.heldTotal) lines.push(`- Private results Actor keeps and does not pass on: ${handles(note.held, note.heldTotal)}.`);
     if (note.actionsTotal) lines.push(`- Actions that already ran (do not do them again): ${handles(note.actions, note.actionsTotal)}.`);
     if (note.confirmedTotal) lines.push(`- Actions the person confirmed happened (do not do them again): ${handles(note.confirmed, note.confirmedTotal)}.`);
