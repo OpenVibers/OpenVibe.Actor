@@ -307,11 +307,18 @@ function sumUsage(rows, today) {
                 was.usd += n(b.usd); was.tokens += n(b.tokens); was.tasks += 1;
             }
         }
-        const m = r && r.model && typeof r.model.id === 'string' ? r.model : null;
-        if (m && c) {
+        if (!c) continue;
+        // Each model a task used gets its own share (plan 249: receipts since 2026-12-22 list every model, `models`);
+        // an older receipt names only the last model, which then counts for the whole task as before.
+        const listed = Array.isArray(r.models) ? r.models.filter((m) => m && typeof m.id === 'string' && m.id) : [];
+        const shares = listed.length ? listed.map((m) => ({ m, usd: n(m.usd), tokens: n(m.tokens) }))
+            : (r.model && typeof r.model.id === 'string' && r.model.id ? [{ m: r.model, usd: n(c.usd), tokens: n(c.tokens) }] : []);
+        const counted = new Set();
+        for (const { m, usd, tokens } of shares) {
             const id = m.id.slice(0, 200);
             const was = out.models.get(id) || { id, provider: typeof m.provider === 'string' ? m.provider.slice(0, 40) : null, usd: 0, tokens: 0, tasks: 0 };
-            was.usd += n(c.usd); was.tokens += n(c.tokens); was.tasks += 1;
+            was.usd += usd; was.tokens += tokens;
+            if (!counted.has(id)) { was.tasks += 1; counted.add(id); }
             out.models.set(id, was);
         }
     }

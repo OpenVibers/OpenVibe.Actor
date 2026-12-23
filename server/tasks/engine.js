@@ -80,20 +80,40 @@ function parseTurnTools(value) {
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one).
+ *
+ * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
+ * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
+ * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * At most MAX_RECEIPT_MODELS; the calls past that count in the totals and in `models_more`.
  */
+const MAX_RECEIPT_MODELS = 20;
 function receiptOf(calls) {
     const by = {};
-    let tokens = 0, usd = 0, ms = 0, model = null;
+    const used = new Map();
+    let tokens = 0, usd = 0, ms = 0, model = null, more = 0;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        if (c.model) model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        if (!c.model) continue;
+        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        const key = `${c.provider || ''}\n${c.model}`;
+        let m = used.get(key);
+        if (!m) {
+            if (used.size >= MAX_RECEIPT_MODELS) { more += 1; continue; }
+            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(key, m);
+        }
+        if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
+        m.calls += 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
-    return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    if (used.size) out.models = [...used.values()].map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
+    if (more) out.models_more = more;
+    return out;
 }
 
 function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
