@@ -58,6 +58,9 @@ these routes with the person's own Bearer (2026-11-15: the old Vibe character is
   the engine's model with it); an id (bare or the chip's `{ id }`), a swap. A named `model` is the choice: an engine that
   takes a model runs it, whatever `engine.model` came with it (on a new run too, so a launcher's model and the chip's
   engine are one choice), and the turn runs the model the run's `model` names. Anything else is `422 agents.run.model`.
+  A run names a `model` only when it runs it: Auto, a private run of Actor's agent (the open model on OpenVibe's
+  server) and a run pinned to another agent system name none. A retried start with the same `Idempotency-Key` is
+  matched on the engine as it was sent, before the named model is applied to it.
 - `POST /api/v1/runs/:id/stop` — stops the turn under way; the conversation stays.
 - `?conversations=1` on the list, `?conversation=1` on `GET /runs/:id` and `/runs/:id/steps` — a run is a whole
   conversation: the first turn's id, `kind: "chat"`, `title` (the first message), `turns`, `preview`

@@ -35,6 +35,8 @@ const { createTask } = require('../tasks/create');
 const { runModel, MODEL_KINDS } = require('../engines');
 const { autoModel } = require('../runtime/allowance');
 
+// Actor's own agent loop (tasks/engine.js LOOP_AGENT): the only one that runs the turn's model.
+const LOOP_AGENT = 'openvibe-runtime';
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT_ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const IDEMPOTENCY = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -190,6 +192,13 @@ const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
  * actually answered stays on the turn's receipt step.
  */
 function chosenModel(row, way) {
+    // The turn's model is only ever read by Actor's loop (tasks/engine.js useLoop). Private mode keeps the task on the
+    // open model on OpenVibe's own server, and a run pinned to another agent system (open-model, openai-agent, codes …)
+    // runs that agent's own model: neither runs the model on the row, so the run names none rather than a model that
+    // never saw the words. One model and Decisions run their engine's model whatever the mode (tasks/engine.js
+    // standaloneRun), so they still name it.
+    const standalone = way && typeof way === 'object' && (way.kind === 'model' || way.kind === 'decisions');
+    if (!standalone && (row.mode === 'private' || (row.agent && row.agent !== LOOP_AGENT))) return null;
     const clean = runModel(way, row.model) || '';
     return clean && !autoModel(clean) && RUN_MODEL_ID.test(clean) ? { id: clean } : null;
 }
@@ -503,7 +512,8 @@ function createRunsRoutes(ctx) {
                 ...(chosen !== undefined ? { engine: chosen } : {}),
                 ...(typeof b.agent === 'string' && AGENT_ID.test(b.agent) ? { agent_id: b.agent } : {}),
                 ...(IDEMPOTENCY.test(key) ? { idempotency_key: key } : {}) };
-            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, personToken: bearerOf(req), timezone: tzOf(req) });
+            // The engine as the request named it, for the idempotency key's hash: the same start retried is the same request.
+            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, namedEngine: engineIn(b), personToken: bearerOf(req), timezone: tzOf(req) });
             if (out.code) return failed(req, res, out);
             // A group conversation's turn (Network's groups, 11-21): the group shows the answer, so the done and failed
             // alerts are claimed now and never sent ("Your task is done — You are Design in a group conversation…").

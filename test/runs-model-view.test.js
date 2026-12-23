@@ -294,6 +294,52 @@ const { boot, check, done } = require('./helpers/boot');
                 assert.strictEqual(r.json().code, 'agents.run.model');
             }
         });
+
+        // The view names only a model the run executes: the turn's model is read by Actor's loop alone. A private task
+        // stays on the open model on OpenVibe's own server, and a task pinned to another agent system runs that agent's
+        // own model, so neither may say it runs the model on its row (it never saw the words).
+        await check('a private run, or one pinned to another agent, names no model it never runs', async () => {
+            person('ida-private');
+            for (const body of [{ task: 'Summarise my notes', mode: 'private', model: 'openai/gpt-5.2' }, { task: 'What is 2+2?', agent: 'open-model', model: 'openai/gpt-5.2' }]) {
+                answer('Four.');
+                const r = await t.get('/api/v1/tasks', { bearer: kimB, json: body });
+                assert.strictEqual(r.status, 201, r.text);
+                const row = await t.waitFor(r.json().id);
+                assert.strictEqual(row.model, 'openai/gpt-5.2', 'the row keeps what was asked');
+                const run = (await t.get(`/api/v1/runs/${row.id}?shape=agents.run@1`, { bearer: kimB })).json();
+                assert.strictEqual(run.model, undefined, `${body.mode || body.agent}: says ${JSON.stringify(run.model)}`);
+                assert.strictEqual((await listed(row.id)).model, undefined);
+            }
+            // One model runs its engine's model in any mode, so that run still names it.
+            answer('Paris.');
+            const one = await t.get('/api/v1/tasks', { bearer: kimB, json: { task: 'Capital of France?', mode: 'private', engine: { kind: 'model', model: 'openai/gpt-5.2' } } });
+            assert.strictEqual(one.status, 201, one.text);
+            await t.waitFor(one.json().id);
+            assert.deepStrictEqual((await t.get(`/api/v1/runs/${one.json().id}?shape=agents.run@1`, { bearer: kimB })).json().model, { id: 'openai/gpt-5.2' });
+        });
+
+        // A start sent to the release before this one, whose answer was lost in the deploy, and sent again after it: the
+        // same Idempotency-Key and the same body. That release stored the hash of the engine as the request named it
+        // (model A, engine.model B); this one aligns the engine to A. The retry is the same request and gets the same run.
+        await check('a start retried across the release that aligns the engine gets the same run back, not a 409', async () => {
+            person('ori-retry');
+            answer('Hello.');
+            const start = { text: 'Plan my week', model: 'deepseek/deepseek-v4-flash', engine: { kind: 'model', model: 'openai/gpt-5.2' } };
+            const first = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0001' }, json: start });
+            assert.strictEqual(first.status, 201, first.text);
+            await t.waitFor(first.json().id);
+            // The row as the release before stored it: its hash over the request's own engine (create.js of origin/main).
+            const { allowance } = t.ctx.config;
+            const before = require('crypto').createHash('sha256').update(JSON.stringify({ task: 'Plan my week', mode: 'balanced', budget: [allowance.perTaskUsd, allowance.perDayUsd], agent: null,
+                model: 'deepseek/deepseek-v4-flash', engine: { kind: 'model', model: 'openai/gpt-5.2' } })).digest('hex');
+            await db.query('UPDATE tasks SET idem_hash = $1 WHERE id = $2', [before, first.json().id]);
+            const again = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0001' }, json: start });
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json().id, first.json().id, 'the same run');
+            // A different request under the same key is still refused.
+            const other = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0001' }, json: { ...start, engine: { kind: 'model', model: 'anthropic/claude-sonnet-5-5' } } });
+            assert.strictEqual(other.status, 409, other.text);
+        });
     } finally {
         await done(t);
     }
