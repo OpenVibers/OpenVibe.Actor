@@ -17,6 +17,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { boot, done } = require('./helpers/boot');
+const { testDb } = require('./helpers/db');
+const { createDb } = require('openvibe-sdk/db');
 const tasks = require('../server/tasks/store');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const DAY = 86400000;
@@ -24,8 +26,13 @@ const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
 (async () => {
     // Actor's clock (s.now) may be moved for the midnight case below; timers keep the real one.
     let shift = 0;
-    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_A4_MODEL_SWITCH: '1' },
+    // The upgrade below replays schema changes, which only the schema owner may make: on PostgreSQL the app serves as
+    // a DML-only role (as in production), and migrations run as the owner on the direct connection. PGlite has one role.
+    const testdb = await testDb();
+    const t = await boot({ db: testdb.db, env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_A4_MODEL_SWITCH: '1' },
         notifier: { needsYou: async () => {}, taskEnded: async () => {} }, now: () => Date.now() + shift });
+    const owned = testdb.directUrl ? createDb({ url: testdb.directUrl, service: 'actor-test-owner', max: 1 }) : null;
+    const ddl = owned || testdb.db;
     const api = (user, path = '', json, method) => t.get('/api/v1/me/actor' + path, { as: user, json, method, headers: SAME });
     try {
         const bea = t.network.addUser('bea');
@@ -176,14 +183,15 @@ const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
         await t.ctx.s.db.query('UPDATE actor_day_usage SET day=$2 WHERE owner=$1', [calOwner, old.slice(0, 10)]);
         await t.ctx.s.db.query('UPDATE actor_day_usage SET usd=usd+0.003 WHERE owner=$1', [calOwner]);
         await t.ctx.s.db.query('UPDATE actor_day_journal SET created_at=$2 WHERE owner=$1', [calOwner, old]);
-        // Back to the schema before the counts migration, prune, then apply the real migration file as the upgrade.
-        await t.ctx.s.db.query('ALTER TABLE actor_day_usage DROP COLUMN runs');
-        await t.ctx.s.db.query('ALTER TABLE actor_day_usage DROP COLUMN model_switches');
-        await t.ctx.s.db.query('ALTER TABLE actors DROP COLUMN IF EXISTS counts_from');
+        // Back to the schema before the counts migration, prune, then apply the real migration file as the upgrade
+        // (schema changes as the owner, as the migrator does; the prune as the app).
+        await ddl.query('ALTER TABLE actor_day_usage DROP COLUMN runs');
+        await ddl.query('ALTER TABLE actor_day_usage DROP COLUMN model_switches');
+        await ddl.query('ALTER TABLE actors DROP COLUMN IF EXISTS counts_from');
         assert.ok((await tasks.prune(t.ctx.s)) >= 1, 'cal\'s run is pruned before the upgrade');
         const dir = path.join(__dirname, '..', 'migrations');
         const file = fs.readdirSync(dir).find((f) => /^\d{4}_actor_day_usage_counts\.sql$/.test(f));
-        await t.ctx.s.db.query(fs.readFileSync(path.join(dir, file), 'utf8'));
+        await ddl.query(fs.readFileSync(path.join(dir, file), 'utf8'));
         const tomorrow = new Date(today + DAY).toISOString().slice(0, 10);
         const calCard = (await api(cal, '/scorecard?days=90')).json();
         assert.ok(calCard.recorded_usd >= 0.003 - 1e-9, 'the pruned run\'s spend stays in the ledger');
@@ -204,6 +212,6 @@ const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
         assert.equal(deeCard.counts_from, null);
 
         console.log('actor receipts: early answer resumes, spend on its charge day, prune-safe scorecard and pagination, owner-scoped');
-    } finally { await t.close(); }
+    } finally { if (owned) await owned.close(); await t.close(); await testdb.close(); }
     done();
 })().catch((err) => { process.stdout.write(`RECEIPTS FAIL: ${err && err.stack || err}\n`); process.exit(1); });
