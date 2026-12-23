@@ -1,6 +1,6 @@
 'use strict';
 const contracts = require('openvibe-contracts');
-const { Engine, initial } = require('./engine');
+const { Engine, initial, minimalReview } = require('./engine');
 const sources = require('./sources');
 const { assert } = require('./policy');
 const COMMANDS = new Set(['configure', 'start', 'decide', 'subscribe', 'attach', 'unsubscribe', 'handBack', 'read', 'end', 'stop', 'reply', 'claim', 'settle', 'delivered', 'bind', 'report', 'promote', 'demote']);
@@ -8,7 +8,7 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // The first promotion review needs a little history; a single run is not a basis for an estimate.
 const ESTIMATE_RUNS = 3;
 const { WORK_RETENTION_MS, readCutoff, recentReads, expireReadCopies } = require('./read-retention');
-function createFabric({ s, enabled = false, readMail, validate = (name, value) => {
+function createFabric({ s, enabled = false, readMail, readFeed, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
 } }) {
@@ -51,6 +51,23 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
         }
     }
 
+    /**
+     * The SQL copies of the observe records of Feed requests this command removed (engine.js dropLapsedReview) keep
+     * only the minimal audit row, including copies older than the aggregate's newest 500.
+     */
+    async function trimReviewCopies(db, agent, owner, dropped) {
+        if (!dropped || !dropped.size) return;
+        const ids = [...dropped.keys()];
+        const rows = await db.many(`SELECT id, record FROM actor_fabric_observe WHERE agent_id = $1 AND owner = $2
+            AND jsonb_exists(record, 'review') AND jsonb_exists_any(record->'trigger_ids', $3::text[])`, [agent, owner, ids]);
+        for (const r of rows) {
+            const record = typeof r.record === 'string' ? JSON.parse(r.record) : r.record;
+            const why = dropped.get((record.trigger_ids || []).find(id => dropped.has(id)));
+            await db.query('UPDATE actor_fabric_observe SET thread = NULL, record = $3::jsonb WHERE agent_id = $1 AND id = $2',
+                [agent, r.id, JSON.stringify(minimalReview(record, why, s.iso()))]);
+        }
+    }
+
     async function transact(owner, agent, command, options = {}) {
         enabledCheck();
         return s.db.tx(async db => {
@@ -63,6 +80,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             const result = command(engine);
             assert(!result || typeof result.then !== 'function', 'Engine commands must be synchronous');
             await mirror(db, agent, owner, engine.s);
+            await trimReviewCopies(db, agent, owner, engine.droppedReview);
             await db.query('UPDATE actor_work_fabric SET state = $3::jsonb, revision = revision + 1, updated_at = $4 WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(engine.s), s.iso()]);
             return structuredClone(result ?? null);
         });
@@ -147,9 +165,12 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                     args = structuredClone(args);
                     for (const [id, source] of Object.entries(args.sources)) {
                         source.owner_subject = owner.replace(/^user:/, '');
-                        delete source.cursor; delete source.message_threads;
+                        delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
                         if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source takes in only what is posted while it is on: each site's time restarts whenever
+                        // the owner turns it on again, so a post from a time it was off is never taken in.
+                        if (source.kind === 'feed') source.since = sources.feedSince(old, source, s.iso());
                     }
                 }
                 return engine[name](args);
@@ -231,6 +252,29 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 out.push(...await transact(row.owner, row.agent_id, e => sources.receiveEvent(e, event, letter)));
             }
             return out;
+        },
+        /**
+         * Feed cards (feed.item@1) into every owner's enabled Feed Source. A card that is not a valid feed.item@1 is
+         * skipped; the rest are stored as Triggers and wait for review (sources.js feed, engine.js decide).
+         */
+        async onFeedItems(items) {
+            if (!enabled || !Array.isArray(items)) return [];
+            const cards = items.filter(c => { try { contracts.assertValid('feed.item@1', c); return true; } catch { return false; } });
+            const rows = (await s.db.many('SELECT agent_id, owner, state FROM actor_work_fabric ORDER BY agent_id'))
+                .filter(r => Object.values(r.state.sources || {}).some(x => x.kind === 'feed' && x.enabled));
+            const out = [];
+            for (const row of rows) {
+                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }))));
+            }
+            return out;
+        },
+        /** One read of the public Feed, only when some owner has a Feed Source on; nobody's Feed Source: no request. */
+        async pullFeed() {
+            if (!enabled || typeof readFeed !== 'function') return [];
+            const on = Number(await s.db.value(`SELECT count(*) FROM actor_work_fabric f, jsonb_each(f.state->'sources') x
+                WHERE x.value->>'kind' = 'feed' AND x.value->>'enabled' = 'true'`)) || 0;
+            if (!on) return [];
+            return this.onFeedItems(await readFeed());
         },
         async tick() {
             if (!enabled) return;

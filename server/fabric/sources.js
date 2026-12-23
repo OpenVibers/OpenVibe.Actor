@@ -29,12 +29,42 @@ const plugins = {
         if (!letter || !Array.isArray(letter.from) || letter.from.length !== 1 || letter.from[0].trim().toLowerCase() !== p.from.trim().toLowerCase() || letter.spam || letter.owner !== source.owner_subject || letter.agent_id !== source.mail_agent || letter.inbox !== p.inbox) return null;
         return { event_id: p.message_id, scope, thread: letter.references?.[0] || letter.in_reply_to || letter.message_id, actor: p.from.trim().toLowerCase(), kind: 'person', address: 'direct', text: letter.text || JSON.stringify({ message_id: p.message_id, subject: letter.subject || '' }), pointer: `https://openvibe.email/inbox/${encodeURIComponent(p.inbox_id)}/message/${encodeURIComponent(p.message_id)}` };
     },
+    // A Feed card (feed.item@1, Network's one feed) is a request to review, never an order: it is never addressed to the
+    // agent, so it can only be inferred, and the engine holds every Feed evaluation for the owner before any model reads
+    // it (engine.js start). Public posts by a person only, in a site the owner takes in (its scope in receive_all), and
+    // posted after the owner last turned that site on (since, set by service.js): never the backlog, never a post from
+    // a time the Source was off.
+    feed(event, source) {
+        if (event.event_type !== 'feed.item') return null;
+        const c = event.payload || {}, scope = `feed:${c.site}`;
+        if (c.kind !== 'post' || c.visibility || !source.scopes.includes(scope) || !(source.receive_all || []).includes(scope) || !/^usr_[A-Za-z0-9]{6,40}$/.test(c.subject || '') || !text(c.at)) return null;
+        const since = source.since && typeof source.since === 'object' && Object.hasOwn(source.since, scope) ? source.since[scope] : null;
+        if (!text(since) || !(Date.parse(c.at) > Date.parse(since))) return null;
+        const words = [c.title, c.text].map(x => String(x || '').trim()).filter(Boolean).join('\n');
+        return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(/^https:\/\//.test(c.url || '') ? { pointer: c.url } : {}) };
+    },
     time(event, source) {
         if (event.event_type !== 'actor.fabric.time' || !source.scopes.includes(event.payload.scope)) return null;
         const p = event.payload;
         return { event_id: `${p.schedule_id}:${p.due}`, scope: p.scope, actor: 'clock', kind: 'system', address: 'none', text: p.text };
     },
 };
+/**
+ * When each site of a Feed Source started taking posts in: a site the owner keeps on keeps its time, a site turned on
+ * now (first set-up, back on after the Source or the site was off, or newly in receive_all) starts now, and a site
+ * that is off has none. Only the server sets this; a caller's value is never used.
+ */
+function feedSince(old, next, now) {
+    const on = (src, scope) => !!src && src.kind === 'feed' && src.enabled === true && Array.isArray(src.scopes) && src.scopes.includes(scope)
+        && Array.isArray(src.receive_all) && src.receive_all.includes(scope);
+    const out = {};
+    for (const scope of Array.isArray(next.scopes) ? next.scopes : []) {
+        if (typeof scope !== 'string' || !on(next, scope)) continue;
+        const kept = on(old, scope) && old.since && typeof old.since === 'object' && Object.hasOwn(old.since, scope) ? old.since[scope] : null;
+        out[scope] = text(kept) ? kept : now;
+    }
+    return out;
+}
 function translate(event, id, source, now, letter) {
     const raw = plugins[source.kind]?.(event, source, letter);
     if (!raw || !text(raw.text) || raw.actor === source.self || !source.enabled) return null;
@@ -78,7 +108,9 @@ function tick(engine) {
         // One occurrence per pass. Catch-up is ordered and bounded; no waiting inside Eval.
         if (s.interval_ms) s.due += s.interval_ms; else s.finished = true;
     }
+    // A held Feed request never outlives its review window (engine.js dropLapsedReview): this pass is its clock.
+    engine.dropLapsedReview();
     engine.expire();
     for (const thread of Object.keys(engine.s.threads)) engine.start({ thread });
 }
-module.exports = { plugins, translate, receiveEvent, schedule, tick, TOPICS };
+module.exports = { plugins, translate, receiveEvent, schedule, tick, feedSince, TOPICS };
