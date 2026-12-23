@@ -269,33 +269,28 @@ async function exportConnectionTools(db, subject) {
 
 // Fabric's inventory entries still erase the owner's rows. Export them here so both copies are
 // pruned before materializing the files, even with Fabric off and before any maintenance or snapshot.
-async function exportFabric(db, subject) {
+// A file cut at the SDK's row limit is marked truncated, so the export's README names it as cut.
+async function exportFabric(db, subject, { rowLimit = 5000 } = {}) {
     const owner = 'user:' + subject;
     const cutoff = readCutoff();
-    const limit = 5000;   // the SDK's normal per-file export bound
+    const limit = Number(rowLimit);
     await expireReadCopies(db, owner, null, cutoff);
     const snapshots = await db.many('SELECT * FROM actor_work_fabric WHERE owner = $1 ORDER BY agent_id DESC LIMIT $2',
         [owner, limit + 1]);
     const ledger = await db.many('SELECT * FROM actor_fabric_reads WHERE owner = $1 AND created_at >= $2 ORDER BY created_at DESC, agent_id, seq DESC LIMIT $3',
         [owner, cutoff, limit + 1]);
     const files = [];
-    const truncated = [];
     if (snapshots.length) {
-        files.push({ name: 'work-fabric.json', content: snapshots.slice(0, limit).map(row => row.state.reads ?
+        files.push({ name: 'work-fabric.json', truncated: snapshots.length > limit, content: snapshots.slice(0, limit).map(row => row.state.reads ?
             { ...row, state: { ...row.state, reads: recentReads(row.state.reads, cutoff) } } : row) });
-        if (snapshots.length > limit) truncated.push('work-fabric.json');
     }
-    if (ledger.length) {
-        files.push({ name: 'work-fabric-reads.json', content: ledger.slice(0, limit) });
-        if (ledger.length > limit) truncated.push('work-fabric-reads.json');
-    }
-    if (truncated.length) files.push({ name: 'work-fabric-export-limits.json', content: { truncated, max_rows_per_file: limit } });
+    if (ledger.length) files.push({ name: 'work-fabric-reads.json', truncated: ledger.length > limit, content: ledger.slice(0, limit) });
     return files;
 }
 
-async function exportExtra(db, subject) {
+async function exportExtra(db, subject, opts = {}) {
     const mentionFirings = await db.many('SELECT f.trigger_id, f.conversation, f.turn_task_id, f.task_id, f.fired_at FROM actor_mention_firings f JOIN actor_triggers t ON t.id = f.trigger_id WHERE t.owner = $1 ORDER BY f.fired_at DESC', [subject]);
-    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject)),
+    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject, opts)),
         ...(mentionFirings.length ? [{ name: 'mention-firings.json', content: mentionFirings }] : [])];
 }
 
