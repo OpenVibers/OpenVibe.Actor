@@ -8,7 +8,7 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff? }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, handoffNote? }) → { text, sources, model, handoff? }
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
@@ -16,6 +16,8 @@
  * shown as not finished (tasks/handoff.js); when the task is cancelled, the Codes task is cancelled too.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
+ * `handoffNote` is what an earlier run of the same task leaves for Codes (today: its approvals still waiting for the
+ * person, agents/open-approvals.js): it follows the task in the prompt only, whole or not at all (promptWith).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -42,6 +44,19 @@ function repoIn(text) {
     const m = REPO.exec(String(text || ''));
     if (!m) return null;
     return m[0].replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
+}
+
+const PROMPT_MAX = 8000;
+
+/**
+ * The prompt Codes gets: the task first and whole (up to 8,000 characters), then a hand-off note when it fits whole.
+ * A note is never cut (a cut note could lose the line that says what not to do). The repository is read from the task
+ * alone, never from the note, so a link in the note never picks the repository.
+ */
+function promptWith(task, note) {
+    const base = String(task).slice(0, PROMPT_MAX);
+    const add = typeof note === 'string' ? note : '';
+    return add && base.length + 2 + add.length <= PROMPT_MAX ? `${base}\n\n${add}` : base;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -152,7 +167,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, handoffNote = null }) {
         if (!enabled) throw new ProviderError('OpenVibe.Codes is not connected to this server', { code: 'actor.agent.unavailable' });
         const subject = personOf(requester);
         if (!subject || !USER_SUBJECT.test(subject)) {
@@ -166,7 +181,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
-        const started = await call('POST', '/tasks', subject, { body: { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
+        const started = await call('POST', '/tasks', subject, { body: { repo, prompt: promptWith(task, handoffNote), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
         }
@@ -227,4 +242,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call };
 }
 
-module.exports = { createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };
+module.exports = { createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };

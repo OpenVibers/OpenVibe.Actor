@@ -44,7 +44,8 @@ const runTokens = require('../triggers/tokens');
 const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
 const spend = require('../agents/spend');
-const { repoIn: codesRepoIn } = require('../agents/codes');
+const { repoIn: codesRepoIn, promptWith: codesPromptWith } = require('../agents/codes');
+const openApprovals = require('../agents/open-approvals');
 const handoffs = require('./handoff');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
 const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
@@ -549,12 +550,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const where = String(online[0].name || 'your computer').slice(0, 60);
             const paused = await askBeforeCodesTask('codes', cls);
             if (paused) return paused;
-            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.` });
-            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`], candidates: [], decided_at: iso() });
+            // The approvals this task's run asked for that still wait for the person (plan 249, ACTOR_HANDOFF_NOTES=1, off by
+            // default): Codes reads them by id and link after the task, so it never does or asks for those actions again.
+            const waiting = config.handoffNotes === true ? await openApprovals.openFor(s, { owner: row.requester, taskId: id, baseUrl: config.baseUrl, now: iso() })
+                .catch((e) => { log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e); return []; }) : [];
+            const waitingNote = openApprovals.noteOf(waiting);
+            const handoffNote = waitingNote && codesPromptWith(row.task, waitingNote) !== String(row.task).slice(0, 8000) ? waitingNote : '';
+            const waitingWords = handoffNote ? ` It is told that ${waiting.length === 1 ? '1 approval still waits' : `${waiting.length} approvals still wait`} for you, so it does not do ${waiting.length === 1 ? 'that action' : 'those actions'}.` : '';
+            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${waitingWords}` });
+            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waiting.length} open approval${waiting.length === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
             await store.updateTask(s, id, { explanation });
             let got;
             try {
-                got = await adapters.run.codes({ task: row.task, requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
+                got = await adapters.run.codes({ task: row.task, ...(handoffNote ? { handoffNote } : {}), requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
             } catch (e2) {
                 if (signal.aborted) throw e2;
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
