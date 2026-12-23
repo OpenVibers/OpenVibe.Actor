@@ -176,6 +176,79 @@ const PHOTO = 'med_01JAB2C3D4E5F6G7H8J9K0MNPS';
             assert.strictEqual(await t.ctx.s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [id]), null);
         });
 
+        await check('a second photo upload is refused before Media stores it, and a photo that lost the race is deleted', async () => {
+            const stored = [];
+            const deleted = [];
+            t.ctx.media.putPhoto = async () => { const id = `med_01JAB2C3D4E5F6G7H8J9K0MN${String(stored.length).padStart(2, '0')}`; stored.push(id); return { id }; };
+            t.ctx.media.deletePhoto = async (id) => { deleted.push(id); return true; };
+            const asked = await device.ask(run, 'device.camera', { why: 'Read the menu' });
+            const path = `/api/v1/me/approvals/${asked.data.approval_id}/photo`;
+            const send = () => t.get(path, { as: ada, headers: { ...SAME, 'content-type': 'image/jpeg' }, body: Buffer.from('photo') });
+            assert.strictEqual((await send()).status, 201);
+            const second = await send();
+            assert.strictEqual(second.status, 409, second.text);
+            assert.strictEqual(stored.length, 1, 'the retry stored no second copy in Media');
+            // Two uploads at once: the other one links its photo while this one is being stored. This copy is deleted.
+            const racing = await device.ask(run, 'device.camera', { why: 'Read the price tag' });
+            t.ctx.media.putPhoto = async () => {
+                await t.ctx.s.db.query('INSERT INTO actor_device_photos (approval_id, owner, media_id, created_at) VALUES ($1, $2, $3, $4)',
+                    [racing.data.approval_id, owner, PHOTO, t.ctx.s.iso()]);
+                return { id: 'med_01JAB2C3D4E5F6G7H8J9K0MNZZ' };
+            };
+            const lost = await t.get(`/api/v1/me/approvals/${racing.data.approval_id}/photo`, { as: ada, headers: { ...SAME, 'content-type': 'image/jpeg' }, body: Buffer.from('photo') });
+            assert.strictEqual(lost.status, 409, lost.text);
+            assert.deepStrictEqual(deleted, ['med_01JAB2C3D4E5F6G7H8J9K0MNZZ'], 'the unlinked copy is deleted from Media');
+            t.ctx.media.putPhoto = async () => ({ id: PHOTO });
+        });
+
+        await check('a location taken back while the run is not working: its queued answer is withheld and the run told first', async () => {
+            const steered = [];
+            let live = false;
+            t.ctx.engine.steer = async (id, text) => { steered.push({ id, text }); return live ? { ok: true } : { ok: false, reason: 'this task is not running' }; };
+            const pending = (await approvals.list(t.ctx.s, owner)).find((a) => a.state === 'pending' && a.kind === 'device.location');
+            const api = `/api/v1/me/approvals/${pending.id}`;
+            assert.strictEqual((await t.get(`${api}/answer`, { as: ada, headers: SAME,
+                json: { decision: 'answer', location: { lat: 48.85, lng: 2.35, accuracy_m: 100, precise: false } } })).status, 200);
+            const answered = wakes.at(-1);
+            assert.strictEqual(answered.row.id, pending.id);
+            // The answer as waits.wakeDevice queues it for the run (server/waits/index.js).
+            const queued = { notice: 'The person answered the device request.', event: { event_id: pending.id, event_type: 'actor.device.answered',
+                at: t.ctx.s.iso(), payload: { approval_id: pending.id, kind: pending.kind, result: answered.result } } };
+            const out = await t.get(`${api}/revoke`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(out.status, 200, out.text);
+            assert.strictEqual(out.json().run_told, false, 'a run that is not working has not heard it yet');
+            const page = await t.get(`/me/approvals/${pending.id}`, { as: ada });
+            assert.match(page.text, /if it starts again, it hears this before anything else/);
+            const again = await t.get(`${api}/revoke`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json().run_told, false);
+            assert.strictEqual(steered.length, 2, 'a repeat tries again to tell a run that has not heard it');
+            const delivered = await approvals.screenWake(t.ctx.s, taskId, queued);
+            assert.strictEqual(delivered.event, null, 'the queued answer is not delivered');
+            assert.match(delivered.notice, /took the location back before you read it/);
+            assert.doesNotMatch(JSON.stringify(delivered), /48\.85|2\.35/);
+            assert.ok((await approvals.get(t.ctx.s, owner, pending.id)).answer_revoke_told_at, 'the run heard it, once');
+            assert.strictEqual(await approvals.screenWake(t.ctx.s, taskId, null), null, 'nothing more to tell');
+            live = true;
+            const told = await t.get(`${api}/revoke`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(told.json().run_told, true);
+            assert.strictEqual(steered.length, 2, 'a run that heard it is not told again');
+        });
+
+        await check('a taking-back the run has not heard is said first when it resumes on another wake', async () => {
+            t.ctx.engine.steer = async () => ({ ok: false, reason: 'this task is not running' });
+            const asked = await device.ask(run, 'device.location', { why: 'Find the station' });
+            const id = asked.data.approval_id;
+            assert.strictEqual((await t.get(`/api/v1/me/approvals/${id}/answer`, { as: ada, headers: SAME,
+                json: { decision: 'answer', location: { lat: 51.5, lng: -0.12, accuracy_m: 100, precise: false } } })).status, 200);
+            assert.strictEqual((await t.get(`/api/v1/me/approvals/${id}/revoke`, { as: ada, method: 'POST', headers: SAME })).json().run_told, false);
+            const other = { notice: 'The wait is over: waiting for a while.', event: null };
+            const delivered = await approvals.screenWake(t.ctx.s, taskId, other);
+            assert.match(delivered.notice, /^The wait is over: waiting for a while\. The person took back the location they shared earlier/);
+            assert.ok((await approvals.get(t.ctx.s, owner, id)).answer_revoke_told_at);
+            assert.deepStrictEqual(await approvals.screenWake(t.ctx.s, taskId, other), other, 'said once');
+        });
+
         await check('notification consent creates one Action Center item for this agent', async () => {
             const ask = await approvals.request(t.ctx.s, { owner, agentId: agent.id, taskId,
                 kind: 'device.notify', summary: 'Notify your phone: Report ready', target: agent.name,

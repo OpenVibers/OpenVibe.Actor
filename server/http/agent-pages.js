@@ -247,7 +247,7 @@ ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-c
         const sharedWhat = a.kind === 'device.camera' ? 'one photo'
             : given && given.location && given.location.precise ? 'your precise location' : 'your approximate location (to about 1 km)';
         const revoke = !device || a.state === 'pending' ? ''
-            : a.answer_revoked_at ? html`<p class="pa-hint">You took this back ${whenAt(a.answer_revoked_at, nowMs)}. Nothing you shared is kept here.</p>`
+            : a.answer_revoked_at ? html`<p class="pa-hint">You took this back ${whenAt(a.answer_revoked_at, nowMs)}. Nothing you shared is kept here.${a.task_id && !a.answer_revoke_told_at ? ' Your agent was not working just then: if it starts again, it hears this before anything else, and an answer still on its way is not given to it.' : ''}</p>`
                 : given || upload ? html`<section class="pa-panel"><h2>What you shared</h2><p>${given ? `You shared ${sharedWhat} once.` : 'A photo you chose is still kept for this request.'}</p>
 <form method="post" action="/me/approvals/${a.id}/revoke" class="pa-actions pa-revoke"><button type="submit" class="pa-btn">Take it back</button></form>
 <p class="pa-hint">This deletes the ${a.kind === 'device.camera' ? 'photo' : 'location'} kept for this request. ${agentName === 'your agent' ? 'Your agent' : agentName} may have read it already; if it is still working, it is told to stop using it.</p></section>` : '';

@@ -6,8 +6,14 @@
   the approximate location to about 1 km unless precise was asked for and chosen) and has a Take it back button. It
   deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
   the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
-  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link. Migration
-  `0092_device_answer_revoke.sql` adds `answer_revoked_at`.
+  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link; its answer says
+  whether the run heard it (`run_told`). Migration `0092_device_answer_revoke.sql` adds `answer_revoked_at` and
+  `answer_revoke_told_at`.
+- **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
+  An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
+  the run has not heard yet is said first. Taking it back again tries again to tell a run that has not heard it.
+- **One photo per request in Media:** a second upload to the same request is refused before it is stored, and a
+  photo stored by an upload that lost a race is deleted again, so every kept photo can be taken back.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
