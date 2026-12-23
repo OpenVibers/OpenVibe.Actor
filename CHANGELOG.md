@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased — a yes in the conversation links the task it started (plan 17, AW-05)
+
+- **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
+  now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end) and its chat (`url`). The
+  answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
+  linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
+- **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
+  same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
+  start one coding task: it takes the approval's own idempotency key. Test: `test/approval-started-link.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
