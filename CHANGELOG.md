@@ -6,8 +6,9 @@
 - **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
   approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
   scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
-  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. Nothing to turn on.
-  Test: `test/actions.test.js`.
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. A task asking its one
+  question (stored as `needs_you`) and a running task whose newest line is "Needs you:" are read before every other
+  task, so they are not cut behind newer running or done work either. Nothing to turn on. Test: `test/actions.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

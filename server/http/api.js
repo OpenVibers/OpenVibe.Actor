@@ -148,14 +148,19 @@ function createApi(ctx) {
         if (!USER_ID.test(subject)) return problem(req, res, 400, 'subject.invalid', 'subject must be a usr_… subject id');
         const requester = `user:${subject}`;
         const cutoff = new Date(s.now() - 30 * 86_400_000).toISOString();
+        // Read open first, and what waits on the person before all else: a task asking its one question is stored as
+        // needs_you (engine.js), which store.OPEN does not list, and a running task can wait on a "Needs you:" line.
+        // Neither may be cut by the 50 behind newer finished or running work (plan 61).
+        const LISTED_OPEN = [...store.OPEN, 'needs_you'];
         const rows = await s.db.many(`SELECT t.*, le.at AS last_at, le.body AS last_event,
                 (SELECT count(*) FROM task_events e WHERE e.task_id = t.id AND e.body->>'step' = 'tool_call') AS tool_steps
             FROM tasks t
             LEFT JOIN LATERAL (SELECT body, body->>'at' AS at FROM task_events e WHERE e.task_id = t.id ORDER BY e.seq DESC LIMIT 1) le ON true
             WHERE t.requester = $1 AND (t.state = ANY($2) OR COALESCE(t.finished_at, t.created_at) >= $3)
-            ORDER BY CASE WHEN t.state = ANY($2) THEN 0 WHEN t.state IN ('failed', 'cancelled') THEN 1 ELSE 2 END,
+            ORDER BY CASE WHEN t.state = 'needs_you' OR (t.state = ANY($2) AND le.body->>'step' = 'text' AND le.body->>'text' LIKE 'Needs you: %') THEN 0
+                    WHEN t.state = ANY($2) THEN 1 WHEN t.state IN ('failed', 'cancelled') THEN 2 ELSE 3 END,
                 COALESCE(t.finished_at, le.at, t.created_at) DESC
-            LIMIT 50`, [requester, store.OPEN, cutoff]);
+            LIMIT 50`, [requester, LISTED_OPEN, cutoff]);
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
         const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));

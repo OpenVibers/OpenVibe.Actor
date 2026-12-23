@@ -183,6 +183,26 @@ const DAY = 86_400_000;
             assert.strictEqual(list[5].title, 'Done 0', 'the newest done task first among the done');
         });
 
+        await check('a task stored as needs_you (a question to the person) and a running task that needs the person are read first, never cut by newer running or done work', async () => {
+            const mei = t.network.addUser('mei');
+            const owner = `user:${mei.subject}`;
+            for (let i = 0; i < 55; i++) {
+                await addTask({ requester: owner, state: 'succeeded', text: `Done ${i}`, created: now - 2 * 3600_000, finished: now - i * 60_000 });
+            }
+            for (let i = 0; i < 52; i++) {
+                await addTask({ requester: owner, state: 'running', text: `Busy ${i}`, created: now - i * 60_000 });
+            }
+            const asked = await addTask({ requester: owner, state: 'needs_you', text: 'Which repo?', created: now - 3 * DAY, events: [{ at: iso(now - 3 * DAY), step: 'question', text: 'Which repo should I fix?' }] });
+            const stale = await addTask({ requester: owner, state: 'running', text: 'Sign in for me', created: now - 4 * DAY, events: [{ at: iso(now - 4 * DAY), step: 'text', text: 'Needs you: sign in to GitHub' }] });
+            const res = await t.get(`/api/v1/actions?subject=${mei.subject}`, { bearer: reader });
+            assert.strictEqual(res.status, 200, res.text);
+            const list = res.json().items;
+            assert.strictEqual(list.length, 50);
+            assert.deepStrictEqual(list.slice(0, 2).map((i) => i.id), [asked, stale], 'both waits on the person come first, before 52 newer running tasks');
+            assert.deepStrictEqual(list.slice(0, 2).map((i) => i.bucket), ['waiting', 'waiting']);
+            assert.ok(list.slice(2).every((i) => i.bucket === 'running'), 'then what runs');
+        });
+
         await check('upcoming runs read soonest first, and an unknown bucket sorts last', async () => {
             const at = (h) => iso(now + h * 3600_000);
             const list = [
