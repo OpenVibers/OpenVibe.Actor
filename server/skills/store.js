@@ -118,8 +118,12 @@ const INSTALL_WITH_LISTING = `SELECT i.*, l.slug AS listing_slug, l.skill AS lis
 /** The installs of one agent, newest first: what its page lists and what its prompt may name. */
 const installsOf = (s, owner, agentId) => s.db.many(`${INSTALL_WITH_LISTING} ORDER BY i.installed_at DESC`, [owner, agentId]);
 
-/** One live install of one agent with its listing as it is now (null once taken back): read again before code runs. */
-const installNow = (s, owner, agentId, listingId) => s.db.maybe(`${INSTALL_WITH_LISTING} AND i.listing_id = $3`, [owner, agentId, listingId]);
+/**
+ * One live install of one agent with its listing as it is now: read again before code runs. Null once the skill was
+ * taken back or the agent itself was deleted (deleting an agent leaves its install rows behind).
+ */
+const installNow = (s, owner, agentId, listingId) => s.db.maybe(`${INSTALL_WITH_LISTING} AND i.listing_id = $3
+    AND EXISTS (SELECT 1 FROM actor_agents a WHERE a.id = i.agent_id AND a.owner = i.owner)`, [owner, agentId, listingId]);
 
 /** Every install of a person: their account export and their deletion. */
 const installsOfOwner = (s, owner) => s.db.many('SELECT * FROM actor_skill_installs WHERE owner = $1 ORDER BY installed_at DESC', [owner]);

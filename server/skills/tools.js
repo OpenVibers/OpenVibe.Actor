@@ -171,9 +171,13 @@ async function toolsFor(s, { owner, agentId, run = null, config = null } = {}) {
                         return { text: JSON.stringify({ error: 'OpenVibe.Run is not connected on this server, so nothing could run.' }), data: null, isError: true };
                     }
                     const project = await projectOf(ctx);
-                    const changed = await changedSince(s, { owner, agentId, listingId: row.listing_id, version: doc.version, code });
+                    const since = () => changedSince(s, { owner, agentId, listingId: row.listing_id, version: doc.version, code });
+                    const changed = await since();
                     if (changed) return { text: JSON.stringify({ error: changed }), data: null, isError: true };
-                    const out = await run.execute({ subject, project, tool, code, input: checked.value, signal: ctx.signal || null });
+                    // Asked again inside Run's client, right before the job is posted: its project and token lookups
+                    // can be slow, and the skill can be taken back meanwhile.
+                    const out = await run.execute({ subject, project, tool, code, input: checked.value, signal: ctx.signal || null, check: since });
+                    if (out && out.stopped) return { text: JSON.stringify({ error: out.error }), data: null, isError: true };
                     return wrapResult({ doc, tool, out });
                 },
             };

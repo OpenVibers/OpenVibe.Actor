@@ -15,11 +15,13 @@ const document = require('../server/skills/document');
 const skills = require('../server/skills');
 const store = require('../server/skills/store');
 const toolModule = require('../server/skills/tools');
+const { createSkillRun } = require('../server/skills/run');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const MED = 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const OTHER = 'med_01JAB2C3D4E5F6G7H8J9K0MNPR';
 const JOB = 'job_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const PRJ = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const CODE = "'use strict';\nprocess.stdout.write(JSON.stringify({ ok: true }));\n";
 const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -105,6 +107,65 @@ const media = { async put(text) { return { id: MED, sha256: sha(String(text)) };
             const { id, sent, tool } = await snapshot('scope-new-pins');
             await t.ctx.s.db.query('UPDATE actor_skill_listings SET code = $2::jsonb WHERE id = $1', [id, JSON.stringify([{ name: 'slug.js', media_id: OTHER, sha256: sha(`${CODE}//2`) }])]);
             refused(await call(tool), sent, /code changed/);
+        });
+
+        await check('the agent is deleted after the task started: its skills send nothing', async () => {
+            const other = await t.get('/api/v1/agents', { as: alice, json: { name: 'A doomed helper', instructions: 'Help me.' }, headers: SAME });
+            assert.strictEqual(other.status, 201, other.text);
+            const doomed = other.json().id;
+            const out = await skills.publish(t.ctx.s, { doc: sandbox('scope-agent-gone'), publisher: { kind: 'person', subject: alice.subject, name: alice.username }, media });
+            assert.strictEqual(out.error, undefined, out.error);
+            const res = await t.get(`/api/v1/me/agents/${doomed}/skills`, { as: alice, json: { listing_id: out.listing.id }, headers: SAME });
+            assert.strictEqual(res.status, 201, res.text);
+            const sent = [];
+            const run = { execute: async (job) => { sent.push(job); return { ok: true, job_id: JOB, wall_ms: 5, exit: 0, result: { ok: true, output: {} } }; } };
+            const tool = (await toolModule.toolsFor(t.ctx.s, { owner, agentId: doomed, run })).byAlias.get(toolModule.aliasOf('scope-agent-gone', 'slugify'));
+            assert.ok(tool, 'the tool is offered at the start');
+            const del = await t.get(`/api/v1/me/agents/${doomed}`, { as: alice, method: 'DELETE', headers: SAME });
+            assert.strictEqual(del.status, 204, del.text);
+            refused(await call(tool), sent, /taken off the agent/);
+        });
+
+        /** The real Run client over a stub Run; `during` happens while its project lookup is still out. */
+        function realRun(posts, during) {
+            return createSkillRun({
+                config: { services: { runUrl: 'https://run.test', linkUrl: 'https://openvibe.link' }, skills: { placementWaitMs: 1000 }, oauth: { clientId: 'actor', clientSecret: 's' }, networkInternalUrl: 'http://network.test' },
+                fetchImpl: async (url, init) => {
+                    if (init.method === 'POST') posts.push(url);
+                    return new Response(JSON.stringify({ id: JOB, state: 'succeeded', result: { ok: true, output: {} } }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+                },
+                tokens: { authHeaders: async () => ({ Authorization: 'Bearer actor-token' }), invalidate() {} },
+                projects: { forSubject: async () => { await during(); return [{ project_id: PRJ, role: 'owner', archived: false }]; } },
+                pollMs: 1,
+            });
+        }
+
+        await check('nothing changed while Run\'s project lookup was out: the job is posted once', async () => {
+            const posts = [];
+            const real = realRun(posts, async () => {});
+            const out = await skills.publish(t.ctx.s, { doc: sandbox('scope-slow-same'), publisher: { kind: 'person', subject: alice.subject, name: alice.username }, media });
+            const res = await t.get(`/api/v1/me/agents/${agentId}/skills`, { as: alice, json: { listing_id: out.listing.id }, headers: SAME });
+            assert.strictEqual(res.status, 201, res.text);
+            const tool = (await toolModule.toolsFor(t.ctx.s, { owner, agentId, run: real })).byAlias.get(toolModule.aliasOf('scope-slow-same', 'slugify'));
+            const answer = await call(tool);
+            assert.strictEqual(answer.isError, false, answer.text);
+            assert.deepStrictEqual(posts, ['https://run.test/api/v1/jobs']);
+        });
+
+        await check('retired while Run\'s project lookup is slow: the job is not posted', async () => {
+            let id = null;
+            const posts = [];
+            // The lookup answers only after the listing was retired: the world changed while Actor waited on it.
+            const real = realRun(posts, () => store.retire(t.ctx.s, id));
+            const out = await skills.publish(t.ctx.s, { doc: sandbox('scope-slow-upstream'), publisher: { kind: 'person', subject: alice.subject, name: alice.username }, media });
+            id = out.listing.id;
+            const res = await t.get(`/api/v1/me/agents/${agentId}/skills`, { as: alice, json: { listing_id: id }, headers: SAME });
+            assert.strictEqual(res.status, 201, res.text);
+            const tool = (await toolModule.toolsFor(t.ctx.s, { owner, agentId, run: real })).byAlias.get(toolModule.aliasOf('scope-slow-upstream', 'slugify'));
+            const answer = await call(tool);
+            assert.deepStrictEqual(posts, [], 'no job was posted to Run');
+            assert.strictEqual(answer.isError, true);
+            assert.match(JSON.parse(answer.text).error, /no longer offers it.*nothing ran/);
         });
 
         await check('the check itself fails: that is a refusal, never a pass', async () => {
