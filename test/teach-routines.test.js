@@ -137,6 +137,41 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
             assert.deepStrictEqual(list.versions.map((x) => x.version), [2, 1], 'nothing was lost or doubled');
         });
+
+        await check('the person\'s repair retried after a late done receipt cleared the stop is the version it made, not a 409', async () => {
+            // Version 1 stopped at save and kim's repair made version 2 (above). An older run's done arrives late and
+            // clears the stop; kim's retry of the same repair (its answer was lost) must still find version 2.
+            assert.strictEqual((await post(`${v(1)}/receipt`, { state: 'done' })).status, 200);
+            const retry = await post(`${v(1)}/repair`, { step: 'save', match: [['form#note button[type=submit]']] });
+            assert.strictEqual(retry.status, 200, retry.text);
+            assert.strictEqual(retry.json().version.version, 2);
+            assert.deepStrictEqual(retry.json().change, { step: 'save', before: ROUTINE.steps[1].match, after: [['form#note button[type=submit]']] });
+            const fresh = await post(`${v(1)}/repair`, { step: 'save', match: [['#a-new-one']] });
+            assert.strictEqual(fresh.status, 409, 'a new repair still needs a stop to repair');
+            assert.strictEqual((await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json().versions.length, 2);
+        });
+
+        await check('an agent or version deleted while a request waited is no such routine, never a server error or a stray row', async () => {
+            const owner = `user:${kim.subject}`;
+            const gone = (await personal.create(s, t.config, owner, { name: 'Gone', instructions: 'Soon deleted.', mode: 'balanced', budget_per_run_usd: 0.05, daily_runs_max: 20, schedule: 'off', status: 'active' })).row;
+            assert.strictEqual((await routines.record(s, { owner, agentId: gone.id, routine: ROUTINE })).created, true);
+            assert.strictEqual((await routines.approve(s, { owner, agentId: gone.id, name: ROUTINE.name, version: 1 })).row.state, 'approved');
+            // Each write meets a row that went between the request's read and its write (the agent deleted meanwhile).
+            const read = await routines.list(s, owner, gone.id, ROUTINE.name);
+            const vanishing = { ...s, db: new Proxy(s.db, { get: (db, k) => (k === 'maybe' ? async (sql, args) => (/^\s*(UPDATE|INSERT)/.test(sql) ? (await db.query('DELETE FROM actor_agents WHERE id = $1', [gone.id]), db.maybe(sql, args)) : db.maybe(sql, args)) : (typeof db[k] === 'function' ? db[k].bind(db) : db[k])) }) };
+            assert.strictEqual(read.versions.length, 1);
+            const done = await routines.report(vanishing, { owner, agentId: gone.id, receipt: { routine: ROUTINE.name, version: 1, state: 'done' } });
+            assert.strictEqual(done.status, 404, JSON.stringify(done));
+        });
+
+        await check('a version recorded for an agent deleted after the request looked it up is no such agent, not a 500', async () => {
+            const owner = `user:${kim.subject}`;
+            const gone = (await personal.create(s, t.config, owner, { name: 'Gone too', instructions: 'Soon deleted.', mode: 'balanced', budget_per_run_usd: 0.05, daily_runs_max: 20, schedule: 'off', status: 'active' })).row;
+            await s.db.query('DELETE FROM actor_agents WHERE id = $1', [gone.id]);
+            const again = await routines.record(s, { owner, agentId: gone.id, routine: ROUTINE });
+            assert.strictEqual(again.status, 404, 'a version for an agent that is gone is not kept (nor a foreign-key error)');
+            assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM actor_routine_versions WHERE agent_id = $1', [gone.id])), 0);
+        });
     } finally {
         await t.close();
     }
