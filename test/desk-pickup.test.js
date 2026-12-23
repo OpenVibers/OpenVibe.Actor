@@ -28,7 +28,7 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
     const ended = await t.waitFor(id);
     assert.strictEqual(ended.state, 'succeeded', ended.error_detail || '');
     // The run had a desk: its own computer_desk result, and the desk tools on its allow-list.
-    await store.appendEvent(t.ctx.s, id, { kind: 'output', step: 'tool_result', tool: 'computer_desk', text: JSON.stringify({ watch: 'https://openvibe.bot/machines/dev_01JZ0000000000000000000AAA/screen?desk=desk-a', running: true, kind: 'browser' }) });
+    await store.appendEvent(t.ctx.s, id, { kind: 'output', step: 'tool_result', tool: 'computer_desk', text: JSON.stringify({ watch: 'https://openvibe.link/machines/dev_01JZ0000000000000000000AAA/screen?desk=desk-a', running: true, kind: 'browser' }) });
     for (const { step } of await t.ctx.checkpoints.list(id)) {
         const cp = await t.ctx.checkpoints.at(id, step);
         await t.ctx.checkpoints.save({ taskId: id, step, state: { ...cp.state, allow: [...new Set([...(cp.state.allow || []), ...DESK_TOOLS])] } });
