@@ -257,6 +257,31 @@ function summarize(args) {
     return clip(v, 300);
 }
 
+/**
+ * What the task says when Actor raised a call's token limit (plan 258, models.js answerRoomFor): the model's reasoning
+ * used the whole allowance with no answer, so the call was made once more with more room, or could not be. The words
+ * say plainly when even the second call gave nothing. Null when the limit was not raised, or the task was stopped.
+ */
+function answerRoomNotice(room, { cancelled = false } = {}) {
+    if (!room || typeof room !== 'object') return null;
+    const asked = Math.max(0, Math.round(Number(room.asked) || 0));
+    const raised = Math.max(0, Math.round(Number(room.raised) || 0));
+    if (!asked || !raised) return null;
+    const n = (v) => v.toLocaleString('en-US');
+    const why = `The model spent all ${n(asked)} tokens it was given on thinking and wrote no answer.`;
+    if (!room.admitted) {
+        if (cancelled) return null;
+        return { step: 'answer_room', asked, raised, admitted: false, answered: false, is_error: true,
+            text: `${why} Actor did not ask again with ${n(raised)}: the task's budget has nothing left for it.` };
+    }
+    if (room.answered) {
+        return { step: 'answer_room', asked, raised, admitted: true, answered: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model answered.` };
+    }
+    return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+        text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model still gave no answer. Both calls count in the task's cost.` };
+}
+
 /** A model call's span: the model id, tier, family, ms, cost and tokens; a failure is a code, never a message. */
 async function spanModel(trace, { tier, family, startedAt, ms, result, error, step = null }) {
     if (!trace) return;
@@ -558,6 +583,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             throw err;
         }
         await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, result: r, step: state.calls + 1 });
+        // A raised token limit is said on the task, with whether the second call answered (plan 258).
+        const notice = answerRoomNotice(r && r.answer_room, { cancelled: Boolean(state.signal && state.signal.aborted) });
+        if (notice) await ctx.emit(notice);
         // What the admission already counted is not counted twice.
         await ctx.meter(metered ? Math.max(0, (Number(r.cost_usd) || 0) - metered) : r.cost_usd);
         if (state.brain) { state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: true }); state.brain.tiers.add(state.tier); }
@@ -1630,4 +1658,4 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     return { run, revise, escalate, close, planText, SYSTEM };
 }
 
-module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure, answerRoomNotice };

@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — the task says when Actor raised a call's token limit (plan 258)
+
+- **A raised limit is said:** when a model's reasoning used its whole allowance with no answer and Actor raised the
+  call's token limit, the task's steps now say so in one note: the limit it had, the limit it was given, and whether
+  the model then answered. When even the second call gave nothing, the note says that plainly (a warning on the task
+  page, and both calls count in the cost); when the budget could not pay for the second call, it says that instead.
+  The Run API reads the note as a Thought. A call whose limit was not raised, or a stopped task, adds nothing.
+  Test: `test/answer-room-notice.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

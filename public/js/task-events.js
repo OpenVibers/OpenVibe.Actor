@@ -214,6 +214,8 @@
             }
             if (e.step === 'handoff') { out.push(withAgent({ t: 'handoff', from: null, to: e.agent || null, reason: text }, e)); continue; }
             if (e.step === 'check') { out.push(withAgent({ t: 'note', level: /^checked/i.test(text) ? 'info' : 'warning', text: text }, e)); continue; }
+            // A raised token limit (plan 258): info when the second call answered, a warning when even it gave nothing.
+            if (e.step === 'answer_room') { if (text) out.push(withAgent({ t: 'note', level: e.answered ? 'info' : 'warning', text: text }, e)); continue; }
             if (e.step === 'escalation') { out.push(withAgent({ t: 'note', level: 'info', text: 'Escalated: ' + text }, e)); continue; }
             if (text) out.push(withAgent({ t: 'text', text: text }, e));
         }
