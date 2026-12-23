@@ -74,7 +74,10 @@ const resumes = (e, k) => e.s.work.filter(w => w.kind === 'launch' && w.key.star
         assert.deepEqual(e.start({ thread: 'room' }).ids, ['again']);
     });
 
-    const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' } });
+    // A run's cap is the lower of the agent's per-run budget and what the mandate has left; the allowance here is set
+    // above the mandates below so that only the mandate decides. The clock moves only when a case says so.
+    let clock = Date.now();
+    const t = await boot({ env: { ACTOR_WORK_FABRIC: '1', ACTOR_FREE_PER_TASK_USD: '0.5', ACTOR_FREE_PER_DAY_USD: '1' }, now: () => clock });
     try {
         const alice = t.network.addUser('alice'); alice.subject = A;
         const owner = `user:${A}`, agent = (await contacts.ensureVibe(t.ctx.s, t.config, owner)).id, fabric = t.ctx.fabric;
@@ -135,6 +138,88 @@ const resumes = (e, k) => e.s.work.filter(w => w.kind === 'launch' && w.key.star
             assert.equal(runs.length, 2, 'no run started after the budget was used up');
             s = await state();
             assert.match(s.meta[ticket.id].reports.at(-1).summary, /used its whole budget of \$1\.00/);
+        });
+
+        /** One more owner with their own agent and fabric, so each case below starts from a clean aggregate. */
+        const world = async (subject, usd) => {
+            const o = `user:${subject}`, ag = (await contacts.ensureVibe(t.ctx.s, t.config, o)).id;
+            await fabric.command(o, ag, 'configure', {
+                sources: { chat: { kind: 'chat', enabled: true, self: 'agent_actor', scopes: ['global'], mentions: ['actor'], receive_all: ['global'] } },
+                policy: { mode: 'auto', rules: rules(), budget: { usd, tokens: 1000, wall_minutes: 10 }, sources: { chat: { allowed: [subject], bots: [], admission: { global: { listed_unaddressed: 'inferred' } } } } },
+            });
+            const st = async () => (await fabric.snapshot(o, ag)).state;
+            const speak = (text, extra = {}) => fabric.onEvent({ event_id: `ev${++n}`, event_type: 'chat.message.created', payload: { message_id: n, user_subject: subject, text, room: { type: 'global' }, ...extra } });
+            const accept = async (text) => {
+                const at = n + 1;
+                await speak(text);
+                await fabric.tick();
+                const s = await st();
+                const ev = Object.values(s.threads).find(th => th.evaluation && th.evaluation.ids.some(id => s.triggers[id].text === text)).evaluation;
+                const out = await fabric.command(o, ag, 'decide', { evaluation: ev.id, decision: 'accept', assessment: assessed(ev.primary) });
+                assert.ok(out.ticket, 'the fix lane accepted the work');
+                return { ticket: out.ticket, message: at };
+            };
+            const tasks = () => t.ctx.s.db.many('SELECT id, state, budget_task FROM tasks WHERE requester = $1 ORDER BY created_at, id', [o]);
+            return { owner: o, agent: ag, state: st, speak, accept, tasks };
+        };
+        /** The real executor: personal.run and createTask on PGlite. The task engine only queues, so a run stays open. */
+        const real = (hook = {}) => createFabricAdapters({ s: t.ctx.s, config: t.config, fabric,
+            ctx: { s: t.ctx.s, config: t.config, engine: { submit() {} }, webhooks: null },
+            agentFor: async (o, id) => { const fn = hook.fn; hook.fn = null; if (fn) await fn(); return contacts.get(t.ctx.s, o, id); } });
+
+        await check('run: the owner demotes the lane while the run is prepared; the insert refuses it and no task is committed', async () => {
+            const w = await world('usr_01JZ0000000000000000000CCC', 1);
+            const hook = {};
+            const { ticket } = await w.accept('The broken test for uploads fails on main');
+            // The agent lookup is slow: the demotion commits after the first check and before the task's insert.
+            hook.fn = () => fabric.command(w.owner, w.agent, 'demote', { lane: 'fix', reason: 'Reading more runs first.' });
+            assert.equal(await fabric.drain(w.owner, w.agent, { launch: real(hook).handlers(w.owner, w.agent).launch }), true);
+            assert.equal(hook.fn, null, 'the demotion ran during the run');
+            assert.deepEqual(await w.tasks(), [], 'no task was committed');
+            const s = await w.state();
+            assert.match(s.meta[ticket.id].reports.at(-1).summary, /no longer in auto/);
+            assert.equal(s.tickets[ticket.id].state, 'ended');
+        });
+
+        await check('run: spend recorded while the run is prepared lowers its cap to what is left', async () => {
+            const w = await world('usr_01JZ0000000000000000000DDD', 0.4);
+            const hook = {};
+            const { ticket } = await w.accept('The broken test for search fails on main');
+            hook.fn = () => fabric.command(w.owner, w.agent, 'report', { ticket_id: ticket.id, task_id: 'tsk_elsewhere', spent_usd: 0.15, report: report(ticket, 'progress') });
+            assert.equal(await fabric.drain(w.owner, w.agent, { launch: real(hook).handlers(w.owner, w.agent).launch }), true);
+            const rows = await w.tasks();
+            assert.equal(rows.length, 1);
+            assert.equal(Number(rows[0].budget_task), 0.25, 'the run may spend $0.25, not the $0.40 read before the spend landed');
+        });
+
+        await check('run: two runs at once never get the same budget left; the second waits, then gets what the first left', async () => {
+            const w = await world('usr_01JZ0000000000000000000EEE', 0.4);
+            const executor = real();
+            const h = executor.handlers(w.owner, w.agent);
+            const { ticket, message } = await w.accept('The broken test for exports fails on main');
+            assert.equal(await fabric.drain(w.owner, w.agent, { launch: h.launch }), true);
+            let rows = await w.tasks();
+            assert.equal(rows.length, 1);
+            assert.equal(Number(rows[0].budget_task), 0.4);
+            // A follow-up while the first run still holds the whole $0.40.
+            await w.speak('It also fails on Node 22', { reply_to_id: message });
+            assert.equal(await fabric.drain(w.owner, w.agent, { input: h.input }), true);
+            assert.equal((await w.tasks()).length, 1, 'the follow-up did not get the same $0.40 again');
+            let s = await w.state();
+            assert.equal(s.tickets[ticket.id].state, 'open');
+            assert.ok(s.work.some(x => x.kind === 'input' && x.state === 'pending' && x.payload.ticket_id === ticket.id), 'the follow-up waits');
+            assert.ok(!s.meta[ticket.id].reports.some(r => r.state === 'failed'), 'waiting is not a failure');
+            // The first run ends having spent $0.10. Once the retry is due, the follow-up runs with the $0.30 left.
+            await t.ctx.s.db.query(`UPDATE tasks SET state = 'succeeded', cost_usd = 0.1, result = $2::jsonb, finished_at = $3 WHERE id = $1`,
+                [rows[0].id, JSON.stringify({ answer: 'Fixed the export test.' }), t.ctx.s.iso()]);
+            await executor.onTaskState(await t.ctx.s.db.maybe('SELECT * FROM tasks WHERE id = $1', [rows[0].id]));
+            s = await w.state();
+            assert.equal(s.tickets[ticket.id].state, 'open', 'the waiting follow-up keeps the round open');
+            clock += 61_000;
+            assert.equal(await fabric.drain(w.owner, w.agent, { input: h.input }), true);
+            rows = await w.tasks();
+            assert.equal(rows.length, 2);
+            assert.equal(Number(rows[1].budget_task), 0.3);
         });
     } finally { await t.close(); }
     done();
