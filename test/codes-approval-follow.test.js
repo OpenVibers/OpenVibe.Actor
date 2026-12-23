@@ -119,6 +119,28 @@ function fakeCodes() {
             assert.strictEqual((await approvals.get(t.ctx.s, owner, old.approval)).state, 'expired');
         });
 
+        await check('two yeses at once start one coding task, and the turn follows that one', async () => {
+            // A double click, or the approvals page and the Action Center deciding together: both find the request
+            // pending. Before, each started its own coding task on the person's machine and the card linked the last.
+            const twice = await ask();
+            const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').length;
+            const outs = await Promise.all([1, 2].map(() => approvals.decide(t.ctx, owner, twice.approval, 'approve')));
+            const ids = outs.map((o) => o.task && o.task.id);
+            assert.ok(ids[0] && ids[0] === ids[1], `both yeses answer the same task: ${JSON.stringify(outs.map((o) => o.error || o.task.id))}`);
+            const started = await t.ctx.s.db.many("SELECT id FROM tasks WHERE requester = $1 AND agent = 'codes' AND created_at >= $2 AND id <> $3",
+                [owner, (await t.ctx.s.db.maybe('SELECT created_at FROM tasks WHERE id = $1', [twice.id])).created_at, twice.id]);
+            assert.deepStrictEqual(started.map((r) => r.id), [ids[0]], 'one coding task');
+            assert.strictEqual((await t.waitFor(ids[0])).state, 'succeeded');
+            const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').slice(before);
+            assert.deepStrictEqual(posts.map((c) => c.body.idempotency_key), [ids[0]], 'one start on the machine');
+            assert.strictEqual((await approvals.get(t.ctx.s, owner, twice.approval)).result_task_id, ids[0]);
+            assert.ok((await t.get(`/chat/${twice.id}`, { as: ada })).text.includes(`href="/chat/${ids[0]}"`), 'Follow it links the one task');
+            // A later yes (a retry after a timeout) is refused, and starts nothing either.
+            const again = await approvals.decide(t.ctx, owner, twice.approval, 'approve');
+            assert.strictEqual(again.status, 409);
+            assert.strictEqual(fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').length, before + 1);
+        });
+
         await check('after a restart, a started coding task is followed again with the same key; nothing starts twice', async () => {
             const db = t.ctx.s.db;
             const at = new Date().toISOString();
