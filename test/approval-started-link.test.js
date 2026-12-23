@@ -76,6 +76,33 @@ const codingTasks = async (t, user, work) => (await t.ctx.s.db.many("SELECT id F
             await t.waitFor(ids[0]);
         });
 
+        await check('a no that lands while the yes is making the task wins: nothing starts and the step says Declined', async () => {
+            const owner = `user:${ada.subject}`;
+            // The no lands at the one moment between the yes reading the request as pending and the task's transaction.
+            const atTx = (fn) => {
+                const tx = t.ctx.s.tx;
+                let once = true;
+                t.ctx.s.tx = async (body) => { if (once) { once = false; await fn(); } return tx(body); };
+                return () => { t.ctx.s.tx = tx; };
+            };
+            const apr = await ask(t, ada, root, 'Delete the old branch');
+            let no = null;
+            let restore = atTx(async () => { no = await approvals.decide(t.ctx, owner, apr.id, 'decline'); });
+            const yes = await answer(t, ada, root, apr.id, 'approve').finally(restore);
+            assert.strictEqual(no.row.state, 'declined', JSON.stringify(no));
+            assert.strictEqual(yes.status, 409, yes.text);
+            assert.strictEqual((await t.ctx.s.db.one('SELECT state FROM actor_approvals WHERE id = $1', [apr.id])).state, 'declined');
+            assert.deepStrictEqual(await codingTasks(t, ada, 'Delete the old branch'), [], 'no coding task after a no');
+            const step = await card(t, ada, root, apr.id);
+            assert.deepStrictEqual([step.result.answer_label, step.result.started], ['Declined', undefined]);
+            // The Action Center's idempotent decide answers the request as it stands, a no, and starts nothing either.
+            const other = await ask(t, ada, root, 'Drop the table');
+            restore = atTx(async () => { await approvals.decide(t.ctx, owner, other.id, 'decline'); });
+            const quiet = await approvals.decide(t.ctx, owner, other.id, 'approve', { idempotent: true }).finally(restore);
+            assert.deepStrictEqual([quiet.row && quiet.row.state, quiet.task], ['declined', undefined], JSON.stringify(quiet));
+            assert.deepStrictEqual(await codingTasks(t, ada, 'Drop the table'), []);
+        });
+
         await check('a yes given on the approvals page: the step follows that task as its own conversation', async () => {
             const apr = await ask(t, ada, root, 'Fix the build');
             const out = await approvals.decide(t.ctx, `user:${ada.subject}`, apr.id, 'approve');

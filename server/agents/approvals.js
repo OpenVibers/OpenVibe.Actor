@@ -181,13 +181,39 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // shows where the person said yes.
     // One yes is one coding task: the approval's own idempotency key makes a second yes that read the request as still
     // pending (a double click, the conversation and the approvals page at once) follow the same task, never start another.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval.${row.id}` }, ownMachine: true });
+    // The yes is written in the transaction that inserts the task, and only over a request still pending: a decline (or
+    // an expiry) that landed while the task was being made wins, the insert rolls back and nothing starts. Before, the
+    // yes overwrote a decline given in the meantime and the coding task ran anyway.
+    let claimed = null;
+    const claim = async (task) => {
+        const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
+        if (always && !allow.row) throw new Refused(allow.error || 'This step could not be allowed.', 422);
+        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND state = 'pending' RETURNING *",
+            [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, task.id]);
+        if (!claimed) throw new Refused('This request was already answered.', 409);
+    };
+    let out;
+    try {
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval.${row.id}` }, ownMachine: true, afterInsert: claim });
+    } catch (err) {
+        if (!(err instanceof Refused)) throw err;
+        if (err.status === 409 && idempotent) return { row: await get(s, owner, id) };
+        return { error: err.message, status: err.status };
+    }
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
-    const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
-    if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };
-    const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",
-    [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, out.task.id]);
-    return { row: done, task: out.task, allow: allow.row ? allow.row.id : null };
+    if (claimed) return { row: claimed, task: out.task, allow: claimed.allow_id || null };
+    // The key found the task another yes started: follow it only when that yes is the one written on this request.
+    const now = await s.db.maybe('SELECT * FROM actor_approvals WHERE id = $1 AND owner = $2', [id, owner]);
+    if (!now || now.state !== 'approved' || now.result_task_id !== out.task.id) {
+        if (idempotent && now && now.state !== 'pending') return { row: now };
+        return { error: `This request is already ${now ? now.state : 'gone'}.`, status: 409 };
+    }
+    return { row: now, task: out.task, allow: now.allow_id || null };
+}
+
+/** A yes refused inside the task's own transaction, so the task it was making rolls back with it. */
+class Refused extends Error {
+    constructor(message, status) { super(message); this.status = status; }
 }
 
 /** Keep the exact draft pending until Mail acknowledges it. One row lock serializes clicks and decline;

@@ -10,7 +10,9 @@
   linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
 - **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
   same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
-  start one coding task: it takes the approval's own idempotency key. Test: `test/approval-started-link.test.js`.
+  start one coding task: it takes the approval's own idempotency key. A no that lands while the yes is making the task
+  wins: the yes is written in the task's own transaction and only over a pending request, so nothing starts and the
+  yes answers `409` (before, it overwrote the no and the task ran). Test: `test/approval-started-link.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
