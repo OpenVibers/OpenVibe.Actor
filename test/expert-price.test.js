@@ -9,7 +9,7 @@ const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const configLib = require('../server/config');
 const blueprints = require('../server/agents/blueprints');
-const { createExpertPrices, choicesOf, priceOf } = require('../server/agents/expert-price');
+const { createExpertPrices, choicesOf, priceOf, slugOfModel } = require('../server/agents/expert-price');
 const { dollars } = require('../server/http/expert-pages');
 
 const ID = 'bp_stream_producer';
@@ -56,6 +56,35 @@ function exchange(catalog = CATALOG) {
         assert.strictEqual(priceOf(stock, choicesOf({ models: [CATALOG.models[2]] })), null, 'nothing it may use: no price at all');
     });
 
+    await check('an exact pick is priced on its own model, or not at all, never on a cheaper one', async () => {
+        const pinned = (model) => ({ ...stock, brain: { ...stock.brain, pick: 'exact', model } });
+        // The run is on the pinned model (blueprints.contactOf), so the page prices that one: Eyes, $0.0432.
+        assert.deepStrictEqual(priceOf(pinned('acme/eyes'), choicesOf(CATALOG)), { usd: 0.0432, model: 'Eyes', turns: 4, free: false });
+        assert.deepStrictEqual(priceOf(pinned('Acme/Eyes:q4@2026-01'), choicesOf(CATALOG)), { usd: 0.0432, model: 'Eyes', turns: 4, free: false }, 'an exact id is its catalog slug');
+        assert.strictEqual(priceOf(pinned('other/pricey'), choicesOf(CATALOG)), null, 'a model the catalog does not offer: no price');
+        assert.strictEqual(priceOf(pinned('acme/talk'), choicesOf(CATALOG)), null, 'a pinned model that cannot use its tools: no price');
+        assert.deepStrictEqual(['org/m', 'org/m@rev', 'org/m:q4@rev', 'Org/My Model'].map(slugOfModel), ['org/m', 'org/m', 'org/m', 'org/my-model']);
+    });
+
+    await check('a negative or unreadable price is no price, never the cheapest', async () => {
+        const odd = { models: [
+            { slug: 'acme/neg', name: 'Negative', kind: 'chat', capabilities: { tools: true }, offers: [offer(-5, -5), offer('n/a', 1)] },
+            CATALOG.models[0]] };
+        assert.deepStrictEqual(choicesOf(odd).map((c) => c.id), ['acme/cheap']);
+        assert.deepStrictEqual(priceOf(stock, choicesOf(odd)), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
+    });
+
+    await check('the price a run is the exact sum, so rounding up on the page never reads lower', async () => {
+        // A turn of $0.0002502 is $0.00025 at estimate()'s micro-dollar: four were $0.0010 on the page, not $0.0011.
+        const near = { models: [{ slug: 'acme/near', name: 'Near', kind: 'chat', capabilities: { tools: true }, offers: [offer(0.1, 0.06275)] }] };
+        const p = priceOf(stock, choicesOf(near));
+        assert.strictEqual(p.usd, 0.0010008);
+        assert.strictEqual(dollars(p.usd), '$0.0011');
+        // A paid model at a hundredth of a cent a million is still paid: never "$0" a run.
+        const tiny = { models: [{ slug: 'acme/tiny', name: 'Tiny', kind: 'chat', capabilities: { tools: true }, offers: [offer(0.0001, 0.0001)] }] };
+        assert.strictEqual(dollars(priceOf(stock, choicesOf(tiny)).usd), '$0.0001');
+    });
+
     await check('a price on the page is rounded up, never down', async () => {
         assert.deepStrictEqual([0.0144, 0.015, 0.0432, 0.00012, 1.234, 0].map(dollars), ['$0.015', '$0.015', '$0.044', '$0.0002', '$1.24', '$0']);
     });
@@ -91,6 +120,18 @@ function exchange(catalog = CATALOG) {
         t2 = 61_000;
         await cold.perRun(stock);
         assert.strictEqual(down.seen.length, 2);
+        // Exchange hangs after the first failed read: a retry a minute on is read behind the page, never waited for.
+        let hold = null;
+        let n = 0;
+        const slow = async () => { n += 1; if (n === 1) return new Response('{}', { status: 503 }); return new Promise((r) => { hold = r; }); };
+        let t3 = 0;
+        const later = createExpertPrices({ config: { ai: { exchangeUrl: 'https://api.exchange.test' } }, getKey: async () => 'k', fetchImpl: slow, now: () => t3 });
+        assert.strictEqual(await later.perRun(stock), null, 'the first read failed');
+        t3 = 61_000;
+        const raced = await Promise.race([later.perRun(stock), new Promise((r) => setImmediate(() => r('waited')))]);
+        assert.strictEqual(raced, null, 'the page answered without waiting for the retry');
+        assert.strictEqual(n, 2, 'and the retry went out');
+        hold(new Response(JSON.stringify(CATALOG), { status: 200, headers: { 'content-type': 'application/json' } }));
         const empty = createExpertPrices({ config: { ai: { exchangeUrl: 'https://api.exchange.test' } }, getKey: async () => 'k', fetchImpl: exchange({ models: [] }).fetchImpl });
         assert.strictEqual(await empty.perRun(stock), null, 'an empty catalog prices nothing');
     });
@@ -115,6 +156,21 @@ function exchange(catalog = CATALOG) {
             const two = await t.get(`/experts/${ID}`);
             assert.match(two.text, /<b>Version 2 costs about \$0\.044 a run<\/b><small>4 model calls on Eyes, at OpenVibe\.Exchange prices\.<\/small>/);
             assert.ok(x.seen.every((q) => q.url.startsWith(`${t.config.ai.exchangeUrl}/`)), 'only the configured Exchange');
+        });
+
+        await check('a version pinned to one model shows that model\'s price; pinned to one Exchange does not offer, none', async () => {
+            const x = exchange();
+            t.ctx.expertPrices = createExpertPrices({ config: t.config, getKey: async () => 'svc-token', fetchImpl: x.fetchImpl });
+            const cur = (await blueprints.get(t.ctx.s, 'service:actor', ID)).doc;
+            await blueprints.saveDraft(t.ctx.s, 'service:actor', ID, { ...cur, brain: { ...cur.brain, pick: 'exact', model: 'acme/eyes' } });
+            const v3 = (await blueprints.publish(t.ctx.s, 'service:actor', ID)).doc.version;
+            await blueprints.saveDraft(t.ctx.s, 'service:actor', ID, { ...cur, brain: { ...cur.brain, pick: 'exact', model: 'other/pricey' } });
+            const v4 = (await blueprints.publish(t.ctx.s, 'service:actor', ID)).doc.version;
+            const three = await t.get(`/experts/${ID}?version=${v3}`);
+            assert.match(three.text, new RegExp(`<b>Version ${v3} costs about \\$0\\.044 a run</b><small>4 model calls on Eyes,`));
+            const four = await t.get(`/experts/${ID}?version=${v4}`);
+            assert.strictEqual(four.status, 200);
+            assert.ok(!four.text.includes('ex-price'), 'no price rather than the cheapest model\'s');
         });
 
         await check('Exchange unreachable: the page still answers, with no price', async () => {
