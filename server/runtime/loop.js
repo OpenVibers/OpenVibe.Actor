@@ -264,8 +264,10 @@ function summarize(args) {
  */
 function answerRoomNotice(room, { cancelled = false } = {}) {
     if (!room || typeof room !== 'object') return null;
-    const asked = Math.max(0, Math.round(Number(room.asked) || 0));
-    const raised = Math.max(0, Math.round(Number(room.raised) || 0));
+    // The limits the provider was really given (a reasoning model gets more to think in than Actor's own number);
+    // a room from before they were carried says Actor's own.
+    const asked = Math.max(0, Math.round(Number(room.sent != null ? room.sent : room.asked) || 0));
+    const raised = Math.max(0, Math.round(Number(room.sent_raised != null ? room.sent_raised : room.raised) || 0));
     if (!asked || !raised) return null;
     const n = (v) => v.toLocaleString('en-US');
     const why = `The model spent all ${n(asked)} tokens it was given on thinking and wrote no answer.`;
@@ -583,11 +585,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             throw err;
         }
         await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, result: r, step: state.calls + 1 });
-        // A raised token limit is said on the task, with whether the second call answered (plan 258).
-        const notice = answerRoomNotice(r && r.answer_room, { cancelled: Boolean(state.signal && state.signal.aborted) });
-        if (notice) await ctx.emit(notice);
         // What the admission already counted is not counted twice.
         await ctx.meter(metered ? Math.max(0, (Number(r.cost_usd) || 0) - metered) : r.cost_usd);
+        // A raised token limit is said on the task, with whether the second call answered (plan 258). Said after the
+        // calls are counted: a note that cannot be stored never loses what they cost.
+        const notice = answerRoomNotice(r && r.answer_room, { cancelled: Boolean(state.signal && state.signal.aborted) });
+        if (notice) await ctx.emit(notice);
         if (state.brain) { state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: true }); state.brain.tiers.add(state.tier); }
         state.model = r.model;
         state.family = r.family;

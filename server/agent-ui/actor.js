@@ -10,6 +10,8 @@ function line(e) {
     if (e.step === 'tool_result') return { t: 'tool_result', id: e.call_id || e.tool, name: e.tool, output: e.full_output == null ? e.text : e.full_output, sources: e.ui_sources, ok: !e.is_error, attachments: e.artifacts };
     if (e.step === 'plan') return { t: 'plan', text: e.text, plan: e.plan };
     if (e.step === 'handoff') return { t: 'handoff', reason: e.text };
+    // A raised token limit (plan 258) is Actor's note on the call, a Thought as in the Run API: never the agent's words.
+    if (e.step === 'answer_room') return { t: 'think', text: e.text || '' };
     if (e.step === 'question' || e.step === 'approval') return { t: 'approval', id: e.approval_id, text: e.text, actions: e.options };
     return { t: 'text', text: e.text || '' };
 }
