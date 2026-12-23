@@ -6,6 +6,7 @@ const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
+const limits = require('./limit-today');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const date = (ms) => new Date(ms).toISOString();
@@ -82,8 +83,10 @@ function createDay(ctx) {
             const locked = await s.db.maybe('SELECT * FROM actors WHERE owner = $1 FOR UPDATE', [owner]);
             if (locked.active_task && Object.keys(body).some(k => ['computer', 'caps'].includes(k))) fail('Pause your Actor before changing its settings.', 409);
             const latest = { ...locked, ...body, caps: budget(body.caps || locked.caps, locked.caps, true) };
-            const saved = await s.db.maybe(`UPDATE actors SET name=$2,avatar=$3::jsonb,brain=$4,computer=$5::jsonb,caps=$6::jsonb,updated_at=$7,adult_opt_in=$8 WHERE owner=$1 RETURNING *`,
-                [owner, latest.name.trim(), JSON.stringify(latest.avatar), latest.brain, JSON.stringify(latest.computer), JSON.stringify(latest.caps), s.iso(), next.adult_opt_in]);
+            // New saved limits end a raise for today: a lower limit holds at once.
+            const saved = await s.db.maybe(`UPDATE actors SET name=$2,avatar=$3::jsonb,brain=$4,computer=$5::jsonb,caps=$6::jsonb,updated_at=$7,adult_opt_in=$8,
+                limit_today=CASE WHEN $9 THEN NULL ELSE limit_today END WHERE owner=$1 RETURNING *`,
+                [owner, latest.name.trim(), JSON.stringify(latest.avatar), latest.brain, JSON.stringify(latest.computer), JSON.stringify(latest.caps), s.iso(), next.adult_opt_in, Object.prototype.hasOwnProperty.call(body, 'caps')]);
             // Your Actor is your first agent (the owner, 11-15): its name is that agent's name too.
             // A picture chosen here replaces a kept face on your first agent too (it is your Actor): the strip and the card agree.
             if (saved && Object.prototype.hasOwnProperty.call(body, 'avatar') && !wornFace(latest.avatar)) await s.db.query(`UPDATE actor_agents
@@ -210,11 +213,12 @@ function createDay(ctx) {
         // (PUT /api/v1/agents/actor/face) is named with this host.
         const face = wornFace(a.avatar);
         const avatarUrl = face ? `${String((config && config.baseUrl) || '').replace(/\/+$/, '')}/faces/${face}` : null;
+        const stop = await limitStop(a);
         return { ...a, avatar: a.avatar || { person: owner.slice(5) }, avatar_url: avatarUrl, now: {
-            current_step: pending.length ? pending[0].text : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
+            current_step: pending.length ? pending[0].text : stop ? `Stopped by today’s ${stop.limit === 'usd' ? 'money' : 'minutes'} limit.` : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
             looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
-            cost_today: (await usage(a.id)).cost_usd }, asks: pending };
+            cost_today: (await usage(a.id)).cost_usd, caps_today: limits.capsToday(a, dayOf(s.now())), limit_stop: stop }, asks: pending };
     }
     async function setEnabled(owner, enabled) {
         await ensure(owner);
@@ -232,12 +236,12 @@ function createDay(ctx) {
         // Kept until a run claims it, including while the Actor is off or waiting on an answer.
         return message;
     }
-    async function pick(a) {
+    async function pick(a, caps = limits.capsToday(a, dayOf(s.now()))) {
         const used = await usage(a.id);
         const balance = await tasks.spendToday(s, a.owner);
         const available = Math.max(0, config.allowance.perDayUsd - balance.usd - balance.reserved - a.caps.balance_floor_usd);
-        const usd = Math.min(a.caps.usd - used.usd, available, config.allowance.perTaskUsd);
-        const minutes = a.caps.minutes - used.minutes;
+        const usd = Math.min(caps.usd - used.usd, available, config.allowance.perTaskUsd);
+        const minutes = caps.minutes - used.minutes;
         if (usd <= 0.000001 || minutes < 1 / 6) return null;
         for (const g of await goals(a.owner)) {
             if (!g.enabled || g.next_due_at > s.iso() || (!g.do_now && !require('./schedule').open(g.schedule, s.now()))) continue;
@@ -247,6 +251,43 @@ function createDay(ctx) {
             if (money > 0.000001 && time >= 1 / 6) return { goal: g, usd: money, ms: Math.floor(time * 60000) };
         }
         return null;
+    }
+    // Plan item 250: the Actor's own daily limit is what keeps a due goal from starting, and raising it would start one.
+    // Not when the account's allowance, its floor, a goal's own budget or the schedule stops it: raising would not help.
+    async function limitStop(a) {
+        if (!a.enabled || a.active_task) return null;
+        const day = dayOf(s.now());
+        const caps = limits.capsToday(a, day);
+        const use = await usage(a.id);
+        const limit = limits.used(caps, use);
+        const o = limit && limits.offer(a, day, limit);
+        if (!o) return null;
+        // With the offered raise (and the other limit set aside, if it is used up too), would a goal start?
+        const open = { ...caps, [limit]: o.to };
+        const other = limits.used(open, use);
+        if (other && !limits.offer(a, day, other)) return null;
+        if (other) open[other] = limits.MAX[other];
+        if (!(await pick(a, open))) return null;
+        return { ...o, used: limit === 'usd' ? Math.round(use.usd * 100) / 100 : Math.round(use.minutes) };
+    }
+    async function answerLimit(owner, body) {
+        await ensure(owner);
+        const keys = object(body) ? Object.keys(body) : [];
+        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to'].includes(k)) || !limits.LIMITS.includes(body.limit)
+            || !['raise', 'not_now'].includes(body.decision) || (body.decision === 'raise' && !Number.isFinite(body.to))) fail('Choose a limit and whether to raise it for today.');
+        const raised = await s.tx(async () => {
+            const a = await s.db.maybe('SELECT * FROM actors WHERE owner=$1 FOR UPDATE', [owner]);
+            const stop = await limitStop(a);
+            if (!stop || stop.limit !== body.limit) fail('That limit is not what stops your Actor now.', 409);
+            // The person agrees to the amount they saw; anything else changed under them.
+            if (body.decision === 'raise' && body.to !== stop.to) fail('That limit changed. Look at it again before you raise it.', 409);
+            const next = limits.answer(a, dayOf(s.now()), body.limit, body.decision, stop.to);
+            await s.db.query(`UPDATE actors SET limit_today=$2::jsonb,next_due_at=CASE WHEN $3 THEN $4 ELSE next_due_at END,updated_at=$4 WHERE id=$1`,
+                [a.id, JSON.stringify(next), body.decision === 'raise', s.iso()]);
+            return body.decision === 'raise';
+        });
+        if (raised) await tick();
+        return now(owner);
     }
     async function startOne(a) {
         const chosen = await pick(a);
@@ -432,7 +473,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
-    return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
+    return { ...page, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — raise a stopped daily limit for today (plan 250)
+
+- **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
+  the first Ask on `/you` says which limit stopped it and offers one button to raise that limit for today (once more
+  the saved amount, up to $1000 or 1440 minutes), or Not now. The saved limit never changes; a new UTC day or a change
+  to the saved limits ends the raise. No Ask when the account allowance, a goal's budget or the schedule is what stops
+  it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0092_actor_limit_today.sql` (expand).
+  Test: `test/actor-day-limit-ask.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

@@ -10,7 +10,7 @@ All paths below start with `/api/v1/me/actor`.
 
 | Method and path | Body or response |
 | --- | --- |
-| GET `/` | Actor settings plus `now: {current_step, looking_at, last_three_steps, next, cost_today}` and pending asks |
+| GET `/` | Actor settings plus `now: {current_step, looking_at, last_three_steps, next, cost_today, caps_today, limit_stop}` and pending asks |
 | PATCH `/` | Any of `name`, `avatar` (`{media_id}` or null for the person's picture), `brain` (`auto`, `openvibe`, `own:<provider>`, or a catalogue id), `computer`, `caps`, `adult_opt_in` |
 | GET `/models` | `models` beginning with Auto, then the existing AI/Exchange catalogue |
 | GET `/lanes` | The eight lane templates, default asks-before list, daily budget and allowed tools |
@@ -22,6 +22,9 @@ All paths below start with `/api/v1/me/actor`.
 | GET `/journal?before=…&limit=30` | `{items,next_cursor}`; cursor is the last row id; at most 100 rows |
 | POST `/tell` | `{text,attachments?:[{name,text}]}`; saved for the next step, including across restarts or while paused |
 | POST `/pause`, `/resume` | `{}`; return the current Actor |
+| POST `/limits/today` | `{limit, decision:'raise', to}` or `{limit, decision:'not_now'}`, `limit` being `usd` or `minutes`; answers `now.limit_stop` (see below) |
+
+`now.limit_stop` is `{limit, used, cap, to}` when the Actor's own money or minutes limit for today is what keeps a due goal from starting (not the account allowance, its floor, a goal's budget or the schedule), and raising it to `to` would start one; /you shows it first under Asks. `to` adds the saved limit once more, up to $1000 or 1440 minutes; the person must send that same `to`, or the answer is refused (409). The raise holds for that UTC day only (`now.caps_today`), never changes `caps`, and a PATCH of `caps` ends it. `not_now` hides that Ask until tomorrow. No Ask is offered for a limit of 0.
 
 `computer` is `{kind:'none'}`, `{kind:'link', machine_id:'dev_…'}`, or `{kind:'openvibe'}`. A named Link computer cannot silently fall back to another machine. OpenVibe selection opens a Run computer rather than trying the person's Link machines first. Actual computer access still goes through the existing owner checks.
 
