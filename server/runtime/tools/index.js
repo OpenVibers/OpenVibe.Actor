@@ -176,6 +176,14 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
      * such an action did not happen; any other error leaves it unsure.
      */
     const notRun = (out) => ({ ...normalize(out), notRun: true });
+    /**
+     * A step that waits for the person (a pending approval card, a Day goal's ask): not run yet, but not refused either,
+     * because approving it later can still do it (a tip is paid, a mail reply sent, a coding task started from the
+     * approvals page). Boot recovery counts it as unsure, never as done or as did not happen.
+     */
+    const awaiting = (out) => ({ ...normalize(out), awaiting: true });
+    /** What the approval gate answered, as the run's result: a pending card waits, a refusal did not run. */
+    const gateResult = (ask, stopped) => (ask && ask.pending ? awaiting(stopped) : notRun(stopped));
 
     /**
      * Run one tool by name with a per-tool timeout, composing it with the task's abort signal. Errors come back as
@@ -218,7 +226,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         let dayApproved = false;
         if (ctx.day) {
             const gate = await ctx.day.guardTool(ctx.taskId, name, input, tool);
-            if (gate && !gate.approved) return notRun(gate);
+            if (gate && !gate.approved) return gate.park ? awaiting(gate) : notRun(gate);
             dayApproved = Boolean(gate && gate.approved);
         }
         if (ctx.chatPolicy && tool.acts === true) {
@@ -239,7 +247,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
                 return notRun({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
             }
             const stopped = gateAnswer(ask);
-            if (stopped) return notRun(stopped);
+            if (stopped) return gateResult(ask, stopped);
         }
         // The approval gate (plan §12 A-2): every acting tool sees levels.decide with its act and its
         // always-ask category before it changes anything. A tool that only writes Actor's own working
@@ -257,7 +265,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
                     return notRun({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
                 }
                 const stopped = gateAnswer(ask);
-                if (stopped) return notRun(stopped);
+                if (stopped) return gateResult(ask, stopped);
             }
         }
         // The call is authorized: only now is it counted against the connector's daily limit (a call refused by a rule,

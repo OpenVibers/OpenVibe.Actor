@@ -616,7 +616,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (acting.length) {
             // The owner is written as known (null where it is not), so a resume never fills it in with its own.
             const by = state.seenBy || ownerOf(state.taskId, null);
-            state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt }));
+            // Where the task's event log stood before these actions (plan AW-06): only a result written after it can be
+            // theirs. A model may use the same call id again in a later turn, or a hand-off's model the same ids.
+            const afterSeq = await eventSeq(state);
+            state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt, ...(afterSeq != null ? { after_seq: afterSeq } : {}) }));
             await saveCheckpoint(state, ctx);
         }
         const runOne = async (p) => {
@@ -1053,6 +1056,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * not have happened), else 'done'.
      */
     function outcomeOf(out) {
+        // A step that waits for the person (a pending approval card, a Day ask) may still happen when they approve it.
+        if (out && out.awaiting === true) return 'unknown';
         if (out && out.notRun === true && out.isError) return 'refused';
         return out && out.isError ? 'unknown' : 'done';
     }
@@ -1086,6 +1091,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return 'stop';
     }
 
+    /** The task's newest event seq, for a checkpointed run; null when there is no log to read (then only results after the call's own tool_call count). */
+    async function eventSeq(state) {
+        if (!store || !store.db || !state.taskId || !checkpoints || !checkpoints.enabled || state.depth > 0) return null;
+        try {
+            const n = await store.db.value('SELECT last_seq FROM tasks WHERE id = $1', [state.taskId]);
+            return n == null ? null : Number(n);
+        } catch (err) {
+            if (log && log.warn) log.warn('[Actor] the task\'s event position could not be read:', (err && err.message) || err);
+            return null;
+        }
+    }
+
     /**
      * A resume found an acting tool call that had started but had not returned (stage V2-9 follow-up). Nothing is
      * re-run automatically: the person gets one card per call, with "Run it again", "It happened, go on" and "Stop the
@@ -1102,7 +1119,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function loggedOutcomes(state, pending) {
         if (!store || !store.db || !state.taskId) return new Map();
         try {
-            const all = await require('../tasks/store').actionOutcomes(store, state.taskId, pending.map((p) => p.call_id));
+            const all = await require('../tasks/store').actionOutcomes(store, state.taskId, pending);
             const { confirmed, refused } = reconcileActing({ acting: pending.map((p) => ({ ...p, tool: p.tool || 'tool' })) }, all);
             return new Map([...confirmed, ...refused].map((a) => [String(a.call_id), all.get(String(a.call_id))]));
         } catch (err) {

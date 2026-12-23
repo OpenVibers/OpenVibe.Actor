@@ -246,29 +246,53 @@ async function eventsDetailed(s, taskId, after = 0) {
  * its call id and its outcome (both kept in ui_detail) before the next checkpoint, so a pre-act checkpoint is checked
  * against it. The newest result of a call decides:
  *   'confirmed' it finished, or the person said it happened: settled, never run again;
- *   'refused'   Actor refused it before the tool ran (a rule, a setting, an approval not given): nothing happened;
- *   'unknown'   it ended in an error (a timeout, a failure inside the tool): it may or may not have happened.
+ *   'refused'   Actor refused it before the tool ran (a rule, a setting, an approval declined): nothing happened;
+ *   'unknown'   it ended in an error (a timeout, a failure inside the tool), or it waits for the person (a pending
+ *               approval card, a Day ask): it may or may not have happened.
  * A call with no result is not in the map (missing: it may or may not have happened). A result written before outcomes
  * were (no outcome) counts as confirmed only when it was not an error; an error is never taken to be a refusal.
+ *
+ * A call id is the model's, and a model may use one again in a later turn (or a hand-off's model the same ids), so a
+ * result counts only when it was written after the action started: `calls` are the checkpoint's intents, and each one's
+ * `after_seq` is where the log stood when it was written (loop.js act). An intent written before that was kept (the
+ * previous release) counts only results after the newest tool_call of its id. A bare id counts every result.
  * → Map call_id → { outcome, text }.
  */
-async function actionOutcomes(s, taskId, callIds) {
-    const ids = [...new Set((callIds || []).filter((id) => id != null).map(String))];
+async function actionOutcomes(s, taskId, calls) {
+    const after = new Map();
+    for (const c of calls || []) {
+        const intent = c != null && typeof c === 'object' ? c : { call_id: c };
+        if (intent.call_id == null) continue;
+        const id = String(intent.call_id);
+        const seq = intent.after_seq != null && Number.isInteger(Number(intent.after_seq)) ? Number(intent.after_seq) : null;
+        const legacy = c != null && typeof c === 'object' && seq == null;
+        const was = after.get(id);
+        after.set(id, { seq: Math.max(seq == null ? -1 : seq, was ? was.seq : -1), legacy: legacy || Boolean(was && was.legacy) });
+    }
     const out = new Map();
-    if (!taskId || !ids.length) return out;
+    if (!taskId || !after.size) return out;
     const rows = await s.db.many(
-        `SELECT ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text
+        `SELECT seq, body->>'step' AS step, ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text
            FROM task_events
-          WHERE task_id = $1 AND body->>'step' = 'tool_result' AND ui_detail->>'call_id' = ANY($2::text[])
+          WHERE task_id = $1 AND body->>'step' IN ('tool_call', 'tool_result') AND ui_detail->>'call_id' = ANY($2::text[])
           ORDER BY seq`,
-        [taskId, ids],
+        [taskId, [...after.keys()]],
     );
     for (const r of rows) {
+        const id = String(r.call_id);
+        const from = after.get(id);
+        if (r.step === 'tool_call') {
+            // The previous release's intent: its own tool_call is the newest one of its id; an older result is not its.
+            if (from.legacy) { out.delete(id); from.seq = Math.max(from.seq, Number(r.seq)); }
+            continue;
+        }
+        if (Number(r.seq) <= from.seq) continue;
         const failed = r.is_error === 'true';
-        const outcome = r.outcome === 'confirmed' && !failed ? 'confirmed'
-            : r.outcome === 'refused' && failed ? 'refused'
-                : failed ? 'unknown' : 'confirmed';
-        out.set(String(r.call_id), { outcome, text: String(r.text || '') });
+        const outcome = r.outcome === 'unknown' ? 'unknown'
+            : r.outcome === 'confirmed' && !failed ? 'confirmed'
+                : r.outcome === 'refused' && failed ? 'refused'
+                    : failed ? 'unknown' : 'confirmed';
+        out.set(id, { outcome, text: String(r.text || '') });
     }
     return out;
 }

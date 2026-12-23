@@ -242,6 +242,99 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             assert.strictEqual(own.isError, true);
             assert.strictEqual(own.notRun, undefined, 'a tool cannot say for itself that it did not run');
             assert.strictEqual((await reg.run('computer_run', { mode: 'throw' }, { requester: ME })).notRun, undefined);
+
+            // A card that waits for the person is not a refusal: approving it later can still do the step (a tip is
+            // paid, a mail reply is sent, a coding task starts on the approvals page), so it may yet happen.
+            const card = { pending: true, id: 'apr_1', url: 'https://openvibe.actor/me/approvals/apr_1' };
+            const waiting = await reg.run('computer_run', {}, { requester: ME, requestApproval: async () => card });
+            assert.strictEqual(waiting.isError, true);
+            assert.match(waiting.text, /must approve it first/);
+            assert.notStrictEqual(waiting.notRun, true, 'a pending approval is never "refused, so it did not happen"');
+            assert.strictEqual(waiting.awaiting, true, 'it is marked as waiting for the person');
+            const said = await reg.run('computer_run', {}, { requester: ME, requestApproval: async () => ({ refused: 'over this week\'s allowance' }) });
+            assert.strictEqual(said.notRun, true, 'a gate that refused outright: nothing ran');
+            // A Day goal's ask parks the run until the person answers: it did not run, and it is not "finished" either.
+            const day = { guardTool: async () => ({ text: JSON.stringify({ waiting: true }), data: { id: 'ask_1' }, park: { wait_id: 'wai_1' } }) };
+            const parked = await reg.run('computer_run', {}, { requester: ME, day, taskId: 'tsk_day' });
+            assert.strictEqual(parked.awaiting, true);
+            assert.notStrictEqual(parked.notRun, true);
+            const declined = await reg.run('computer_run', {}, { requester: ME, day: { guardTool: async () => ({ text: 'Your person declined this action. Continue without it.', isError: true }) }, taskId: 'tsk_day' });
+            assert.strictEqual(declined.notRun, true, 'a declined Day action did not run');
+        });
+
+        await check('a step that waits for the person is unsure, never settled as done or refused', async () => {
+            const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+            const id = await task('tip the creator', { state: 'running', resumes: 0 });
+            const events = [];
+            const reg = {
+                ...fakeRegistry,
+                run: async (name, input) => (input.mode === 'card'
+                    ? { text: '{"error":"not started: the person must approve it first at https://openvibe.actor/me/approvals/apr_2."}', isError: true, awaiting: true }
+                    : { text: '{"waiting":true}', awaiting: true }),
+            };
+            const loop = createLoop({ config, models: fakeModels([{ tools: [noteCall('w1', 'card'), noteCall('w2', 'ask')] }, { text: 'Waiting for you.' }]), registry: reg, checkpoints: memoryCheckpoints(), store: s, log: { warn() {}, log() {} } });
+            await loop.run({ task: 'tip the creator', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { events.push(e); await store.appendEvent(s, id, { kind: 'output', ...e }); }, meter: async () => {}, budgetLeft: () => 1, attempt: 0 });
+            assert.deepStrictEqual(events.filter((e) => e.step === 'tool_result').map((e) => [e.call_id, e.outcome]), [['w1', 'unknown'], ['w2', 'unknown']]);
+            const got = await store.actionOutcomes(s, id, ['w1', 'w2']);
+            assert.deepStrictEqual([...got.entries()].map(([k, v]) => [k, v.outcome]), [['w1', 'unknown'], ['w2', 'unknown']], 'an unknown outcome stays unknown, error or not');
+
+            // At the cap, the card that may still be approved is named as unsure, not "refused, so it did not happen".
+            const capped = await task('tip at the cap', { state: 'running', resumes: 2 });
+            await cps.save({ taskId: capped, step: 1, state: { v: 1, acting: [{ call_id: 'w1', tool: 'agent_tip', input: {}, step: 1 }] } });
+            await store.appendEvent(s, capped, { kind: 'output', ...events.find((e) => e.call_id === 'w1' && e.step === 'tool_result') });
+            const out = await t.ctx.engine.resumeInterrupted();
+            assert.ok(out.failed.includes(capped));
+            const d = (await store.getTask(s, capped)).error_detail;
+            assert.ok(!/did not happen/.test(d), d);
+            assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: d }), 'its retry waits for "I checked"');
+        });
+
+        await check('an older result with the same call id never settles a newer action', async () => {
+            const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+            // A model that numbers its calls per turn: both turns say "c1". The first note went out; the process died
+            // after the second turn's pre-act step was saved and before its note had any result.
+            const id = await task('two notes', { state: 'running', resumes: 0 });
+            let alive = true;
+            const sentTo = [];
+            const reg = {
+                ...fakeRegistry,
+                run: async (name, input) => {
+                    if (input.to === 'bob') { alive = false; return { text: 'the note was sent' }; }
+                    sentTo.push(input.to);
+                    return { text: 'the note was sent' };
+                },
+            };
+            const call = (to) => ({ id: 'c1', type: 'function', function: { name: 'send_note', arguments: JSON.stringify({ to }) } });
+            const saved = memoryCheckpoints();
+            const first = createLoop({ config, models: fakeModels([{ tools: [call('ann')] }, { tools: [call('bob')] }, { text: 'Done.' }]), registry: reg, checkpoints: saved, store: s, log: { warn() {}, log() {} } });
+            await first.run({ task: 'two notes', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { if (alive) await store.appendEvent(s, id, { kind: 'output', ...e }); }, meter: async () => {}, budgetLeft: () => 1, attempt: 0 });
+            assert.deepStrictEqual(sentTo, ['ann']);
+            const pre = saved.rows.find((r) => Array.isArray(r.state.acting) && r.state.acting.some((a) => a.input && a.input.to === 'bob'));
+            assert.ok(pre, 'the pre-act step of the second note was saved');
+            assert.deepStrictEqual([...(await store.actionOutcomes(s, id, ['c1'])).keys()], ['c1'], 'the log holds the first note\'s result under the same id');
+
+            // Below the cap: the resume asks about the second note; it is not "finished before the restart".
+            const asked = [];
+            const results = [];
+            const second = createLoop({ config, models: fakeModels([{ text: 'The notes went out.' }]), registry: reg, checkpoints: memoryCheckpoints(), store: s, log: { warn() {}, log() {} } });
+            await second.run({
+                task: 'two notes', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { results.push(e); }, meter: async () => {}, budgetLeft: () => 1, attempt: 1,
+                resume: { step: pre.step, state: pre.state },
+                askPerson: async (q) => { asked.push(q); return 'It happened, go on'; },
+            });
+            assert.strictEqual(asked.length, 1, 'the person is asked about the second note');
+            assert.match(asked[0].input, /bob/);
+            assert.ok(!results.some((e) => e.step === 'tool_result' && /finished before the restart/.test(e.text || '')), 'the first note\'s result is not the second\'s');
+
+            // At the cap, the same saved step names the second note as unsure.
+            const capped = await task('two notes at the cap', { state: 'running', resumes: 2 });
+            await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) SELECT $2, seq, body, ui_detail FROM task_events WHERE task_id = $1', [id, capped]);
+            await cps.save({ taskId: capped, step: pre.step, state: pre.state });
+            const out = await t.ctx.engine.resumeInterrupted();
+            assert.ok(out.failed.includes(capped));
+            const d = (await store.getTask(s, capped)).error_detail;
+            assert.match(d, /never recorded \(send_note\)/, d);
+            assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: d }));
         });
 
         await check('at the cap: a timeout is unsure, a refusal and a finished action are settled, the newest result decides', async () => {

@@ -1298,7 +1298,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // that ended in an error or a timeout, or has no result, is named as unsure, and never re-run (plan AW-06).
                 // A log that cannot be read settles nothing.
                 const state = start.checkpoint && start.checkpoint.state;
-                const calls = state && Array.isArray(state.acting) ? state.acting.map((a) => a && a.call_id) : [];
+                // Each intent with where the log stood when it was written: an older result of the same id is not its.
+                const calls = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && typeof a === 'object' && a.call_id != null) : [];
                 const outcomes = await store.actionOutcomes(s, row.id, calls).catch(() => new Map());
                 failed.push({ id: row.id, detail: recoveryDetail('capped', { state, outcomes, resumes, max }) });
                 continue;
