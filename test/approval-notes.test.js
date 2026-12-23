@@ -30,6 +30,7 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
         const note = openApprovals.noteOf(many);
         assert.strictEqual(note.split('\n').filter((l) => l.startsWith('- apr_')).length, 10);
         assert.match(note, /- and 3 more/);
+        assert.match(openApprovals.noteOf(many.slice(0, 10), 150), /- and 140 more/, 'the total counts what the list does not hold');
     });
 
     await check('Codes reads the task first and whole, then the note only when it fits whole; the repo comes from the task', async () => {
@@ -57,7 +58,7 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
         assert.strictEqual(bodies[0].prompt, `${task}\n\n${note}`);
     });
 
-    const state = { asked: [], extra: null };
+    const state = { asked: [], extra: null, more: 0 };
     const t = await boot({
         env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') },
         loop: {
@@ -71,6 +72,7 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
                 await s.db.query("UPDATE actor_approvals SET state = 'declined', decided_at = $2 WHERE id = $1", [decided.id, s.iso()]);
                 const stale = await ask('Send the invoice to bob@example.com later', { to: 'bob@example.com' }, 'send_email');
                 await s.db.query("UPDATE actor_approvals SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", [stale.id]);
+                for (let i = 0; i < state.more; i++) await ask(`Send reminder ${i} to bob@example.com`, { to: 'bob@example.com', i }, 'send_email');
                 state.extra = { open: open.id, decided: decided.id, stale: stale.id };
                 throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
             },
@@ -112,6 +114,25 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
                 assert.ok(explanation.some((p) => p.selected === 'codes' && p.reasons.includes('1 open approval named by id')), JSON.stringify(explanation));
             } finally {
                 t.config.handoffNotes = false;
+            }
+        });
+
+        await check('a run that leaves more approvals open than the note lists says how many wait in all', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            state.more = 149;
+            try {
+                const row = await t.waitFor(await create('Bill the client for May'));
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                const { note } = state.asked[0];
+                assert.strictEqual(note.split('\n').filter((l) => l.startsWith('- apr_')).length, 10, note);
+                assert.match(note, /- and 140 more/, note);
+                assert.match(await stepText(row.id), /It is told that 150 approvals still wait for you, so it does not do those actions\./);
+                const explanation = typeof row.explanation === 'string' ? JSON.parse(row.explanation) : row.explanation;
+                assert.ok(explanation.some((p) => p.selected === 'codes' && p.reasons.includes('150 open approvals named by id')), JSON.stringify(explanation));
+            } finally {
+                t.config.handoffNotes = false;
+                state.more = 0;
             }
         });
     } finally {

@@ -552,13 +552,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (paused) return paused;
             // The approvals this task's run asked for that still wait for the person (plan 249, ACTOR_HANDOFF_NOTES=1, off by
             // default): Codes reads them by id and link after the task, so it never does or asks for those actions again.
+            const none = { open: [], total: 0 };
             const waiting = config.handoffNotes === true ? await openApprovals.openFor(s, { owner: row.requester, taskId: id, baseUrl: config.baseUrl, now: iso() })
-                .catch((e) => { log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e); return []; }) : [];
-            const waitingNote = openApprovals.noteOf(waiting);
+                .catch((e) => { log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e); return none; }) : none;
+            const waitingNote = openApprovals.noteOf(waiting.open, waiting.total);
             const handoffNote = waitingNote && codesPromptWith(row.task, waitingNote) !== String(row.task).slice(0, 8000) ? waitingNote : '';
-            const waitingWords = handoffNote ? ` It is told that ${waiting.length === 1 ? '1 approval still waits' : `${waiting.length} approvals still wait`} for you, so it does not do ${waiting.length === 1 ? 'that action' : 'those actions'}.` : '';
+            // How many wait in all, not how many the note lists (it names the oldest ten, then "and N more").
+            const waitingCount = waiting.total;
+            const waitingWords = handoffNote ? ` It is told that ${waitingCount === 1 ? '1 approval still waits' : `${waitingCount} approvals still wait`} for you, so it does not do ${waitingCount === 1 ? 'that action' : 'those actions'}.` : '';
             await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${waitingWords}` });
-            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waiting.length} open approval${waiting.length === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
+            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waitingCount} open approval${waitingCount === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
             await store.updateTask(s, id, { explanation });
             let got;
             try {
