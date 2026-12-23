@@ -8,7 +8,9 @@
  *   node test/computer-handoff.test.js
  */
 const assert = require('assert');
+const crypto = require('crypto');
 const contracts = require('openvibe-contracts');
+const { serviceAuth } = contracts;
 const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
 const driving = require('../server/agents/driving');
@@ -107,6 +109,55 @@ const COMPUTER = { session_id: SESSION, machine: 'a shared desk host', where: 'n
             const entries = (await timeline.list(s, `user:${kim.subject}`)).entries;
             const entry = entries.find((e) => e.title === 'You gave the desk back');
             assert.ok(entry && entry.status === 'done' && entry.ended_at, 'the same Dock step is done');
+        });
+
+        const handoffs = async (taskId) => (await s.db.many('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [taskId])).map((e) => (typeof e.body === 'string' ? JSON.parse(e.body) : e.body)).filter((e) => e.step === 'handoff').map((e) => e.text);
+
+        await check('the same take-over or hand-back again changes nothing more: one step, one steer', async () => {
+            const before = (await handoffs(id)).length;
+            const steered = [];
+            const real = t.ctx.engine.steer;
+            t.ctx.engine.steer = async (...a) => { steered.push(a); return null; };
+            try {
+                for (let i = 0; i < 3; i++) assert.strictEqual((await t.get(`/api/v1/tasks/${id}/takeover`, { as: kim, method: 'POST', headers: SAME })).status, 200);
+                assert.ok(driving.is(id), 'still driving');
+                for (let i = 0; i < 3; i++) {
+                    const r = await t.get(`/api/v1/tasks/${id}/giveback`, { as: kim, json: { note: 'carry on' }, headers: SAME });
+                    assert.strictEqual(r.status, 200, r.text);
+                    assert.strictEqual(r.json().computer.driving, false);
+                }
+            } finally { t.ctx.engine.steer = real; }
+            const now = await handoffs(id);
+            assert.deepStrictEqual(now.slice(before).map((x) => x.slice(0, 12)), ['You took ove', 'You gave the'], 'one take-over step and one hand-back step');
+            assert.strictEqual(steered.length, 1, 'the note steered the task once');
+            assert.ok(!driving.is(id));
+        });
+
+        await check('the desk is the person\'s own: a service acting for them, even one that started the task, cannot take or hand it back', async () => {
+            const mint = (cap) => { const now = Math.floor(Date.now() / 1000); return serviceAuth.signServiceToken({ iss: t.network.url, sub: 'svc:chat', actor_type: 'service', aud: ['openvibe.actor'], cap, iat: now, exp: now + 300, jti: crypto.randomUUID() }, t.network.privatePem); };
+            const bearer = mint(['actor.task.create', 'actor.task.read']);
+            const headers = { 'X-OV-Subject': kim.subject };
+            const made = await t.get('/api/v1/tasks', { bearer, headers, json: { task: 'Compare two hosting plans and say which is cheaper.' } });
+            assert.strictEqual(made.status, 201, made.text);
+            const svcTask = made.json().id;
+            await t.waitFor(svcTask);
+            await s.db.query("UPDATE tasks SET state = 'running' WHERE id = $1", [svcTask]);
+            await store.appendEvent(s, svcTask, { at: new Date().toISOString(), kind: 'output', step: 'tool_result', tool: 'computer_desk', is_error: false, text: JSON.stringify({ watch: 'https://openvibe.link/machines/dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A/screen?desk=desk-trains', running: true, kind: 'browser' }), computer: COMPUTER });
+            assert.strictEqual((await t.get(`/api/v1/tasks/${svcTask}`, { bearer, headers })).status, 200, 'the service does reach its own task');
+            const leases = [];
+            t.ctx.computers.personSession = async (...a) => { leases.push(a); return {}; };
+            try {
+                for (const path of ['takeover', 'giveback', 'desks/run%3A' + SESSION + '/take-over', 'desks/run%3A' + SESSION + '/hand-back']) {
+                    const r = await t.get(`/api/v1/tasks/${svcTask}/${path}`, { method: 'POST', bearer, headers, json: { note: 'go' } });
+                    assert.deepStrictEqual([path, r.status, r.json().code], [path, 403, 'actor.task.person_only']);
+                }
+            } finally { delete t.ctx.computers.personSession; }
+            assert.deepStrictEqual(leases, [], 'no lease was touched');
+            assert.deepStrictEqual(await handoffs(svcTask), [], 'no step was recorded');
+            assert.ok(!driving.is(svcTask));
+            // The person themselves still can.
+            assert.strictEqual((await t.get(`/api/v1/tasks/${svcTask}/takeover`, { as: kim, method: 'POST', headers: SAME })).status, 200);
+            await t.get(`/api/v1/tasks/${svcTask}/giveback`, { as: kim, method: 'POST', headers: SAME });
         });
 
         await check('a task with no Computer has nothing to take over and no still', async () => {

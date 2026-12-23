@@ -128,12 +128,45 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
         assert.deepStrictEqual([before.done, before.field.state], [false, 'gone']);
     });
 
-    await ok('a field Link refuses, or an older Link: the plain hand-off, and the agent is told to check it itself', async () => {
+    await ok('a field Link or Bot refuses: the agent is told the field was not checked, and it is not done', async () => {
         const { pcs, calls } = fakePcs({ turns: [DRIVING, BACK], states: [{ state: 'waiting' }], refuse: 'a sign-in or code field is not guided here' });
         const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, ctxFor(run()), { pcs });
-        assert.strictEqual(out.done, true);
-        assert.match(out.note, /could not be outlined for them \(a sign-in or code field is not guided here\): check it yourself/);
+        assert.strictEqual(out.done, false, JSON.stringify(out));
+        assert.deepStrictEqual(out.field, { state: 'unchecked' });
+        assert.match(out.note, /could not be outlined or checked \(a sign-in or code field is not guided here\)\. Do not take it as done/);
         assert.ok(!calls.some((c) => c.action === 'guide_check' || c.action === 'guide_end'), 'nothing to check or end');
+        // No field asked for: the plain hand-off is unchanged.
+        const plain = fakePcs({ turns: [DRIVING, BACK], states: [{ state: 'waiting' }] });
+        assert.strictEqual((await handToPerson(ME, { machine: PC, what: 'Sign in.' }, ctxFor(run()), { pcs: plain.pcs })).done, true);
+    });
+
+    await ok('Bot as pinned today (no guide in its command schema, browser actions but read/close refused while the person drives): not done', async () => {
+        const http = require('http');
+        const seen = [];
+        let driving = false;
+        const server = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (c) => { body += c; });
+            req.on('end', () => {
+                res.setHeader('content-type', 'application/json');
+                if (req.url.includes('/desk-turn')) { driving = !driving; return res.end(JSON.stringify(driving ? { person_driving: true, last_person_at: new Date().toISOString() } : { person_driving: false, last_person_at: new Date(Date.now() - 100).toISOString() })); }
+                const value = JSON.parse(body).value;
+                seen.push(value.action);
+                const known = ['read', 'close', 'click', 'type'].includes(value.action);
+                if (!known) { res.statusCode = 400; return res.end(JSON.stringify({ code: 'bot.command.invalid', detail: 'value.action is not one of the browser actions' })); }
+                return res.end(JSON.stringify({ result: 'ack', data: {} }));
+            });
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+            const pcs = createComputers({ config: { ...config, services: { ...config.services, botUrl: `http://127.0.0.1:${server.address().port}` } }, fetchImpl: globalThis.fetch, tokens });
+            const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, ctxFor(run()), { pcs });
+            assert.strictEqual(out.done, false, JSON.stringify(out));
+            assert.strictEqual(out.field.state, 'unchecked');
+            assert.deepStrictEqual(seen, ['guide'], 'Bot was asked once and said no; nothing to end');
+        } finally {
+            server.close();
+        }
     });
 
     await ok('nobody takes the desk: nothing is outlined; a bad field is refused before the person is called', async () => {

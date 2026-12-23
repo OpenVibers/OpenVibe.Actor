@@ -209,10 +209,12 @@ async function handToPerson(person, a, ctx, core) {
                 } else if (guided) fresh = true;   // gone is final: the field left the page
                 // Guided, only a state read after they stopped decides: until Link answers again the wait goes on.
                 if (took && !turn.person_driving && last && Date.now() - last >= quietMs && (!guided || fresh)) {
-                    if (!guided) {
-                        const why = refused ? ` The field could not be outlined for them (${refused}): check it yourself.` : '';
-                        return { done: true, note: `The person used the desk and stopped.${why} Look at it again (computer_browser read or computer_screen) before you go on: things may have changed.`, watch };
+                    if (refused) {
+                        // The field was asked for and never outlined or checked (Link or Bot refused the guide): nothing says the
+                        // step was done, so it is not "done". The agent looks itself and hands it over again if it is not.
+                        return { done: false, field: { state: 'unchecked' }, note: `The person used the desk and stopped, but the field could not be outlined or checked (${refused}). Do not take it as done: look at the field yourself (computer_browser read or computer_screen), and hand it to the person again if it is not what you asked for.`, watch };
                     }
+                    if (!guided) return { done: true, note: 'The person used the desk and stopped. Look at it again (computer_browser read or computer_screen) before you go on: things may have changed.', watch };
                     if (check.state === 'ready') return { done: true, field: check, note: 'The person handed the desk back with the field ready. Look at it again before you go on.', watch };
                     if (check.state === 'gone') {
                         // The page changed (often the person sent the form): it went on only if the field was ready first.
