@@ -58,8 +58,10 @@ async function followContext(s, row, { depth = 6, clip = 2500 } = {}) {
     }
     return out;
 }
-/** The follow-ups of a task, oldest first: { id, task, state, created_at }. A fork is not a follow-up. */
-const followUps = (s, row) => s.db.many('SELECT id, task, state, created_at FROM tasks WHERE parent_id = $1 AND requester = $2 AND fork_of_step IS NULL ORDER BY created_at, id LIMIT 20', [row.id, row.requester]);
+// A succeeded run whose Codes hand-off Actor did not see end (tasks/handoff.js): not finished, so never "Done".
+const UNFINISHED_SQL = "COALESCE(state = 'succeeded' AND result->>'unfinished' = 'true', false)";
+/** The follow-ups of a task, oldest first: { id, task, state, created_at, unfinished }. A fork is not a follow-up. */
+const followUps = (s, row) => s.db.many(`SELECT id, task, state, created_at, ${UNFINISHED_SQL} AS unfinished FROM tasks WHERE parent_id = $1 AND requester = $2 AND fork_of_step IS NULL ORDER BY created_at, id LIMIT 20`, [row.id, row.requester]);
 /** The forks of a task (stage V2-9), newest first: { id, task, state, created_at, fork_of_step, fork_change }. */
 const forks = (s, row) => s.db.many('SELECT id, task, state, created_at, fork_of_step, fork_change FROM tasks WHERE parent_id = $1 AND requester = $2 AND fork_of_step IS NOT NULL ORDER BY created_at, id LIMIT 20', [row.id, row.requester]);
 /** A person's other finished runs, for the compare links on a task page. */
@@ -97,13 +99,17 @@ async function hideConversation(s, requester, id, hide = true) {
     return 'ok';
 }
 
-/** A requester's tasks, newest first, without the ones they removed; `via` narrows to the ones that service started for them. */
-async function listTasks(s, requester, { limit = 20, before = null, via = null, states = null } = {}) {
+/**
+ * A requester's tasks, newest first, without the ones they removed; `via` narrows to the ones that service started for them.
+ * `finished` leaves out a succeeded run whose Codes hand-off is not finished (Your tasks' "Done").
+ */
+async function listTasks(s, requester, { limit = 20, before = null, via = null, states = null, finished = false } = {}) {
     const where = ['requester = $1', 'hidden_at IS NULL'];
     const args = [requester];
     if (via) { args.push(via); where.push(`via = $${args.length}`); }
     // Your tasks' filters (2026-11-19): only these states.
     if (Array.isArray(states) && states.length) { args.push(states); where.push(`state = ANY($${args.length})`); }
+    if (finished) where.push(`NOT ${UNFINISHED_SQL}`);
     if (before) { args.push(before); where.push(`id < $${args.length}`); }
     args.push(limit + 1);
     const rows = await s.db.many(`SELECT * FROM tasks WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT $${args.length}`, args);
@@ -126,9 +132,10 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
+        // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
         // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
-        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps };
+        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, sub_steps, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by, sub_steps };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -231,7 +238,7 @@ async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {})
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
         // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}), ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
             ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
     });
 }
