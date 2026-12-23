@@ -127,3 +127,11 @@ All are owner-only (`actor.agent.manage`); a foreign agent is 404. `GET /api/v1/
 Time belongs to `sources.js`, not assessment. A schedule is `{id, source, scope, due, text, interval_ms?}`; timestamps are epoch milliseconds. A quiet condition adds `{quiet_thread, since_trigger}`. The Source cancels it if that Thread changes before its due time. Time produces immutable system Triggers; admission requires `clock` in the Source's bot list and the scope in `receive_all`. Time never grants explicit authority. `tick` checks due conditions, expires evaluations and starts pending batches; it never sleeps or calls a model.
 
 Account export/deletion includes the fabric aggregate, the task-to-Ticket binding, the observe records and the lane changes. The expand-only migrations add no production writes during development. Tests name the corresponding rules from reference docs 001–003; `ov test test/fabric.test.js test/fabric-store.test.js test/fabric-adapters.test.js test/fabric-executors.test.js test/fabric-observe.test.js test/fabric-observe-store.test.js` exercises policy, intake, persistence, ownership, routing, delivery, adapters, observe records, promotion/demotion, the six report states and one real run on the stand-in providers without external services.
+
+## Feed requests (plan new 124)
+
+A request from a Feed Source is held as an observe record with `review: { source: "feed", links: [post] }` and never
+starts work on its own. `/me/feed-requests` (only while `ACTOR_WORK_FABRIC` is on) lists an owner's held requests,
+newest first, each with its words and its post link. **Approve and start it** starts the words as the owner's own
+coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0092, keyed by owner and record). A request
+the fabric removed (its Source turned off, or its review window ended) is not listed and cannot be approved.

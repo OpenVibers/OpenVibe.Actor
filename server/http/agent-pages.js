@@ -11,6 +11,7 @@ const ui = require('./agent-contacts-ui');
 const mailStore = require('../mail/store');
 const channelSection = require('./agent-channel-section');
 const approvals = require('../agents/approvals');
+const feedReview = require('../fabric/feed-review');
 const voice = require('../agents/voice');
 const shares = require('../agents/voice-shares');
 const levels = require('../agents/levels');
@@ -200,6 +201,7 @@ ${ui.roster(rows.map((row) => ({ row, agent: contacts.wire(row) })), { when, tea
         page(req, res, 'Approvals', html`<header class="pa-head"><h1>Approvals</h1>
 <p class="pa-lede">What your agents asked to do while you were away. Nothing runs until you say yes.</p></header>
 ${raw(agentsNav('approvals', { waiting }))}
+${ctx.fabric && ctx.fabric.enabled ? html`<p class="pa-hint">Posts on the Feed that ask for work wait in <a href="/me/feed-requests">Feed requests</a>.</p>` : ''}
 ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-card"><a href="/me/approvals/${a.id}"><strong>${a.summary}</strong></a> ${approvalPill(a)}<span class="pa-when">${kinds.label(a.kind)} · Asked ${time(a.created_at)}</span></li>`)}</ul>`
         : raw(kit.empty({ icon: 'shield', title: 'Nothing to approve', text: 'Your agents have not asked for anything yet.' }))}
 <details class="pa-panel pa-fold pa-how"><summary><h2>How approvals work</h2></summary><p class="pa-hint">When one of your agents runs while you are away and its work would act for you outside Actor (a coding task on your own machine, a send, a purchase, a deletion, a password field, a Space publish), it asks here first. Nothing runs until you approve. An action's run had already stopped when it asked, so approving it is consent for you to run the task again. A tip your agent asks to send is different: approving it pays it at once, from your own Vibes, with your own session. You may also say "always allow this for this agent": that covers this one kind of step, on this one target, until you revoke it. Spending money, a password, a deletion and a new recipient always ask. A request you leave expires after ${String(approvals.EXPIRES_DAYS)} days.</p></details>`);
@@ -284,6 +286,35 @@ ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { sty
             return page(req, res, 'Not done', html`<h1>Not done</h1><p>${out.error}</p><p><a href="/me/approvals">Approvals</a></p>`, out.status);
         }
         res.redirect(303, out.task ? `/tasks/${out.task.id}` : `/me/approvals/${req.params.id}`);
+    });
+
+    // ── Requests from the Feed (plan new 124) ───────────────────────────────────────────────────────────
+    // What the work fabric held from a Feed Source: each request with its post, and one approve that starts it as a
+    // coding task on the owner's own machine. Only while the work fabric is on; otherwise the page does not exist.
+    const feedPage = async (req, res, notice = null, status = 200) => {
+        const rows = await feedReview.list(s, owner(req));
+        page(req, res, 'Feed requests', html`<header class="pa-head"><h1>Feed requests</h1>
+<p class="pa-lede">Posts on the Feed that ask for work. Nothing starts until you approve one.</p></header>
+${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
+${rows.length ? html`<ul class="pa-feed">${rows.map((f) => html`<li class="pa-panel" id="${f.id}">
+<pre class="pa-pre" data-ov-scroll="overlay">${f.text}</pre>
+<p class="pa-when">Held ${time(f.at)} for <a class="pa-link" href="/me/agents/${f.agent_id}">${f.agent_name}</a> · <a class="pa-link" href="${f.link}" rel="noopener noreferrer nofollow" target="_blank">See the post</a></p>
+${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="/tasks/${f.task_id}">See the task</a></p>`
+        : html`<form method="post" action="/me/feed-requests/${f.id}/approve" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></form>`}</li>`)}</ul>`
+        : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: 'Requests from the Feed sites your agents take in appear here.' }))}
+<p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown. Someone else wrote them: read them first.</p>`, status);
+    };
+    r.get('/me/feed-requests', async (req, res, next) => {
+        if (!ctx.fabric || !ctx.fabric.enabled) return next();
+        if (!signed(req)) return login(req, res);
+        return feedPage(req, res);
+    });
+    r.post('/me/feed-requests/:id/approve', async (req, res, next) => {
+        if (!ctx.fabric || !ctx.fabric.enabled) return next();
+        if (!write(req, res)) return;
+        const out = await feedReview.approve(ctx, owner(req), req.params.id);
+        if (out.error) return feedPage(req, res, out.error, out.status);
+        res.redirect(303, `/tasks/${out.task.id}`);
     });
 
     // ── An agent's voice as a file (actor.voice@1) ──────────────────────────────────────────────────────

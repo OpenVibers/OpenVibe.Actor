@@ -293,3 +293,8 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 /* Copy keeps its size beside a long address (12-16, UI note #1465: squeezed to 56 x 64 px, its label on two lines). */
 .pa-mail-address .pa-copy { flex: none; white-space: nowrap; }
 @media (pointer: coarse) { .pa-mail-address .pa-copy { min-height: 44px; } }
+/* Feed requests (plan new 124): one panel per held request; its links and its approve button are 44 px targets. */
+.pa-feed { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: .75rem; }
+.pa-feed > li { margin: 0; min-width: 0; }
+.pa-feed .pa-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent-light, #60a5fa); text-decoration: underline; text-underline-offset: .18em; }
+.pa-feed .pa-btn { min-height: 44px; }
