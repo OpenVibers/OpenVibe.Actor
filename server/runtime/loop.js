@@ -694,7 +694,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
                 noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: 'read', outcome: out.error ? 'error' : 'done' });
-                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
+                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined, ...(out.refused ? { refused_connector: out.refused } : {}) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -991,13 +991,19 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
         const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
         let spent = 0;
+        // The connectors Actor refused the child a call of (plan 380): its steps are not on the page, so the parent's
+        // `delegate` step carries the mark, and the person's turn still shows the calls left today.
+        const refused = [];
         const cctx = {
             ...ctx,
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
             meter: async (usd) => { spent += Number(usd) || 0; await ctx.meter(usd); },
             budgetLeft: () => Math.min(ctx.budgetLeft ? ctx.budgetLeft() : Infinity, slice - spent),
             // A child's steps are its parent's one `delegate` step on the page; the report says what it did.
-            emit: async () => {},
+            emit: async (e) => {
+                const id = e && e.refused_connector;
+                if (typeof id === 'string' && !refused.includes(id)) refused.push(id);
+            },
         };
         const child = {
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
@@ -1025,7 +1031,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
-        return { delegate: true, goal, answer, evidence: [...ids.values()], calls: child.calls, spent, stopped: child.stopped || 'answer' };
+        return { delegate: true, goal, answer, evidence: [...ids.values()], calls: child.calls, spent, stopped: child.stopped || 'answer', ...(refused.length ? { refused } : {}) };
     }
 
     /**

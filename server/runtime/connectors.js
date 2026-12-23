@@ -211,15 +211,16 @@ function capMessage(id, cap) {
 
 /**
  * The connectors a run's events show Actor refused a call of, in order, each once. Only the registry's own refusal
- * counts: it marks its tool_result with `refused_connector` (kept beside the event, off the wire). The words alone are
- * never read, so a tool or a connected server that answers an error in the same words is not taken for a refusal.
+ * counts: Actor marks the step with `refused_connector` (kept beside the event, off the wire): a tool_result the
+ * registry refused, or a sub-agent's `delegate` step (a list: the child's own steps are not stored). The words alone
+ * are never read, so a tool or a connected server that answers an error in the same words is not taken for a refusal.
  */
 function refusedIn(events) {
     const out = [];
     for (const e of events || []) {
-        if (!e || e.step !== 'tool_result' || !e.is_error) continue;
-        const id = e.refused_connector;
-        if (isConnectorId(id) && !out.includes(id)) out.push(id);
+        if (!e || e.refused_connector == null) continue;
+        const ids = Array.isArray(e.refused_connector) ? e.refused_connector : [e.refused_connector];
+        for (const id of ids) if (isConnectorId(id) && !out.includes(id)) out.push(id);
     }
     return out;
 }
