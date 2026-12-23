@@ -825,6 +825,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (control.pending.length > 5) control.pending.shift();
                     return { ok: true, queued: true };
                 };
+                // Words steered at the run before the loop's own handler exists wait here too, and the loop hears them
+                // at its first turn (runtime/loop.js). Taking back a device answer relies on this (plan item 166): the
+                // queued wake is screened below, so a taking-back after that screen must still reach this run.
+                control.steers = [];
+                control.steer = async (text) => {
+                    if (control.steers.length >= 20) return { ok: false, reason: 'this task is not running yet' };
+                    control.steers.push(String(text == null ? '' : text));
+                    return { ok: true, queued: true };
+                };
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in

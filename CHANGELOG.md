@@ -12,6 +12,8 @@
 - **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
   An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
   the run has not heard yet is said first. Taking it back again tries again to tell a run that has not heard it.
+  A taking-back that comes after that check, while the run is still starting, is held for the run and heard at its
+  first turn: words steered at a starting run (the chat composer's too) now wait for it instead of being refused.
 - **One photo per request in Media:** a second upload to the same request is refused before it is stored, and a
   photo stored by an upload that lost a race is deleted again, so every kept photo can be taken back.
 
