@@ -34,6 +34,7 @@ const trace = require('../runtime/trace');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { reliabilityOf } = require('../tasks/reliability');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1359,12 +1360,17 @@ ${canChallenge && !e.challenge ? html`<p class="ev-actions"><a class="ev-challen
      */
     function checkStep(t) {
         if (t.state !== 'succeeded' || !t.result) return '';
-        const checked = t.result.checked || {};
+        // Plan 258: no tick for an answer no checker read, and no reliability counts without tool results behind them.
+        const rel = reliabilityOf(t.result);
+        if (!rel.checked) return html`<p class="checked-line is-unchecked" id="check-step"><span>Not checked: shown as it was written.</span></p>`;
+        const checked = t.result.checked;
         const claims = Number(checked.claims) || 0;
         const grounded = Math.min(claims, Number(checked.grounded) || 0);
         const by = `${modelName(checked.by)}${checked.cross_family ? ', another model family' : ', the same family'}`;
         const conf = checked.confidence || null;
-        return html`<p class="checked-line" id="check-step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
+        const tick = raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>');
+        if (!rel.show) return html`<p class="checked-line" id="check-step">${tick}<span>Checked by ${by} · no tool results, so no reliability shown</span></p>`;
+        return html`<p class="checked-line" id="check-step">${tick}<span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
     }
 
     /**
