@@ -930,10 +930,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                // One tool turn moves the step in hand, and only that one, to done. (A forEach that set the next step
-                // active then met it on its next pass, so one turn ticked every step but the last.)
+                // One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that
+                // set the next step active then met it on its next pass, so one turn ticked every step but the last.)
+                // A turn with no progress (every call failed, or looping: the progress ledger's own rule) leaves the
+                // step in hand, so the escalation and the replan below are for the step that stalled.
+                const moved = actOut.okResults > 0 && !actOut.looping;
                 const at = state.plan.steps.findIndex((s) => s.state === 'active');
-                if (at >= 0 && at < state.plan.steps.length - 1) { state.plan.steps[at].state = 'done'; state.plan.steps[at + 1].state = 'active'; }
+                if (moved && at >= 0 && at < state.plan.steps.length - 1) { state.plan.steps[at].state = 'done'; state.plan.steps[at + 1].state = 'active'; }
                 const upd = state.brain.progressLedger.update({
                     okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
                     nextGoal: nextGoal(state),

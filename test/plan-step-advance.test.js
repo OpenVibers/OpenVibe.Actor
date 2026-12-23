@@ -19,7 +19,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 
 const PLAN = { assumptions: [], steps: [{ goal: 'Find the prices' }, { goal: 'Compare them' }, { goal: 'Check the dates' }, { goal: 'Write the answer' }] };
 
-function make(smart) {
+function make(smart, run = null) {
     let n = 0;
     const models = {
         resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
@@ -31,8 +31,8 @@ function make(smart) {
         },
     };
     const registry = {
-        definitions: () => ['lookup'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
-        run: async (name, input) => ({ text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] }),
+        definitions: () => ['lookup', 'search'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        run: run || (async (name, input) => ({ text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] })),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
     const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} } });
@@ -61,6 +61,27 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         assert.ok(plans.some((p) => p.join() === ['✓', 'Now', '·', '·'].join()), `after the first tool turn only step 1 is done: ${JSON.stringify(plans)}`);
         assert.ok(plans.some((p) => p.join() === ['✓', '✓', 'Now', '·'].join()), `after the second only steps 1 and 2: ${JSON.stringify(plans)}`);
         assert.ok(!plans.slice(0, 2).some((p) => p.join() === ['✓', '✓', '✓', 'Now'].join()), 'no single turn ticks every step but the last');
+        await m.loop.close(out.state);
+    });
+
+    await ok('a tool turn with no progress leaves the step in hand, and the replan is for that step', async () => {
+        // Every call answers an upstream error: nothing was found, so no step is done, and the route tried again is
+        // step 1's, not a step that was never started.
+        const m = make([
+            { tools: [call('lookup', { q: 'a' }, 'c1')] },
+            { tools: [call('search', { q: 'b' }, 'c2')] },
+            { tools: [call('lookup', { q: 'c' }, 'c3')] },
+            { text: 'No prices could be fetched.' },
+        ], async () => ({ isError: true, text: 'upstream 503' }));
+        const out = await m.loop.run(m.args);
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => ({ text: e.text, marks: marks(e.text) })).filter((x) => x.marks.length === 4);
+        const working = plans.slice(0, -1);   // the last plan event is the task's end, where every step is closed
+        assert.ok(working.length >= 2, `plan events while working: ${JSON.stringify(plans.map((p) => p.marks))}`);
+        for (const p of working) assert.deepStrictEqual(p.marks, ['Now', '·', '·', '·'], `a failed turn ticked a step: ${p.text}`);
+        const again = m.events.find((e) => e.step === 'text' && /trying another route for step/.test(e.text));
+        assert.ok(again, 'the loop replans after two stalls');
+        assert.match(again.text, /step 1\./, `the replan is for the stalled step: ${again.text}`);
+        assert.ok(working.some((p) => /Now 1\. Try another route/.test(p.text)), 'step 1 is the one restated');
         await m.loop.close(out.state);
     });
 
