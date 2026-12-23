@@ -94,8 +94,9 @@ const TABLES = [
             // The catalogue skill a task was started from (migration 0057): its slug, name and the subject's title.
             'skill_slug', 'skill_name', 'skill_subject_title',
             // A product conversation turn (one-engine slice): which conversation it answers, the tools it may call and
-            // the model it asked for. The person's own export says which of their turns ran where.
-            'conversation', 'tools', 'model',
+            // the model it asked for, with who pays for it and its name. The person's own export says which of their
+            // turns ran where.
+            'conversation', 'tools', 'model', 'model_source', 'model_name',
             // The content tier the turn answered under: the person's own export says which of their turns were on
             // the adult tier.
             'tier',
