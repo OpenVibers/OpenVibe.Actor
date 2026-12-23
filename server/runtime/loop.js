@@ -931,13 +931,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                // One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that
-                // set the next step active then met it on its next pass, so one turn ticked every step but the last.)
-                // A turn with no progress (every call failed, or looping: the progress ledger's own rule) leaves the
-                // step in hand, so the escalation and the replan below are for the step that stalled.
-                const moved = actOut.okResults > 0 && !actOut.looping;
-                const at = state.plan.steps.findIndex((s) => s.state === 'active');
-                if (moved && at >= 0 && at < state.plan.steps.length - 1) { state.plan.steps[at].state = 'done'; state.plan.steps[at + 1].state = 'active'; }
+                // The step in hand moves only on progress, so the escalation and the replan below are for the step that stalled.
+                stepDone(state, actOut);
                 const upd = state.brain.progressLedger.update({
                     okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
                     nextGoal: nextGoal(state),
@@ -1052,6 +1047,21 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
     }
 
+    /**
+     * One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that set the next
+     * step active then met it on its next pass, so one turn ticked every step but the last.) A turn with no progress
+     * (every call failed, or looping: the progress ledger's own rule) leaves the step in hand. The last step is closed
+     * only by the end of the run. Used by the loop's own turns and by the turn a resume finishes (resolveActing).
+     */
+    function stepDone(state, { okResults = 0, looping = false } = {}) {
+        if (!state.plan || !Array.isArray(state.plan.steps) || !(okResults > 0) || looping) return false;
+        const at = state.plan.steps.findIndex((s) => s.state === 'active');
+        if (at < 0 || at >= state.plan.steps.length - 1) return false;
+        state.plan.steps[at].state = 'done';
+        state.plan.steps[at + 1].state = 'active';
+        return true;
+    }
+
     /** Does this tool change something outside the model's own reasoning? The module says `acts: true`. */
     /** The name a person reads: a connector tool shows its module name (mcp:<connection>:<tool>), not its alias. */
     function displayName(name, ctx = null) {
@@ -1113,7 +1123,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             choices.set(String(intent.call_id), choice);
         }
 
+        // This finishes a tool turn the loop started, so the turn moves the plan's step in hand as any other would.
+        let okResults = 0;
+        let looping = false;
         const note = (name, ok) => {
+            if (ok) okResults += 1;
             if (!state.brain) return;
             state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
             if (name) state.brain.tools.add(name);
@@ -1142,6 +1156,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (state.messages.some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
+            // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
+            const key = `${name}|${args ? JSON.stringify(args) : String(call.function && call.function.arguments)}`;
+            if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
             if (!args) {
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
@@ -1178,6 +1195,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        if (state.depth === 0 && state.brain && state.brain.progressLedger) stepDone(state, { okResults, looping });
         state.acting = [];
         await saveCheckpoint(state, ctx);
     }

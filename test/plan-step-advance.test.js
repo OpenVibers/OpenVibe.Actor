@@ -19,7 +19,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 
 const PLAN = { assumptions: [], steps: [{ goal: 'Find the prices' }, { goal: 'Compare them' }, { goal: 'Check the dates' }, { goal: 'Write the answer' }] };
 
-function make(smart, run = null) {
+function make(smart, run = null, { checkpoints = null } = {}) {
     let n = 0;
     const models = {
         resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
@@ -30,12 +30,15 @@ function make(smart, run = null) {
             return reply(smart[Math.min(n++, smart.length - 1)]);
         },
     };
+    // `book` acts (it changes something), so the loop checkpoints its intent before it runs.
+    const acts = { book: { name: 'book', scope: 'person', acts: true } };
     const registry = {
-        definitions: () => ['lookup', 'search'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        get: (name) => acts[name] || null,
+        definitions: () => ['lookup', 'search', 'book'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
         run: run || (async (name, input) => ({ text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] })),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
-    const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} } });
+    const loop = createLoop({ config: cfg, models, registry, checkpoints, log: { warn() {}, log() {} } });
     const events = [];
     const args = {
         task: 'Compare the train prices from Lisbon to Porto for next week, check the dates and tell me the cheapest day',
@@ -100,6 +103,43 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         const result = m.events.find((e) => e.step === 'tool_result' && e.tool === 'work_list');
         assert.ok(result, 'the work_list call ran');
         assert.strictEqual(result.is_error, true, `the refused list is an error: ${JSON.stringify(result)}`);
+        await m.loop.close(out.state);
+    });
+
+    // A run stopped inside an acting call (a deploy, a crash) resumes from the checkpoint written before the call, with
+    // the plan as it was before that turn. The resume finishes that turn (resolveActing), so the turn moves the step in
+    // hand like any other; before, it moved nothing and the plan stayed one step behind the work for the rest of the run.
+    const stoppedMidAction = async () => {
+        const saved = [];
+        const checkpoints = { enabled: true, save: async ({ state }) => { saved.push(JSON.parse(JSON.stringify(state))); return {}; } };
+        const first = make([{ tools: [call('book', { q: 'prices' }, 'c1')] }, { text: 'unused' }], async (name) => {
+            if (name === 'book') throw new Error('the process stopped');
+            return { text: 'unused', sources: [] };
+        }, { checkpoints });
+        await assert.rejects(first.loop.run(first.args), /the process stopped/);
+        const cp = saved.filter((st) => Array.isArray(st.acting) && st.acting.length).pop();
+        assert.ok(cp, 'the intent was checkpointed before the action');
+        assert.deepStrictEqual(cp.plan.steps.map((st) => st.state), ['active', 'pending', 'pending', 'pending'], 'the checkpoint holds the plan before the turn');
+        return cp;
+    };
+
+    await ok('a resumed action the person confirms moves the step in hand, and only that one', async () => {
+        const cp = await stoppedMidAction();
+        const m = make([{ tools: [call('lookup', { q: 'compare' }, 'c2')] }, { text: 'The cheapest day is Tuesday.' }]);
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'It happened, go on' });
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['✓', 'Now', '·', '·'], `the resumed turn is step 1's: ${JSON.stringify(plans)}`);
+        assert.ok(plans.some((p) => p.join() === ['✓', '✓', 'Now', '·'].join()), `the next turn moves step 2: ${JSON.stringify(plans)}`);
+        assert.ok(!plans.slice(0, -1).some((p) => p.join() === ['✓', '✓', '✓', 'Now'].join()), 'no turn moves two steps');
+        await m.loop.close(out.state);
+    });
+
+    await ok('a resumed action run again that fails leaves the step in hand', async () => {
+        const cp = await stoppedMidAction();
+        const m = make([{ text: 'The booking failed.' }], async () => ({ isError: true, text: 'upstream 503' }));
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['Now', '·', '·', '·'], `a failed re-run moved a step: ${JSON.stringify(plans)}`);
         await m.loop.close(out.state);
     });
 
