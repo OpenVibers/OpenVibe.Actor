@@ -104,7 +104,7 @@
         if (b.dataset.action) { await request('/' + b.dataset.action, {}); await refresh(); }
         else if (b.hasAttribute('data-rename')) { const name = window.prompt('Your Actor’s name', $('.ay-name-button').textContent); if (name) { await request('', { name }, 'PATCH'); await refresh(); } }
         else if (b.dataset.jump) document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior:'smooth' });
-        else if (b.dataset.limit) { await request('/limits/today', b.hasAttribute('data-limit-not-now') ? { limit: b.dataset.limit, day: b.dataset.limitDay, decision: 'not_now' } : { limit: b.dataset.limit, day: b.dataset.limitDay, decision: 'raise', to: Number(b.dataset.limitTo) }); await refresh(); }
+        else if (b.dataset.limit) { await request('/limits/today', b.hasAttribute('data-limit-not-now') ? { limit: b.dataset.limit, day: b.dataset.limitDay, actor: b.dataset.limitActor, decision: 'not_now' } : { limit: b.dataset.limit, day: b.dataset.limitDay, actor: b.dataset.limitActor, decision: 'raise', to: Number(b.dataset.limitTo) }); await refresh(); }
         else if (b.dataset.answer || b.dataset.decline) { controlling = false; await request('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); await refresh(); }
         else if (b.hasAttribute('data-sign-in') || b.hasAttribute('data-take')) await take();
         else if (b.hasAttribute('data-back')) { await request('/computer/back', {}); controlling = false; notice('Your Actor has the screen again.'); await refresh(); }

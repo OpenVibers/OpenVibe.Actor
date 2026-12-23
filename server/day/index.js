@@ -279,14 +279,18 @@ function createDay(ctx) {
     async function answerLimit(owner, body) {
         await ensure(owner);
         const keys = object(body) ? Object.keys(body) : [];
-        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to', 'day'].includes(k)) || !limits.LIMITS.includes(body.limit)
+        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to', 'day', 'actor'].includes(k)) || !limits.LIMITS.includes(body.limit)
             || !['raise', 'not_now'].includes(body.decision) || (body.decision === 'raise' && !Number.isFinite(body.to))
-            || typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)) fail('Choose a limit and whether to raise it for today.');
+            || typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)
+            || typeof body.actor !== 'string' || !body.actor || body.actor.length > 64) fail('Choose a limit and whether to raise it for today.');
         await s.tx(async () => {
             // Task creation's locks first, in its order (the day's spend rows, then the Actor): the raise and the run it
             // starts commit together, or neither does.
             await tasks.lockSpendToday(s, owner);
             const a = await s.db.maybe('SELECT * FROM actors WHERE owner=$1 FOR UPDATE', [owner]);
+            // The Ask the person saw was for one Actor: a page left open while the browser switched accounts never raises
+            // the next account's limit.
+            if (body.actor !== a.id) fail('That Ask was for another account’s Actor. Look at your own limits again.', 409);
             // The Ask the person saw was for one UTC day; an answer to it never counts on another.
             if (body.day !== dayOf(s.now())) fail('That Ask was for another day. Look at today’s limits again.', 409);
             const stop = await limitStop(a);
