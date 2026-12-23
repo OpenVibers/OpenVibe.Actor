@@ -35,7 +35,9 @@ function make(smart, run = null, { checkpoints = null } = {}) {
     const registry = {
         get: (name) => acts[name] || null,
         definitions: () => ['lookup', 'search', 'book'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
-        run: run || (async (name, input) => ({ text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] })),
+        // As the real registry: a loop tool (work_list) is not one of its tools, so running it there is an error.
+        run: run || (async (name, input) => (name === 'work_list' ? { text: JSON.stringify({ error: `unknown tool ${name}` }), data: null, sources: [], isError: true }
+            : { text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] })),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
     const loop = createLoop({ config: cfg, models, registry, checkpoints, log: { warn() {}, log() {} } });
@@ -106,13 +108,54 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         await m.loop.close(out.state);
     });
 
+    const REFUSED = /items: give the whole list/;
+    const refusedThenCorrected = async (turns) => {
+        const m = make(turns);
+        const out = await m.loop.run(m.args);
+        const lists = m.events.filter((e) => e.step === 'tool_result' && e.tool === 'work_list');
+        assert.strictEqual(lists.length, 3, `three work_list results: ${JSON.stringify(lists)}`);
+        for (const r of lists.slice(0, 2)) {
+            assert.strictEqual(r.is_error, true, 'a refusal is an error');
+            assert.match(r.text, REFUSED, `the call reached the handler and was refused for its items: ${r.text}`);
+        }
+        assert.ok(!lists[2].is_error, `the corrected list ran: ${lists[2].text}`);
+        assert.match(lists[2].text, /"ok":true/);
+        assert.ok(!(out.state.downTools && out.state.downTools.work_list), `work_list was marked down: ${JSON.stringify(out.state.downTools)}`);
+        assert.deepStrictEqual(out.state.work, [{ text: 'Find the prices', state: 'done' }], 'the corrected list is the run\'s list');
+        await m.loop.close(out.state);
+    };
+    const LIST = { items: [{ text: 'Find the prices', state: 'done' }] };
+
+    await ok('two refused work_lists do not put work_list down: the corrected list still runs', async () => {
+        // A refusal is no progress, but work_list is the run's own list, not a tool that failed the same way twice:
+        // the model corrects the list and calls it again (before, two refusals marked it down and the corrected list
+        // was skipped for the rest of the task).
+        await refusedThenCorrected([
+            { tools: [call('work_list', {}, 'c1'), call('lookup', { q: 'prices' }, 'r1')] },
+            { tools: [call('work_list', { items: 'all of it' }, 'c2'), call('lookup', { q: 'dates' }, 'r2')] },
+            { tools: [call('work_list', LIST, 'c3')] },
+            { text: 'The cheapest day is Tuesday.' },
+        ]);
+    });
+
+    await ok('a refused work_list is not the tool the escalation withholds', async () => {
+        // When the refusal is the turn's only call, the turn stalls and escalates; the escalation must not withhold
+        // work_list itself, or the corrected list is refused unseen (before: "that tool is not making progress").
+        await refusedThenCorrected([
+            { tools: [call('work_list', {}, 'c1')] },
+            { tools: [call('work_list', { items: 'all of it' }, 'c2')] },
+            { tools: [call('work_list', LIST, 'c3')] },
+            { text: 'The cheapest day is Tuesday.' },
+        ]);
+    });
+
     // A run stopped inside an acting call (a deploy, a crash) resumes from the checkpoint written before the call, with
     // the plan as it was before that turn. The resume finishes that turn (resolveActing), so the turn moves the step in
     // hand like any other; before, it moved nothing and the plan stayed one step behind the work for the rest of the run.
-    const stoppedMidAction = async () => {
+    const stoppedMidAction = async (turn = [call('book', { q: 'prices' }, 'c1')]) => {
         const saved = [];
         const checkpoints = { enabled: true, save: async ({ state }) => { saved.push(JSON.parse(JSON.stringify(state))); return {}; } };
-        const first = make([{ tools: [call('book', { q: 'prices' }, 'c1')] }, { text: 'unused' }], async (name) => {
+        const first = make([{ tools: turn }, { text: 'unused' }], async (name) => {
             if (name === 'book') throw new Error('the process stopped');
             return { text: 'unused', sources: [] };
         }, { checkpoints });
@@ -140,6 +183,35 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'Run it again' });
         const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
         assert.deepStrictEqual(plans[0], ['Now', '·', '·', '·'], `a failed re-run moved a step: ${JSON.stringify(plans)}`);
+        await m.loop.close(out.state);
+    });
+
+    await ok('a work_list that shared the stopped turn runs through its own handler on resume', async () => {
+        // work_list is the loop's tool, not the registry's: the resume runs it as a turn would, so the list is kept and
+        // the read is a success (before, it went to the registry and came back "unknown tool work_list").
+        const cp = await stoppedMidAction([call('book', { q: 'prices' }, 'c1'), call('work_list', { items: [{ text: 'Book the train', state: 'done' }, { text: 'Tell the person', state: 'open' }] }, 'c2')]);
+        const m = make([{ text: 'Booked.' }]);
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        const list = m.events.find((e) => e.step === 'tool_result' && e.tool === 'work_list');
+        assert.ok(list, 'the work_list call was answered');
+        assert.ok(!list.is_error, `the resumed work_list failed: ${list.text}`);
+        assert.match(list.text, /"ok":true/);
+        assert.deepStrictEqual((out.state.work || []).map((it) => it.text), ['Book the train', 'Tell the person'], 'the list is kept');
+        await m.loop.close(out.state);
+    });
+
+    await ok('a resumed turn with no progress counts as a stall in the progress ledger', async () => {
+        // The checkpoint already holds one stall; the re-run fails, so this is the second and the step is replanned,
+        // as any other turn would (before, the resumed turn never reached the ledger).
+        const cp = await stoppedMidAction();
+        assert.ok(cp.brain && cp.brain.progressState, 'the checkpoint keeps the progress ledger');
+        cp.brain.progressState.stalls = 1;
+        const m = make([{ text: 'The booking failed.' }], async () => ({ isError: true, text: 'upstream 503' }));
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        const again = m.events.find((e) => e.step === 'text' && /trying another route for step/.test(e.text));
+        assert.ok(again, `the second stall replans: ${JSON.stringify(m.events.map((e) => e.step))}`);
+        assert.match(again.text, /step 1\./);
+        assert.ok(out.state.brain.progressLedger.state.replans >= 1, 'the ledger counted the replan');
         await m.loop.close(out.state);
     });
 

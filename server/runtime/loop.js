@@ -570,6 +570,20 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
+     * The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes. Used by a
+     * turn (act) and by the turn a resume finishes (resolveActing): work_list is not in the registry.
+     */
+    async function runWorkList(state, ctx, args) {
+        const work = workOf(args);
+        // A rejected list is a failed call: the list did not change, so the turn is no progress and no plan step moves.
+        if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), isError: true, sources: [], data: null };
+        state.work = work;
+        if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
+        const open = work.filter((it) => it.state === 'open').length;
+        return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
+    }
+
+    /**
      * Parallelize reads between acting calls, and record each result as evidence in call order. A call already made twice
      * with the same input is refused (the loop detector) and the turn is marked as looping.
      */
@@ -636,16 +650,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     throw err;
                 }
             }
-            // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
-            if (p.name === WORK_LIST.function.name) {
-                const work = workOf(p.args);
-                // A rejected list is a failed call: the list did not change, so the turn is no progress and no plan step moves.
-                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), isError: true, sources: [], data: null };
-                state.work = work;
-                if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
-                const open = work.filter((it) => it.state === 'open').length;
-                return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
-            }
+            if (p.name === WORK_LIST.function.name) return runWorkList(state, ctx, p.args);
             // Code mode's two tools (plan §AD.26).
             if (p.name === CODE_MODE.SEARCH_DEF.function.name) {
                 const found = CODE_MODE.searchTools(state.codeTools || [], p.args && p.args.query, p.args && p.args.limit);
@@ -708,7 +713,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
-            if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
+            // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
+            // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
+            if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
             if (state.brain) {
                 state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
                 state.brain.tools.add(p.name);
@@ -931,27 +938,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                // The step in hand moves only on progress, so the escalation and the replan below are for the step that stalled.
-                stepDone(state, actOut);
-                const upd = state.brain.progressLedger.update({
-                    okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
-                    nextGoal: nextGoal(state),
-                });
-                state.brain.progress = upd;
-                await emitPlan(state, ctx);
-                if (!upd.progressing) {
-                    await escalateStalled(state, ctx, actOut);
-                    if (upd.replan) {
-                        const again = replan(state.plan, { nextGoal: upd.next });
-                        if (again.changed) {
-                            await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
-                            await emitPlan(state, ctx);
-                        }
-                    }
-                    if (upd.stuck) {
-                        await answered('stuck: two routes made no progress, so this is what the evidence supports');
-                        break;
-                    }
+                const upd = await turnProgress(state, ctx, actOut);
+                if (!upd.progressing && upd.stuck) {
+                    await answered('stuck: two routes made no progress, so this is what the evidence supports');
+                    break;
                 }
             }
             await saveCheckpoint(state, ctx);
@@ -1048,6 +1038,33 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
+     * After a tool turn of the top run: the plan's step in hand, the progress ledger, and on no progress the escalation
+     * and the replan (two stalls). The caller decides what `stuck` ends. Used by the loop's own turns and by the turn a
+     * resume finishes (resolveActing), so a resumed turn counts as a stall or as progress like any other.
+     */
+    async function turnProgress(state, ctx, actOut) {
+        // The step in hand moves only on progress, so the escalation and the replan below are for the step that stalled.
+        stepDone(state, actOut);
+        const upd = state.brain.progressLedger.update({
+            okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
+            nextGoal: nextGoal(state),
+        });
+        state.brain.progress = upd;
+        await emitPlan(state, ctx);
+        if (!upd.progressing) {
+            await escalateStalled(state, ctx, actOut);
+            if (upd.replan) {
+                const again = replan(state.plan, { nextGoal: upd.next });
+                if (again.changed) {
+                    await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
+                    await emitPlan(state, ctx);
+                }
+            }
+        }
+        return upd;
+    }
+
+    /**
      * One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that set the next
      * step active then met it on its next pass, so one turn ticked every step but the last.) A turn with no progress
      * (every call failed, or looping: the progress ledger's own rule) leaves the step in hand. The last step is closed
@@ -1125,9 +1142,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
         // This finishes a tool turn the loop started, so the turn moves the plan's step in hand as any other would.
         let okResults = 0;
+        let errorResults = 0;
         let looping = false;
         const note = (name, ok) => {
-            if (ok) okResults += 1;
+            if (ok) okResults += 1; else errorResults += 1;
             if (!state.brain) return;
             state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
             if (name) state.brain.tools.add(name);
@@ -1186,7 +1204,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordError(name, args, id, 'this action had no answer recorded, so Actor did not run it; check it yourself.');
             } else {
                 try {
-                    const out = await registry.run(name, args, ctx);
+                    // work_list is the loop's own tool, not the registry's: it runs through the same handler as in a turn.
+                    const out = name === WORK_LIST.function.name ? await runWorkList(state, ctx, args) : await registry.run(name, args, ctx);
                     await record(name, args, out, id, startedAt);
                 } catch (err) {
                     await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
@@ -1195,7 +1214,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
-        if (state.depth === 0 && state.brain && state.brain.progressLedger) stepDone(state, { okResults, looping });
+        // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
+        // of the loop that makes no progress is past three stalls too, and stops there.
+        if (state.depth === 0 && state.brain && state.brain.progressLedger) await turnProgress(state, ctx, { okResults, errorResults, looping });
         state.acting = [];
         await saveCheckpoint(state, ctx);
     }
