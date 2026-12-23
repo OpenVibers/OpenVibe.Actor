@@ -116,6 +116,25 @@ const carried = (text) => (/name="price" value="([^"]*)"/.exec(text) || [])[1];
             assert.deepStrictEqual(await installed(u), []);
         });
 
+        await check('the cached price is past its ten minutes at the yes and Exchange raised it: the yes waits for the new read, nothing installed', async () => {
+            let clock = 5_000_000;
+            let catalog = CATALOG;
+            t.ctx.expertPrices = createExpertPrices({ config: t.config, getKey: async () => 'svc', now: () => clock,
+                fetchImpl: async () => new Response(JSON.stringify(catalog), { status: 200, headers: { 'content-type': 'application/json' } }) });
+            const u = t.network.addUser('price-stale');
+            const screen = await t.get(`/experts/${ID}/install?version=1`, { as: u });
+            assert.strictEqual(carried(screen.text), '0.015');
+            catalog = RAISED;
+            clock += 11 * 60_000;
+            const r = await yes(u, { price: carried(screen.text) });
+            assert.strictEqual(r.status, 409, 'a yes to a price already being replaced installs nothing');
+            assert.ok(r.text.includes('The price is not the one you said yes to.') && priceBlock(r.text).includes('$0.029'));
+            assert.deepStrictEqual(await installed(u), []);
+            const again = await yes(u, { price: carried(r.text) });
+            assert.strictEqual(again.status, 303);
+            assert.deepStrictEqual(await installed(u), [1]);
+        });
+
         await check('Exchange unreachable at the yes: never read as no price agreed; the screen says so, and a second yes installs', async () => {
             const x = exchange(CATALOG);
             x.fail(true);

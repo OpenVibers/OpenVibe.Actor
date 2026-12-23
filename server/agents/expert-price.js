@@ -6,8 +6,11 @@
  * through openvibe-sdk/exchange with Actor's own service token. Nothing here is per person: it is the price anyone pays
  * on Exchange's credits, and whether the free allowance can run it.
  *
- *   createExpertPrices({ config, getKey?, fetchImpl?, now?, ttlMs? }).perRun(doc)
+ *   createExpertPrices({ config, getKey?, fetchImpl?, now?, ttlMs? }).perRun(doc, { fresh? })
  *     → { usd, model, turns, free } | null   (null: off, no key, the catalog unread, or nothing it may use is priced)
+ *
+ * `fresh` (the install screen and its yes): a catalog older than ten minutes is not answered while its new read runs;
+ * that read is waited for (at most its two-second timeout), so a yes is never held to a price already being replaced.
  *
  * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one for up to an
  * hour, after which there is no price until a read succeeds. The switch is ACTOR_EXPERT_PRICES (off by default): off, the
@@ -100,10 +103,11 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
         return choices.length ? choices : null;
     }
 
-    // A stale catalog answers at once while a fresh one is read behind it; only the very first read is waited for, and
-    // a failed read is not tried again for a minute, so Exchange being down slows no page after that first one.
+    // A stale catalog answers at once while a fresh one is read behind it; only the very first read is waited for (and,
+    // for a fresh price, the read replacing a stale one), and a failed read is not tried again for a minute, so Exchange
+    // being down slows no page after that first one.
     let first = null;
-    async function choices() {
+    async function choices(fresh = false) {
         const t = now();
         if (!(kept && t - kept.at < ttlMs) && !inFlight && t - triedAt >= RETRY_MS) {
             triedAt = t;
@@ -112,12 +116,13 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
             if (!first) first = inFlight;
         }
         if (!kept && inFlight && inFlight === first) await inFlight;
+        else if (fresh && inFlight && !(kept && now() - kept.at < ttlMs)) await inFlight;
         return kept && now() - kept.at < maxAgeMs ? kept.value : null;
     }
 
-    async function perRun(doc) {
+    async function perRun(doc, { fresh = false } = {}) {
         if (!keyOf || !doc) return null;
-        const list = await choices();
+        const list = await choices(fresh);
         return list ? priceOf(doc, list) : null;
     }
 

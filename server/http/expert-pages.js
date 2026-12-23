@@ -236,7 +236,8 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
     });
 
     // The price of a run of DOC (the same as on its page), or null: off, Exchange unread, or nothing it may use priced.
-    const priceNow = async (doc) => (ctx.expertPrices ? ctx.expertPrices.perRun(doc).catch(() => null) : null);
+    // Fresh: a cached catalog past its ten minutes waits for the read replacing it, so the yes is checked against it.
+    const priceNow = async (doc) => (ctx.expertPrices ? ctx.expertPrices.perRun(doc, { fresh: true }).catch(() => null) : null);
 
     async function installForm(req, res, row, doc, { error = '', inputs = {}, price } = {}, status = 200) {
         const asks = bp.asks(doc);
