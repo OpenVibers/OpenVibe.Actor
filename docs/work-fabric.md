@@ -135,3 +135,10 @@ starts work on its own. `/me/feed-requests` (only while `ACTOR_WORK_FABRIC` is o
 newest first, each with its words and its post link. **Approve and start it** starts the words as the owner's own
 coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0092, keyed by owner and record). A request
 the fabric removed (its Source turned off, or its review window ended) is not listed and cannot be approved.
+
+The approval names the repositories the work touches: one to three https addresses, filled in from the addresses in
+the request's words for the owner to check. Each gets its own Codes task, whose first line is that repository, so Codes
+works there and nowhere the stranger's words name. The tasks are kept in `actor_feed_approvals.tasks` (migration 0093,
+`[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) and,
+while one runs, **Take over**: it stops that task, which stops its job on the owner's machine, and the page then points
+to OpenVibe.Codes to carry on.

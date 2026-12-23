@@ -291,6 +291,14 @@ ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { sty
     // ── Requests from the Feed (plan new 124) ───────────────────────────────────────────────────────────
     // What the work fabric held from a Feed Source: each request with its post, and one approve that starts it as a
     // coding task on the owner's own machine. Only while the work fabric is on; otherwise the page does not exist.
+    // Each started task's progress, and Take over while it runs: the agent stops, and the owner carries on in Codes.
+    const FEED_STATE = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Didn\'t finish', cancelled: 'Stopped' };
+    const feedRuns = (f) => html`<p class="pa-hint">You approved it.</p><ul class="pa-feed-runs">${f.runs.map((x) => html`<li>
+<b>${x.repo ? x.repo.replace(/^https:\/\//, '') : 'Your repository'}</b>
+<span class="pa-when" data-state="${x.state || 'gone'}">${x.taken_over_at ? 'You took it over' : (FEED_STATE[x.state] || 'Gone')}</span>
+${x.state ? html`<a class="pa-link" href="/tasks/${x.task_id}">See the task</a>` : ''}
+${x.taken_over_at ? html`<a class="pa-link" href="${config.codesPublicUrl}/run" rel="noopener">Carry on in OpenVibe.Codes</a>`
+        : ['queued', 'running', 'verifying', 'needs_you'].includes(x.state) ? html`<form method="post" action="/me/feed-requests/${f.id}/take-over/${x.task_id}"><button type="submit" class="pa-btn">Take over</button></form>` : ''}</li>`)}</ul>`;
     const feedPage = async (req, res, notice = null, status = 200) => {
         const rows = await feedReview.list(s, owner(req));
         page(req, res, 'Feed requests', html`<header class="pa-head"><h1>Feed requests</h1>
@@ -299,10 +307,13 @@ ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
 ${rows.length ? html`<ul class="pa-feed">${rows.map((f) => html`<li class="pa-panel" id="${f.id}">
 <pre class="pa-pre" data-ov-scroll="overlay">${f.text}</pre>
 <p class="pa-when">Held ${time(f.at)} for <a class="pa-link" href="/me/agents/${f.agent_id}">${f.agent_name}</a> · <a class="pa-link" href="${f.link}" rel="noopener noreferrer nofollow" target="_blank">See the post</a></p>
-${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="/tasks/${f.task_id}">See the task</a></p>`
-        : html`<form method="post" action="/me/feed-requests/${f.id}/approve" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></form>`}</li>`)}</ul>`
+${f.task_id ? feedRuns(f)
+        : html`<form method="post" action="/me/feed-requests/${f.id}/approve">
+<label class="pa-wide">Repositories <span class="pa-hint">One https address per line, at most ${String(feedReview.MAX_REPOS)}. Each gets its own task.${f.suggested.length ? ' Filled in from the request: check each one is yours.' : ''}</span>
+<textarea name="repos" rows="2" maxlength="2000" placeholder="https://github.com/you/project" autocomplete="off" required>${f.suggested.join('\n')}</textarea></label>
+<div class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></div></form>`}</li>`)}</ul>`
         : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: 'Requests from the Feed sites your agents take in appear here.' }))}
-<p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown. Someone else wrote them: read them first.</p>`, status);
+<p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown, in each repository you name. Someone else wrote them: read them first. Take over stops the agent's task, so you can carry on yourself.</p>`, status);
     };
     r.get('/me/feed-requests', async (req, res, next) => {
         if (!ctx.fabric || !ctx.fabric.enabled) return next();
@@ -312,9 +323,17 @@ ${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="
     r.post('/me/feed-requests/:id/approve', async (req, res, next) => {
         if (!ctx.fabric || !ctx.fabric.enabled) return next();
         if (!write(req, res)) return;
-        const out = await feedReview.approve(ctx, owner(req), req.params.id);
+        const out = await feedReview.approve(ctx, owner(req), req.params.id, { repos: (req.body || {}).repos });
         if (out.error) return feedPage(req, res, out.error, out.status);
-        res.redirect(303, `/tasks/${out.task.id}`);
+        if (out.partial) return feedPage(req, res, out.partial);
+        res.redirect(303, `/me/feed-requests#${req.params.id}`);
+    });
+    r.post('/me/feed-requests/:id/take-over/:task', async (req, res, next) => {
+        if (!ctx.fabric || !ctx.fabric.enabled) return next();
+        if (!write(req, res)) return;
+        const out = await feedReview.takeOver(ctx, owner(req), req.params.id, req.params.task);
+        if (out.error) return feedPage(req, res, out.error, out.status);
+        res.redirect(303, `/me/feed-requests#${req.params.id}`);
     });
 
     // ── An agent's voice as a file (actor.voice@1) ──────────────────────────────────────────────────────
