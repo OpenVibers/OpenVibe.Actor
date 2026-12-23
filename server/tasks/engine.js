@@ -302,11 +302,18 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * The person's answer to the one question (stage V2-8). The run is waiting in needs_you inside execute(); this
      * resolves it, and the same run continues with the answer as the person's words.
      */
-    async function answer(id, text) {
-        const resolve = asking.get(id);
-        if (!resolve) return false;
+    async function answer(id, text, form = null) {
+        const pending = asking.get(id);
+        if (!pending) return false;
+        // A form names the question it answers (plan AW-06): the seq of its question event. A late or repeated post
+        // never answers the next question, and an acting card ("Run it again") is answered only by its own form.
+        // In-process callers (no form) answer the open question as before.
+        if (form) {
+            const named = form.question == null || form.question === '' ? null : String(form.question);
+            if (named == null ? pending.acting : named !== String(pending.question)) return false;
+        }
         asking.delete(id);
-        resolve(String(text == null ? '' : text).slice(0, 2000));
+        pending.resolve(String(text == null ? '' : text).slice(0, 2000));
         return true;
     }
 
@@ -390,7 +397,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * a fork, none of its own after it started ('forkAbsent') versus the parent's step it never started from ('fork').
      */
     async function checkpointGap(row) {
-        if (await savedCount(row.id)) return 'unreadable';
+        if (checkpoints && checkpoints.enabled && await savedCount(row.id)) return 'unreadable';
         if (row.fork_of_step != null) return forkStarted(row) ? 'forkAbsent' : 'fork';
         return 'absent';
     }
@@ -460,8 +467,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const list = (Array.isArray(options) ? options : []).map((o) => String(o || '').replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 4);
             if (!clean || list.length < 2) return null;
             // The promise is armed before the state flips, so an answer can never arrive before the run waits for it.
+            // Its question id is set once its event is written: no form can name it before then.
+            const pending = { resolve: null, question: null, acting: questionKind === 'acting' };
             const waiting = new Promise((resolve) => {
-                asking.set(id, resolve);
+                pending.resolve = resolve;
+                asking.set(id, pending);
                 const onAbort = () => { asking.delete(id); resolve(null); };
                 if (signal.aborted) { onAbort(); return; }
                 signal.addEventListener('abort', onAbort, { once: true });
@@ -469,10 +479,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (signal.aborted) { asking.delete(id); return null; }
             // `question_kind: 'acting'` is the resume card (stage V2-9): the run stopped inside an action and the person
             // chooses whether to run it again, believe it happened, or stop. The event itself stays actor.task-event.
-            await emit(id, {
+            const asked = await emit(id, {
                 kind: 'output', step: 'question', agent: LOOP_AGENT, text: clean, options: list,
                 ...(questionKind === 'acting' ? { question_kind: 'acting', tool: tool || null, input: input || null } : {}),
             });
+            pending.question = asked && asked.seq != null ? asked.seq : null;
             // The person is told before the task says it needs them: a reader that sees the task waiting
             // for an answer must find the notification already sent, the same way the run's own end is
             // published last (see setState).
@@ -630,7 +641,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // lost the earlier spend whenever the rest cost nothing (a step on the person's own computer meters $0).
             await setState(id, 'running', resume ? {} : { cost_usd: spent, free_usd: spent });
             if (unrecoverable) {
-                const why = recoveryDetail(checkpoints && checkpoints.enabled ? await checkpointGap(row) : 'absent');
+                const why = recoveryDetail(await checkpointGap(row));
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
             }
             // A task with no budget spends nothing: not even a classification call. A resumed task whose saved step is
@@ -1261,14 +1272,20 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     /**
      * Boot (stage V2-9): what a stopped process left open. A queued task that never ran is started again; a task that
      * was running resumes from its newest checkpoint; a task with no checkpoint (or past the resume cap) is failed as
-     * before, with its webhooks told. Without ACTOR_CHECKPOINT_KEY this is exactly the old failInterrupted.
+     * before, with its webhooks told. Without ACTOR_CHECKPOINT_KEY this is the old failInterrupted, except that a fork
+     * says why in its own words (plan AW-06).
      *
      * Returns { resumed, failed, requeued } for the boot log.
      */
     async function resumeInterrupted() {
         const rows = await store.openTasks(s);
         if (!checkpoints || !checkpoints.enabled) {
-            const failed = await store.failInterrupted(s);
+            // A fork keeps its own words (plan AW-06): one that had started may have acted, so its retry asks for a check.
+            const failed = [];
+            for (const row of rows.filter((r) => r.fork_of_step != null)) {
+                failed.push(...await store.failInterrupted(s, { ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
+            }
+            failed.push(...await store.failInterrupted(s));
             for (const id of failed) await interrupted(id);
             return { resumed: [], failed, requeued: [] };
         }

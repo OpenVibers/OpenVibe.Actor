@@ -1136,9 +1136,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (unsure.length && typeof askPerson !== 'function') throw Object.assign(new Error('the run was stopped mid-action and there is no person to ask'), { code: 'actor.acting.unresolved' });
         const byCall = new Map(pending.map((p) => [String(p.call_id), p]));
         let assistant = null;
+        let turnAt = -1;
         for (let i = state.messages.length - 1; i >= 0 && !assistant; i--) {
             const m = state.messages[i];
-            if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => byCall.has(String(c.id)))) assistant = m;
+            if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => byCall.has(String(c.id)))) { assistant = m; turnAt = i; }
         }
         if (!assistant) throw Object.assign(new Error('the saved step has no tool call to continue'), { code: 'actor.checkpoint.invalid' });
         const calls = assistant.tool_calls || [];
@@ -1182,7 +1183,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         for (const call of calls) {
             const id = String(call && call.id);
             if (!id) continue;
-            if (state.messages.some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
+            // Answered in this turn already. Only a reply after this assistant turn counts: a model may use the same call
+            // id again (plan AW-06), and the earlier turn's reply would otherwise drop this call and the person's choice.
+            if (state.messages.slice(turnAt + 1).some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
             if (!args) {

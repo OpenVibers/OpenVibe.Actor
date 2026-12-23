@@ -4,7 +4,10 @@
  * absent, unreadable, superseded and closed checkpoint: only the valid one is resumed, each failure names its own
  * reason, and an action the saved step had started without a recorded result is named and never run again. An action
  * whose result the event log holds is said to have finished; a fork is never started over from its parent's step once
- * it ran; the cap says its real numbers; and a retry after an unsure action waits for the person to say they checked.
+ * it ran; the cap says its real numbers; and a retry after an unsure action waits for the person to say they checked,
+ * in Chat, on the task and through the Action Center's retry API. A reused call id never lets an older result settle a
+ * newer action, nor drops the person's choice; a fork keeps its words without a checkpoint key; and an answer names the
+ * question it answers, so a late repeat never answers the next action card.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -18,6 +21,7 @@ const { createLoop } = require('../server/runtime/loop');
 const { createRegistry } = require('../server/runtime/tools');
 const { stripSecrets } = require('../server/runtime/checkpoints');
 const configLib = require('../server/config');
+const items = require('../server/actions/items');
 
 const KEY = crypto.randomBytes(32).toString('hex');
 const acting = [{ call_id: 'r1', tool: 'robot_steps', input: { robot: 'rob_secret_place', steps: ['forward 1'] }, step: 1 }];
@@ -175,10 +179,10 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
 
         await check('a saved remember whose result the event log holds is reported finished, not unrecorded', async () => {
             const saved = await task('saved memory', { state: 'running', resumes: 2 });
-            await cps.save({ taskId: saved, step: 1, state: { v: 1, acting: [{ call_id: 'm1', tool: 'remember', input: { text: 'I prefer metric units' }, step: 1 }] } });
+            await cps.save({ taskId: saved, step: 1, state: { v: 1, acting: [{ call_id: 'm1', tool: 'remember', input: { text: 'I prefer metric units' }, step: 1, after_seq: 0 }] } });
             await store.appendEvent(s, saved, { kind: 'output', step: 'tool_result', tool: 'remember', call_id: 'm1', text: 'Saved for this person (mem_1). It is active now and will be recalled in later tasks.' });
             const mixed = await task('mixed', { state: 'running', resumes: 2 });
-            await cps.save({ taskId: mixed, step: 1, state: { v: 1, acting: [{ call_id: 'm2', tool: 'remember', input: {}, step: 1 }, { call_id: 'r2', tool: 'robot_steps', input: {}, step: 1 }] } });
+            await cps.save({ taskId: mixed, step: 1, state: { v: 1, acting: [{ call_id: 'm2', tool: 'remember', input: {}, step: 1, after_seq: 0 }, { call_id: 'r2', tool: 'robot_steps', input: {}, step: 1, after_seq: 0 }] } });
             await store.appendEvent(s, mixed, { kind: 'output', step: 'tool_result', tool: 'remember', call_id: 'm2', text: 'Saved for this person (mem_2).' });
             // A tool_call alone, or another task's result with the same id, is not this action's result.
             await store.appendEvent(s, mixed, { kind: 'output', step: 'tool_call', tool: 'robot_steps', call_id: 'r2' });
@@ -280,7 +284,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
 
             // At the cap, the card that may still be approved is named as unsure, not "refused, so it did not happen".
             const capped = await task('tip at the cap', { state: 'running', resumes: 2 });
-            await cps.save({ taskId: capped, step: 1, state: { v: 1, acting: [{ call_id: 'w1', tool: 'agent_tip', input: {}, step: 1 }] } });
+            await cps.save({ taskId: capped, step: 1, state: { v: 1, acting: [{ call_id: 'w1', tool: 'agent_tip', input: {}, step: 1, after_seq: 0 }] } });
             await store.appendEvent(s, capped, { kind: 'output', ...events.find((e) => e.call_id === 'w1' && e.step === 'tool_result') });
             const out = await t.ctx.engine.resumeInterrupted();
             assert.ok(out.failed.includes(capped));
@@ -340,7 +344,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
         await check('at the cap: a timeout is unsure, a refusal and a finished action are settled, the newest result decides', async () => {
             const capped = async (name, events) => {
                 const id = await task(name, { state: 'running', resumes: 2 });
-                await cps.save({ taskId: id, step: 1, state: { v: 1, acting: [{ call_id: 'x1', tool: 'robot_steps', input: {}, step: 1 }] } });
+                await cps.save({ taskId: id, step: 1, state: { v: 1, acting: [{ call_id: 'x1', tool: 'robot_steps', input: {}, step: 1, after_seq: 0 }] } });
                 for (const e of events) await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'robot_steps', call_id: 'x1', ...e });
                 return id;
             };
@@ -385,7 +389,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             const pre = snapshot({
                 task: 'send the notes', tier: 'smart', calls: 1, plan: { assumptions: [], steps: [{ goal: 'Send the notes', state: 'active' }] },
                 messages: [{ role: 'system', content: 'You are Actor.' }, { role: 'user', content: 'send the notes' }, { role: 'assistant', content: null, tool_calls: ['a1', 'a2', 'a3', 'a4'].map((c) => noteCall(c)) }],
-                acting: ['a1', 'a2', 'a3', 'a4'].map((c) => ({ call_id: c, tool: 'send_note', input: { to: c }, step: 1, task_id: id, attempt: 0 })),
+                acting: ['a1', 'a2', 'a3', 'a4'].map((c) => ({ call_id: c, tool: 'send_note', input: { to: c }, step: 1, task_id: id, attempt: 0, after_seq: 0 })),
                 seen: [], allow: new Set(['send_note']), tools: fakeRegistry.definitions(),
             });
             const asked = [];
@@ -450,6 +454,194 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
                 assert.match(page.text, /Try again in Best mode/, path);
                 assert.ok(!checkbox.test(page.text), `${path}: a clear stop keeps the one-tap retry`);
             }
+        });
+
+        // ── The review of e18db67 (plan AW-06) ──────────────────
+        const messagesFor = (turns) => [{ role: 'system', content: 'You are Actor.' }, { role: 'user', content: 'send the notes' }, ...turns];
+        const noteTo = (to, id = 'c1') => ({ id, type: 'function', function: { name: 'send_note', arguments: JSON.stringify({ to }) } });
+        const quietLog = { warn() {}, log() {} };
+        const loopConfig = () => configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+        // Two turns that both say "c1": the first note went out ("Saved"), the second was saved as an intent.
+        const twoTurns = (acting) => snapshot({
+            task: 'send the notes', tier: 'smart', calls: 2, plan: { assumptions: [], steps: [{ goal: 'Send the notes', state: 'active' }] },
+            messages: messagesFor([
+                { role: 'assistant', content: null, tool_calls: [noteTo('ann')] },
+                { role: 'tool', tool_call_id: 'c1', content: JSON.stringify({ tool: 'send_note', result: 'Saved' }) },
+                { role: 'assistant', content: null, tool_calls: [noteTo('bob')] },
+            ]),
+            acting, seen: [], allow: new Set(['send_note']), tools: fakeRegistry.definitions(),
+        });
+
+        await check('a legacy intent is never settled by an older result of its reused call id, at the cap or below it', async () => {
+            const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+            const at = (ms) => new Date(t0 + ms).toISOString();
+            // A call's tool_call event is written after it ran, so a process stopped inside the second "c1" left only the
+            // first note's tool_call and its "Saved" in the log. The previous release wrote no log position on its intent.
+            const logFirst = async (id) => {
+                await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'send_note', call_id: 'c1', at: at(0) });
+                await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'c1', outcome: 'done', text: 'Saved', at: at(1) });
+            };
+            const second = { call_id: 'c1', tool: 'send_note', input: { to: 'bob' }, step: 2, started_at: at(5000) };
+            const capped = await task('legacy reused id at the cap', { state: 'running', resumes: 2 });
+            await logFirst(capped);
+            await cps.save({ taskId: capped, step: 2, state: { v: 1, acting: [second] } });
+            // Its own result, after it started, still settles it.
+            const own = await task('legacy own result at the cap', { state: 'running', resumes: 2 });
+            await logFirst(own);
+            await store.appendEvent(s, own, { kind: 'output', step: 'tool_call', tool: 'send_note', call_id: 'c1', at: at(5200) });
+            await store.appendEvent(s, own, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'c1', outcome: 'done', text: 'Saved', at: at(5300) });
+            await cps.save({ taskId: own, step: 2, state: { v: 1, acting: [second] } });
+
+            const out = await t.ctx.engine.resumeInterrupted();
+            assert.ok(out.failed.includes(capped) && out.failed.includes(own));
+            const d = (await store.getTask(s, capped)).error_detail;
+            assert.match(d, /its result was never recorded \(send_note\)/, d);
+            assert.ok(!/finished/.test(d), `the first note's "Saved" is not the second's: ${d}`);
+            assert.ok(recoveryUnsure({ code: 'actor.task.interrupted', detail: d }), 'its retry waits for "I checked"');
+            assert.match((await store.getTask(s, own)).error_detail, /\(send_note\) finished and its result is recorded/);
+            const outcome = async (id, intent) => [...(await store.actionOutcomes(s, id, [intent])).keys()];
+            assert.deepStrictEqual(await outcome(capped, { call_id: 'c1', tool: 'send_note' }), [], 'an intent with no position and no start time settles nothing');
+
+            // Below the cap the same intent is asked about; nothing is run.
+            const id = await task('legacy reused id below the cap', { state: 'cancelled', finished_at: s.iso() });
+            await logFirst(id);
+            const asked = [];
+            world.sent = 0;
+            const loop = createLoop({ config: loopConfig(), models: fakeModels([{ text: 'Both notes went out.' }]), registry: fakeRegistry, checkpoints: memoryCheckpoints(), store: s, log: quietLog });
+            await loop.run({
+                task: 'send the notes', requester: owner, taskId: id, mode: 'balanced', emit: async () => {}, meter: async () => {}, budgetLeft: () => 1, attempt: 1,
+                resume: { step: 2, state: twoTurns([{ ...second, task_id: id, attempt: 0 }]) },
+                askPerson: async (q) => { asked.push(q); return 'It happened, go on'; },
+            });
+            assert.strictEqual(asked.length, 1, 'the person is asked about the second note');
+            assert.match(asked[0].input, /bob/);
+            assert.strictEqual(world.sent, 0);
+        });
+
+        await check('a reused call id answered "Run it again" runs once and gets its own reply', async () => {
+            const id = await task('reused id, run again', { state: 'cancelled', finished_at: s.iso() });
+            await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'send_note', call_id: 'c1' });
+            await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'c1', outcome: 'done', text: 'Saved' });
+            const position = Number(await s.db.value('SELECT last_seq FROM tasks WHERE id = $1', [id]));
+            const asked = [];
+            const events = [];
+            const saved = memoryCheckpoints();
+            world.sent = 0;
+            const loop = createLoop({ config: loopConfig(), models: fakeModels([{ text: 'Both notes went out.' }]), registry: fakeRegistry, checkpoints: saved, store: s, log: quietLog });
+            await loop.run({
+                task: 'send the notes', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1, attempt: 1,
+                resume: { step: 2, state: twoTurns([{ call_id: 'c1', tool: 'send_note', input: { to: 'bob' }, step: 2, started_at: s.iso(), task_id: id, attempt: 0, after_seq: position }]) },
+                askPerson: async (q) => { asked.push(q); return 'Run it again'; },
+            });
+            assert.strictEqual(asked.length, 1);
+            assert.strictEqual(world.sent, 1, 'the person\'s "Run it again" ran the second note once');
+            assert.ok(events.some((e) => e.step === 'tool_result' && e.call_id === 'c1' && /the note was sent/.test(String(e.text))), 'its result is recorded');
+            const after = saved.rows[0].state;
+            assert.deepStrictEqual(after.acting, []);
+            const turn = after.messages.findLastIndex((m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && /bob/.test(JSON.stringify(m.tool_calls)));
+            assert.ok(turn > 0);
+            assert.ok(after.messages.slice(turn + 1).some((m) => m.role === 'tool' && m.tool_call_id === 'c1'), 'the second turn has its own tool reply');
+        });
+
+        await check('without a checkpoint key a fork keeps its own words at boot, and a started one asks for a check', async () => {
+            const parent = await task('no-key parent', { state: 'succeeded', finished_at: s.iso() });
+            const ran = await task('no-key fork that ran', { parent_id: parent, fork_of_step: 1, state: 'running', resumes: 0 });
+            const queued = await task('no-key fork never started', { parent_id: parent, fork_of_step: 1, state: 'queued', resumes: 0 });
+            const plain = await task('no-key plain task', { state: 'running', resumes: 0 });
+            cps.enabled = false;
+            let out;
+            try { out = await t.ctx.engine.resumeInterrupted(); } finally { cps.enabled = true; }
+            for (const id of [ran, queued, plain]) assert.ok(out.failed.includes(id), id);
+            assert.strictEqual(out.failed.length, new Set(out.failed).size, 'each task is failed once');
+            const ranRow = await store.getTask(s, ran);
+            assert.strictEqual(ranRow.error_detail, RECOVERY.forkAbsent);
+            assert.ok(recoveryUnsure({ code: ranRow.error_code, detail: ranRow.error_detail }), 'a fork that ran may have acted');
+            assert.strictEqual((await store.getTask(s, queued)).error_detail, RECOVERY.fork);
+            assert.strictEqual((await store.getTask(s, plain)).error_detail, 'Actor restarted while this task was running. Nothing was charged after the restart; ask again.', 'any other task keeps the old words');
+        });
+
+        await check('an answer names its question: a late repeat never answers the next action card', async () => {
+            const id = await task('two robot moves', { state: 'running', resumes: 0 });
+            const robot = (cid, step) => ({ id: cid, type: 'function', function: { name: 'robot_steps', arguments: JSON.stringify({ robot: 'rob_01JZ0000000000000000000RBT', steps: [step] }) } });
+            const intent = (cid, step) => ({ call_id: cid, tool: 'robot_steps', input: { robot: 'rob_01JZ0000000000000000000RBT', steps: [step] }, step: 1, started_at: s.iso(), task_id: id, attempt: 0, after_seq: 0 });
+            await cps.save({ taskId: id, step: 1, state: snapshot({
+                task: 'two robot moves', tier: 'smart', calls: 1, plan: { assumptions: [], steps: [{ goal: 'Move', state: 'active' }] },
+                messages: messagesFor([{ role: 'assistant', content: null, tool_calls: [robot('q1', 'forward 1'), robot('q2', 'back 1')] }]),
+                acting: [intent('q1', 'forward 1'), intent('q2', 'back 1')], seen: [], allow: new Set(['robot_steps']), tools: [],
+            }) });
+            // The row is written last (setState): its state is the signal, as the person's page reads it.
+            const waiters = [];
+            const update = store.updateTask;
+            store.updateTask = async (...a) => {
+                const row = await update(...a);
+                for (const w of waiters.slice()) if (a[1] === id && a[2] && w.states.includes(a[2].state)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(row); }
+                return row;
+            };
+            const rowIn = (...states) => new Promise((resolve) => waiters.push({ states: [...states, 'succeeded', 'failed', 'cancelled'], resolve }));
+            const run = t.ctx.registry.run;
+            let ran = 0;
+            t.ctx.registry.run = async (name, ...rest) => { if (name === 'robot_steps') ran += 1; return run(name, ...rest); };
+            const SAME = { 'sec-fetch-site': 'same-origin' };
+            const post = (answer, question) => t.get(`/tasks/${id}/answer`, { as: zoe, form: { answer, ...(question == null ? {} : { question: String(question) }) }, headers: SAME });
+            const questions = async () => (await store.eventsAfter(s, id, 0)).filter((e) => e.step === 'question');
+            try {
+                const first = rowIn('needs_you');
+                assert.ok((await t.ctx.engine.resumeInterrupted()).resumed.includes(id));
+                assert.strictEqual((await first).state, 'needs_you');
+                const [q1] = await questions();
+                const page = await t.get(`/tasks/${id}`, { as: zoe });
+                assert.ok(page.text.includes(`<input type="hidden" name="question" value="${q1.seq}">`), 'the card names its question');
+                const chat = await t.get(`/chat/${id}`, { as: zoe });
+                assert.ok(chat.text.includes(`<input type="hidden" name="question" value="${q1.seq}">`), 'so does the Chat card');
+
+                const next = rowIn('needs_you');
+                const answered = await post('It happened, go on', q1.seq);
+                assert.strictEqual(answered.headers.get('location'), `/tasks/${id}`);
+                assert.strictEqual((await next).state, 'needs_you', 'the second action is asked about');
+                const [, q2] = await questions();
+                assert.ok(q2 && q2.seq > q1.seq);
+
+                // The first card's form, posted again later, and a form that names no question: neither answers the second.
+                assert.strictEqual((await post('Run it again', q1.seq)).headers.get('location'), `/tasks/${id}?answer=gone`);
+                assert.strictEqual((await post('Run it again')).headers.get('location'), `/tasks/${id}?answer=gone`, 'an action card is answered only by its own form');
+                assert.strictEqual((await store.getTask(s, id)).state, 'needs_you');
+                assert.ok(!(await store.eventsAfter(s, id, 0)).some((e) => e.step === 'answer' && e.text === 'Run it again'));
+                assert.strictEqual(ran, 0, 'nothing was run');
+
+                const end = rowIn();
+                assert.strictEqual((await post('Stop the task', q2.seq)).headers.get('location'), `/tasks/${id}`);
+                assert.strictEqual((await end).state, 'cancelled');
+                assert.strictEqual(ran, 0);
+            } finally {
+                store.updateTask = update;
+                t.ctx.registry.run = run;
+            }
+        });
+
+        await check('the Action Center never offers a one-tap Retry after an unsure stop, and its retry API waits for "checked"', async () => {
+            const row = (detail) => ({ id: s.newId('tsk'), task: 'pay the invoice', state: 'failed', error_code: 'actor.task.interrupted', error_detail: detail, created_at: s.iso(), finished_at: s.iso() });
+            assert.deepStrictEqual(items.taskItem(row(RECOVERY.forkAbsent)).actions, ['open'], 'a started fork without its own step');
+            assert.deepStrictEqual(items.taskItem(row(recoveryDetail('capped', { state: { acting } }))).actions, ['open'], 'an unrecorded action at the cap');
+            assert.match(items.taskItem(row(RECOVERY.forkAbsent)).run_error.next, /check what its last action did/);
+            assert.deepStrictEqual(items.taskItem(row(RECOVERY.absent)).actions, ['open', 'retry'], 'a clear stop keeps Retry');
+
+            const SAME = { 'sec-fetch-site': 'same-origin' };
+            // Its own person: this file's other tasks are zoe's, and the free tier counts tasks a day.
+            const yan = t.network.addUser('yan');
+            const unsure = s.newId('tsk');
+            await store.insertTask(s, { id: unsure, requester: `user:${yan.subject}`, task: 'pay the invoice', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+            await store.updateTask(s, unsure, { state: 'failed', error_code: 'actor.task.interrupted', error_detail: RECOVERY.forkAbsent, finished_at: s.iso() });
+            const count = async () => Number(await s.db.value('SELECT count(*) FROM tasks'));
+            const before = await count();
+            for (const json of [{}, { checked: 'true' }, { checked: 1 }]) {
+                const refused = await t.get(`/api/v1/tasks/${unsure}/retry`, { as: yan, json, headers: SAME });
+                assert.strictEqual(refused.status, 409, refused.text);
+                assert.strictEqual(refused.json().code, 'actor.task.check_first');
+            }
+            assert.strictEqual(await count(), before, 'no run was started');
+            const retried = await t.get(`/api/v1/tasks/${unsure}/retry`, { as: yan, json: { checked: true }, headers: SAME });
+            assert.strictEqual(retried.status, 201, retried.text);
+            assert.strictEqual(await count(), before + 1);
         });
     } finally {
         await t.close();

@@ -480,8 +480,8 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
 ${options.length ? html`<p class="ct-opts">${options.map((o) => html`<span class="ct-opt">${o}</span>`)}</p>` : ''}</div>`;
         }
         return html`<div class="ovt-card is-wait"><p><b>${acting ? 'Actor was stopped mid-action' : 'One question first'}</b></p><p>${String(q.text || '')}</p>
-<form method="post" action="/tasks/${row.id}/answer" class="ct-opts">${options.map((o) => html`<button class="ct-opt" type="submit" name="answer" value="${o}">${o}</button>`)}</form>
-${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class="ct-own"><input name="answer" type="text" maxlength="2000" required placeholder="Or answer in your own words" aria-label="Your answer"><button class="ct-opt" type="submit">Answer</button></form>`}</div>`;
+<form method="post" action="/tasks/${row.id}/answer" class="ct-opts"><input type="hidden" name="question" value="${q.seq}">${options.map((o) => html`<button class="ct-opt" type="submit" name="answer" value="${o}">${o}</button>`)}</form>
+${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class="ct-own"><input type="hidden" name="question" value="${q.seq}"><input name="answer" type="text" maxlength="2000" required placeholder="Or answer in your own words" aria-label="Your answer"><button class="ct-opt" type="submit">Answer</button></form>`}</div>`;
     }
 
     // A spent free allowance, however it was said (the router's ai.allowance_spent, Exchange's 402).

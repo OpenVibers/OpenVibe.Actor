@@ -254,8 +254,11 @@ async function eventsDetailed(s, taskId, after = 0) {
  *
  * A call id is the model's, and a model may use one again in a later turn (or a hand-off's model the same ids), so a
  * result counts only when it was written after the action started: `calls` are the checkpoint's intents, and each one's
- * `after_seq` is where the log stood when it was written (loop.js act). An intent written before that was kept (the
- * previous release) counts only results after the newest tool_call of its id. A bare id counts every result.
+ * `after_seq` is where the log stood when it was written (loop.js act). An intent without it (the previous release, or
+ * a log position that could not be read) counts only a result after the newest tool_call of its id AND stamped later
+ * than the intent's own started_at: a call's tool_call event is written only after the call ran, so a process stopped
+ * inside a reused id's second call has only the first call's tool_call and result in the log, and that result is not
+ * the second's. An intent with neither a position nor a start time settles nothing. A bare id counts every result.
  * → Map call_id → { outcome, text }.
  */
 async function actionOutcomes(s, taskId, calls) {
@@ -266,13 +269,16 @@ async function actionOutcomes(s, taskId, calls) {
         const id = String(intent.call_id);
         const seq = intent.after_seq != null && Number.isInteger(Number(intent.after_seq)) ? Number(intent.after_seq) : null;
         const legacy = c != null && typeof c === 'object' && seq == null;
+        const started = legacy ? Date.parse(String(intent.started_at || '')) : NaN;
         const was = after.get(id);
-        after.set(id, { seq: Math.max(seq == null ? -1 : seq, was ? was.seq : -1), legacy: legacy || Boolean(was && was.legacy) });
+        // An intent with no position: only a result stamped after it started can be its (Infinity: none can).
+        const since = legacy ? (Number.isFinite(started) ? started : Infinity) : -Infinity;
+        after.set(id, { seq: Math.max(seq == null ? -1 : seq, was ? was.seq : -1), legacy: legacy || Boolean(was && was.legacy), since: Math.max(since, was ? was.since : -Infinity) });
     }
     const out = new Map();
     if (!taskId || !after.size) return out;
     const rows = await s.db.many(
-        `SELECT seq, body->>'step' AS step, ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text
+        `SELECT seq, body->>'step' AS step, ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text, body->>'at' AS at
            FROM task_events
           WHERE task_id = $1 AND body->>'step' IN ('tool_call', 'tool_result') AND ui_detail->>'call_id' = ANY($2::text[])
           ORDER BY seq`,
@@ -287,6 +293,10 @@ async function actionOutcomes(s, taskId, calls) {
             continue;
         }
         if (Number(r.seq) <= from.seq) continue;
+        if (from.legacy) {
+            const at = Date.parse(String(r.at || ''));
+            if (!(Number.isFinite(at) && at > from.since)) continue;
+        }
         const failed = r.is_error === 'true';
         const outcome = r.outcome === 'unknown' ? 'unknown'
             : r.outcome === 'confirmed' && !failed ? 'confirmed'
