@@ -187,7 +187,19 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
-        const started = await call('POST', '/tasks', subject, { body: { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
+        // The start is not cut off by a stop (Take over, a cancel): Codes may already have made the task, and its answer
+        // is the only way to know which one to stop. It still gives up after call's own 20 s; a stop that came while it
+        // was asked stops the task it names (the finally below).
+        const body = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        let started;
+        try {
+            started = await call('POST', '/tasks', subject, { body });
+        } catch (err) {
+            // Its answer was lost after a stop: asked once more with the same key, Codes answers with the task it made
+            // (or makes it now), so it can be stopped. Without a stop, a lost start fails as before.
+            if (!(signal && signal.aborted && body.idempotency_key)) throw err;
+            started = await call('POST', '/tasks', subject, { body });
+        }
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
         }
@@ -197,12 +209,12 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!started.ok || !started.data || !started.data.task) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         if (!TASK_ID.test(String(started.data.task.id))) throw new ProviderError('OpenVibe.Codes answered with no task id', { code: 'actor.agent.failed' });
         let t = started.data.task;
-        await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
         let refused = null;
         try {
+            await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
             while (!TERMINAL.has(t.state) && now() < deadline) {
                 await sleep(pollMs, signal);
                 if (signal && signal.aborted) break;

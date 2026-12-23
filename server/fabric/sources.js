@@ -1,6 +1,7 @@
 'use strict';
 const { createHash } = require('node:crypto');
 const { assert, text } = require('./policy');
+const { FEED_REVIEW_RETENTION_MS } = require('./engine');
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const TOPICS = ['chat.message.created', 'chat.dm.created', 'mail.agent_inbox.received'];
 // Plugins consume verified Events envelopes only. Source instance bindings are owner configuration, never
@@ -33,13 +34,17 @@ const plugins = {
     // agent, so it can only be inferred, and the engine holds every Feed evaluation for the owner before any model reads
     // it (engine.js start). Public posts by a person only, in a site the owner takes in (its scope in receive_all), and
     // posted after the owner last turned that site on (since, set by service.js): never the backlog, never a post from
-    // a time the Source was off.
-    feed(event, source) {
+    // a time the Source was off. Nor a post older than the review window: the Feed is read again every minute, and a
+    // request the window already removed (engine.js dropLapsedReview) would otherwise be taken in again, words and all,
+    // while the post is still among the newest.
+    feed(event, source, letter, now) {
         if (event.event_type !== 'feed.item') return null;
         const c = event.payload || {}, scope = `feed:${c.site}`;
         if (c.kind !== 'post' || c.visibility || !source.scopes.includes(scope) || !(source.receive_all || []).includes(scope) || !/^usr_[A-Za-z0-9]{6,40}$/.test(c.subject || '') || !text(c.at)) return null;
         const since = source.since && typeof source.since === 'object' && Object.hasOwn(source.since, scope) ? source.since[scope] : null;
         if (!text(since) || !(Date.parse(c.at) > Date.parse(since))) return null;
+        const at = Date.parse(c.at);
+        if (!(at > Number(now) - FEED_REVIEW_RETENTION_MS && at <= Number(now) + FEED_REVIEW_RETENTION_MS)) return null;
         const words = [c.title, c.text].map(x => String(x || '').trim()).filter(Boolean).join('\n');
         return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(/^https:\/\//.test(c.url || '') ? { pointer: c.url } : {}) };
     },
@@ -66,7 +71,7 @@ function feedSince(old, next, now) {
     return out;
 }
 function translate(event, id, source, now, letter) {
-    const raw = plugins[source.kind]?.(event, source, letter);
+    const raw = plugins[source.kind]?.(event, source, letter, now);
     if (!raw || !text(raw.text) || raw.actor === source.self || !source.enabled) return null;
     return { id: `trigger_${key(id, raw.event_id)}`, source: id, actor: { source: id, id: raw.actor, kind: raw.kind }, source_scope: raw.scope,
         threads: [`thread_${key(id, raw.scope, raw.thread || raw.scope)}`], occurred_at: new Date(event.occurred_at || event.created_at || now).toISOString(), text: raw.text, addresses_agent: raw.address, ...(raw.pointer ? { read_pointer: raw.pointer } : {}) };

@@ -172,6 +172,53 @@ const run = (codes, extra = {}) => {
         await assert.rejects(run(createCodes({ config, fetchImpl: lost.fetchImpl, tokens, sleep: async () => { ac.abort(); }, pollMs: 0 }), { signal: ac.signal }), (e) => e.code === 'actor.task.cancelled');
     });
 
+    await check('a stop that comes while Codes is still answering the start stops the task Codes started', async () => {
+        // Take over is clicked while Actor's start request is with Codes: Codes has made the task (the job goes to the
+        // machine), and its answer comes after the stop. A fetch that honours the abort would lose that answer, and with
+        // it the only way to stop the job, while Actor's task ended as a plain cancel ("You took it over").
+        for (const cancel of [() => ['cancelled', 200], () => ['running', 200]]) {
+            const codes = fakeCodes({ states: ['running'], cancel });
+            const ac = new AbortController();
+            const fetchImpl = async (url, init = {}) => {
+                const answer = await codes.fetchImpl(url, init);
+                if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST') {
+                    ac.abort('cancelled');
+                    if (init.signal && init.signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+                }
+                return answer;
+            };
+            const stopped = cancel()[0] === 'cancelled';
+            await assert.rejects(run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { signal: ac.signal }),
+                (e) => e.code === (stopped ? 'actor.task.cancelled' : 'actor.agent.cancel_refused') && (stopped || e.handoff.task_id === TASK));
+            assert.ok(codes.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel` && c.subject === ME), 'the started task is stopped at Codes');
+        }
+        // Codes is slow: the start's answer is lost (past the call's own time) after the stop. Asked again with the same
+        // key, Codes answers with the task it made, and that task is stopped.
+        const codes = fakeCodes({ states: ['running'] });
+        const ac = new AbortController();
+        let starts = 0;
+        const fetchImpl = async (url, init = {}) => {
+            const answer = await codes.fetchImpl(url, init);
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST' && ++starts === 1) {
+                ac.abort('cancelled');
+                throw new DOMException('The operation timed out.', 'TimeoutError');
+            }
+            return answer;
+        };
+        await assert.rejects(run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { signal: ac.signal }), (e) => e.code === 'actor.task.cancelled');
+        const keys = codes.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').map((c) => c.body.idempotency_key);
+        assert.deepStrictEqual(keys, ['act_task_01', 'act_task_01'], 'asked again with the same key');
+        assert.ok(codes.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel`), 'and the task is stopped');
+        // Without a stop, a lost start fails as it did: it is not asked twice.
+        const quiet = fakeCodes();
+        const lostOnce = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST') { await quiet.fetchImpl(url, init); throw new DOMException('The operation timed out.', 'TimeoutError'); }
+            return quiet.fetchImpl(url, init);
+        };
+        await assert.rejects(run(createCodes({ config, fetchImpl: lostOnce, tokens, sleep: async () => {}, pollMs: 0 })), (e) => e.name === 'TimeoutError');
+        assert.strictEqual(quiet.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').length, 1);
+    });
+
     await check('the owner\'s own stop of a Codes task says whether it ended', async () => {
         const stopped = createCodes({ config, fetchImpl: fakeCodes().fetchImpl, tokens, sleep: async () => {}, pollMs: 0 });
         assert.deepStrictEqual(await stopped.cancel({ requester: `user:${ME}`, task_id: TASK }), { stopped: true, state: 'cancelled', url: `https://openvibe.codes/run/tasks/${TASK}` });

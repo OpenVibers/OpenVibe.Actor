@@ -19,6 +19,14 @@ const FEED_REMOVED = Object.freeze({
  * The audit row left of a held Feed request once its text is gone: the same shape as any observe record, with no
  * Thread, no Trigger id, no link and no words from the post, only when it was held, when it went and why.
  */
+/**
+ * When a held Feed request ends: the window from the later of now and the post's time, so it never ends before the post
+ * is older than the window (sources.js feed). A post dated past one window ahead is not taken in at all.
+ */
+function feedReviewUntil(now, postedAt) {
+    const at = Date.parse(postedAt);
+    return Math.max(now, Number.isFinite(at) ? Math.min(at, now + FEED_REVIEW_RETENTION_MS) : now) + FEED_REVIEW_RETENTION_MS;
+}
 function minimalReview(record, why, at) {
     const reason = FEED_REMOVED[why] || FEED_REMOVED.source_turned_off;
     return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
@@ -253,7 +261,9 @@ class Engine {
         this.s.triggers[t.id] = copy(t);
         // The Feed grants no authority: its Triggers are marked for the owner's review for as long as they are kept.
         const held = source.kind === 'feed';
-        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = this.now + FEED_REVIEW_RETENTION_MS; }
+        // Its window runs from when it was taken in, or from the post's own time if that is later (the clocks differ):
+        // sources.js takes in no post older than the window, so a request the window removed is never read in again.
+        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = feedReviewUntil(this.now, t.occurred_at); }
         const reached = new Map();
         for (const key of t.threads) {
             const th = this.thread(key);
