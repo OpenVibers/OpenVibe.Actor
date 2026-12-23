@@ -17,6 +17,7 @@ const { chatClient, responsesAgent, ProviderError } = require('./providers');
 const { createOpenVibeTools } = require('./tools');
 const { createCodes } = require('./codes');
 const { routerOn } = require('./catalog');
+const { withNote } = require('./attempt-end');
 
 const MAX_TURNS = 10;
 
@@ -98,12 +99,13 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
     const runtimeModel = own ? chatClient({ baseUrl: own.url, apiKey: own.apiKey, model: own.model, rates: ownRates, fetchImpl, timeoutMs: 180_000 }) : deepseek;
     const runtimeModelName = own ? own.model : p.deepseek.model;
 
-    async function runtime({ task, requester = null, taskId = null, signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null }) {
+    // `handoffNote`: the note of earlier attempts at this task (agents/attempt-end.js), read after the task, never in its place.
+    async function runtime({ task, handoffNote = null, requester = null, taskId = null, signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null }) {
         if (!runtimeModel) throw new ProviderError('the runtime has no model configured', { code: 'actor.agent.unavailable' });
         const tools = await ovTools.definitions({ signal, requester, taskId });
         const robots = tools.some((d) => d.function && d.function.name === 'robot_steps');
         const computers = tools.some((d) => d.function && d.function.name === 'computer_run');
-        const messages = [{ role: 'system', content: RUNTIME_SYSTEM(robots, computers) }, { role: 'user', content: task }];
+        const messages = [{ role: 'system', content: RUNTIME_SYSTEM(robots, computers) }, { role: 'user', content: withNote(task, handoffNote) }];
         let last = '';
         const evidence = [];   // what each tool answered, for the check (agents/check.js)
         // This run's own desk on any machine that runs several (Desks plan D1), stopped when the run ends, however it ends.
@@ -138,11 +140,11 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         }
     }
 
-    async function openai({ task, mode, signal, emit, meter, budgetLeft }) {
+    async function openai({ task, handoffNote = null, mode, signal, emit, meter, budgetLeft }) {
         if (!openaiAgent) throw new ProviderError('no OpenAI key is configured', { code: 'actor.agent.unavailable' });
         if (budgetLeft() <= 0) throw new ProviderError('the task reached its budget', { code: 'actor.budget.exceeded' });
         await emit({ step: 'text', text: 'Searching the web…' });
-        const r = await openaiAgent({ instructions: AGENT_INSTRUCTIONS(), input: task, effort: mode === 'best' ? 'medium' : 'low', signal });
+        const r = await openaiAgent({ instructions: AGENT_INSTRUCTIONS(), input: withNote(task, handoffNote), effort: mode === 'best' ? 'medium' : 'low', signal });
         await meter(r.cost_usd);
         // Each search is a step with both ends: without its result the shared step view shows it running forever.
         for (const s of r.searches) {
@@ -160,11 +162,11 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
     const privateModel = !local && models && typeof models.chat === 'function' && routerOn(config)
         ? ({ messages, maxTokens, signal, subject }) => models.chat({ tier: 'private', messages, maxTokens, signal, subject })
         : null;
-    async function openModel({ task, requester = null, signal, meter }) {
+    async function openModel({ task, handoffNote = null, requester = null, signal, meter }) {
         const ask = local || privateModel;
         if (!ask) throw new ProviderError('no open model is running on this server', { code: 'actor.agent.unavailable' });
         const subject = typeof requester === 'string' && requester.startsWith('user:') ? requester.slice(5) : null;
-        const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal, subject });
+        const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: withNote(task, handoffNote) }], maxTokens: 700, signal, subject });
         await meter(r.cost_usd);
         if (!String(r.text || '').trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
         return { text: String(r.text).trim(), sources: [], model: r.model, offer: r.offer || null };
