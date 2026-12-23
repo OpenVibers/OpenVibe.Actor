@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased — the chat's Now strip says what a run has cost (plan 247)
+
+- **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has
+  cost of its own budget ("$0.0042 of $0.50"), between its title and its state, beside Stop; a phone keeps the spent
+  part on the one line. A run not metered yet reads $0. Its refresh drops an answer that comes back after a newer one
+  was shown, so the cost and step never step back.
+- **Steps below the strip:** a turn, the run card or one of its steps brought into view lands below the head and the
+  strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
+  headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
