@@ -262,7 +262,7 @@ function summarize(args) {
  * used the whole allowance with no answer, so the call was made once more with more room, or could not be. The words
  * say plainly when even the second call gave nothing. Null when the limit was not raised, or the task was stopped.
  */
-function answerRoomNotice(room, { cancelled = false } = {}) {
+function answerRoomNotice(room, { cancelled = false, failed = false } = {}) {
     if (!room || typeof room !== 'object') return null;
     // The limits the provider was really given (a reasoning model gets more to think in than Actor's own number);
     // a room from before they were carried says Actor's own.
@@ -271,6 +271,13 @@ function answerRoomNotice(room, { cancelled = false } = {}) {
     if (!asked || !raised) return null;
     const n = (v) => v.toLocaleString('en-US');
     const why = `The model spent all ${n(asked)} tokens it was given on thinking and wrote no answer.`;
+    // The second call failed (an error from the provider, its own timeout): the first call is paid all the same. A
+    // stopped task, or an admission that itself failed, says nothing.
+    if (failed) {
+        if (cancelled || !room.admitted) return null;
+        return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and that call failed. The first call counts in the task's cost.` };
+    }
     if (!room.admitted) {
         if (cancelled) return null;
         return { step: 'answer_room', asked, raised, admitted: false, answered: false, is_error: true,
@@ -579,6 +586,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const known = Number(err && err.cost_usd) || 0;
             if (known > metered) {
                 try { await ctx.meter(known - metered); metered = known; } catch (e) { if (log && log.warn) log.warn('[Actor] a failed call\'s cost was not metered:', (e && e.message) || e); }
+            }
+            // A raised limit whose second call failed is said too (plan 258): the first call is paid, and the task's
+            // steps say why. A note that cannot be stored never hides the call's own error.
+            const failedNotice = answerRoomNotice(err && err.answer_room, { failed: true, cancelled: Boolean(state.signal && state.signal.aborted) });
+            if (failedNotice) {
+                try { await ctx.emit(failedNotice); } catch (e) { if (log && log.warn) log.warn('[Actor] the raised-limit note was not stored:', (e && e.message) || e); }
             }
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
