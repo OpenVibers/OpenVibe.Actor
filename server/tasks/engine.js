@@ -44,7 +44,7 @@ const runTokens = require('../triggers/tokens');
 const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
 const spend = require('../agents/spend');
-const { repoIn: codesRepoIn, promptWith: codesPromptWith } = require('../agents/codes');
+const { repoIn: codesRepoIn } = require('../agents/codes');
 const openApprovals = require('../agents/open-approvals');
 const handoffs = require('./handoff');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
@@ -552,14 +552,18 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (paused) return paused;
             // The approvals this task's run asked for that still wait for the person (plan 249, ACTOR_HANDOFF_NOTES=1, off by
             // default): Codes reads them by id and link after the task, so it never does or asks for those actions again.
-            const none = { open: [], total: 0 };
-            const waiting = config.handoffNotes === true ? await openApprovals.openFor(s, { owner: row.requester, taskId: id, baseUrl: config.baseUrl, now: iso() })
-                .catch((e) => { log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e); return none; }) : none;
-            const waitingNote = openApprovals.noteOf(waiting.open, waiting.total);
-            const handoffNote = waitingNote && codesPromptWith(row.task, waitingNote) !== String(row.task).slice(0, 8000) ? waitingNote : '';
-            // How many wait in all, not how many the note lists (it names the oldest ten, then "and N more").
+            // When they cannot be read, the task is not handed on: Codes told nothing could do an action still waiting.
+            let waiting;
+            try {
+                waiting = await waitingFor(id);
+            } catch (e) {
+                log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e);
+                await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it: the approvals this task still waits on could not be read, so it was not handed on.`, is_error: true });
+                return null;
+            }
+            const handoffNote = waiting.note;
             const waitingCount = waiting.total;
-            const waitingWords = handoffNote ? ` It is told that ${waitingCount === 1 ? '1 approval still waits' : `${waitingCount} approvals still wait`} for you, so it does not do ${waitingCount === 1 ? 'that action' : 'those actions'}.` : '';
+            const waitingWords = openApprovals.wordsOf(waitingCount);
             await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${waitingWords}` });
             explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waitingCount} open approval${waitingCount === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
             await store.updateTask(s, id, { explanation });
@@ -576,6 +580,26 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
+        /**
+         * Codes' hand-off note (plan 249, ACTOR_HANDOFF_NOTES=1): the approvals of `taskId` still waiting for the person, by
+         * id and link, and how many wait in all; `except` is left out (the approval being answered now). Off, nothing.
+         * A failed read throws: the caller never reads it as "none is waiting".
+         */
+        const waitingFor = async (taskId, except = null) => {
+            if (config.handoffNotes !== true || !taskId) return { note: '', total: 0 };
+            const waiting = await openApprovals.openFor(s, { owner: row.requester, taskId, baseUrl: config.baseUrl, now: iso(), except });
+            const note = openApprovals.noteOf(waiting.open, waiting.total);
+            return { note, total: note ? waiting.total : 0 };
+        };
+        /**
+         * A task the person started by approving a codes.task request (agents/approvals.js): the approvals still waiting
+         * on the task that asked go with it, as they would have when that task's own road handed it on (ownComputerRoad).
+         */
+        const waitingBehindApproval = async () => {
+            if (config.handoffNotes !== true || row.agent !== 'codes') return { note: '', total: 0 };
+            const from = await s.db.maybe("SELECT id, task_id FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task'", [id, row.requester]);
+            return from && from.task_id && from.task_id !== id ? await waitingFor(from.task_id, from.id) : { note: '', total: 0 };
+        };
         const askBeforeCodesTask = async (agentId, cls) => {
             const repo = codesRepoIn(row.task);
             if (!taskAgent || !repo) return null;
@@ -717,10 +741,21 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const turnAllowed = parseTurnTools(row.tools);
             const standaloneRun = !resume && !fork && ['model', 'decisions', 'a2a'].includes(chosenEngine?.kind);
             const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || chosenEngine?.kind === 'harness'));
+            // Coding work the person approved from a task that still has approvals waiting (plan 249, ACTOR_HANDOFF_NOTES=1):
+            // Codes is told them. It goes to the Codes adapter directly, which carries the note (the loop's codes_task does
+            // not); when they cannot be read it does not start there either (the attempt below says why).
+            let behind = { note: '', total: 0 };
+            let behindUnread = null;
+            if (row.agent === 'codes' && config.handoffNotes === true) {
+                try { behind = await waitingBehindApproval(); } catch (e) {
+                    log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e);
+                    behindUnread = new Error('the approvals still waiting for you on the task that asked could not be read, so it was not started');
+                }
+            }
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
             const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
-                && !(ownWork && budget <= 1e-9) && !explicitModel;
+                && !(ownWork && budget <= 1e-9) && !explicitModel && !behind.note && !behindUnread;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
                 && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode || explicitModel);
             // Resolve the model the loop will actually use before considering the allowance road.
@@ -1152,11 +1187,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const paused = await askBeforeCodesTask(agentId, cls);
                     if (paused) return paused;
                 }
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.` });
+                // The approvals still waiting behind an approved coding task (read above): Codes is told them, and when they
+                // could not be read it does not start (the catch below says why).
+                const waiting = agentId === 'codes' ? behind : { note: '', total: 0 };
+                const unread = agentId === 'codes' ? behindUnread : null;
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${unread ? '' : openApprovals.wordsOf(waiting.total)}` });
                 let out;
                 try {
+                    if (unread) throw unread;
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
-                    out = await adapters.run[agentId]({ task: row.task, requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                    out = await adapters.run[agentId]({ task: row.task, ...(waiting.note ? { handoffNote: waiting.note } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
                         ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}) });
                 } catch (err) {

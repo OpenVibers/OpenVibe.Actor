@@ -179,7 +179,25 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+    // With hand-off notes on (plan 249), the task is linked to this request in its own insert, before the engine can start
+    // it: the engine reads the asking task's approvals still waiting through that link and tells Codes about them. The
+    // link is claimed once: a second yes sent at the same time (a double click) starts nothing, so no task ever runs
+    // with its link taken by another.
+    const TAKEN = 'actor.approval.taken';
+    const linkFirst = config.handoffNotes === true && row.task_id
+        ? async (task) => {
+            const claimed = await s.db.maybe("UPDATE actor_approvals SET result_task_id = $2 WHERE id = $1 AND owner = $3 AND state = 'pending' AND result_task_id IS NULL RETURNING id", [id, task.id, owner]);
+            if (!claimed) throw Object.assign(new Error('This request was already answered.'), { code: TAKEN });
+        }
+        : null;
+    let out;
+    try {
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), ...(linkFirst ? { afterInsert: linkFirst } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+    } catch (err) {
+        if (!err || err.code !== TAKEN) throw err;
+        const now = await get(s, owner, id);
+        return idempotent && now ? { row: now } : { error: 'This request was already answered.', status: 409 };
+    }
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
     if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };

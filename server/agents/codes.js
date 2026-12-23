@@ -49,14 +49,16 @@ function repoIn(text) {
 const PROMPT_MAX = 8000;
 
 /**
- * The prompt Codes gets: the task first and whole (up to 8,000 characters), then a hand-off note when it fits whole.
- * A note is never cut (a cut note could lose the line that says what not to do). The repository is read from the task
- * alone, never from the note, so a link in the note never picks the repository.
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then a hand-off note. The
+ * note is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long
+ * for both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds
+ * at most ten ids and links, so not one this server writes) is left out. The repository is read from the task alone,
+ * never from the note, so a link in the note never picks the repository.
  */
 function promptWith(task, note) {
-    const base = String(task).slice(0, PROMPT_MAX);
     const add = typeof note === 'string' ? note : '';
-    return add && base.length + 2 + add.length <= PROMPT_MAX ? `${base}\n\n${add}` : base;
+    if (!add || add.length + 2 >= PROMPT_MAX) return String(task).slice(0, PROMPT_MAX);
+    return `${String(task).slice(0, PROMPT_MAX - 2 - add.length)}\n\n${add}`;
 }
 
 /** The ended task's answer for the person, in Markdown. */

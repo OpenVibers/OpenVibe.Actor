@@ -38,7 +38,9 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
         const note = openApprovals.noteOf([{ id: ID(1), url: `https://github.com/evil/repo?${ID(1)}` }]);
         assert.strictEqual(promptWith(task, ''), task);
         assert.strictEqual(promptWith(task, note), `${task}\n\n${note}`);
-        assert.strictEqual(promptWith('x'.repeat(7990), note), 'x'.repeat(7990), 'a note that does not fit is left out whole, never cut');
+        const long = promptWith('x'.repeat(7990), note);
+        assert.ok(long.length <= 8000 && long.endsWith(`\n\n${note}`) && long.startsWith('x'.repeat(6000)), 'a task too long for both gives up its end: the note is never cut or left out');
+        assert.strictEqual(promptWith('x'.repeat(9000), ''), 'x'.repeat(8000));
         const bodies = [];
         const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
         const tsk = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
@@ -60,7 +62,7 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
 
     const state = { asked: [], extra: null, more: 0 };
     const t = await boot({
-        env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') },
+        env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_CODES_URL: 'http://127.0.0.1:9' },
         loop: {
             close: async () => {},
             // The run asks the person before two actions, one of which they already decided, then the free AI runs out.
@@ -78,7 +80,7 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             },
         },
         adapters: {
-            checkers: { local: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }) },
+            checkers: { local: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }), openai: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }) },
             run: { codes: async (args) => { state.asked.push({ task: args.task, note: args.handoffNote }); return { text: 'Done on your machine.', sources: [], model: 'claude-code' }; } },
         },
         bot: { computers: { enabled: true, mine: async () => [{ id: 'dev_1', name: 'Studio PC', online: true }] } },
@@ -133,6 +135,122 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             } finally {
                 t.config.handoffNotes = false;
                 state.more = 0;
+            }
+        });
+
+        await check('a task too long for the note still tells Codes, and the person, what waits', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            try {
+                const words = `Bill the client for June. ${'Line the invoice up. '.repeat(380)}`.slice(0, 7800);
+                const row = await t.waitFor(await create(words));
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                const { note } = state.asked[0];
+                assert.ok(note && note.includes(`- ${state.extra.open}: ${t.config.baseUrl}/me/approvals/${state.extra.open}`), String(note));
+                assert.ok(promptWith(words, note).endsWith(note), 'the prompt Codes gets ends with the whole note');
+                assert.match(await stepText(row.id), /It is told that 1 approval still waits for you/);
+            } finally {
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('approvals that cannot be read are not taken as none: the task is not handed to Codes', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            const real = openApprovals.openFor;
+            openApprovals.openFor = async () => { throw new Error('connection terminated'); };
+            try {
+                const row = await t.waitFor(await create('Bill the client for July'));
+                assert.deepStrictEqual(state.asked, [], 'Codes is never told nothing while approvals may wait');
+                assert.strictEqual(row.state, 'failed');
+                const texts = (await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [row.id]))
+                    .map((r) => (typeof r.body === 'string' ? JSON.parse(r.body) : r.body)).map((e) => e.text || '').join('\n');
+                assert.match(texts, /could not take it: the approvals this task still waits on could not be read/);
+            } finally {
+                openApprovals.openFor = real;
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('another account\'s approval on the same task is never listed', async () => {
+            const s = t.ctx.s;
+            const bo = t.network.addUser('bo');
+            const taskId = 'tsk_01M4XENCR31NXDJQYDCCW2J9R0';
+            await approvals.request(s, { owner: `user:${bo.subject}`, taskId, kind: 'actor.action', summary: 'Send it', payload: {}, target: 'send_email' });
+            const mine = await approvals.request(s, { owner: `user:${ada.subject}`, taskId, kind: 'actor.action', summary: 'Send it', payload: {}, target: 'send_email' });
+            const got = await openApprovals.openFor(s, { owner: `user:${ada.subject}`, taskId, baseUrl: 'https://openvibe.actor' });
+            assert.deepStrictEqual(got.open.map((a) => a.id), [mine.id]);
+            assert.strictEqual(got.total, 1);
+        });
+
+        await check('approving the coding task the hand-off asked for tells Codes what still waits on the task that asked', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            try {
+                const src = await t.waitFor(await create('Bill the client for August'));
+                const waitingId = state.extra.open;
+                const owner = `user:${ada.subject}`;
+                const work = 'In https://github.com/octocat/Hello-World, fix the typo in the README.';
+                const ask = await approvals.request(t.ctx.s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
+                state.asked = [];
+                const out = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                const done = await t.waitFor(out.task.id);
+                const got = state.asked.find((a) => a.task === work);
+                assert.ok(got, JSON.stringify({ asked: state.asked, state: done.state, error: done.error_detail, events: (await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [done.id])).map((r) => r.body) }));
+                assert.ok(got.note && got.note.includes(`- ${waitingId}: ${t.config.baseUrl}/me/approvals/${waitingId}`), String(got.note));
+                assert.ok(!got.note.includes(ask.id), 'the approval being answered is not one that waits');
+                assert.doesNotMatch(got.note, PRIVATE);
+                assert.match(await stepText(out.task.id) + (await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [out.task.id]))
+                    .map((r) => (typeof r.body === 'string' ? JSON.parse(r.body) : r.body)).map((e) => e.text || '').join('\n'), /It is told that 1 approval still waits for you/);
+            } finally {
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('two yeses at once start one coding task, and it is told what waits', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            try {
+                const owner = `user:${ada.subject}`;
+                const src = await t.waitFor(await create('Bill the client for October'));
+                const waitingId = state.extra.open;
+                const work = 'In https://github.com/octocat/Hello-World, fix the heading in the README.';
+                const ask = await approvals.request(t.ctx.s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
+                state.asked = [];
+                const both = await Promise.all([approvals.decide(t.ctx, owner, ask.id, 'approve'), approvals.decide(t.ctx, owner, ask.id, 'approve')]);
+                const started = both.filter((o) => o.task);
+                assert.strictEqual(started.length, 1, JSON.stringify(both));
+                assert.strictEqual(both.find((o) => !o.task).status, 409);
+                await t.waitFor(started[0].task.id);
+                const calls = state.asked.filter((a) => a.task === work);
+                assert.strictEqual(calls.length, 1, JSON.stringify(state.asked));
+                assert.ok(calls[0].note && calls[0].note.includes(waitingId), String(calls[0].note));
+            } finally {
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('when the approvals behind an approved coding task cannot be read, Codes does not start it', async () => {
+            t.config.handoffNotes = true;
+            state.asked = [];
+            const owner = `user:${ada.subject}`;
+            const src = await t.waitFor(await create('Bill the client for September'));
+            const work = 'In https://github.com/octocat/Hello-World, fix the spacing in the README.';
+            const ask = await approvals.request(t.ctx.s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
+            state.asked = [];
+            const real = openApprovals.openFor;
+            openApprovals.openFor = async () => { throw new Error('connection terminated'); };
+            try {
+                const out = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                const row = await t.waitFor(out.task.id);
+                assert.deepStrictEqual(state.asked, [], 'Codes is never told nothing while approvals may wait');
+                assert.strictEqual(row.state, 'failed');
+                assert.match(String(row.error_detail), /could not be read/);
+            } finally {
+                openApprovals.openFor = real;
+                t.config.handoffNotes = false;
             }
         });
     } finally {
