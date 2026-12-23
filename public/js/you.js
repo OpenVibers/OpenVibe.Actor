@@ -113,6 +113,16 @@
         else if (b.dataset.editGoal) await edit(JSON.parse(b.dataset.goal));
         else if (b.hasAttribute('data-delete-goal')) { if (window.confirm('Delete this goal?')) { await request('/goals/' + $('#ay-goal-form').elements.id.value, undefined, 'DELETE'); $('#ay-goal-editor').close(); await refresh(); } }
         else if (b.dataset.brain) { const id = $('#ay-brain-goal').value; await request(id ? '/goals/' + id : '', id ? { brain_override:b.dataset.brain } : { brain:b.dataset.brain }, 'PATCH'); $('#ay-brain').close(); notice('From the next step.'); await refresh(); }
+        else if (b.dataset.unqueue) {
+            // Remove a message it has not read (plan 55). One press, one request; a message it read in the meantime stays,
+            // and the list is drawn again from the server so it never shows a removal that did not happen.
+            if (b.disabled) return;
+            b.disabled = true;
+            try { await request('/messages/' + encodeURIComponent(b.dataset.unqueue), undefined, 'DELETE'); b.closest('li')?.remove(); notice('Removed. Your Actor will not read it.'); }
+            catch (err) { await refresh().catch(() => {}); fail(err, $('#ay-queue') || null); return; }
+            finally { b.disabled = false; }
+            await refresh();
+        }
         else if (b.hasAttribute('data-sites')) await showSites();
         else if (b.dataset.signOut) { await request('/sites/' + encodeURIComponent(b.dataset.signOut),undefined,'DELETE'); await showSites(); }
         else if (b.hasAttribute('data-computer-time')) { const h=await request('/computer-log'); const list=document.createElement('ul'); for(const row of h.sessions) { const li=document.createElement('li'); li.textContent=new Date(row.timings.created_at).toLocaleDateString()+' · '+Math.ceil(row.usage.desk_seconds/60)+' minutes'; list.append(li); } $('#ay-computer-time').replaceChildren(list); if(!h.sessions.length) $('#ay-computer-time').textContent='No computer time yet.'; }

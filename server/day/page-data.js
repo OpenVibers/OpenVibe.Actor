@@ -41,6 +41,8 @@ function createPageData(ctx, day) {
             (SELECT j.text FROM actor_day_journal j WHERE j.goal_id=g.id ORDER BY j.id DESC LIMIT 1) AS last_result
             FROM actor_day_goals g WHERE g.owner=$1 AND g.deleted_at IS NULL ORDER BY g.created_at`, [owner]);
         const messages = await s.db.many('SELECT m.*,t.result AS reply FROM actor_day_messages m LEFT JOIN tasks t ON t.id=m.task_id WHERE m.owner=$1 ORDER BY m.created_at DESC LIMIT 30', [owner]);
+        // What the person said that no run has read yet, in the order the next step reads it (startOne, stepMessages).
+        const queue = await s.db.many('SELECT id,text,attachments,created_at FROM actor_day_messages WHERE owner=$1 AND task_id IS NULL ORDER BY created_at, id LIMIT 50', [owner]);
         const earnings = await s.db.many('SELECT * FROM actor_day_earnings WHERE owner=$1 ORDER BY created_at DESC LIMIT 100', [owner]);
         const weekly = await s.db.many(`SELECT g.lane,COALESCE(sum(u.usd),0) AS usd FROM actor_day_usage u JOIN actor_day_goals g ON g.id=u.goal_id WHERE u.owner=$1 AND u.day >= $2 GROUP BY g.lane`, [owner, new Date(s.now() - 6 * 86400000).toISOString().slice(0, 10)]);
         for (const w of weekly) {
@@ -50,7 +52,7 @@ function createPageData(ctx, day) {
         const entries = ctx.models.aiCatalog ? await ctx.models.aiCatalog() || [] : [];
         const activeRun = a.active_task ? await s.db.maybe(`SELECT r.model_override,r.model_switches,COALESCE(g.brain_override,a.brain) AS brain
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
-        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
+        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
             model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun,
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
@@ -75,7 +77,7 @@ function createPageData(ctx, day) {
         return s.tx(async () => {
             const rows = await s.db.many(`SELECT id,text,attachments FROM actor_day_messages
                 WHERE actor_id=$1 AND (task_id IS NULL OR (task_id=$2 AND in_prompt=false))
-                AND NOT (id=ANY($3::text[])) ORDER BY created_at LIMIT 20 FOR UPDATE`, [r.actor_id,taskId,seen]);
+                AND NOT (id=ANY($3::text[])) ORDER BY created_at, id LIMIT 20 FOR UPDATE`, [r.actor_id,taskId,seen]);
             if (rows.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2 WHERE id=ANY($1)', [rows.map(m=>m.id),taskId]);
             return rows;
         });

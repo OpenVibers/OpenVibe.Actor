@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — what you told your Actor, in the order it reads it (plan 55)
+
+- **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
+  numbered in the order its next step reads it, each with a Remove button (`DELETE /api/v1/me/actor/messages/:id`).
+  Only an unread message can be removed: one a run has read answers 409 `actor.day.message_read`, a second press or
+  someone else's id 404. A message removed while a run is starting never reaches it (the start locks and re-checks
+  the messages it read, and tries again on the next tick). Test: `test/actor-you-queue.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
