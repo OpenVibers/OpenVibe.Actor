@@ -1,0 +1,140 @@
+'use strict';
+// Plan 126 (live): a sub-agent's steps show while it works, and a task stopped in the middle of one keeps what it did.
+//   - the delegate's row goes up when the sub-agent starts, and the loop knows its steps as they happen;
+//   - the owner's running card shows them under that row, marked so the page reads the card again; a reader never;
+//   - stopped half way, its result is written before the run ends: "stopped", with the steps it took so far.
+//   node test/subagent-live-steps.test.js
+const assert = require('assert');
+const { boot, check, done } = require('./helpers/boot');
+const store = require('../server/tasks/store');
+const { createLoop } = require('../server/runtime/loop');
+const configLib = require('../server/config');
+
+const TASK = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
+const ROW = /<li class="ovt-w-[a-z]+[^"]*"[^>]*>[\s\S]*?<\/li>/g;
+
+let seq = 0;
+const call = (name, args) => ({ id: `c${++seq}`, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+const reply = ({ text = '', tools = [] } = {}) => ({
+    message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) },
+    text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake',
+});
+const isChild = (req) => String((req.messages[0] || {}).content || '').includes('You are a sub-agent');
+
+/** A "best" run whose sub-agent looks one thing up, then waits on a second read until the task is stopped. */
+function stoppable() {
+    let childTurn = 0;
+    let parentTurn = 0;
+    let reached;
+    const waiting = new Promise((resolve) => { reached = resolve; });
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
+            if (isChild(req)) return reply(childTurn++ === 0 ? { tools: [call('lookup', { query: 'B price' })] } : { tools: [call('fetch', { query: 'B shop' })] });
+            return reply(parentTurn++ === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' });
+        },
+    };
+    const registry = {
+        definitions: () => ['lookup', 'fetch'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        run: async (name, input, ctx) => {
+            if (name === 'lookup') return { text: '42', data: null, sources: [] };
+            reached();
+            await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+            throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        },
+    };
+    const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+    const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
+    const ac = new AbortController();
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best', signal: ac.signal,
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { loop, ac, events, run, waiting };
+}
+
+(async () => {
+    await check('the loop knows a sub-agent\'s steps while it works, and its row is up before it ends', async () => {
+        const r = stoppable();
+        await r.waiting;
+        const now = r.loop.workingSubAgents(TASK);
+        assert.strictEqual(now.length, 1, JSON.stringify(now));
+        assert.strictEqual(now[0].goal, 'Price of B');
+        assert.ok(now[0].call_id, 'it names its delegate call');
+        assert.deepStrictEqual(now[0].steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]], 'one done, one still running');
+        const row = r.events.filter((e) => e.tool === 'delegate');
+        assert.deepStrictEqual(row.map((e) => e.step), ['tool_call'], 'the delegate row is up, with no result yet');
+        assert.strictEqual(row[0].call_id, now[0].call_id);
+        r.ac.abort('cancelled');
+        await r.run.catch(() => null);
+        assert.deepStrictEqual(r.loop.workingSubAgents(TASK), [], 'gone once it ends');
+    });
+
+    await check('stopped in the middle of a sub-agent: its result says so and keeps the steps it took', async () => {
+        const r = stoppable();
+        await r.waiting;
+        r.ac.abort('cancelled');
+        await r.run.then(() => null, () => null);
+        const row = r.events.filter((e) => e.tool === 'delegate');
+        assert.deepStrictEqual(row.map((e) => e.step), ['tool_call', 'tool_result'], 'written before the run ended');
+        const res = row[1];
+        assert.strictEqual(res.call_id, row[0].call_id, 'on its own call');
+        assert.strictEqual(res.is_error, true);
+        assert.strictEqual(res.text, 'Sub-agent: stopped before it finished.');
+        assert.deepStrictEqual(res.sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]], 'the done step and the one cut off, never a success');
+        assert.ok(!JSON.stringify(res).includes('42'), 'never a tool\'s output');
+    });
+
+    const t = await boot();
+    const kim = t.network.addUser('kim');
+    const bo = t.network.addUser('bo');
+    const s = t.ctx.s;
+    const share = (pathname, o = {}) => t.get(pathname, { ...o, headers: { 'x-requested-with': 'ov-share', ...(o.headers || {}) } });
+    const realWorking = t.ctx.loop.workingSubAgents;
+    try {
+        const id = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Compare the price of A and B' }, headers: SAME })).json().id;
+        await t.waitFor(id);
+        await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'delegate', call_id: 'd7', input: 'Price of B' });
+        await store.updateTask(s, id, { state: 'running' });
+        t.ctx.loop.workingSubAgents = (taskId) => (taskId === id ? [{ call_id: 'd7', goal: 'Price of B', steps: {
+            list: [{ title: 'Searched the web for B price', full: 'Searched the web for B price', ok: true }, { title: 'Read shop.example', full: 'Read shop.example', ok: null }], before: 2 } }] : []);
+
+        await check('the owner\'s running card shows the sub-agent\'s newest steps under its row, as they happen', async () => {
+            const card = (await t.get(`/chat/turn/${id}`, { as: kim })).text;
+            const rows = card.match(ROW) || [];
+            const at = rows.findIndex((r) => /Price of B/.test(r));
+            assert.ok(at >= 0, card);
+            assert.match(rows[at + 1], /data-ct-sub-live[\s\S]*2 earlier steps by the sub-agent/);
+            assert.match(rows[at + 2], /^<li class="ovt-w-tool is-ok" data-ct-sub-live>[\s\S]*Searched the web for B price/);
+            assert.match(rows[at + 3], /^<li class="ovt-w-tool is-run" data-ct-sub-live>[\s\S]*Read shop\.example[\s\S]*ovt-dot/);
+            assert.match(rows[at + 3], /<span class="ovt-sr">Working on it\. Read shop\.example<\/span>/);
+            assert.match(card, /data-ovt-live>Using Sub-agent: Read shop\.example…/, 'the live line names the step in hand');
+        });
+
+        await check('a reader of the shared task never gets them', async () => {
+            const first = await share(`/api/v1/run/${encodeURIComponent(id)}/share`, { as: kim });
+            assert.strictEqual(first.status, 200, first.text);
+            const saved = await share(`/api/v1/run/${encodeURIComponent(id)}/share`, { as: kim, method: 'PUT', json: { audience: 'link' }, headers: { 'if-match': first.headers.get('etag') } });
+            assert.strictEqual(saved.status, 200, saved.text);
+            const card = (await t.get(`/chat/turn/${id}`, { as: bo })).text;
+            assert.ok(!card.includes('Read shop.example') && !card.includes('data-ct-sub-live'), card);
+        });
+
+        await check('once it ends the live rows go, and the stored result is what shows', async () => {
+            t.ctx.loop.workingSubAgents = () => [];
+            await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'delegate', call_id: 'd7', is_error: true, text: 'Sub-agent: stopped before it finished.',
+                sub_steps: { list: [{ title: 'Searched the web for B price', ok: true }, { title: 'Read shop.example', ok: null }], more: 0 } });
+            await store.updateTask(s, id, { state: 'cancelled' });
+            const page = (await t.get(`/chat/${id}`, { as: kim })).text;
+            assert.ok(!page.includes('data-ct-sub-live'));
+            assert.match(page, /Sub-agent: stopped before it finished\./);
+            assert.match(page, /Searched the web for B price[\s\S]*Read shop\.example/, 'the steps it took before the stop stay');
+        });
+    } finally {
+        t.ctx.loop.workingSubAgents = realWorking;
+        await t.close();
+    }
+    done();
+})();

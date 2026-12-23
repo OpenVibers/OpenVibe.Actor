@@ -650,6 +650,11 @@
             streams.push(src);
             var timer = 0;
             function soon() { if (timer) return; timer = setTimeout(function () { timer = 0; refresh(turn); }, 450); }
+            // A sub-agent at work writes no event until it ends (plan 126): while its rows show, the card is read again.
+            var subPoll = setInterval(function () {
+                if (!turn.isConnected || !turn.hasAttribute('data-open')) { clearInterval(subPoll); return; }
+                if (!document.hidden && turn.querySelector('[data-ct-sub-live]')) soon();
+            }, 2000);
             src.addEventListener('output', function (m) {
                 try {
                     var e = JSON.parse(m.data);

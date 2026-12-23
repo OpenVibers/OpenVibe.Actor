@@ -136,6 +136,36 @@ function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
             if (hit) hit.ok = !e.is_error;
         },
         steps: () => ({ list: calls.slice(0, max).map((c) => ({ title: c.title, full: c.full, ok: c.ok })), more: Math.max(0, calls.length - max) }),
+        // While it still works (plan 126, live): its newest steps, and how many came before them.
+        recent: (n = 4) => ({ list: calls.slice(-n).map((c) => ({ title: c.title, full: c.full, ok: c.ok })), before: Math.max(0, calls.length - n) }),
+    };
+}
+
+/**
+ * The sub-agents working right now, per task (plan 126, live): the loop opens one when a child starts and closes it when
+ * the child ends, however it ends. Kept in memory only, in the process that runs the task: the owner's open run card
+ * reads it to show the child's steps as they happen. What a child did is stored once, on its delegate result
+ * (sub_steps), also when it was stopped half way.
+ */
+function liveBoard() {
+    const tasks = new Map();   // task id → Map(call id → { goal, rec })
+    return {
+        open(taskId, callId, goal, rec) {
+            if (!taskId || !callId) return;
+            if (!tasks.has(taskId)) tasks.set(taskId, new Map());
+            tasks.get(taskId).set(String(callId), { goal: String(goal || ''), rec });
+        },
+        close(taskId, callId) {
+            const m = tasks.get(taskId);
+            if (!m) return;
+            m.delete(String(callId));
+            if (!m.size) tasks.delete(taskId);
+        },
+        /** → [{ call_id, goal, steps: { list, before } }] in the order they started; [] when none works. */
+        list(taskId, n = 4) {
+            const m = tasks.get(taskId);
+            return m ? [...m.entries()].map(([id, x]) => ({ call_id: id, goal: x.goal, steps: x.rec.recent(n) })) : [];
+        },
     };
 }
 
@@ -168,4 +198,4 @@ function stepStatus(ok) {
     return ok === true ? 'Done.' : ok === false ? 'Failed.' : 'No result was recorded for this step.';
 }
 
-module.exports = { childContext, narrowTools, assertWithinParent, SCOPE_RANK, stepRecorder, reportText, subSteps, stepStatus, MAX_STEPS_SHOWN };
+module.exports = { childContext, narrowTools, assertWithinParent, SCOPE_RANK, stepRecorder, liveBoard, reportText, subSteps, stepStatus, MAX_STEPS_SHOWN };
