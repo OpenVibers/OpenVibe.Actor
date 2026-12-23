@@ -9,6 +9,15 @@
   says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link. Migration
   `0092_device_answer_revoke.sql` adds `answer_revoked_at`.
 
+## Unreleased — an error on /you stands by what failed (plan 55)
+
+- **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
+  notice at the top of the page: a message that could not be sent in the docked composer's own note line (the words
+  stay in the box), a failed Pause or rename under the status bar, a goal that could not be saved inside its sheet
+  (scrolled into sight), and a failed button, switch or screen action under its row. One error at a time; the next
+  action clears it, and the page's 15-second refresh leaves a section that shows one alone. The top notice keeps the
+  short "done" lines. Browser test: `test/actor-you-errors-chrome.test.js` (390 and 1280, dark and light).
+
 ## Unreleased — room for the answer after the reasoning (plan 258)
 
 - **No empty answers from reasoning:** a model call Actor makes straight to a provider whose reasoning spent its whole
