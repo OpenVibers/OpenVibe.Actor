@@ -128,6 +128,14 @@ test('a changed active scroller keeps focus without waiting for the optional Sha
     assert.equal(card.answer.getAttribute('tabindex'), '-1');
 });
 
+test('a focused scroller whose answer gains a link keeps focus on the scroller', async () => {
+    // Shared stops marking a box that holds a link, so the new answer has no tab stop of its own.
+    const { active, card } = await poll({ active: 'answer', links: [], nextLinks: [report] });
+    assert.equal(active, card.answer);
+    assert.equal(card.answer.getAttribute('tabindex'), '-1');
+    assert.deepEqual(active.focusOptions, { preventScroll: true });
+});
+
 test('a changed active scroller keeps its normal tab stop when Shared marks it', async () => {
     const { active, card } = await poll({ active: 'answer', links: [] });
     assert.equal(active, card.answer);

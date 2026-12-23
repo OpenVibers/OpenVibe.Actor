@@ -254,6 +254,10 @@ function workingPage(served) {
 
                 responsePage = pages.linked;
                 await page.waitForFunction(() => document.querySelector('.cmp-sides > *').dataset.cmpRev === 'bbbbbbbbbbbbbbbb');
+                // The focused scroller's answer gained a link: the keyboard stays on that answer, not on the body.
+                assert.deepStrictEqual(await focusState(),
+                    { siblingSame: true, top: SCROLL, scrollerFocused: true, linkFocused: false, rails: 1 },
+                    `${name}: an answer that gains a link keeps its scroll and the scroller's focus`);
                 await page.evaluate((y) => {
                     const answer = document.querySelector('.cmp-sides > * .cmp-answer');
                     answer.scrollTop = y;
