@@ -33,7 +33,8 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
-const { NAME: TOOL_DETAILS } = require('./tool-details');
+const toolDetails = require('./tool-details');
+const TOOL_DETAILS = toolDetails.NAME;
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -316,7 +317,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * hidden list is kept off the checkpoint (non-enumerable): a resume builds it again from what is offered.
      */
     function applyCodeMode(state, ctx, defs) {
-        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && !isActing(t.function.name, ctx));
+        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && t.function.name !== TOOL_DETAILS && !isActing(t.function.name, ctx));
         if (reads.length < 2) return false;
         Object.defineProperty(state, 'codeTools', { value: reads, enumerable: false, writable: true, configurable: true });
         state.tools = defs.filter((t) => !reads.includes(t)).concat([CODE_MODE.SEARCH_DEF, CODE_MODE.CODE_DEF]);
@@ -652,6 +653,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 return { text: JSON.stringify(found.length ? { tools: found } : { tools: [], note: 'nothing matches: try other words' }), sources: [], data: null };
             }
             if (p.name === CODE_MODE.CODE_DEF.function.name) return runScript(state, ctx, p);
+            // tool_details (plan 255) describes only a tool this run offers: its lane, its turn's allow-list, its pick.
+            if (p.name === TOOL_DETAILS && state.allow) {
+                const want = String((p.args && p.args.tool) || '').trim();
+                if (!state.allow.has(want) && !(state.codeTools || []).some((d) => d.function.name === want)) {
+                    return { text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), data: null, sources: [], isError: true };
+                }
+            }
             const startedAt = now();
             try {
                 const out = await registry.run(p.name, p.args, ctx);
@@ -985,9 +993,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Never wider than the parent: its offered tools, narrowed by the call, and never `delegate` (depth 1).
         // A child never gets an acting tool (stage V2-9): it has no checkpoint of its own, so a crash inside it could
         // repeat the action without the person's card. The parent keeps its acting tools and is the one that acts.
-        const tools = parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
+        const tools = settleDetails(parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
             && (!want || want.has(t.function.name))
-            && !isActing(t.function.name, ctx));
+            && !isActing(t.function.name, ctx)), ctx);
         const share = config.loop && config.loop.subAgentShare != null ? config.loop.subAgentShare : 0.25;
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
         const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
@@ -1062,6 +1070,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (dynamic) return dynamic.acts === true;
         const tool = typeof registry.get === 'function' ? registry.get(name) : null;
         return Boolean(tool && tool.acts === true);
+    }
+
+    /**
+     * Plan 255: a computer tool's short entry only travels with tool_details. A list narrowed to computer tools without it
+     * (a product turn's allow-list, a checkpoint saved before the switch, a sub-agent's pick) gets their full schemas
+     * back, and tool_details is never offered without a computer tool beside it (a day lane with none).
+     */
+    function settleDetails(defs, ctx) {
+        if (!toolDetails.compactOn(ctx) || typeof registry.get !== 'function') return defs;
+        const desk = (d) => Boolean(d && d.function && toolDetails.isDeskTool(d.function.name) && registry.get(d.function.name));
+        const hasDetails = defs.some((d) => d && d.function && d.function.name === TOOL_DETAILS);
+        const hasDesk = defs.some(desk);
+        if (hasDetails && !hasDesk) return defs.filter((d) => !(d && d.function && d.function.name === TOOL_DETAILS));
+        if (hasDetails || !hasDesk) return defs;
+        return defs.map((d) => {
+            if (!desk(d)) return d;
+            const t = registry.get(d.function.name);
+            return { type: 'function', function: { name: t.name, description: t.description, parameters: t.input } };
+        });
     }
 
     /** One line for an acting card: the tool input with credential-shaped fields and tokens removed. */
@@ -1268,13 +1295,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let names = savedNames.filter((name) => byName.has(name) && (allowedNames.size ? allowedNames.has(name) : true));
         if (mode !== 'best') names = names.filter((name) => name !== DELEGATE.function.name);
         if (fork && fork.change && fork.change.kind === 'tool') names = names.filter((name) => name !== fork.change.tool);
-        state.tools = names.map((name) => byName.get(name));
+        state.tools = settleDetails(names.map((name) => byName.get(name)), ctx);
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
-        if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx))));
+        if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.some((t) => t.function.name === d.function.name) && !isActing(d.function.name, ctx))));
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
@@ -1490,6 +1517,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.allow = new Set(state.tools.map((t) => t.function.name));
                 if (unknown.length) await emit({ step: 'plan', text: `The caller allowed ${unknown.length === 1 ? 'a tool' : 'tools'} this run does not offer (${unknown.slice(0, 8).join(', ')}): it runs without ${unknown.length === 1 ? 'it' : 'them'}.` });
             }
+            state.tools = settleDetails(state.tools, ctx);
+            state.allow = new Set(state.tools.map((t) => t.function.name));
             // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only, and not on a
             // product turn that named its tools (the caller's allow-list is never widened).
             if (!allowedTools && !(config.loop && config.loop.workList === false)) {

@@ -103,6 +103,91 @@ const details = async (tool, o = {}) => {
         assert.strictEqual((await details('computer_run', { requester: null })).out.isError, true, 'no signed-in person, no computer tools');
     });
 
+    // The loop's own narrowing (a product turn's allow-list, a day lane, a checkpoint, a sub-agent, code mode): a short
+    // computer entry never reaches the model without tool_details beside it, and tool_details describes only what is offered.
+    const { createLoop } = require('../server/runtime/loop');
+    const checkpointState = require('../server/runtime/checkpoint-state');
+    const call = (name, args, id = `c${Math.random().toString(16).slice(2)}`) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+    const reply = ({ text = '', tools = [] } = {}) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake' });
+    const loopWith = (script) => {
+        const chats = [];
+        let n = 0;
+        const fake = {
+            chats,
+            resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+            async chat(req) {
+                chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
+                if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: ['a', 'b'], derive: [] }, assumptions: [], steps: [{ goal: 'Do it' }, { goal: 'Answer' }] }) });
+                return reply(script(req, n++));
+            },
+        };
+        const cfg = configLib.load({ ...env, ACTOR_DESK_TOOLS_COMPACT: '1', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+        const events = [];
+        const loop = createLoop({ config: cfg, models: fake, registry: reg, log: { warn() {}, log() {} } });
+        const args = (extra = {}) => ({ task: 'Look at my computer and answer', requester: person, taskId: 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ', mode: 'balanced', emit: async (e) => events.push(e), meter: async () => {}, budgetLeft: () => 1, ...extra });
+        return { loop, chats, events, args };
+    };
+    const offeredIn = (chats) => chats.filter((c) => c.tier !== 'fast' && Array.isArray(c.tools));
+    const fnOf = (chat, name) => (chat.tools.find((t) => t.function.name === name) || {}).function || null;
+    // A tool's answer as the model got it (the loop wraps it as evidence: { evidence, tool, result }).
+    const toolAnswer = (chats, id) => {
+        const got = JSON.parse(chats.flatMap((c) => c.messages).find((m) => m.tool_call_id === id).content);
+        return typeof got.result === 'string' ? JSON.parse(got.result) : got;
+    };
+
+    await ok('a product turn that names a computer tool but not tool_details gets that tool\'s full schema, never a short line it cannot load', async () => {
+        const m = loopWith(() => ({ text: 'Done.' }));
+        await m.loop.run(m.args({ allowedTools: ['computer_browser', 'search_web'] }));
+        const first = offeredIn(m.chats)[0];
+        assert.deepStrictEqual(fnOf(first, 'computer_browser').parameters, reg.get('computer_browser').input);
+        assert.ok(!fnOf(first, 'tool_details'), 'the caller\'s allow-list is not widened');
+        const named = loopWith(() => ({ text: 'Done.' }));
+        await named.loop.run(named.args({ allowedTools: ['computer_browser', 'tool_details'] }));
+        const short = fnOf(offeredIn(named.chats)[0], 'computer_browser');
+        assert.match(short.description, /Call tool_details first/);
+        assert.ok(fnOf(offeredIn(named.chats)[0], 'tool_details'), 'a turn that names tool_details keeps the short line');
+    });
+
+    await ok('a day lane with no computer tool is not offered tool_details, and a lane\'s tool_details refuses a tool the lane leaves out', async () => {
+        const day = (lane) => ({ run: async () => ({ lane }), lanes: require('../server/day/lanes').LANES, retainDesk: async () => false, guardTool: async () => ({ approved: false, text: 'held', isError: true }) });
+        const brief = loopWith(() => ({ text: 'Your brief.' }));
+        await brief.loop.run(brief.args({ day: day('brief_me') }));
+        assert.ok(offeredIn(brief.chats).every((c) => !fnOf(c, 'tool_details') && !c.tools.some((t) => /^computer_/.test(t.function.name))));
+        const work = loopWith((req, n) => (n === 0 ? { tools: [call('tool_details', { tool: 'computer_page_check' }, 'pc'), call('tool_details', { tool: 'computer_browser' }, 'br')] } : { text: 'Done.' }));
+        await work.loop.run(work.args({ day: day('find_work') }));
+        assert.ok(!fnOf(offeredIn(work.chats)[0], 'computer_page_check'), 'the lane does not offer it');
+        assert.match(toolAnswer(work.chats, 'pc').error, /not one of the computer tools offered/);
+        assert.deepStrictEqual(toolAnswer(work.chats, 'br').input, reg.get('computer_browser').input);
+    });
+
+    await ok('a checkpoint saved before the switch was on resumes with full computer schemas', async () => {
+        const m = loopWith(() => ({ text: 'Done.' }));
+        const saved = checkpointState.snapshot({
+            task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(['computer_browser', 'search_web']),
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+        });
+        await m.loop.run(m.args({ resume: { state: saved } }));
+        const first = offeredIn(m.chats)[0];
+        assert.deepStrictEqual(fnOf(first, 'computer_browser').parameters, reg.get('computer_browser').input);
+        assert.ok(!fnOf(first, 'tool_details'), 'the checkpoint\'s allow-list is not widened');
+    });
+
+    await ok('a sub-agent handed only a computer tool gets its full schema', async () => {
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('delegate', { goal: 'Read the notes file', tools: ['computer_read'] }, 'd1')] } : { text: 'Done.' }));
+        await m.loop.run(m.args({ mode: 'best' }));
+        const child = offeredIn(m.chats).find((c) => c.tools.length && c.tools.every((t) => t.function.name !== 'delegate') && fnOf(c, 'computer_read'));
+        assert.ok(child, 'the sub-agent was asked');
+        assert.deepStrictEqual(fnOf(child, 'computer_read').parameters, reg.get('computer_read').input);
+    });
+
+    await ok('code mode keeps tool_details a direct tool beside the computer tools that act', async () => {
+        const m = loopWith(() => ({ text: 'Done.' }));
+        await m.loop.run(m.args({ codeMode: true }));
+        const first = offeredIn(m.chats)[0];
+        assert.match(fnOf(first, 'computer_browser').description, /Call tool_details first/);
+        assert.ok(fnOf(first, 'tool_details'), 'the tool the short line names can be called');
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();
