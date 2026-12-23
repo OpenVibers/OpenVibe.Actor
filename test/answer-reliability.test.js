@@ -76,6 +76,37 @@ const EVIDENCE = [{ id: 'E1', tool: 'read_page', input: { url: 'https://a.exampl
             assert.ok(!line.includes('<svg') && !/Checked by/.test(line), 'never a green "Checked by None"');
         });
 
+        await check('a checker that could not run: How it went has no green dot and no "passed" for its check', async () => {
+            // The server-drawn attempts (a page without scripts, and the first paint): the check item's dot and the
+            // attempt's badge said "passed" for a "Not checked" step, beside the muted "Not checked" line above it.
+            t.providers.state.checkerDown = 'deepseek';
+            t.providers.state.script = [{ content: 'A simple answer with no live facts.' }];
+            try {
+                const id = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Say hello' }, headers: SAME })).json().id;
+                await t.waitFor(id);
+                const task = (await t.get(`/api/v1/tasks/${id}`, { as: kim })).json();
+                assert.strictEqual(task.result.checked, false, JSON.stringify(task.result.checked));
+                const page = (await t.get(`/tasks/${id}`, { as: kim })).text;
+                const attempts = (page.match(/<div class="attempts" id="attempts">[\s\S]*?<\/div>/) || [''])[0];
+                const item = (attempts.match(/<li class="tl-item[^"]*"><span class="tl-k">Check<\/span><span class="tl-v">Not checked[\s\S]*?<\/li>/) || [''])[0];
+                assert.ok(item, attempts);
+                assert.ok(!/tl-ok|tl-err/.test(item), `a not-checked step is neither passed nor failed: ${item}`);
+                assert.ok(!attempts.includes('>passed<'), `no "passed" badge: ${attempts}`);
+                assert.ok(attempts.includes('>not checked<'), `the badge says it was not checked: ${attempts}`);
+            } finally { t.providers.state.checkerDown = null; }
+            // The same rule for the page's own script (js/task.js draws live checks with it when the shared session is not there).
+            const { checkOutcome } = require('../public/js/task-events');
+            assert.deepStrictEqual([
+                checkOutcome({ step: 'check', text: 'Not checked: deepseek gave no verdict. The answer is shown as it was written.' }),
+                checkOutcome({ step: 'check', text: 'Check failed by openai: wrong price', is_error: true }),
+                checkOutcome({ step: 'check', text: 'Checked by deepseek: ok' }),
+            ], ['unchecked', 'failed', 'passed']);
+            // A passed check keeps its green dot and badge.
+            const ok = (await t.get(`/tasks/${created.id}`, { as: kim })).text;
+            const okAttempts = (ok.match(/<div class="attempts" id="attempts">[\s\S]*?<\/div>/) || [''])[0];
+            assert.ok(/<li class="tl-item tl-ok"><span class="tl-k">Check<\/span>/.test(okAttempts) && okAttempts.includes('>passed<'), okAttempts);
+        });
+
         await check('the compare page counts claims only for the run whose check had tool results', async () => {
             t.providers.state.script = [{ content: 'B is cheapest.' }];
             const other = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Which offer is cheapest, again?' }, headers: SAME })).json();

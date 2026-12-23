@@ -1415,12 +1415,14 @@ ${list.map((c) => html`<div class="ct-item"><p class="ct-claim">${c.claim}</p>
 
     function attemptBlock(a, i) {
         const agent = catalog.byId(a.agent);
-        const outcomeBadge = a.check ? (a.check.is_error ? badge('answer refused', 'bad') : badge('passed', 'ok')) : a.stopped ? badge('stopped', 'warn') : '';
+        // Plan 258: a "Not checked" step (the checker could not run) is neither passed nor refused: no green dot, no "passed".
+        const outcome = a.check ? taskEvents.checkOutcome(a.check) : null;
+        const outcomeBadge = outcome === 'failed' ? badge('answer refused', 'bad') : outcome === 'unchecked' ? badge('not checked') : outcome ? badge('passed', 'ok') : a.stopped ? badge('stopped', 'warn') : '';
         return html`<section class="attempt" data-agent="${a.agent}">
 <header class="attempt-head"><span class="attempt-n">${i + 1}</span><b>${agent ? agent.name : a.agent}</b>${outcomeBadge}</header>
 <ol class="tl">${a.steps.map(stepItem)}
 ${a.stopped ? html`<li class="tl-item tl-err"><span class="tl-k">Stopped</span><span class="tl-v">${a.stopped}</span></li>` : ''}
-${a.check ? html`<li class="tl-item ${a.check.is_error ? 'tl-err' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
+${a.check ? html`<li class="tl-item ${outcome === 'failed' ? 'tl-err' : outcome === 'unchecked' ? 'tl-unchecked' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
 </ol>
 ${a.refused ? html`<details class="refused"><summary>See the answer that didn't pass</summary><div class="prose">${raw(markdown(a.refused, { headingOffset: 3 }))}</div></details>` : ''}
 </section>`;
