@@ -10,7 +10,9 @@
  * agents/levels.js and agents/actions.js): the registry calls requestApproval with this tool's act and category
  * before run(), so nothing reaches Codes until the person approves. Starting Codes is also one node on the
  * assignment tree; its node ends only when the Codes task is known to have ended, and the answer's data.handoff links
- * the node to the Codes task (state 'unknown' when Codes never confirmed where it stands).
+ * the node to the Codes task (state 'unknown' when Codes never confirmed where it stands). A Codes task that ended
+ * without its work answers a step that is not ok, with its end in data.handoff (a task cancelled on the machine closes
+ * its node cancelled, never failed).
  */
 
 const { createCodes, repoIn } = require('../../agents/codes');
@@ -58,8 +60,10 @@ module.exports = {
         } catch (err) {
             await close(nodeState(err && err.handoff, 'failed'));
             if (err && err.handoff) err.handoff = linked(err.handoff);
-            // Not known whether Codes took it: the step answers the open, linked hand-off rather than a bare failure.
-            if (err && err.handoff && err.handoff.state === 'unknown' && !(ctx.signal && ctx.signal.aborted)) {
+            // Not known whether Codes took it, or a task Codes took and ended without its work (failed, expired, cancelled
+            // on the machine): the step answers the linked hand-off rather than a bare failure, so the run (and the engine
+            // after it) knows where the Codes task stands. A Stop still throws, with its link on the error.
+            if (err && err.handoff && !(ctx.signal && ctx.signal.aborted)) {
                 return { text: JSON.stringify({ error: String(err.message || '').slice(0, 300), handoff: err.handoff }), isError: true, data: { handoff: err.handoff }, sources: [{ url: err.handoff.url }] };
             }
             throw err;

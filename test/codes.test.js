@@ -405,6 +405,71 @@ const run = (codes, extra = {}) => {
         assert.deepStrictEqual(c.closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', 'succeeded']]);
     });
 
+    await check('a task that ended without its work carries its end: cancelled, failed, expired and unfinished all link the Codes task', async () => {
+        const page = `https://openvibe.codes/run/tasks/${TASK}`;
+        const endOf = async (fetchImpl, extra = {}) => {
+            const err = await run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), extra).then(() => null, (e) => e);
+            assert.ok(err, 'it throws');
+            assert.strictEqual(err.code === 'actor.agent.failed' || err.code === 'actor.agent.unavailable', true, err.code);
+            return err.handoff;
+        };
+        for (const state of ['cancelled', 'failed', 'expired']) {
+            assert.deepStrictEqual(await endOf(fakeCodes({ states: [{ state, error: 'stopped on the machine' }] }).fetchImpl), { state, task_id: TASK, url: page }, state);
+        }
+        // Codes said succeeded, but the agents did not finish the work: a failed hand-off, never a finished one.
+        const unfinished = fakeCodes();
+        const notOk = async (url, init = {}) => (new URL(url).pathname === `/api/v1/tasks/${TASK}`
+            ? Response.json({ id: TASK, state: 'succeeded', url: page, result: { ok: false, error: 'tests still fail' } })
+            : unfinished.fetchImpl(url, init));
+        assert.deepStrictEqual(await endOf(notOk), { state: 'failed', task_id: TASK, url: page });
+        // The harness the machine cannot run says how to set it up, and still links the task that ended.
+        assert.deepStrictEqual(await endOf(fakeCodes({ states: [{ state: 'failed', error: 'muse is not available here' }] }).fetchImpl, { agent: 'muse' }), { state: 'failed', task_id: TASK, url: page });
+    });
+
+    await check('a Stop given before anything was sent makes nothing: no scratch repository, no start', async () => {
+        const f = fakeCodes();
+        const made = [];
+        const fetchImpl = async (url, init = {}) => {
+            if (new URL(url).hostname === 'git.test') { made.push(url); return Response.json({}, { status: 500 }); }
+            return f.fetchImpl(url, init);
+        };
+        const codes = createCodes({ config: { ...config, services: { ...config.services, gitUrl: 'http://git.test' } }, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 });
+        const ac = new AbortController();
+        ac.abort('cancelled');
+        const err = await codes.adapter({ task: 'Write a small unittest example in Python', requester: `user:${ME}`, taskId: TASK, signal: ac.signal, emit: async () => {} }).then(() => null, (e) => e);
+        assert.strictEqual(err && err.code, 'actor.task.cancelled');
+        assert.deepStrictEqual(err.handoff, { state: 'cancelled', task_id: null, url: 'https://openvibe.codes/run' });
+        assert.deepStrictEqual(made, [], 'no repository is made for work the person already stopped');
+        assert.deepStrictEqual(f.calls.filter((c) => c.path.startsWith('/api/v1/')), [], 'nothing reaches Codes');
+    });
+
+    await check('codes_task: a task cancelled on the machine closes its node cancelled and answers its link; a failed one, failed', async () => {
+        // The tool builds its own adapter; this one waits on nothing (no real poll interval).
+        const codesTask = (() => {
+            const agents = require('../server/agents/codes');
+            const real = agents.createCodes;
+            const file = require.resolve('../server/runtime/tools/codes_task');
+            delete require.cache[file];
+            agents.createCodes = (o) => real({ ...o, tokens, pollMs: 0, sleep: async () => {} });
+            try { return require(file); } finally { agents.createCodes = real; delete require.cache[file]; }
+        })();
+        const page = `https://openvibe.codes/run/tasks/${TASK}`;
+        const runTool = async (state) => {
+            const closed = [];
+            const ctx = {
+                config: { ...config }, fetch: fakeCodes({ states: [{ state, error: `${state} on the machine` }] }).fetchImpl, requester: `user:${ME}`, taskId: TASK, emit: async () => {},
+                assign: async () => ({ id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' }), closeAssignment: async (id, s) => { closed.push([id, s]); },
+            };
+            return { out: await codesTask.run({ instruction: 'Add a line to the README.', repo: 'https://github.com/octocat/Hello-World' }, ctx), closed };
+        };
+        for (const [state, node] of [['cancelled', 'cancelled'], ['failed', 'failed'], ['expired', 'failed']]) {
+            const { out, closed } = await runTool(state);
+            assert.strictEqual(out.isError, true, state);
+            assert.deepStrictEqual(closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', node]], state);
+            assert.deepStrictEqual(out.data.handoff, { state, task_id: TASK, url: page, assignment_id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' }, state);
+        }
+    });
+
     await check('a named harness rides to Codes; a bad name is refused here', async () => {
         const codes = fakeCodes();
         await run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { agent: 'muse' });

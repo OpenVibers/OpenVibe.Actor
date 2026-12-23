@@ -40,10 +40,12 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
     });
 
     // The one loop (production: ACTOR_UNIFIED_CODE_RUNS on): codes_task's data.handoff in the run's ledger.
-    let handoff = null, stepOk = true;
+    let handoff = null, stepOk = true, runThrows = null, reviseWaits = null, runSignal = null;
     const notices = [];
     const loop = {
-        async run() {
+        async run({ signal }) {
+            runSignal = signal;
+            if (runThrows) throw runThrows;
             const items = handoff ? [{ id: 'E1', tool: 'codes_task', text: 'Your machine is working on it.', data: { sources: [PAGE], model: 'openvibe-codes', handoff } }] : [];
             return {
                 text: handoff ? 'I handed it to your machine. [E1]' : 'Done on your machine.',
@@ -53,6 +55,15 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             };
         },
         async close() {},
+        // A failed check's escalation finds no rung; a revision changes nothing, or (reviseWaits) waits for the Stop and
+        // then throws a fresh error, as a model call cut by the Stop does.
+        async escalate() { return null; },
+        async revise(prev) {
+            if (!reviseWaits) return prev;
+            reviseWaits();
+            await new Promise((resolve) => (runSignal.aborted ? resolve() : runSignal.addEventListener('abort', resolve, { once: true })));
+            throw new Error('This operation was aborted');
+        },
     };
     const t = await boot({ loop, notifier: { taskEnded: async (n) => { notices.push(n); }, needsYou: async () => {} } });
     try {
@@ -108,6 +119,57 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 const row = await start('Fix the types in https://github.com/octocat/Hello-World');
                 assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.codes.not_run'], 'no hand-off at all: Codes never took it, as before');
             } finally { stepOk = true; }
+        });
+
+        await check('on the one loop, a Codes task cancelled on the machine ends cancelled with its link, never "did not run"', async () => {
+            handoff = { state: 'cancelled', task_id: CODES_TASK, url: PAGE };
+            stepOk = false;
+            try {
+                const row = await start('Fix the build in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+                assert.notStrictEqual(row.error_code, 'actor.codes.not_run');
+                assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'cancelled', task_id: CODES_TASK, url: PAGE, stop: true });
+                const api = (await t.get(`/api/v1/tasks/${row.id}`, { as: person })).json();
+                assert.strictEqual(api.result.handoff.url, PAGE, 'the task API keeps the link');
+            } finally { stepOk = true; handoff = null; }
+        });
+
+        await check('on the one loop, an answer that fails its check still keeps the open Codes link: not finished, never "ungrounded"', async () => {
+            handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+            t.providers.state.checkOk = false;
+            try {
+                const row = await start('Fix the flaky test in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+                assert.notStrictEqual(row.error_code, 'actor.check.ungrounded');
+                assert.deepStrictEqual([row.result.unfinished, row.result.handoff.state, row.result.handoff.url], [true, 'running', PAGE]);
+                assert.strictEqual(row.result.checked, false);
+                assert.ok(!row.result.answer.includes('I handed it to your machine'), 'the refused answer is never delivered');
+                assert.match(row.result.answer, /failed its check/);
+            } finally { t.providers.state.checkOk = true; handoff = null; }
+        });
+
+        await check('on the one loop, a Stop during the check\'s revision keeps the open Codes link on the cancelled task', async () => {
+            handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+            t.providers.state.checkOk = false;
+            const revising = new Promise((resolve) => { reviseWaits = resolve; });
+            try {
+                const r = await t.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the docs build in https://github.com/octocat/Hello-World', level: 'full' } });
+                const id = r.json().id;
+                await revising;
+                assert.strictEqual((await t.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME })).status, 202);
+                const row = await t.waitFor(id, ['cancelled', 'failed', 'succeeded']);
+                assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+                assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE, stop: true }, 'still running as last known: never said stopped');
+            } finally { t.providers.state.checkOk = true; reviseWaits = null; handoff = null; }
+        });
+
+        await check('on the one loop, "Stop the task" after an interruption (no Stop signal) keeps the Codes link', async () => {
+            runThrows = Object.assign(new Error('the person stopped the task after it was interrupted mid-action'), { code: 'actor.task.cancelled', handoff: { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE } });
+            try {
+                const row = await start('Fix the release notes in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+                assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE, stop: true });
+            } finally { runThrows = null; }
         });
 
         await check('a Codes task that ended is shown as before', async () => {
@@ -206,6 +268,7 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                     unknownCalls++;
                     ranCodes();
                     const link = (state) => ({ state, task_id: state === 'unknown' ? null : CODES_TASK, url: state === 'unknown' ? 'https://openvibe.codes/run' : PAGE });
+                    if (mode === 'machine-cancelled') throw Object.assign(new Error(`The task was cancelled: stopped on the machine. ${PAGE}`), { code: 'actor.agent.failed', handoff: link('cancelled') });
                     if (mode === 'lost') throw Object.assign(new Error('It is not known whether your machine got the task: OpenVibe.Codes did not confirm it.'), { code: 'actor.agent.failed', handoff: link('unknown') });
                     await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true })));
                     throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: link(mode === 'cancelled' ? 'cancelled' : 'unknown') });
@@ -229,6 +292,16 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             assert.deepStrictEqual([unknownCalls, unknownChecks, otherAgent], [1, 0, 0], 'asked once, never checked, never handed to a second agent');
             const chat = await u.get(`/chat/${row.id}`, { as: person });
             assert.match(chat.text, /<b>Not finished\.<\/b> It is not known right now whether your machine finished it\./);
+        });
+        await check('a Codes task cancelled on the machine ends the task cancelled with its link: no second agent starts it again', async () => {
+            mode = 'machine-cancelled';
+            const before = [unknownCalls, otherAgent];
+            const res = await u.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the CHANGELOG in https://github.com/octocat/Hello-World', agent: 'codes', level: 'full' } });
+            assert.strictEqual(res.status, 201, res.text);
+            const row = await u.waitFor(res.json().id);
+            assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+            assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'cancelled', task_id: CODES_TASK, url: PAGE, stop: true });
+            assert.deepStrictEqual([unknownCalls - before[0], otherAgent - before[1]], [1, 0], 'asked once, never handed to a second agent');
         });
         for (const [state, label] of [['cancelled', 'confirmed'], ['unknown', 'unconfirmed']]) {
             await check(`a Stop ${label} by Codes leaves the cancelled task linked to the Codes task (state ${state})`, async () => {

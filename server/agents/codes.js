@@ -17,7 +17,9 @@
  * but the task itself then leaves it not known, and an unkeyed start is never asked twice. When the person cancels the
  * task, even while the start is in flight, the Codes task is cancelled too, and the stop is said as confirmed (Codes
  * answers it cancelled, or nothing was ever sent or taken), already ended, or asked but not confirmed; an Actor restart
- * cancels nothing. Every answer and error carries `handoff` { state, task_id, url }: state 'unknown' when it is not known.
+ * cancels nothing. Every answer, every stop, and every error about a task Codes took or may have taken carries `handoff`
+ * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
+ * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
@@ -172,6 +174,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!subject || !USER_SUBJECT.test(subject)) {
             throw new ProviderError(`Coding tasks run on your own machine through OpenVibe.Codes, so they need you signed in on openvibe.actor. You can also start one yourself at ${pages}/run`, { code: 'actor.agent.unavailable' });
         }
+        // A Stop the person gave before anything was sent: nothing reached Codes, so nothing can be running, and nothing
+        // is made for it either (not even the scratch repository below).
+        if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         let repo = repoIn(task);
         // Nothing named: the work gets a private repository of its own on OpenVibe Git, in the person's namespace
         // (11-18: "Test code something" never reached Codes, because nothing could run without a repository).
@@ -179,7 +184,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!repo) throw new ProviderError('Name the repository to work on, as its https address (for example https://github.com/you/project), and say what to change.', { code: 'actor.task.no_repo' });
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
-        // A Stop the person gave before anything was sent: nothing reached Codes, so nothing can be running.
+        // A Stop given while the repository was being made: still nothing reached Codes.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
         const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
@@ -266,14 +271,19 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!TERMINAL.has(t.state)) {
             return { text: `${LABEL[t.state] || t.state}, and it is not done yet. Follow it live, and see the change when it ends: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes', handoff: { state: t.state, task_id: t.id, url: t.url } };
         }
-        if (t.state === 'expired') throw new ProviderError(`No machine of yours took the task in time. Is it online at https://openvibe.link/machines, with the Codes job runner (install it with --worker)? The task: ${t.url}`, { code: 'actor.agent.failed' });
+        // The task ended without its work: the error says how, and carries the task's own end, so a caller links it and
+        // never calls a task stopped on the machine (cancelled there) a failure to hand to someone else.
+        const ended = (state) => ({ state, task_id: t.id, url: t.url });
+        if (t.state === 'expired') throw withHandoff(new ProviderError(`No machine of yours took the task in time. Is it online at https://openvibe.link/machines, with the Codes job runner (install it with --worker)? The task: ${t.url}`, { code: 'actor.agent.failed' }), ended('expired'));
         const failure = t.state !== 'succeeded' ? (t.error || '') : (!t.result || !t.result.ok ? ((t.result && t.result.error) || '') : null);
         if (failure != null) {
+            // Codes said succeeded but the agents did not finish the work: that is a failed hand-off, not a finished one.
+            const end = ended(t.state === 'succeeded' ? 'failed' : t.state);
             // The machine could not run the named harness (an old runner, a missing CLI or sign-in): say how to set
             // it up instead of repeating the runner's words.
-            if (harness && NOT_AVAILABLE.test(failure)) throw new ProviderError(harnessSetup(harness, pages, failure), { code: 'actor.agent.unavailable' });
-            if (t.state !== 'succeeded') throw new ProviderError(`The task ${t.state === 'cancelled' ? 'was cancelled' : 'failed'}${t.error ? `: ${t.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' });
-            throw new ProviderError(`The agents on your machine did not finish${t.result && t.result.error ? `: ${t.result.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' });
+            if (harness && NOT_AVAILABLE.test(failure)) throw withHandoff(new ProviderError(harnessSetup(harness, pages, failure), { code: 'actor.agent.unavailable' }), end);
+            if (t.state !== 'succeeded') throw withHandoff(new ProviderError(`The task ${t.state === 'cancelled' ? 'was cancelled' : 'failed'}${t.error ? `: ${t.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' }), end);
+            throw withHandoff(new ProviderError(`The agents on your machine did not finish${t.result && t.result.error ? `: ${t.result.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' }), end);
         }
         let text = answerOf(t);
         if (config.codesSessionBridge === true) {

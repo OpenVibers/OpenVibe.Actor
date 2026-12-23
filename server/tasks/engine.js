@@ -543,6 +543,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const result = withHandoff({ answer: String((err && err.message) || ''), sources: [open.url], agent, model: 'openvibe-codes', class: cls, checked: false, ...(route ? { route } : {}) }, { handoff: open });
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
+        /**
+         * A Codes task stopped on the machine (cancelled there, or by a Stop Codes confirmed): the work was stopped, so
+         * Actor's task ends cancelled with the link. Never failed, and never handed to another agent, which would start
+         * again the work someone stopped.
+         */
+        async function endCancelled(link, { agent }) {
+            await emit(id, { kind: 'output', step: 'text', agent, text: `The task was cancelled on OpenVibe.Codes, so nothing more runs for it: ${link.url}`.slice(0, 2000) });
+            return await setState(id, 'cancelled', { result: { handoff: link }, finished_at: iso() });
+        }
         async function ownComputerRoad(err, { cls, fromChat }) {
             if (fromChat || row.mode === 'private' || !String(row.requester || '').startsWith('user:')) return null;
             if (!adapters.run || typeof adapters.run.codes !== 'function') return null;
@@ -566,6 +575,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // Not known whether the machine got it: it stays open, linked, never a failure that lets the task be sent again.
                 const open = handoffs.openOf(e2);
                 if (open) return await endOpen(e2, open, { agent: 'codes', cls, route: { road: 'own-computer', where, because: 'the free AI was used up' } });
+                const stoppedThere = handoffs.cancelledOf(e2);
+                if (stoppedThere) return await endCancelled(stoppedThere, { agent: 'codes' });
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
@@ -933,6 +944,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         // and linked (the ledger holds the link), never "did not run" with a retry that could start it twice.
                         const open = handoffs.unfinishedOf(out);
                         if (!open && !steps.some((step) => step.tool === 'codes_task' && step.ok === true)) {
+                            // The Codes task ran and was cancelled on the machine: it did run, and it was stopped there,
+                            // so the task ends cancelled with its link, never "did not run … retry".
+                            const stoppedThere = handoffs.cancelledOf(out);
+                            if (stoppedThere) {
+                                controls.delete(id);
+                                await loop.close(out && out.state).catch(() => {});
+                                return await endCancelled(stoppedThere, { agent: agentId });
+                            }
                             // The loop's codes_task stopped to ask its owner (the approval gate made a request in this
                             // turn): the turn waits for that yes, it did not fail (11-18: "did not run … Connect your
                             // machine" sat above the card asking to start it).
@@ -957,7 +976,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 } catch (err) {
                     if (signal && signal.aborted) throw err;
                     // The person chose "Stop the task" on an interrupted action (stage V2-9): end it cancelled, not failed.
-                    if (err && err.code === 'actor.task.cancelled') return await setState(id, 'cancelled', { finished_at: iso() });
+                    // A Codes hand-off an earlier step answered stays linked (the loop puts it on the error), as on a Stop.
+                    if (err && err.code === 'actor.task.cancelled') {
+                        const link = handoffs.stoppedOf(err);
+                        return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
+                    }
                     // The route always finds a way (plan §AD.17; the owner, 11-17: "it can use different harnesses …
                     // smart"): OpenVibe's free AI is spent and no key of the person's answered (runtime/models.js tried
                     // them), so the same task goes to their own computer through Codes, on the sign-ins there.
@@ -1117,12 +1140,25 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     await learn.recordCheck({ store: s, kind: (out.brain && out.brain.kind) || 'answer', tiers: (out.brain && out.brain.tiers) || [], tools: (out.brain && out.brain.tools) || [], ok: false, log, now: () => now() }).catch(() => {});
                     await finalPlan('its answer failed the check');
                     await emit(id, { kind: 'output', step: 'text', agent: agentId, text: String(out.text || '').slice(0, 8000), is_error: true });
+                    // The run handed work to the person's machine that is still open (running, or not known): the model's
+                    // answer is not delivered, but the Codes task is, as the open link it is, in Actor's own words (as on
+                    // the router path). A failure here would drop the link and invite a retry that could start it twice.
+                    const openLink = handoffs.unfinishedOf(out);
+                    if (openLink) return await endOpen({ message: `The written answer failed its check, so it is not shown. The coding task it handed to your machine is still open: ${openLink.url}` }, openLink, { agent: agentId, cls });
                     const bad = (verdict.unsupported || []).slice(0, 5).map((c) => c.claim).join('; ');
                     return await setState(id, 'failed', {
                         error_code: 'actor.check.ungrounded',
                         error_detail: `The answer claimed ${(verdict.unsupported || []).length} live fact(s) with no evidence from its tools${bad ? ` (${bad})` : ''}, so it was not delivered.`.slice(0, 2000),
                         finished_at: iso(),
                     });
+                } catch (err) {
+                    // A Stop during the check or a revision throws a fresh error; a Codes hand-off the run already answered
+                    // stays on it, so the stopped task keeps its link in the state it was last known in.
+                    if (signal.aborted && err && typeof err === 'object' && !err.handoff) {
+                        const open = handoffs.unfinishedOf(out);
+                        if (open) err.handoff = open;
+                    }
+                    throw err;
                 } finally {
                     controls.delete(id);
                     await loop.close(out && out.state).catch(() => {});
@@ -1165,6 +1201,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // Codes may have the task (its start was never confirmed): keep it open and linked, never try another agent.
                     const open = agentId === 'codes' ? handoffs.openOf(err) : null;
                     if (open) return await endOpen(err, open, { agent: agentId, cls });
+                    // Cancelled on the machine: stopped work is never handed to another agent to start again.
+                    const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
+                    if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
                     const why = (err && err.message) || String(err);
                     await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped: ${why}`.slice(0, 2000), is_error: true });
                     if (err && err.code === 'actor.budget.exceeded') {

@@ -11,6 +11,9 @@
  *   openOf(err)        → the same, from the error an adapter threw: a hand-off whose state is not known stays open
  *   stoppedOf(err)     → { to: 'codes', state, task_id, url, stop: true } | null   the link a stopped task keeps, in
  *                        whatever state the stop left the Codes task (cancelled only when Codes confirmed it)
+ *   cancelledOf(x)     → { to: 'codes', state: 'cancelled', task_id, url, stop: true } | null   a Codes task stopped on
+ *                        the machine (or by a Stop Codes confirmed), from an error's handoff, an answer's, or the loop's
+ *                        last one: Actor's task ends cancelled with the link, never failed, never handed to another agent
  *   isUnfinished(result) → boolean
  *   words(handoff)     → the one plain line for the person
  */
@@ -40,16 +43,19 @@ function normal(h) {
     return { to: 'codes', state: OPEN.has(h.state) ? h.state : 'unknown', task_id: CODES_TASK.test(String(h.task_id)) ? h.task_id : null, url };
 }
 
-function unfinishedOf(out) {
+/** The newest hand-off as it was answered, ended or not: an answer's or an error's own, else the loop's ledger's last. */
+function lastOf(out) {
     if (!out || typeof out !== 'object') return null;
-    if (out.handoff) return normal(out.handoff);
+    if (out.handoff) return out.handoff;
     const items = out.state && out.state.ledger && Array.isArray(out.state.ledger.items) ? out.state.ledger.items : [];
     for (let i = items.length - 1; i >= 0; i--) {
         const e = items[i];
-        if (e && e.data && typeof e.data === 'object' && e.data.handoff) return normal(e.data.handoff);
+        if (e && e.data && typeof e.data === 'object' && e.data.handoff) return e.data.handoff;
     }
     return null;
 }
+
+const unfinishedOf = (out) => { const h = lastOf(out); return h ? normal(h) : null; };
 
 const openOf = (err) => (err && typeof err === 'object' && err.handoff ? normal(err.handoff) : null);
 
@@ -63,7 +69,13 @@ function stoppedOf(err) {
     return { to: 'codes', state: known ? h.state : 'unknown', task_id: CODES_TASK.test(String(h.task_id)) ? h.task_id : null, url, stop: true };
 }
 
+function cancelledOf(x) {
+    const h = lastOf(x);
+    if (!h || typeof h !== 'object' || h.state !== 'cancelled') return null;
+    return stoppedOf({ handoff: h });
+}
+
 const isUnfinished = (result) => Boolean(result && result.unfinished === true && result.handoff && result.handoff.url);
 const words = (handoff) => WORDS[handoff && handoff.state] || WORDS.unknown;
 
-module.exports = { unfinishedOf, openOf, stoppedOf, isUnfinished, words };
+module.exports = { unfinishedOf, openOf, stoppedOf, cancelledOf, isUnfinished, words };
