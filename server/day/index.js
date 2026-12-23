@@ -237,7 +237,7 @@ function createDay(ctx) {
      * run's claim (stepMessages, startOne) lock the same row, so whichever comes first wins and the other sees it.
      */
     async function unqueue(owner, id) {
-        const gone = await s.db.maybe('DELETE FROM actor_day_messages WHERE id=$1 AND owner=$2 AND task_id IS NULL RETURNING id', [String(id || ''), owner]);
+        const gone = await s.db.maybe('DELETE FROM actor_day_messages WHERE id=$1 AND owner=$2 AND task_id IS NULL AND read_at IS NULL RETURNING id', [String(id || ''), owner]);
         if (gone) return { removed: gone.id };
         const read = await s.db.maybe('SELECT id FROM actor_day_messages WHERE id=$1 AND owner=$2', [String(id || ''), owner]);
         if (read) throw Object.assign(new Error('Your Actor has already read this, so it cannot be removed.'), { status: 409, code: 'actor.day.message_read' });
@@ -263,7 +263,7 @@ function createDay(ctx) {
         const chosen = await pick(a);
         if (!chosen) return null;
         const g = chosen.goal;
-        const messages = await s.db.many('SELECT id,text,attachments FROM actor_day_messages WHERE actor_id=$1 AND task_id IS NULL ORDER BY created_at, id LIMIT 20', [a.id]);
+        const messages = await s.db.many('SELECT id,text,attachments FROM actor_day_messages WHERE actor_id=$1 AND task_id IS NULL AND read_at IS NULL ORDER BY created_at, id LIMIT 20', [a.id]);
         const recent = await journalPage(a.owner, '', 5);
         const prompt = `Work on this standing goal: ${g.text}\nLane: ${g.lane}. Ask before: ${g.asks_before.join(', ') || 'read-only work'}.
 Use ask_person when the person must answer or do something. Actions require exact approval; never work around an Ask.
@@ -277,7 +277,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 if (!fresh || fresh.goal.id !== g.id || fresh.usd < chosen.usd || fresh.ms < chosen.ms) return { status: 409, detail: 'The goal or its limits changed.' };
                 // A message removed from the queue after it was read above must not reach the run: lock what is still
                 // unread, and start again on the next tick when any is gone.
-                const still = messages.length ? await s.db.many('SELECT id FROM actor_day_messages WHERE id=ANY($1) AND task_id IS NULL FOR UPDATE', [messages.map((m) => m.id)]) : [];
+                const still = messages.length ? await s.db.many('SELECT id FROM actor_day_messages WHERE id=ANY($1) AND task_id IS NULL AND read_at IS NULL FOR UPDATE', [messages.map((m) => m.id)]) : [];
                 if (still.length !== messages.length) return { status: 409, detail: 'The messages changed.' };
             }, afterInsert: async (task) => {
                 await s.db.query('UPDATE tasks SET timeout_ms=$2 WHERE id=$1', [task.id, chosen.ms]);
@@ -285,7 +285,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso()]);
                 await s.db.query("UPDATE actors SET active_task=$2,status='working',updated_at=$3 WHERE id=$1", [a.id, task.id, s.iso()]);
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
-                if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id]);
+                if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true,read_at=$3 WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id, s.iso()]);
             } });
         if (out.status === 201) { engine.submit(out.task.id); return out.task; }
         return null;

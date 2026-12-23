@@ -76,6 +76,45 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         assert.equal(r.status, 409, r.text);
         assert.equal(r.json().code, 'actor.day.message_read');
         assert.doesNotMatch((await t.get('/you', { as: user })).text, /id="ay-queue"/);
+
+        // Read at a step of the run too, then the run's task is pruned after its 30 days (task_id is ON DELETE SET NULL):
+        // what it read stays read. Not back in the queue, not removable, and not fed to the next run again.
+        const stepped = (await api('/tell', { text: 'Echo, read at a step' })).json();
+        assert.deepEqual((await t.ctx.day.stepMessages(task.id)).map(m => m.id), [stepped.id]);
         await api('/pause', {});
+        await t.ctx.s.db.query('UPDATE actors SET active_task=NULL WHERE owner=$1', [owner]);
+        await t.ctx.s.db.query('UPDATE tasks SET created_at=$2 WHERE id=$1', [task.id, new Date(Date.now() - 40 * 86400000).toISOString()]);
+        assert.ok(await require('../server/tasks/store').prune(t.ctx.s) >= 1, 'the old task is pruned');
+        assert.equal((await t.ctx.s.db.one('SELECT count(*)::int AS n FROM actor_day_messages WHERE owner=$1 AND task_id IS NULL', [owner])).n, 2, 'both messages lost their task');
+        assert.deepEqual((await api('/page')).json().queue, [], 'a message read before its task was pruned is not waiting again');
+        for (const id of [told[2].id, stepped.id]) {
+            r = await api('/messages/' + id, undefined, 'DELETE');
+            assert.equal(r.status, 409, r.text);
+        }
+        html = (await t.get('/you', { as: user })).text;
+        assert.doesNotMatch(html, /id="ay-queue"/);
+        assert.match(html, /Third, reply to Sam/, 'still in "You told it"');
+        assert.equal((await api('/resume', {})).status, 200);
+        await t.ctx.s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [g.id, new Date(Date.now() - 1000).toISOString()]);
+        await t.ctx.day.tick();
+        const next = await t.ctx.s.db.maybe('SELECT t.task FROM actors a JOIN tasks t ON t.id=a.active_task WHERE a.owner=$1', [owner]);
+        assert.ok(next, 'the next run starts');
+        assert.doesNotMatch(next.task, /Third, reply to Sam|Echo, read at a step/, 'the next run is not fed them again');
+        await api('/pause', {});
+
+        // More waiting than the list shows: the count is all of them, the rest are named, and none of them is in
+        // "You told it" as if it had been read.
+        const lots = t.network.addUser('many'), manyOwner = 'user:' + lots.subject;
+        await t.ctx.day.ensure(manyOwner);
+        for (let i = 1; i <= 61; i++) await t.ctx.day.tell(manyOwner, 'Note ' + i);
+        const manyPage = (await t.get('/api/v1/me/actor/page', { as: lots, headers: SAME })).json();
+        assert.equal(manyPage.queue.length, 50);
+        assert.equal(manyPage.queue_total, 61);
+        html = (await t.get('/you', { as: lots })).text;
+        assert.match(html, /Waiting to be read <span class="ovk-badge">61<\/span>/);
+        assert.equal((html.match(/data-unqueue=/g) || []).length, 50);
+        assert.match(html, /11 more after these/);
+        assert.match(html, /<section id="ay-tell"[^>]* hidden>/, 'nothing read: "You told it" stays hidden');
+        assert.doesNotMatch(html, /Kept for the next step/);
     } finally { await t.close(); }
 })().then(() => done()).catch(e => { process.stderr.write((e.stack || String(e)) + '\n'); process.exit(1); });
