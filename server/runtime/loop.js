@@ -1036,10 +1036,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function saveCheckpoint(state, ctx) {
         if (!checkpoints || !checkpoints.enabled || !state || state.depth > 0 || !state.taskId) return null;
         try {
+            // The attempt that runs now (plan 18, AW-06): once a newer attempt of this task has started, this run's
+            // late write is refused, so it never replaces the step the newer attempt resumed from.
+            const by = state.seenBy && state.seenBy.task_id === state.taskId ? state.seenBy.attempt : null;
             return await checkpoints.save({
                 taskId: state.taskId,
                 step: state.calls,
                 state: snapshotState(state, { spent: ctx.spent ? ctx.spent() : 0, now }),
+                attempt: by,
             });
         } catch (err) {
             if (log && log.warn) log.warn('[Actor] checkpoint not written (the task goes on):', (err && err.message) || err);

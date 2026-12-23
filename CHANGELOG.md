@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — an old attempt no longer writes over a newer one's checkpoint (plan 18, AW-06)
+
+- **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
+  started). Once a newer attempt of the same task has started (a restart, a wait that ended, a person's answer), an
+  older run that is still finishing writes nothing, so it can no longer replace the step the newer attempt resumed
+  from or hide an action it started. The task row is read `FOR SHARE` in the same statement as the write, and the
+  refusal is logged. A caller that names no attempt writes as before. No new setting. Test:
+  `test/checkpoint-stale-attempt.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
