@@ -240,7 +240,13 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             else if (l.t === 'handoff') rows.push({ kind: 'step', text: `Handed to ${l.to || 'another agent'}${l.reason ? `: ${clip(l.reason, 160)}` : ''}` });
             else if (l.t === 'tool') {
                 const res = results.get(l.id);
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                // An unanswered delegate row is live for its owner (plan 126) from the start, also before its sub-agent's
+                // first step: the sub-agent writes no event until it ends, so this mark is what keeps the card read again.
+                // Only while the loop holds it (`working`): a row with no result that the loop does not hold was left by a
+                // process that died while it worked, and is not drawn as at work (a resumed run goes on without it).
+                const subOpen = owner && !res && l.name === 'delegate' && Boolean(working && l.call_id && working.has(l.call_id));
+                const gone = owner && !res && l.name === 'delegate' && Boolean(working) && !subOpen;
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res && !gone, ...(subOpen ? { live: true } : {}) });
                 // A sub-agent's own steps (plan 126) follow its row, one each, in words, from the structured list its
                 // result carries (never read out of text). Each opens to its full description and how it ended; a step
                 // with no result recorded says so and has no mark, never a success.
@@ -407,7 +413,10 @@ ${ask && !ask.teach ? html`<div class="ct-desk-ask" data-ct-desk-ask><p><b>Actor
         // A sub-agent writes no event until it ends: what it does meanwhile is read from the loop (the owner's card only).
         const busy = !readOnly && ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 3) : [];
         const working = new Map(busy.map((w) => [w.call_id, w.steps]));
-        const rows = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state }), { owner: !readOnly, working }).slice(-5);
+        const all = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state }), { owner: !readOnly, working });
+        const rows = all.slice(-5);
+        // The card itself says a sub-agent is at work (js/chat.js reads it again), also when its row is out of the last five.
+        const subLive = all.some((r) => r.live);
         const last = [...rows].reverse().find((r) => r.kind === 'tool' || r.kind === 'step' || r.kind === 'note');
         const live = !last ? `${LIVE_TEXT[row.state] || 'Working'}…`
             : last.kind === 'tool' ? `Using ${last.name}${last.input ? `: ${clip(last.input, 90)}` : ''}…`
@@ -427,7 +436,7 @@ ${ask && !ask.teach ? html`<div class="ct-desk-ask" data-ct-desk-ask><p><b>Actor
             if (r.kind === 'note') return `<li class="ovt-w-note"><p>${esc(clip(r.text, 300))}</p></li>`;
             return `<li class="ovt-w-step"${r.live ? ' data-ct-sub-live' : ''}><span>${esc(clip(r.text, 200))}</span></li>`;
         };
-        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}">
+        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}"${raw(subLive ? ' data-ct-sub-live' : '')}>
 ${deskTile(row, events, readOnly)}
 <p class="ovt-card-h"><span class="ct-run-title">${clip(row.task, 160)}</span><span class="ct-run-state" data-ct-run-state>${LIVE_TEXT[row.state] || 'Working'}…</span></p>
 <p class="ct-run-live" data-ovt-live>${live}</p>

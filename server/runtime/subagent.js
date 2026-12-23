@@ -142,10 +142,12 @@ function stepRecorder({ clean = (t) => t, max = MAX_STEPS_SHOWN } = {}) {
 }
 
 /**
- * The sub-agents working right now, per task (plan 126, live): the loop opens one when a child starts and closes it when
- * the child ends, however it ends. Kept in memory only, in the process that runs the task: the owner's open run card
- * reads it to show the child's steps as they happen. What a child did is stored once, on its delegate result
- * (sub_steps), also when it was stopped half way.
+ * The sub-agents working right now, per task (plan 126, live): the loop opens one just before its delegate row goes up,
+ * attaches the child's step recorder once the child starts, and closes it once the delegate's result is written, however
+ * it ends. Kept in memory only, in the process that runs the task: the owner's open run card reads it to show the
+ * child's steps as they happen, and draws a delegate row with no result as at work only while it is here (a row left by
+ * a process that died is not). What a child did is stored once, on its delegate result (sub_steps), also when it was
+ * stopped half way.
  */
 function liveBoard() {
     const tasks = new Map();   // task id → Map(call id → { goal, rec })
@@ -153,7 +155,13 @@ function liveBoard() {
         open(taskId, callId, goal, rec) {
             if (!taskId || !callId) return;
             if (!tasks.has(taskId)) tasks.set(taskId, new Map());
-            tasks.get(taskId).set(String(callId), { goal: String(goal || ''), rec });
+            tasks.get(taskId).set(String(callId), { goal: String(goal || ''), rec: rec || null });
+        },
+        /** The child's step recorder, on the entry its delegate call opened (none: nothing is shown). */
+        attach(taskId, callId, rec) {
+            const m = tasks.get(taskId);
+            const x = m && callId ? m.get(String(callId)) : null;
+            if (x) x.rec = rec || null;
         },
         close(taskId, callId) {
             const m = tasks.get(taskId);
@@ -164,7 +172,7 @@ function liveBoard() {
         /** → [{ call_id, goal, steps: { list, before } }] in the order they started; [] when none works. */
         list(taskId, n = 4) {
             const m = tasks.get(taskId);
-            return m ? [...m.entries()].map(([id, x]) => ({ call_id: id, goal: x.goal, steps: x.rec.recent(n) })) : [];
+            return m ? [...m.entries()].map(([id, x]) => ({ call_id: id, goal: x.goal, steps: x.rec ? x.rec.recent(n) : { list: [], before: 0 } })) : [];
         },
     };
 }
