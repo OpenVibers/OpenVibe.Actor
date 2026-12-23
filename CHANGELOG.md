@@ -9,6 +9,10 @@
   from or hide an action it started. The task row is read `FOR SHARE` in the same statement as the write, and the
   refusal is logged. A caller that names no attempt writes as before. No new setting. Test:
   `test/checkpoint-stale-attempt.test.js`.
+- **A wait that ends while its run parks:** an event, a "Wake now" or a deadline that ends a wait before its run has saved
+  the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
+  failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
+  holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

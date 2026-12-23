@@ -103,6 +103,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
+    // The end of each run this process is executing (plan 18, AW-06): a wait that ends while its run is still parking
+    // is counted as a newer attempt only once that run has ended (see resumeWithEvent).
+    const ending = new Map();       // id → promise settled when execute() has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -335,9 +338,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            execute(id, ac.signal)
+            const ended = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); pump(); });
+                .finally(() => { running.delete(id); if (ending.get(id) === ended) ending.delete(id); pump(); });
+            ending.set(id, ended);
         }
     }
 
@@ -1319,6 +1323,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * allow-list and its permissions are exactly what they were: a wait never widens anything.
      */
     async function resumeWithEvent(taskId, payload) {
+        // The wait may end while the run that wrote it is still parking here (an event, "Wake now" or a deadline that
+        // comes before the step it parks on is saved). Counting the newer attempt now would fence that run's last
+        // checkpoint (plan 18, AW-06) and the woken run would start before the wait, or find no step at all. So the
+        // attempt is counted once that run has ended; the caller is not held (the run may be what woke it).
+        const finishing = ending.get(taskId);
+        if (finishing) {
+            finishing.then(() => resumeWithEvent(taskId, payload))
+                .catch((err) => log.warn && log.warn('[Actor] wait resume:', taskId, (err && err.message) || err));
+            return store.getTask(s, taskId);
+        }
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
         const resumes = Number(row.resumes) || 0;
