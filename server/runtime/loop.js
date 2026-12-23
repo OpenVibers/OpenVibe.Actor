@@ -33,6 +33,7 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const { NAME: TOOL_DETAILS } = require('./tool-details');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -602,7 +603,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         // Did this run read anything outside Actor (a page, a search, a file, another service)? Then an agent's own
         // memory of it is only a suggestion (stage V2-6): a page must not be able to write an active memory.
-        const TRUSTED = new Set(['recall', 'remember', 'calculate', WORK_LIST.function.name]);
+        const TRUSTED = new Set(['recall', 'remember', 'calculate', TOOL_DETAILS, WORK_LIST.function.name]);
         for (const p of planned) {
             if (p.skipped) continue;
             const tool = typeof registry.get === 'function' ? registry.get(p.name) : null;
@@ -1253,7 +1254,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const dayRun = day ? await day.run(taskId) : null;
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
         // The connector tools of this person (stage V2-11), at most the checkpoint's allow-list.
         const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
         const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });
@@ -1461,7 +1462,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const dayRun = day ? await day.run(taskId) : null;
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
             // The connections of this person (stage V2-11): the MCP tools they turned on and ask_agent for their agents.
             const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
             const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });

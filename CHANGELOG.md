@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased — computer tools in one line, their details on demand (plan 255)
+
+- **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
+  model as one short line each, without their input schemas, plus `tool_details`, which loads one of them just before
+  it is used: its full input, the approval gate's answer for each of its actions (read from `agents/actions.js`, with
+  whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
+  this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
+  keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn.
+  Test: `test/desk-tool-details.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

@@ -57,6 +57,7 @@ const path = require('path');
 const { stepFor } = require('../../agents/actions');
 const connectors = require('../connectors');
 const runPolicy = require('../run-policy');
+const details = require('../tool-details');
 
 const SCOPES = ['public', 'person', 'private-ok'];
 const NAME = /^[a-z][a-z0-9_]{1,63}$/;
@@ -156,18 +157,36 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         return Boolean(d && d.decision === 'deny');
     };
 
-    /** The OpenAI function definitions for this task, filtered by scope, by the module's optional `available(ctx)` and by the connectors that are off. */
+    /** Is this tool offered to this task: its scope, the chat's policy, its optional `available(ctx)`, its connector and the run's rules. */
+    const offeredTo = (t, ctx) => allowedBy(t.scope, { requester: ctx.requester || null, mode: ctx.mode || null })
+        && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy)
+        && (typeof t.available === 'function' ? t.available(ctx) !== false : true)
+        && (!t.connector || !connectorOff(ctx, t.connector))
+        && (!policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)));
+
+    /**
+     * The OpenAI function definitions for this task, filtered by offeredTo. With compact desk tools on (plan 255), each
+     * computer tool is one short line and tool_details loads its input, permission rules and what is kept on demand.
+     */
     function definitions(ctx = {}) {
-        const { requester = null, mode = null } = ctx;
-        return [...byName.values()]
-            .filter((t) => allowedBy(t.scope, { requester, mode }) && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy))
-            .filter((t) => (typeof t.available === 'function' ? t.available(ctx) !== false : true))
-            .filter((t) => !t.connector || !connectorOff(ctx, t.connector))
-            .filter((t) => !policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)))
-            .map((t) => ({
-                type: 'function',
-                function: { name: t.name, description: t.description, parameters: t.input },
-            }));
+        const offered = [...byName.values()].filter((t) => offeredTo(t, ctx));
+        const compact = details.compactOn(ctx) && offered.some((t) => details.isDeskTool(t.name));
+        const defs = offered.map((t) => (compact && details.isDeskTool(t.name) ? details.shortEntry(t) : {
+            type: 'function',
+            function: { name: t.name, description: t.description, parameters: t.input },
+        }));
+        return compact ? defs.concat(details.DEFINITION) : defs;
+    }
+
+    /** tool_details (plan 255): one computer tool offered to this task, described from the gates that enforce it. */
+    function toolDetails(input, ctx) {
+        const want = String((input && input.tool) || '').trim();
+        const tool = byName.get(want);
+        if (!tool || !details.isDeskTool(want) || !offeredTo(tool, ctx)) {
+            return normalize({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
+        }
+        const data = details.describe(tool, ctx);
+        return normalize({ text: JSON.stringify(data), data });
     }
 
     /**
@@ -179,6 +198,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         // A connector tool (stage V2-11: an MCP server or an A2A agent) is not a file in this folder: the run built
         // it for this person and passes it in the context, so only the tools this run may use are here.
         const dynamic = ctx && ctx.dynamicTools ? ctx.dynamicTools.get(name) : null;
+        if (name === details.NAME && !byName.has(name) && !dynamic && details.compactOn(ctx)) return toolDetails(input, ctx);
         const tool = byName.get(name) || dynamic;
         if (!tool) return { text: JSON.stringify({ error: `unknown tool ${name}` }), data: null, sources: [], isError: true };
         if (!allowedBy(tool.scope, ctx)) return { text: JSON.stringify({ error: `tool ${name} is not available for this task` }), data: null, sources: [], isError: true };
