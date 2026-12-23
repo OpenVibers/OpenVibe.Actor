@@ -1,7 +1,9 @@
 'use strict';
 
 // Plan item 250: a raise of one daily limit, for today only. `limit_today` is { day, usd?, minutes?, quiet? }: the day's
-// raised limits and the Asks the person put off until tomorrow. A row from another day counts for nothing.
+// raised limits and the Asks the person put off until tomorrow. A row from another day counts for nothing. `from` keeps the
+// saved limit each raise was given over: once the saved limit is different (from any writer, the previous release's PATCH
+// too, which never clears this column), that raise counts for nothing, so a lowered limit holds at once.
 const LIMITS = ['usd', 'minutes'];
 const MAX = { usd: 1000, minutes: 1440 };
 const round = (limit, n) => limit === 'usd' ? Math.round(n * 100) / 100 : Math.round(n);
@@ -15,7 +17,8 @@ function today(a, day) {
 function capsToday(a, day) {
     const t = today(a, day);
     const caps = { ...a.caps };
-    for (const k of LIMITS) if (Number.isFinite(t[k]) && t[k] > caps[k]) caps[k] = Math.min(MAX[k], t[k]);
+    const from = t.from && typeof t.from === 'object' ? t.from : {};
+    for (const k of LIMITS) if (Number.isFinite(t[k]) && t[k] > caps[k] && from[k] === caps[k]) caps[k] = Math.min(MAX[k], t[k]);
     return caps;
 }
 
@@ -38,7 +41,7 @@ function offer(a, day, limit) {
 /** The next limit_today after the person's answer. */
 function answer(a, day, limit, decision, to) {
     const t = { ...today(a, day) };
-    if (decision === 'raise') t[limit] = to;
+    if (decision === 'raise') { t[limit] = to; t.from = { ...(t.from || {}), [limit]: a.caps[limit] }; }
     else t.quiet = [...new Set([...(t.quiet || []), limit])];
     return t;
 }

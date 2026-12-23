@@ -54,6 +54,15 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await t.ctx.day.tick();
         assert.match((await t.get('/you', { as: bea })).text, /of \$2\.00/, 'the bar shows today’s limit');
 
+        // A saved limit written by a release that never clears today's raise (the previous release's PATCH) ends it too:
+        // the person set $0, so nothing more is spent today, whatever was raised before.
+        await api(bea, '/pause', {});
+        await t.ctx.s.db.query('UPDATE actors SET caps=$2::jsonb WHERE id=$1', [a.id, JSON.stringify({ usd: 0, minutes: 60, balance_floor_usd: 0 })]);
+        await api(bea, '/resume', {});
+        await api(bea, '/goals/' + goal.id, { next_due_at: new Date(clock).toISOString() }, 'PATCH');
+        assert.equal((await api(bea)).json().now.caps_today.usd, 0, 'a lower saved limit holds over an earlier raise');
+        assert.deepEqual(await t.ctx.day.tick(), [], 'nothing starts above the saved limit');
+
         // A change to the saved limits ends today's raise at once.
         await api(bea, '/pause', {});
         await api(bea, '', { caps: { usd: 1, minutes: 60, balance_floor_usd: 0 } }, 'PATCH');
