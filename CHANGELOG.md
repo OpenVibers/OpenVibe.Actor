@@ -10,6 +10,11 @@
   - the same single approval is still pending, was not asked again, and its action has not run;
   - the model is still told that the action waits for the person.
   Test only: no change to the runtime, settings or prices.
+- **A restart no longer widens a code-mode run's tools:** a resumed or forked run in code mode offered its script every
+  read the registry had, so a turn limited to some tools (`tools`) got the others after a restart (the person's memory,
+  a paid web search), and a fork that took a read tool off got it back. The checkpoint now keeps the names of the reads
+  behind tools_code, and the resume offers at most those, within the turn's `tools` and without the fork's removed
+  tool; a checkpoint from the previous release is bounded by the turn's `tools`. `test/resume-code-mode-allow.test.js`.
 
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
