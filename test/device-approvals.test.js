@@ -152,6 +152,30 @@ const PHOTO = 'med_01JAB2C3D4E5F6G7H8J9K0MNPS';
             assert.ok((await t.get(`/api/v1/me/approvals/${photoId}`, { as: ada, headers: SAME })).json().revoked_at);
         });
 
+        await check('a photo uploaded to a still-pending request cannot be taken back before it is shared', async () => {
+            const deleted = [];
+            t.ctx.media.deletePhoto = async (id) => { deleted.push(id); return true; };
+            const asked = await device.ask(run, 'device.camera', { why: 'Read the bus timetable' });
+            const id = asked.data.approval_id;
+            const path = `/api/v1/me/approvals/${id}`;
+            const uploaded = await t.get(`${path}/photo`, { as: ada, headers: { ...SAME, 'content-type': 'image/jpeg' }, body: Buffer.from('photo') });
+            assert.strictEqual(uploaded.status, 201, uploaded.text);
+            const early = await t.get(`${path}/revoke`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(early.status, 409, early.text);
+            assert.deepStrictEqual(deleted, []);
+            assert.strictEqual((await approvals.get(t.ctx.s, owner, id)).answer_revoked_at, null);
+            assert.ok(await t.ctx.s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [id]));
+            // Shared afterwards, it reads as shared, not as taken back, and taking it back really deletes it.
+            assert.strictEqual((await t.get(`${path}/answer`, { as: ada, headers: SAME, json: { decision: 'answer', photo: { media_id: PHOTO } } })).status, 200);
+            const page = await t.get(`/me/approvals/${id}`, { as: ada });
+            assert.match(page.text, /You shared one photo once\./);
+            assert.doesNotMatch(page.text, /You took this back/);
+            const out = await t.get(`${path}/revoke`, { as: ada, method: 'POST', headers: SAME });
+            assert.strictEqual(out.status, 200, out.text);
+            assert.deepStrictEqual(deleted, [PHOTO]);
+            assert.strictEqual(await t.ctx.s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [id]), null);
+        });
+
         await check('notification consent creates one Action Center item for this agent', async () => {
             const ask = await approvals.request(t.ctx.s, { owner, agentId: agent.id, taskId,
                 kind: 'device.notify', summary: 'Notify your phone: Report ready', target: agent.name,

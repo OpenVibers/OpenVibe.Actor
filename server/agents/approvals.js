@@ -278,6 +278,9 @@ async function revokeAnswer(ctx, owner, id) {
     if (!row) return { error: 'No such request of yours.', status: 404 };
     if (row.kind !== 'device.camera' && row.kind !== 'device.location') return { error: 'Only a shared photo or location can be taken back.', status: 422 };
     if (row.answer_revoked_at) return { row };
+    // A pending request has shared nothing yet (a photo chosen for it is not an answer): taking it back would leave a
+    // "taken back" mark that a later answer keeps, hiding what was really shared. Decline is the way to refuse it.
+    if (row.state === 'pending') return { error: 'Nothing was shared for this request yet. Decline it to refuse it.', status: 409 };
     const photo = row.kind === 'device.camera'
         ? await s.db.maybe('SELECT media_id FROM actor_device_photos WHERE approval_id = $1 AND owner = $2', [id, owner]) : null;
     if (row.answer == null && !photo) return { error: 'Nothing was shared for this request.', status: 409 };
