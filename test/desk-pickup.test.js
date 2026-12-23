@@ -7,6 +7,8 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
 const placements = require('../server/agents/placements');
@@ -15,7 +17,7 @@ const KEY = crypto.randomBytes(32).toString('hex');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const taskIdOf = (res) => String(res.headers.get('location') || '').split('#')[0].split('/').filter(Boolean).pop();
 const change = (row) => (typeof row.fork_change === 'string' ? JSON.parse(row.fork_change) : row.fork_change);
-const DESK_TOOLS = ['computer_desk', 'computer_run', 'computer_screen', 'computer_input'];
+const DESK_TOOLS = ['computer_desk', 'computer_run', 'computer_screen', 'computer_input', 'muse_run'];
 
 /** A finished run made to look like a desk run that Actor's restart interrupted at its last saved step. */
 async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
@@ -50,8 +52,25 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
         assert.ok(placements.drops('api').includes('computer_run') && placements.drops('api').includes('computer_desk'));
         assert.ok(placements.drops('terminal').includes('computer_desk') && !placements.drops('terminal').includes('computer_run'));
         assert.deepStrictEqual(placements.drops('browser'), []);
+        // muse_run runs code on the person's computer as the person: neither "no computer" nor a terminal keeps it.
+        assert.ok(placements.drops('api').includes('muse_run'), '"no computer" drops muse_run');
+        assert.ok(placements.drops('terminal').includes('muse_run'), 'a terminal drops muse_run');
         assert.strictEqual(placements.lastDeskKind([{ step: 'tool_result', tool: 'computer_desk', text: '{"watch":"https://x","running":true,"kind":"browser"}' }]), 'browser');
         assert.strictEqual(placements.lastDeskKind([{ step: 'tool_result', tool: 'calculate', text: '{"running":true}' }]), null);
+    });
+
+    await check('every tool that reaches the person\'s computers is dropped on "no computer", and every one but the terminal\'s on a terminal', async () => {
+        const dir = path.join(__dirname, '..', 'server', 'runtime', 'tools');
+        const TERMINAL = new Set(['computer_run', 'computer_read', 'computer_write', 'computer_list', 'list_my_computers']);
+        const reach = fs.readdirSync(dir).filter((f) => f.endsWith('.js') && !f.startsWith('_') && f !== 'index.js')
+            .filter((f) => /\bpcs\./.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+            .map((f) => require(path.join(dir, f)).name);
+        assert.ok(reach.includes('muse_run') && reach.includes('computer_desk'), `the scan finds the computer tools: ${reach}`);
+        const api = new Set(placements.drops('api'));
+        assert.deepStrictEqual(reach.filter((n) => !api.has(n)), [], '"no computer" keeps none of them');
+        const terminal = new Set(placements.drops('terminal'));
+        assert.deepStrictEqual(reach.filter((n) => !TERMINAL.has(n) && !terminal.has(n)), [], 'a terminal keeps only its own');
+        for (const n of TERMINAL) assert.ok(!terminal.has(n), `a terminal keeps ${n}`);
     });
 
     await check('switched off: no card and no route, even for an interrupted desk run', async () => {
@@ -110,6 +129,7 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
             assert.ok(events.some((e) => e.step === 'fork' && String(e.text) === `Resumed from step ${last} on a whole desktop.`), 'the page says where it went on');
             const cp = await t.ctx.checkpoints.last(resumedId);
             assert.ok(JSON.stringify(cp.state.messages).includes('kind \\"desktop\\"'), 'the run is told the placement');
+            assert.ok((cp.state.allow || []).includes('muse_run'), 'a whole desktop keeps the run\'s muse_run (so the fork below is a real test)');
             assert.strictEqual((await store.getTask(t.ctx.s, id)).state, 'failed', 'the interrupted task stays as it was');
 
             // Fork with no computer: the computer tools are gone from the new run.
@@ -120,6 +140,7 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
             assert.deepStrictEqual(change(forkRow), { kind: 'placement', placement: 'api', from: 'fork' });
             const forkCp = await t.ctx.checkpoints.last(forkId);
             assert.ok((forkCp.state.allow || []).every((name) => !/^computer_|^list_my_computers$|^hand_to_person$/.test(name)), 'no computer tool on "no computer"');
+            assert.ok(!(forkCp.state.allow || []).includes('muse_run'), 'no muse_run on "no computer": it runs code on the person\'s computer');
             const forkEvents = await store.eventsAfter(t.ctx.s, forkId, 0);
             assert.ok(forkEvents.some((e) => e.step === 'fork' && /Forked from step 1 to run on no computer/.test(String(e.text))));
             const badStep = await t.get(`/tasks/${id}/pick-up`, { as: zoe, form: { do: 'fork', placement: 'api', step: '99' }, headers: SAME });

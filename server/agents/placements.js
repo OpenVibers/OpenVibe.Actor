@@ -13,8 +13,17 @@
  *   lastDeskKind(events) → 'browser' | 'desktop' | null: the kind of the last desk the run started
  */
 
-const DESK_TOOLS = ['computer_desk', 'computer_screen', 'computer_input', 'computer_browser', 'computer_page_check', 'hand_to_person'];
-const COMPUTER_TOOLS = ['list_my_computers', 'computer_list', 'computer_read', 'computer_run', 'computer_write', ...DESK_TOOLS];
+// Every tool that reaches the person's computers goes on one of these lists (test/desk-pickup.test.js reads each
+// tool module and fails when one that calls the computer service is missing): a placement that leaves the computer,
+// or its screen, out must not keep a tool that still reaches it.
+// The desk tools work on a screen or its browser: the desk itself, a sign-in filled in its browser (locker_fill_login),
+// a key read off its page (setup_save_key), the person showing a task on it (learn_from_person).
+const DESK_TOOLS = ['computer_desk', 'computer_screen', 'computer_input', 'computer_browser', 'computer_page_check', 'hand_to_person',
+    'learn_from_person', 'setup_save_key', 'locker_fill_login'];
+// muse_run runs an agentic coding step on the person's computer, as the person: it is not one of the terminal's
+// three plain tools (computer_run, computer_read, computer_write), so a terminal loses it as well as "no computer".
+const AGENT_TOOLS = ['muse_run'];
+const COMPUTER_TOOLS = ['list_my_computers', 'computer_list', 'computer_read', 'computer_run', 'computer_write', ...AGENT_TOOLS, ...DESK_TOOLS];
 
 const KINDS = [
     { kind: 'browser', label: 'A browser', says: 'One browser of its own on a desk.', needs: 'computer_desk' },
@@ -37,7 +46,7 @@ const INSTRUCTION = {
 
 const DROPS = {
     browser: [], app: [], desktop: [],
-    terminal: DESK_TOOLS,
+    terminal: [...AGENT_TOOLS, ...DESK_TOOLS],
     api: COMPUTER_TOOLS,
 };
 
