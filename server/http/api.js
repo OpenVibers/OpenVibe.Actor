@@ -56,6 +56,7 @@ const replay = require('../tasks/replay');
 const { actionTrajectory } = require('../tasks/trajectory');
 const teach = require('../teach');
 const recorder = require('../teach/recorder');
+const routines = require('../teach/routines');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
@@ -730,6 +731,42 @@ function createApi(ctx) {
         const row = await loadAgent(req, res); if (!row) return;
         const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
         res.json({ lessons: (await teach.sessionsOf(s, row.owner, row.id, limit)).map(lessonOf) });
+    });
+    // Approved routines (plan item 310, teach/routines.js): every version the agent's Link may replay, kept for good.
+    // Approving a version and repairing a step are the person's own: a service or an app may record and report only.
+    const routineFailed = (req, res, out) => problem(req, res, out.status, { 404: 'actor.routine.not_found', 409: 'actor.routine.conflict' }[out.status] || 'actor.routine.invalid', out.error);
+    const routineVersion = (req) => ({ name: String(req.params.name), version: parseInt(req.params.version, 10) || 0 });
+    r.post('/me/agents/:id/routines', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.record(s, { owner: row.owner, agentId: row.id, routine: (req.body || {}).routine });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(out.created ? 201 : 200).json(routines.wire(out.row));
+    });
+    r.get('/me/agents/:id/routines/:name', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.list(s, row.owner, row.id, String(req.params.name));
+        if (!out.versions.length) return problem(req, res, 404, 'actor.routine.not_found', 'No such routine.');
+        res.json(out);
+    });
+    r.post('/me/agents/:id/routines/:name/:version/approve', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.approve(s, { owner: row.owner, agentId: row.id, ...routineVersion(req) });
+        if (out.error) return routineFailed(req, res, out);
+        res.json(routines.wire(out.row));
+    });
+    r.post('/me/agents/:id/routines/:name/:version/receipt', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const { name, version } = routineVersion(req);
+        const out = await routines.report(s, { owner: row.owner, agentId: row.id, receipt: { ...(req.body || {}), routine: name, version } });
+        if (out.error) return routineFailed(req, res, out);
+        res.json({ version: routines.wire(out.row), repair: out.repair });
+    });
+    r.post('/me/agents/:id/routines/:name/:version/repair', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const b = req.body || {};
+        const out = await routines.repair(s, { owner: row.owner, agentId: row.id, ...routineVersion(req), step: String(b.step || ''), match: b.match });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(201).json({ version: routines.wire(out.row), change: out.change });
     });
     // Suggestions the agent made for its instructions (agents/personal.js): list, then apply, dismiss or undo one.
     r.get('/me/agents/:id/suggestions', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {

@@ -1,0 +1,111 @@
+'use strict';
+// Approved routines (plan item 310): every version of a routine the person's Link replays is kept, an earlier version
+// that worked stays, and after a not_found or ambiguous stop the person is offered a repair of that one step, which
+// waits for their approval. Nothing is repaired or approved on its own, and a service may not approve or repair.
+const assert = require('assert');
+const crypto = require('crypto');
+const { serviceAuth } = require('openvibe-contracts');
+const { boot, check, done } = require('./helpers/boot');
+const personal = require('../server/agents/personal');
+const routines = require('../server/teach/routines');
+
+const SAME = { 'sec-fetch-site': 'same-origin' };
+const ROUTINE = {
+    name: 'Post a note', version: 1, origin: 'https://notes.example', inputs: ['note'],
+    steps: [
+        { id: 'box', do: 'fill', input: 'note', match: [['textarea[name=note]']] },
+        { id: 'save', do: 'click', match: [['button.save', '[data-role=save]']], expect: { text: 'Saved ✓' }, confirm: true },
+    ],
+};
+// sha256 of the Link's canonical form (json.dumps sort_keys, no spaces, ensure_ascii False) of ROUTINE.
+const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d653cc';
+
+(async () => {
+    const t = await boot({});
+    const s = t.ctx.s;
+    const kim = t.network.addUser('kim-routines');
+    const lee = t.network.addUser('lee-routines');
+    const agent = (await personal.create(s, t.config, `user:${kim.subject}`, { name: 'Notes', instructions: 'Keep my notes.', mode: 'balanced', budget_per_run_usd: 0.05, daily_runs_max: 20, schedule: 'off', status: 'active' })).row;
+    const base = `/api/v1/me/agents/${agent.id}/routines`;
+    const v = (n) => `${base}/${encodeURIComponent(ROUTINE.name)}/${n}`;
+    const post = (path, json, as = kim) => t.get(path, { as, method: 'POST', json, headers: SAME });
+    try {
+        await check('a version is kept as proposed, with the Link\'s own revision digest; another document under its number is refused', async () => {
+            assert.strictEqual(routines.digestOf(ROUTINE), LINK_DIGEST);
+            const r = await post(base, { routine: ROUTINE });
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(r.json().state, 'proposed');
+            assert.strictEqual(r.json().digest, LINK_DIGEST);
+            assert.strictEqual((await post(base, { routine: ROUTINE })).status, 200, 'the same version again is the same row');
+            const changed = await post(base, { routine: { ...ROUTINE, steps: [ROUTINE.steps[0], { ...ROUTINE.steps[1], match: [['button']] }] } });
+            assert.strictEqual(changed.status, 409);
+            assert.strictEqual(changed.json().code, 'actor.routine.conflict');
+            const bad = await post(base, { routine: { ...ROUTINE, steps: [{ id: 'save', do: 'click', match: [['button']] }] } });
+            assert.strictEqual(bad.status, 422, 'a click with no expect');
+            assert.strictEqual((await t.get(`${base}/x`, { as: lee })).status, 404, 'not lee\'s agent');
+        });
+
+        await check('a receipt for a version not yet approved is refused; a service may not approve it', async () => {
+            assert.strictEqual((await post(`${v(1)}/receipt`, { state: 'done' })).status, 409);
+            const now = Math.floor(Date.now() / 1000);
+            const bearer = serviceAuth.signServiceToken({ iss: t.network.url, sub: 'svc:watch', actor_type: 'service', aud: ['openvibe.actor'], cap: ['actor.agent.manage'], iat: now, exp: now + 300, jti: crypto.randomUUID() }, t.network.privatePem);
+            const bySvc = await t.get(`${v(1)}/approve`, { bearer, method: 'POST', json: {}, headers: { 'x-ov-subject': kim.subject } });
+            assert.strictEqual(bySvc.status, 404, bySvc.text);
+            const ok = await post(`${v(1)}/approve`, {});
+            assert.strictEqual(ok.status, 200, ok.text);
+            assert.strictEqual(ok.json().state, 'approved');
+        });
+
+        await check('a run that worked marks the version; a not_found stop offers a repair of that step and changes nothing', async () => {
+            const worked = await post(`${v(1)}/receipt`, { state: 'done', steps: [{ id: 'box', do: 'fill', tries: 1, outcome: 'sent', chars: 9 }] });
+            assert.strictEqual(worked.status, 200, worked.text);
+            assert.strictEqual(worked.json().version.worked, true);
+            assert.strictEqual(worked.json().repair, null);
+            const held = await post(`${v(1)}/receipt`, { state: 'held', hold: 'not_found', at: 'save', tries: 1, counts: [0], note: 'my secret text' });
+            assert.strictEqual(held.status, 200, held.text);
+            const offer = held.json().repair;
+            assert.deepStrictEqual({ step: offer.step, hold: offer.hold, match: offer.match, earlier: offer.earlier }, { step: 'save', hold: 'not_found', match: ROUTINE.steps[1].match, earlier: null });
+            assert.ok(!JSON.stringify(held.json().version.last_hold).includes('secret'), 'only the hold, step, counts and tries are kept');
+            const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
+            assert.strictEqual(list.versions.length, 1, 'a stop never makes a version on its own');
+            assert.strictEqual(list.current, 1);
+            assert.strictEqual(list.repair.step, 'save');
+            const other = await post(`${v(1)}/repair`, { step: 'box', match: [['textarea']] });
+            assert.strictEqual(other.status, 409, 'only the step that stopped');
+        });
+
+        let repaired;
+        await check('the person\'s repair is the next version with only that step\'s match changed, waiting for approval', async () => {
+            const r = await post(`${v(1)}/repair`, { step: 'save', match: [['form#note button[type=submit]']] });
+            assert.strictEqual(r.status, 201, r.text);
+            repaired = r.json().version;
+            assert.strictEqual(repaired.version, 2);
+            assert.strictEqual(repaired.state, 'proposed');
+            assert.strictEqual(repaired.repair_of, 1);
+            assert.deepStrictEqual(r.json().change, { step: 'save', before: ROUTINE.steps[1].match, after: [['form#note button[type=submit]']] });
+            const { match: _a, ...was } = ROUTINE.steps[1];
+            const { match: _b, ...now } = repaired.routine.steps[1];
+            assert.deepStrictEqual(now, was, 'id, action, expect and confirm are the same');
+            assert.deepStrictEqual(repaired.routine.steps[0], ROUTINE.steps[0]);
+            assert.strictEqual((await post(`${v(2)}/receipt`, { state: 'done' })).status, 409, 'a proposed repair does not run');
+            const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
+            assert.strictEqual(list.current, 1, 'the approved version stays current until the person approves the repair');
+        });
+
+        await check('approved, the repair is current; the earlier version that worked is kept and offered back after an ambiguous stop', async () => {
+            assert.strictEqual((await post(`${v(2)}/approve`, {})).status, 200);
+            const held = await post(`${v(2)}/receipt`, { state: 'held', hold: 'ambiguous', at: 'save', counts: [2] });
+            assert.strictEqual(held.status, 200, held.text);
+            assert.deepStrictEqual(held.json().repair.earlier, { version: 1, match: ROUTINE.steps[1].match });
+            const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
+            assert.strictEqual(list.current, 2);
+            assert.deepStrictEqual(list.versions.map((x) => [x.version, x.state, x.worked]), [[2, 'approved', false], [1, 'approved', true]]);
+            assert.strictEqual(list.versions[1].digest, LINK_DIGEST, 'the version that worked is unchanged');
+            const confirm = await post(`${v(2)}/receipt`, { state: 'held', hold: 'confirm', at: 'save' });
+            assert.strictEqual(confirm.json().repair, null, 'a hold that is not a missing or doubled element offers no repair');
+        });
+    } finally {
+        await t.close();
+    }
+    done();
+})();
