@@ -8,7 +8,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
-const { noteSeen, sessionAccount, ownerOf } = require('../server/runtime/checkpoint-state');
+const { noteSeen, sessionAccount, ownerOf, snapshot, restore, MAX_SEEN } = require('../server/runtime/checkpoint-state');
 
 const KEY = crypto.randomBytes(32).toString('hex');
 const T = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ';
@@ -93,6 +93,64 @@ function parentSeen() {
             const unreadable = await t.get(`/tasks/${broken}`, { as: zoe });
             assert.strictEqual(unreadable.status, 200, 'a checkpoint that does not open never breaks the page');
             assert.match(unreadable.text, /Its saved steps could not be read, so its reads and actions are not shown\./);
+        } finally { await t.close(); }
+    });
+
+    await check('an action left in flight, a record cut at its cap and work from before the record are never shown as a full count', async () => {
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY } });
+        try {
+            const s = t.ctx.s;
+            const zoe = t.network.addUser('zoe');
+            const make = async (id, state) => {
+                await store.insertTask(s, { id, requester: `user:${zoe.subject}`, task: `Look up and send (${id.slice(-2)})`, mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+                await store.updateTask(s, id, { state, finished_at: s.iso(), result: state === 'succeeded' ? { answer: 'Done.' } : null });
+            };
+
+            // Stopped inside an action: the loop checkpoints the intent before the action starts, and a cancel or a
+            // restart leaves that checkpoint the newest. The action may have happened, so "0 actions" is not known.
+            const A = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNA1';
+            const acting = { taskId: A, task: 'x', seen: [], seenBy: ownerOf(A, 0) };
+            noteSeen(acting, { call_id: 'r1', step: 1, tool: 'lookup', kind: 'read' });
+            acting.acting = [{ call_id: 'a1', tool: 'send_note', input: {}, step: 2, started_at: s.iso(), task_id: A, attempt: 0 }];
+            await make(A, 'cancelled');
+            await t.ctx.checkpoints.save({ taskId: A, step: 2, state: snapshot(acting) });
+            const inFlight = (await t.get(`/tasks/${A}`, { as: zoe })).text;
+            assert.match(inFlight, /1 action whose outcome is not recorded/, 'an action it started is never read as none');
+            assert.deepStrictEqual(sessionAccount(acting.seen, A, { acting: acting.acting }).unsettled, 1);
+
+            // More reads than the record keeps: the oldest fall off, so the count is a floor, not the whole.
+            const B = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNB1';
+            const long = { taskId: B, task: 'x', seen: [], seenBy: ownerOf(B, 0) };
+            for (let i = 0; i <= MAX_SEEN; i += 1) noteSeen(long, { call_id: `c${i}`, step: i, tool: 'lookup', kind: 'read' });
+            await make(B, 'succeeded');
+            await t.ctx.checkpoints.save({ taskId: B, step: MAX_SEEN, state: snapshot(long) });
+            const cut = (await t.get(`/tasks/${B}`, { as: zoe })).text;
+            assert.match(cut, new RegExp(`At least ${MAX_SEEN} reads`), 'a cut record is a floor');
+            assert.match(cut, /Older reads and actions were not all recorded/);
+
+            // Started before the record (a checkpoint with no `seen`), then picked up again: the first run's read is
+            // in its messages but not in the record, so the total is not the whole run.
+            const C = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNC1';
+            const old = snapshot({ task: 'x', messages: [{ role: 'user', content: 'x' }, { role: 'assistant', tool_calls: [{ id: 'o1', function: { name: 'lookup', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'o1', content: '{}' }] });
+            delete old.seen; delete old.seen_partial;
+            const resumed = restore(old);
+            resumed.taskId = C; resumed.seenBy = ownerOf(C, 1);
+            noteSeen(resumed, { call_id: 'n1', step: 2, tool: 'lookup', kind: 'read' });
+            await make(C, 'succeeded');
+            await t.ctx.checkpoints.save({ taskId: C, step: 2, state: snapshot(resumed) });
+            const before = (await t.get(`/tasks/${C}`, { as: zoe })).text;
+            assert.match(before, /At least 1 read and 0 actions\./, 'work from before the record is not claimed as none');
+            assert.match(before, /Older reads and actions were not all recorded/);
+
+            // A run that kept everything still states its exact count.
+            const D = 'tsk_01JAB2C3D4E5F6G7H8J9K0MND1';
+            const whole = { taskId: D, task: 'x', seen: [], seenBy: ownerOf(D, 0) };
+            noteSeen(whole, { call_id: 'w1', step: 1, tool: 'lookup', kind: 'read' });
+            await make(D, 'succeeded');
+            await t.ctx.checkpoints.save({ taskId: D, step: 1, state: snapshot(whole) });
+            const exact = (await t.get(`/tasks/${D}`, { as: zoe })).text;
+            assert.match(exact, /<p class="account-total">1 read and 0 actions\.<\/p>/);
+            assert.doesNotMatch(exact, /not all recorded|outcome is not recorded/);
         } finally { await t.close(); }
     });
 

@@ -9,6 +9,10 @@
   work and work whose run is not known are named apart, never counted here; a checkpoint that does not open says so.
   Owner only, nothing in the API or the Vibe delivery changes (`platform.task@1` and `chat.vibe-deliver-request@1`
   allow no new field). Test: `test/session-account.test.js`.
+- **Never a full count it does not have:** an action the newest checkpoint holds as started but not returned (a stop or a
+  cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
+  1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
+  the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

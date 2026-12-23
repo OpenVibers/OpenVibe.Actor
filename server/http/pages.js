@@ -35,7 +35,7 @@ const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
 const taskEvents = require('../../public/js/task-events');
-const { sessionAccount } = require('../runtime/checkpoint-state');
+const { sessionAccount, seenPartial } = require('../runtime/checkpoint-state');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOOP_AGENT = 'openvibe-runtime';
@@ -306,15 +306,20 @@ function sessionAccountBlock(account) {
     const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
     const both = ({ reads, actions }) => [part(reads, 'read'), part(actions, 'action')].join(' and ');
     const any = (c) => c.reads > 0 || c.actions > 0;
-    const { total, attempts, inherited, unknown } = account;
-    if (!any(total) && !any(inherited) && !any(unknown)) return '';
+    const { total, attempts, inherited, unknown, unsettled = 0, partial = false } = account;
+    if (!any(total) && !any(inherited) && !any(unknown) && !unsettled && !partial) return '';
     const label = (a) => (a === null ? 'A run not written down' : a === 0 ? 'First run' : `Picked up again (${a})`);
     const apart = [
         any(inherited) ? `${both(inherited)} from the run it was forked from` : '',
         any(unknown) ? `${both(unknown)} whose run is not known` : '',
+        // Started and never returned (a stop, a cancel or a restart inside it): it may have happened.
+        unsettled ? `${part(unsettled, 'action')} whose outcome is not recorded` : '',
     ].filter(Boolean);
+    const counted = any(total) ? `${partial ? 'At least ' : ''}${both(total)}.`
+        : (partial ? 'Its own reads and actions could not all be counted.' : 'No reads or actions of its own yet.');
     return html`<section class="saved session-account" id="session-account" aria-labelledby="h-account">${head}
-<p class="account-total">${any(total) ? `${both(total)}.` : 'No reads or actions of its own yet.'}</p>
+<p class="account-total">${counted}</p>
+${partial ? html`<p class="muted small">Older reads and actions were not all recorded, so it may have done more than this.</p>` : ''}
 ${attempts.length > 1 || (attempts.length === 1 && attempts[0].attempt !== 0) ? html`<ul class="account-attempts muted small">${attempts.map((a) => html`<li>${label(a.attempt)}: ${both(a)}</li>`)}</ul>` : ''}
 ${apart.length ? html`<p class="muted small">Not counted here: ${apart.join('; ')}.</p>` : ''}
 </section>`;
@@ -1166,7 +1171,8 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
         // This run's own reads and actions (plan 18, AW-06), from its newest checkpoint, once it is not running.
         const account = !shared && !live && checkpointsOn
-            ? await checkpoints.last(row.id).then((cp) => (cp ? sessionAccount(cp.state && cp.state.seen, row.id) : null), () => ({ unreadable: true }))
+            ? await checkpoints.last(row.id).then((cp) => (cp && cp.state
+                ? sessionAccount(cp.state.seen, row.id, { acting: cp.state.acting, partial: seenPartial(cp.state) }) : null), () => ({ unreadable: true }))
             : null;
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')
