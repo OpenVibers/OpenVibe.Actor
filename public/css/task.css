@@ -292,4 +292,6 @@ html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="of
   .run-bar-stop { flex: none; margin: 0; }
   .run-bar-stop .sc-btn { min-width: 64px; min-height: 44px; }
   .task.has-run-bar :is([id], .ps, .ev-item) { scroll-margin-top: calc(var(--run-bar-h) + 16px); }
+  /* Motion Off: the header jumps with the site bar instead of sliding after it. */
+  html[data-ov-motion="off"] .run-bar { transition: none; }
 }

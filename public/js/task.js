@@ -188,6 +188,9 @@
     var barCost = document.getElementById('run-bar-cost');
     var current = box.lastElementChild ? box.lastElementChild.querySelector('.tl') : null;
     var lastCheckFailed = false;
+    // Each state change asks for the cost again; an answer that comes back after a newer one has been shown is older and
+    // is dropped, so the cost never steps back.
+    var costAsked = 0, costShown = 0;
 
     function attempt(name) {
       var sec = el('section', 'attempt');
@@ -289,8 +292,10 @@
         if (barState && BAR_STATE[s]) { barState.textContent = BAR_STATE[s]; barState.className = 'pill pill-' + s; }
         if (view && art.dataset.agentUi !== '1') view.push(ev);
       } catch (err) { /* ignore */ }
+      var asked = ++costAsked;
       fetch('/api/v1/tasks/' + encodeURIComponent(id), { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (t) {
-        if (!t || !t.cost) return;
+        if (!t || !t.cost || asked < costShown) return;
+        costShown = asked;
         var spent = '$' + (t.cost.usd < 0.01 ? t.cost.usd.toFixed(4) : t.cost.usd.toFixed(2));
         [cost, barCost].forEach(function (n) { if (n) n.textContent = n.textContent.replace(/^\$[0-9.]+/, spent); });
       }).catch(function () {});

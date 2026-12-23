@@ -77,7 +77,8 @@ const bar = (text) => (/<div class="run-bar"[\s\S]*?<\/div>/.exec(text) || [''])
                         page.setDefaultTimeout(10000);
                         page.on('pageerror', (e) => errors.push(e.message));
                         page.on('console', (m) => { if (m.type() === 'error' && /Content Security Policy|Refused to|Uncaught/i.test(m.text())) errors.push(m.text()); });
-                        assert.equal((await page.goto(`${t.base}/tasks/${running}?view=details`, { waitUntil: 'load' })).status(), 200);
+                        // The first load builds the page's assets (minified on first request), which can take longer than a step.
+                        assert.equal((await page.goto(`${t.base}/tasks/${running}?view=details`, { waitUntil: 'load', timeout: 60000 })).status(), 200);
                         await page.waitForFunction(() => Boolean(window.OpenVibeThemeLoader));
                         await page.evaluate((sc) => window.OpenVibeThemeLoader.apply(sc === 'light' ? 'daylight' : 'vibe'), scheme);
                         const runBar = page.locator('#run-bar');
@@ -129,6 +130,69 @@ const bar = (text) => (/<div class="run-bar"[\s\S]*?<\/div>/.exec(text) || [''])
                     }
                 });
             }
+
+            const phone = async (fn) => {
+                const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+                try {
+                    const [name, ...rest] = t.signIn(u).split('=');
+                    await context.addCookies([{ name, value: rest.join('='), url: t.base }]);
+                    const page = await context.newPage();
+                    page.setDefaultTimeout(10000);
+                    await fn(page);
+                } finally {
+                    await context.close();
+                }
+            };
+            await check('Motion Off: the header moves with the site bar at once, it does not slide', () => phone(async (page) => {
+                assert.equal((await page.goto(`${t.base}/tasks/${running}?view=details`, { waitUntil: 'load', timeout: 60000 })).status(), 200);
+                // In one go (no frame between, so the site bar's own scroll handler cannot run): stuck under the site bar,
+                // then the bar tucks away. Without a transition the header is at the top on the very next layout.
+                const r = await page.evaluate(() => {
+                    const de = document.documentElement;
+                    de.setAttribute('data-ov-motion', 'off');
+                    window.scrollTo(0, 1200);
+                    de.classList.remove('ov-nav-hidden');
+                    const bar = document.getElementById('run-bar');
+                    const shown = bar.getBoundingClientRect().top;
+                    de.classList.add('ov-nav-hidden');
+                    return { shown, hidden: bar.getBoundingClientRect().top, navH: parseFloat(getComputedStyle(de).getPropertyValue('--ovnav-real-h')) || 52 };
+                });
+                assert.equal(Math.round(r.shown), Math.round(r.navH), 'stuck under the site bar first');
+                assert.equal(r.hidden, 0, `with Motion Off the header is at the top at once (${r.hidden})`);
+            }));
+            await check('a cost answer that comes back late never replaces a newer one', () => phone(async (page) => {
+                // Two state changes ask for the cost; the first answer is held until the second has been shown.
+                await page.addInitScript(() => {
+                    const json = Response.prototype.json;
+                    window.__costAnswers = 0;
+                    Response.prototype.json = function () {
+                        const out = json.call(this);
+                        if (/\/api\/v1\/tasks\/[^/?]+$/.test(this.url)) out.then(() => setTimeout(() => { window.__costAnswers++; }, 0));
+                        return out;
+                    };
+                });
+                let release, sent = false, asked = 0;
+                const held = new Promise((r) => { release = r; });
+                await page.route(/\/api\/v1\/tasks\/[^/?]+$/, async (route) => {
+                    const k = ++asked;
+                    if (k === 1) { await held; return route.fulfill({ json: { id: running, state: 'running', cost: { usd: 0.02 } } }); }
+                    await route.fulfill({ json: { id: running, state: 'verifying', cost: { usd: 0.05 } } });
+                    return undefined;
+                });
+                await page.route(/\/events\?after=/, (route) => (sent ? route.fulfill({ status: 204, body: '' }) : (sent = true, route.fulfill({
+                    status: 200, headers: { 'content-type': 'text/event-stream' },
+                    body: 'retry: 600000\n\nevent: state\ndata: {"state":"running"}\n\nevent: state\ndata: {"state":"verifying"}\n\n',
+                }))));
+                assert.equal((await page.goto(`${t.base}/tasks/${running}?view=details`, { waitUntil: 'load', timeout: 60000 })).status(), 200);
+                await page.waitForFunction(() => window.__costAnswers >= 1);
+                assert.match(await page.textContent('#run-bar-cost'), /^\$0\.05 of \$0\.50/);
+                release();
+                await page.waitForFunction(() => window.__costAnswers >= 2);
+                assert.equal(asked, 2);
+                assert.match(await page.textContent('#run-bar-cost'), /^\$0\.05 of \$0\.50/, 'the late, older answer is dropped');
+                assert.match(await page.textContent('#task-cost'), /^\$0\.05 of \$0\.50/);
+                assert.match(await page.textContent('#run-bar-state'), /Checking the answer/);
+            }));
         } finally {
             await browser.close();
         }
