@@ -2,6 +2,7 @@
 const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
 const { send, raw } = require('../render/layout');
+const { AUDIENCE_TEXT } = require('../sharing');
 const e = kit.esc;
 const money = n => '$' + Number(n || 0).toFixed(2);
 const labels = { find_work: 'Find work', earn_gig: 'Earn from a gig', grow_channel: 'Grow a channel', brief_me: 'Brief me', watch_deals: 'Watch for deals', build_it: 'Build something', inbox_zero: 'Clear my inbox', custom: 'Something else' };
@@ -54,7 +55,12 @@ function render(data, viewer = {}) {
         + '<optgroup label="Your own machines">' + runOption('own:link','Your computer') + '</optgroup>'
         + '</select><button class="ovk-btn ovk-btn--quiet">Switch</button></div>'
         + '<p class="ay-run-model-note">Steps already run keep the model and cost they used. A tool the new model cannot use stays off.</p></form>' : '';
-    const runShare = a.active_task ? '<p class="ay-share-run"><button type="button" class="ovk-btn ovk-btn--quiet ay-share" data-ov-share-sheet data-kind="run" data-id="' + e(a.active_task) + '" data-title="' + e((now.current_step || a.name || 'Agent run').slice(0, 90)) + '">Share this run</button><span class="ay-muted"> Only me until you change who can open it in the Share sheet.</span></p>' : '';
+    // Who can open the run is what the sharing system says now (data.run_share, read on every render): a run starts as
+    // the person's default for new runs, which may be Everyone. Unknown (a failed lookup, a run not registered yet) makes
+    // no claim. The sheet's title is the run's question, as the sheet's own API describes it, not the moving step text.
+    const shareOf = data.run_share || {};
+    const audienceNote = AUDIENCE_TEXT[shareOf.audience] ? ' Who can open it: <strong>' + e(AUDIENCE_TEXT[shareOf.audience]) + '</strong>.' : ' Open the Share sheet to see who can open it.';
+    const runShare = a.active_task ? '<p class="ay-share-run"><button type="button" class="ovk-btn ovk-btn--quiet ay-share" data-ov-share-sheet data-kind="run" data-id="' + e(a.active_task) + '" data-title="' + e(String(shareOf.title || a.name || 'Agent run').slice(0, 90)) + '">Share this run</button><span class="ay-muted" data-run-audience="' + e(shareOf.audience || 'unknown') + '">' + audienceNote + '</span></p>' : '';
     const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + runShare + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
     const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
     // The composer is docked at the bottom of the screen, above the app's bar: it was a card half way down the page, and

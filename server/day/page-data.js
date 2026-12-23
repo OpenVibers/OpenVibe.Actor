@@ -35,6 +35,19 @@ function createPageData(ctx, day) {
         if (a.computer.kind !== 'openvibe') return { sites: [] };
         return computers.profileSites(owner.slice(5), a.id, site);
     }
+    /**
+     * Who can open the running task, as the sharing system has it now, and its question as the Share sheet titles it.
+     * The run starts as the person's default for new runs (createTask), which may be People, Link or Everyone, and the
+     * sheet can change it at any time: the page reads it on every render. A lookup that failed, and a run not yet
+     * registered (the row lands just after the run starts), give audience null, so the page makes no claim at all.
+     */
+    async function runShare(taskId) {
+        const sharing = ctx.sharing;
+        if (!sharing) return { audience: null, title: null };
+        const audience = await Promise.resolve().then(() => sharing.audienceOf(taskId)).catch(() => null);
+        const about = await Promise.resolve().then(() => sharing.describe(sharing.refOf(taskId))).catch(() => null);
+        return { audience: sharing.AUDIENCES.includes(audience) ? audience : null, title: (about && about.title) || null };
+    }
     async function pageData(owner) {
         const a = await day.now(owner);
         const items = await s.db.many(`SELECT g.*, (SELECT count(*)::int FROM actor_day_runs r JOIN tasks t ON t.id=r.task_id WHERE r.goal_id=g.id AND t.state='succeeded') AS successes,
@@ -51,7 +64,7 @@ function createPageData(ctx, day) {
         const activeRun = a.active_task ? await s.db.maybe(`SELECT r.model_override,r.model_switches,COALESCE(g.brain_override,a.brain) AS brain
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
         return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
-            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun,
+            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, run_share: a.active_task ? await runShare(a.active_task) : null,
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
     async function doNow(owner, id) {
