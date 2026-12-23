@@ -639,7 +639,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
             if (p.name === WORK_LIST.function.name) {
                 const work = workOf(p.args);
-                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), sources: [], data: null };
+                // A rejected list is a failed call: the list did not change, so the turn is no progress and no plan step moves.
+                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), isError: true, sources: [], data: null };
                 state.work = work;
                 if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
                 const open = work.filter((it) => it.state === 'open').length;

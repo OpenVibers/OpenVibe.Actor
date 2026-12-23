@@ -85,6 +85,24 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         await m.loop.close(out.state);
     });
 
+    await ok('a rejected work_list, the only call of a turn, leaves the step in hand', async () => {
+        // work_list without items changes nothing: the list is refused, so the turn made no progress and step 1 is
+        // still the one in hand (before, the refusal counted as a success and step 1 showed done).
+        const m = make([
+            { tools: [call('work_list', {}, 'c1')] },
+            { text: 'The cheapest day is Tuesday.' },
+        ]);
+        const out = await m.loop.run(m.args);
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => ({ text: e.text, marks: marks(e.text) })).filter((x) => x.marks.length === 4);
+        const working = plans.slice(0, -1);   // the last plan event is the task's end, where every step is closed
+        assert.ok(working.length >= 2, `plan events while working: ${JSON.stringify(plans.map((p) => p.marks))}`);
+        for (const p of working) assert.deepStrictEqual(p.marks, ['Now', '·', '·', '·'], `a refused work_list ticked a step: ${p.text}`);
+        const result = m.events.find((e) => e.step === 'tool_result' && e.tool === 'work_list');
+        assert.ok(result, 'the work_list call ran');
+        assert.strictEqual(result.is_error, true, `the refused list is an error: ${JSON.stringify(result)}`);
+        await m.loop.close(out.state);
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })().catch((e) => { console.error(e); process.exit(1); });
