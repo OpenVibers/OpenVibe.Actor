@@ -153,7 +153,8 @@ function createApi(ctx) {
             FROM tasks t
             LEFT JOIN LATERAL (SELECT body, body->>'at' AS at FROM task_events e WHERE e.task_id = t.id ORDER BY e.seq DESC LIMIT 1) le ON true
             WHERE t.requester = $1 AND (t.state = ANY($2) OR COALESCE(t.finished_at, t.created_at) >= $3)
-            ORDER BY COALESCE(t.finished_at, le.at, t.created_at) DESC
+            ORDER BY CASE WHEN t.state = ANY($2) THEN 0 WHEN t.state IN ('failed', 'cancelled') THEN 1 ELSE 2 END,
+                COALESCE(t.finished_at, le.at, t.created_at) DESC
             LIMIT 50`, [requester, store.OPEN, cutoff]);
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
@@ -191,7 +192,9 @@ function createApi(ctx) {
             .map(items.scheduledItem);
         const noticeRows = await s.db.many('SELECT * FROM actor_device_notices WHERE owner = $1 ORDER BY created_at DESC LIMIT 50', [requester]);
         const notices = noticeRows.map((n) => items.deviceNotice(n, agentName.get(n.agent_id) || null));
-        const all = [...tasks, ...asks, ...paidAsks, ...scheduled, ...notices].sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : a.id < b.id ? 1 : -1));
+        // By stage, not by time (plan 61): what waits on the person comes first and is never cut by the 50, then what
+        // runs, what failed or was interrupted, what is coming up, and what is done. The tasks are read open first too.
+        const all = [...tasks, ...asks, ...paidAsks, ...scheduled, ...notices].sort(items.byStage);
         res.json({ items: all.slice(0, 50) });
     });
 

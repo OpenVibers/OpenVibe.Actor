@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — the Action Center list in order of what needs you (plan 61)
+
+- **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
+  approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
+  scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. Nothing to turn on.
+  Test: `test/actions.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

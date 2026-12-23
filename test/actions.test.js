@@ -2,7 +2,8 @@
 /**
  * The Action Center reads on Actor (plan 2026-10-28 §3.10, common.action-list-result@1): a first-party service with
  * actor.actions.read names one person and gets their tasks, approvals and next scheduled agent runs — never another
- * person's — mapped bucket by bucket, plain text, https links, at most 50, newest first. A person's token, a token
+ * person's — mapped bucket by bucket, plain text, https links, at most 50, by stage (waiting on the person, running,
+ * failed or interrupted, coming up, done; the newest first inside each). A person's token, a token
  * without the capability and a bad subject are refused. Actor's approval decide route (actor.approval.decide) makes
  * the same decision as /me/approvals, for its owner only, and answers the current state when decided twice.
  */
@@ -77,7 +78,7 @@ const DAY = 86_400_000;
         const paused = ids.newId('agent');
         const off = ids.newId('agent');
 
-        await check('only that person\'s items, newest first, with the buckets, actions, text and links common.action-item@1 allows', async () => {
+        await check('only that person\'s items, by stage, with the buckets, actions, text and links common.action-item@1 allows', async () => {
             await addTask({ id: runningOld, state: 'running', created: now - 40 * DAY, text: '<b>Still</b> working' });
             await addTask({ id: needs, state: 'running', text: 'Sign in for me', created: now - 3 * 3600_000, events: [{ at: iso(now - 2 * 3600_000), step: 'text', text: 'Needs you: sign in to GitHub' }] });
             await addTask({ id: succeeded, state: 'succeeded', text: '# Fixed **the** [bug](https://example.com)', created: now - 2 * DAY, finished: now - DAY, cost: 0.12, result: { answer: '<p>All **done** &amp; shipped.</p>' }, events: [{ step: 'tool_call', tool: 'read', text: 'read' }, { step: 'tool_call', tool: 'write', text: 'write' }] });
@@ -134,8 +135,14 @@ const DAY = 86_400_000;
                 assert.ok(it.title.length <= 160 && (!it.summary || it.summary.length <= 400) && (!it.error || it.error.length <= 400));
                 assert.ok(!/[<>*_`]/.test(it.title) && !/[<>*_`]/.test(it.summary || '') && !/[<>*_`]/.test(it.error || ''));
             }
-            const times = body.items.map((i) => i.updated_at);
-            assert.deepStrictEqual(times, [...times].sort().reverse(), 'newest updated_at first');
+            const stages = body.items.map((i) => i.bucket);
+            assert.deepStrictEqual(stages, [...stages].sort((a, b) => items.STAGE_ORDER.indexOf(a) - items.STAGE_ORDER.indexOf(b)), 'by stage');
+            assert.deepStrictEqual([...new Set(stages)], ['waiting', 'running', 'failed', 'scheduled', 'done']);
+            for (const stage of ['waiting', 'running', 'failed', 'done']) {
+                const times = body.items.filter((i) => i.bucket === stage).map((i) => i.updated_at);
+                assert.deepStrictEqual(times, [...times].sort().reverse(), `newest first inside ${stage}`);
+            }
+            assert.deepStrictEqual(body.items.filter((i) => i.bucket === 'waiting').map((i) => i.id), [approval, needs], 'the newer wait first');
             assert.strictEqual(byId.get(runningOld).href, `https://openvibe.actor/tasks/${runningOld}`);
             assert.strictEqual(byId.get(approval).href, `https://openvibe.actor/me/approvals/${approval}`);
             assert.strictEqual(byId.get(agent).href, `https://openvibe.actor/me/agents/${agent}`);
@@ -151,6 +158,40 @@ const DAY = 86_400_000;
             assert.strictEqual(res.status, 200, res.text);
             assert.strictEqual(res.json().items.length, 50);
             assert.strictEqual(res.json().items[0].id, first, 'the newest of the 55');
+        });
+
+        await check('what waits on the person comes first and survives the 50, then running, failed, done (plan 61)', async () => {
+            const lin = t.network.addUser('lin');
+            const owner = `user:${lin.subject}`;
+            const ask = `apr_${ids.ulid()}`;
+            for (let i = 0; i < 55; i++) {
+                await addTask({ requester: owner, state: 'succeeded', text: `Done ${i}`, created: now - 2 * 3600_000, finished: now - i * 60_000 });
+            }
+            const stuck = await addTask({ requester: owner, state: 'running', text: 'Sign in for me', created: now - 5 * DAY, events: [{ at: iso(now - 5 * DAY), step: 'text', text: 'Needs you: sign in to GitHub' }] });
+            const slow = await addTask({ requester: owner, state: 'running', text: 'A long one', created: now - 20 * DAY });
+            const broke = await addTask({ requester: owner, state: 'failed', text: 'Stopped by a restart', created: now - 11 * DAY, finished: now - 10 * DAY });
+            const stopped = await addTask({ requester: owner, state: 'cancelled', text: 'Stopped by me', created: now - 13 * DAY, finished: now - 12 * DAY });
+            await db.query(`INSERT INTO actor_approvals (id, owner, kind, summary, payload, state, created_at, expires_at)
+                VALUES ($1,$2,'codes.task','Approve the old fix','{}'::jsonb,'pending',$3,$4)`, [ask, owner, iso(now - 3 * DAY), iso(now + 3 * DAY)]);
+            const res = await t.get(`/api/v1/actions?subject=${lin.subject}`, { bearer: reader });
+            assert.strictEqual(res.status, 200, res.text);
+            const list = res.json().items;
+            assert.strictEqual(list.length, 50);
+            assert.deepStrictEqual(list.slice(0, 5).map((i) => i.id), [ask, stuck, slow, broke, stopped], 'waiting, running, failed before the 55 newer done tasks');
+            assert.deepStrictEqual(list.slice(0, 5).map((i) => i.bucket), ['waiting', 'waiting', 'running', 'failed', 'failed']);
+            assert.ok(list.slice(5).every((i) => i.bucket === 'done'), 'done last');
+            assert.strictEqual(list[5].title, 'Done 0', 'the newest done task first among the done');
+        });
+
+        await check('upcoming runs read soonest first, and an unknown bucket sorts last', async () => {
+            const at = (h) => iso(now + h * 3600_000);
+            const list = [
+                { id: 'b', bucket: 'scheduled', next_run_at: at(5), updated_at: at(-1) },
+                { id: 'z', bucket: 'other', updated_at: at(0) },
+                { id: 'a', bucket: 'scheduled', next_run_at: at(1), updated_at: at(-9) },
+                { id: 'd', bucket: 'done', updated_at: at(0) },
+            ].sort(items.byStage);
+            assert.deepStrictEqual(list.map((i) => i.id), ['a', 'b', 'd', 'z']);
         });
 
         await check('a person\'s token, a service without the capability and a bad subject are refused', async () => {
