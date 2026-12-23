@@ -55,6 +55,72 @@ function stoppable() {
     return { loop, ac, events, run, waiting };
 }
 
+/**
+ * A run whose sub-agent is stopped during a real HTTP request: fetch then rejects with the signal's reason, the plain
+ * string 'cancelled', and the registry passes it on as it is (runtime/tools/index.js: an aborted run rethrows).
+ */
+function stoppedInFetch(url) {
+    let childTurn = 0;
+    let parentTurn = 0;
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
+            if (isChild(req)) return reply(childTurn++ === 0 ? { tools: [call('lookup', { query: 'B price' })] } : { tools: [call('fetch', { query: 'B shop' })] });
+            return reply(parentTurn++ === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' });
+        },
+    };
+    const registry = {
+        definitions: () => ['lookup', 'fetch'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        run: async (name, input, ctx) => {
+            if (name === 'lookup') return { text: '42', data: null, sources: [] };
+            const res = await fetch(url, { signal: ctx.signal });
+            return { text: await res.text(), data: null, sources: [] };
+        },
+    };
+    const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+    const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
+    const ac = new AbortController();
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best', signal: ac.signal,
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { ac, events, run };
+}
+
+/** A run whose one turn reads a page (it waits until the task is stopped) beside a sub-agent that finishes first. */
+function finishedBesideARead() {
+    let childTurn = 0;
+    let parentTurn = 0;
+    let finished;
+    const childDone = new Promise((resolve) => { finished = resolve; });
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
+            if (isChild(req)) return reply(childTurn++ === 0 ? { tools: [call('lookup', { query: 'B price' })] } : { text: 'B costs 42 [E1].' });
+            return reply(parentTurn++ === 0 ? { tools: [call('fetch', { query: 'A shop' }), call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' });
+        },
+    };
+    const registry = {
+        definitions: () => ['lookup', 'fetch'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        run: async (name, input, ctx) => {
+            if (name === 'lookup') return { text: '42', data: null, sources: [] };
+            await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+            throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        },
+    };
+    const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+    const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
+    const ac = new AbortController();
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best', signal: ac.signal,
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1,
+        assign: async () => ({ id: 'asg_child' }), closeAssignment: async (id, how) => { if (how === 'succeeded') finished(); } });
+    return { ac, events, run, childDone };
+}
+
 (async () => {
     await check('the loop knows a sub-agent\'s steps while it works, and its row is up before it ends', async () => {
         const r = stoppable();
@@ -85,6 +151,40 @@ function stoppable() {
         assert.strictEqual(res.text, 'Sub-agent: stopped before it finished.');
         assert.deepStrictEqual(res.sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]], 'the done step and the one cut off, never a success');
         assert.ok(!JSON.stringify(res).includes('42'), 'never a tool\'s output');
+    });
+
+    await check('stopped during a sub-agent\'s HTTP request: its result is still written, with the steps it took', async () => {
+        const http = require('http');
+        let reached;
+        const asked = new Promise((resolve) => { reached = resolve; });
+        const slow = http.createServer(() => reached()).listen(0, '127.0.0.1');
+        await new Promise((resolve) => slow.once('listening', resolve));
+        try {
+            const r = stoppedInFetch(`http://127.0.0.1:${slow.address().port}/`);
+            await asked;
+            r.ac.abort('cancelled');   // what engine.cancel does: the reason is a string
+            const thrown = await r.run.then(() => null, (e) => e);
+            assert.strictEqual(thrown, 'cancelled', 'fetch rejects with the signal\'s own reason');
+            const row = r.events.filter((e) => e.tool === 'delegate');
+            assert.deepStrictEqual(row.map((e) => e.step), ['tool_call', 'tool_result'], 'its row has its result');
+            assert.strictEqual(row[1].text, 'Sub-agent: stopped before it finished.');
+            assert.deepStrictEqual(row[1].sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true], ['Fetched B shop', null]]);
+        } finally {
+            slow.closeAllConnections();
+            slow.close();
+        }
+    });
+
+    await check('a sub-agent that finished before its batch was stopped keeps its result and its steps', async () => {
+        const r = finishedBesideARead();
+        await r.childDone;
+        r.ac.abort('cancelled');
+        await r.run.then(() => null, () => null);
+        const row = r.events.filter((e) => e.tool === 'delegate');
+        assert.deepStrictEqual(row.map((e) => e.step), ['tool_call', 'tool_result'], 'its row has its result');
+        assert.ok(!row[1].is_error, 'it did finish');
+        assert.ok(/^Sub-agent: 1 step, 1 finding\./.test(row[1].text), row[1].text);
+        assert.deepStrictEqual(row[1].sub_steps.list.map((st) => [st.title, st.ok]), [['Used lookup: B price', true]]);
     });
 
     const t = await boot();
