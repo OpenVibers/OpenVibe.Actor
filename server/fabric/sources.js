@@ -5,6 +5,11 @@ const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).dig
 const TOPICS = ['chat.message.created', 'chat.dm.created', 'mail.agent_inbox.received'];
 // Plugins consume verified Events envelopes only. Source instance bindings are owner configuration, never
 // inferred from arbitrary event text. The cursor and resulting Trigger commit in the same transaction.
+// A Feed card's link as a Trigger can carry it: feed.item@1 allows any ^https?:// text, agent.trigger@1 a strict URI,
+// so an https link is percent-encoded (a non-ASCII slug, a space) and anything else carries no link.
+function feedLink(url) {
+    try { const u = new URL(String(url || '')); return u.protocol === 'https:' ? u.href : null; } catch { return null; }
+}
 const plugins = {
     chat(event, source) {
         const p = event.payload || {}, dm = event.event_type === 'chat.dm.created';
@@ -41,7 +46,7 @@ const plugins = {
         const since = source.since && typeof source.since === 'object' && Object.hasOwn(source.since, scope) ? source.since[scope] : null;
         if (!text(since) || !(Date.parse(c.at) > Date.parse(since))) return null;
         const words = [c.title, c.text].map(x => String(x || '').trim()).filter(Boolean).join('\n');
-        return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(/^https:\/\//.test(c.url || '') ? { pointer: c.url } : {}) };
+        return { event_id: c.id, scope, thread: c.id, actor: c.subject, kind: 'person', address: 'none', text: words, ...(feedLink(c.url) ? { pointer: feedLink(c.url) } : {}) };
     },
     time(event, source) {
         if (event.event_type !== 'actor.fabric.time' || !source.scopes.includes(event.payload.scope)) return null;

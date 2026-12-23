@@ -265,7 +265,12 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
                 .filter(r => Object.values(r.state.sources || {}).some(x => x.kind === 'feed' && x.enabled));
             const out = [];
             for (const row of rows) {
-                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }))));
+                // A card no Trigger can carry (agent.trigger@1 refuses it before anything is stored) is skipped alone:
+                // it stays in the newest 50 for a while, and must not stop every owner's read each minute.
+                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => {
+                    try { return sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }); }
+                    catch (err) { if (err.status === 422) return [{ status: 'invalid' }]; throw err; }
+                })));
             }
             return out;
         },

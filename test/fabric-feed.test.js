@@ -368,6 +368,28 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             snap = await g.snapshot(owner, agent);
             assert(!JSON.stringify(snap.state).includes('dark mode toggle'));
         });
+        await check('fabric-feed::odd-links: a valid card whose link is not a strict URI never stops the Feed read for anyone', async () => {
+            // feed.item@1 allows any ^https?:// link up to 2000 characters; agent.trigger@1 needs a strict URI. A post
+            // with a non-ASCII slug or a stray | is a valid card: it must not throw the whole read, every minute.
+            const B = 'usr_01JZ0000000000000000000BBB', owner = `user:${B}`;
+            await contacts.ensureVibe(s, t.config, owner);
+            const agentB = (await contacts.list(s, t.config, owner))[0].id;
+            const c = cfg(); delete c.sources.feed.since;
+            c.policy.sources.feed.allowed = [B];
+            await f.command(owner, agentB, 'configure', c);
+            const at = new Date(Date.now() + 120_000).toISOString();
+            const slug = card('slug', { at, subject: B, url: 'https://openvibe.community/p/über-dark' });
+            const pipe = card('pipe', { at, subject: B, url: 'https://openvibe.community/p/1?q=a|b' });
+            const plain = card('plain', { at, subject: B });
+            const reader = createFabric({ s, enabled: true, readFeed: async () => [slug, pipe, plain] });
+            const results = await reader.pullFeed();
+            assert.deepEqual(results.map(r => r.status).sort(), ['invalid', 'stored', 'stored']);
+            const snap = await f.snapshot(owner, agentB);
+            const links = Object.values(snap.state.triggers).map(x => x.read_pointer).sort();
+            assert.deepEqual(links, ['https://openvibe.community/p/%C3%BCber-dark', 'https://openvibe.community/p/plain'],
+                'the slug keeps its link, percent-encoded; the card no Trigger can carry is skipped alone');
+            assert.deepEqual((await reader.pullFeed()).map(r => r.status).sort(), ['duplicate', 'duplicate', 'invalid']);
+        });
     } finally { await t.close(); }
     done();
 })().catch(err => { console.error(err); process.exit(1); });
