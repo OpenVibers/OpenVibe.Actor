@@ -87,6 +87,10 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             const { match: _b, ...now } = repaired.routine.steps[1];
             assert.deepStrictEqual(now, was, 'id, action, expect and confirm are the same');
             assert.deepStrictEqual(repaired.routine.steps[0], ROUTINE.steps[0]);
+            const again = await post(`${v(1)}/repair`, { step: 'save', match: [['form#note button[type=submit]']] });
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json().version.version, 2, 'the same repair again (a retry after a timeout) is the version it made');
+            assert.strictEqual((await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json().versions.length, 2, 'not one more');
             assert.strictEqual((await post(`${v(2)}/receipt`, { state: 'done' })).status, 409, 'a proposed repair does not run');
             const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
             assert.strictEqual(list.current, 1, 'the approved version stays current until the person approves the repair');
@@ -101,8 +105,37 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             assert.strictEqual(list.current, 2);
             assert.deepStrictEqual(list.versions.map((x) => [x.version, x.state, x.worked]), [[2, 'approved', false], [1, 'approved', true]]);
             assert.strictEqual(list.versions[1].digest, LINK_DIGEST, 'the version that worked is unchanged');
+            const unread = await post(`${v(2)}/receipt`, { state: 'held', hold: 'not_found', at: 'save', counts: [-1] });
+            assert.deepStrictEqual(unread.json().repair.counts, [-1], 'the Link\'s -1 (a selector the page could not read) is kept');
             const confirm = await post(`${v(2)}/receipt`, { state: 'held', hold: 'confirm', at: 'save' });
             assert.strictEqual(confirm.json().repair, null, 'a hold that is not a missing or doubled element offers no repair');
+        });
+
+        await check('a version number past what a version can be is no such version, not a server error', async () => {
+            assert.strictEqual((await post(`${v(3000000000)}/approve`, {})).status, 404);
+            assert.strictEqual((await post(`${v(3000000000)}/repair`, { step: 'save', match: [['button']] })).status, 404);
+            assert.strictEqual((await post(`${v('2abc')}/approve`, {})).status, 404, 'a number with more after it is not version 2');
+            assert.strictEqual((await routines.approve(s, { owner: `user:${kim.subject}`, agentId: agent.id, name: ROUTINE.name, version: 3000000000 })).status, 404);
+        });
+
+        await check('a version kept by a request beside this one (between its read and its insert) is judged, not a server error', async () => {
+            const owner = `user:${kim.subject}`;
+            // The read that runs before the other request's insert: it sees no version, and the insert then meets it.
+            const beside = (patch) => ({ ...s, db: new Proxy(s.db, { get: (db, k) => (patch[k] || (typeof db[k] === 'function' ? db[k].bind(db) : db[k])) }) });
+            let first = true;
+            const unseen = beside({ maybe: async (sql, args) => (first && /version = \$4/.test(sql) ? ((first = false), null) : s.db.maybe(sql, args)) });
+            const same = await routines.record(unseen, { owner, agentId: agent.id, routine: ROUTINE });
+            assert.strictEqual(same.created, false);
+            assert.strictEqual(same.row.digest, LINK_DIGEST);
+            first = true;
+            const other = await routines.record(unseen, { owner, agentId: agent.id, routine: { ...ROUTINE, steps: [ROUTINE.steps[0], { ...ROUTINE.steps[1], match: [['button']] }] } });
+            assert.strictEqual(other.status, 409);
+            // Two repairs of version 1 at once: both read 1 as the newest; the one that comes second is refused, not a 500.
+            const staleTop = beside({ value: async () => 1 });
+            const raced = await routines.repair(staleTop, { owner, agentId: agent.id, name: ROUTINE.name, version: 1, step: 'save', match: [['#other-save']] });
+            assert.strictEqual(raced.status, 409, JSON.stringify(raced));
+            const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
+            assert.deepStrictEqual(list.versions.map((x) => x.version), [2, 1], 'nothing was lost or doubled');
         });
     } finally {
         await t.close();

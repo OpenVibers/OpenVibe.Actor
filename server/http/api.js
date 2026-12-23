@@ -735,7 +735,7 @@ function createApi(ctx) {
     // Approved routines (plan item 310, teach/routines.js): every version the agent's Link may replay, kept for good.
     // Approving a version and repairing a step are the person's own: a service or an app may record and report only.
     const routineFailed = (req, res, out) => problem(req, res, out.status, { 404: 'actor.routine.not_found', 409: 'actor.routine.conflict' }[out.status] || 'actor.routine.invalid', out.error);
-    const routineVersion = (req) => ({ name: String(req.params.name), version: parseInt(req.params.version, 10) || 0 });
+    const routineVersion = (req) => ({ name: String(req.params.name), version: /^[1-9][0-9]{0,6}$/.test(req.params.version) ? Number(req.params.version) : 0 });
     r.post('/me/agents/:id/routines', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
         const out = await routines.record(s, { owner: row.owner, agentId: row.id, routine: (req.body || {}).routine });
@@ -766,7 +766,7 @@ function createApi(ctx) {
         const b = req.body || {};
         const out = await routines.repair(s, { owner: row.owner, agentId: row.id, ...routineVersion(req), step: String(b.step || ''), match: b.match });
         if (out.error) return routineFailed(req, res, out);
-        res.status(201).json({ version: routines.wire(out.row), change: out.change });
+        res.status(out.created ? 201 : 200).json({ version: routines.wire(out.row), change: out.change });
     });
     // Suggestions the agent made for its instructions (agents/personal.js): list, then apply, dismiss or undo one.
     r.get('/me/agents/:id/suggestions', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {

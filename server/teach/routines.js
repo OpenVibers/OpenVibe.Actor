@@ -91,11 +91,13 @@ const wire = (row) => ({
 });
 
 const versionsOf = (s, owner, agentId, name) => s.db.many('SELECT * FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3 ORDER BY version DESC', [owner, agentId, name]);
-const versionOf = (s, owner, agentId, name, version) => s.db.maybe('SELECT * FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3 AND version = $4', [owner, agentId, name, version]);
+// A number outside what a version can be (a URL's 3000000000) names no version: it is never handed to the integer column.
+const versionOf = (s, owner, agentId, name, version) => !isInt(version, 1, 1000000) ? null : s.db.maybe('SELECT * FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3 AND version = $4', [owner, agentId, name, version]);
 
 async function insert(s, { owner, agentId, routine, repairOf = null, repairStep = null }) {
     return s.db.maybe(`INSERT INTO actor_routine_versions (id, owner, agent_id, name, version, digest, routine, state, repair_of, repair_step, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'proposed',$8,$9,$10) RETURNING *`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'proposed',$8,$9,$10)
+        ON CONFLICT (owner, agent_id, name, version) DO NOTHING RETURNING *`,
     [s.newId('rtv'), owner, agentId, routine.name, routine.version, digestOf(routine), JSON.stringify(routine), repairOf, repairStep, s.iso()]);
 }
 
@@ -104,9 +106,13 @@ async function record(s, { owner, agentId, routine }) {
     const e = shapeError(routine);
     if (e) return fail(e);
     const copy = JSON.parse(canonical(routine));
+    const same = (had) => (had.digest === digestOf(copy) ? { row: had, created: false } : fail(`Version ${copy.version} of this routine is kept with other steps: a change is a new version.`, 409));
     const had = await versionOf(s, owner, agentId, copy.name, copy.version);
-    if (had) return had.digest === digestOf(copy) ? { row: had, created: false } : fail(`Version ${copy.version} of this routine is kept with other steps: a change is a new version.`, 409);
-    return { row: await insert(s, { owner, agentId, routine: copy }), created: true };
+    if (had) return same(had);
+    const made = await insert(s, { owner, agentId, routine: copy });
+    if (made) return { row: made, created: true };
+    // Kept by a request beside this one between the read and the insert (a retry after a timeout): judged the same way.
+    return same(await versionOf(s, owner, agentId, copy.name, copy.version));
 }
 
 async function approve(s, { owner, agentId, name, version }) {
@@ -130,7 +136,8 @@ async function report(s, { owner, agentId, receipt }) {
     }
     if (!HOLDS.includes(r.hold) || !row.routine.steps.some((x) => x.id === r.at)) return fail('a held receipt names one of the Link\'s holds and a step of this version');
     const hold = { hold: r.hold, at: r.at, at_time: s.iso() };
-    if (Array.isArray(r.counts) && r.counts.length <= MAX_CANDIDATES && r.counts.every((c) => isInt(c, 0, 10000))) hold.counts = r.counts;
+    // A count is how many elements a candidate matched, or -1 where the page could not read its selector (the Link's).
+    if (Array.isArray(r.counts) && r.counts.length <= MAX_CANDIDATES && r.counts.every((c) => isInt(c, -1, 10000))) hold.counts = r.counts;
     if (isInt(r.tries, 0, 3)) hold.tries = r.tries;
     const held = await s.db.maybe('UPDATE actor_routine_versions SET last_hold = $2::jsonb WHERE id = $1 RETURNING *', [row.id, JSON.stringify(hold)]);
     return { row: held, repair: offer(held, await versionsOf(s, owner, agentId, row.name)) };
@@ -169,8 +176,18 @@ async function repair(s, { owner, agentId, name, version, step, match }) {
     next.steps = next.steps.map((x) => (x.id === step ? { ...x, match: JSON.parse(canonical(match)) } : x));
     const shape = shapeError(next);
     if (shape) return fail(shape);
+    const change = { step, before: on.match, after: next.steps.find((x) => x.id === step).match };
+    // The same repair again (a retry after a timeout, a second click) is the version it already made, not one more.
+    const unversioned = (r) => canonical({ ...r, version: 0 });
+    const madeBefore = async () => (await versionsOf(s, owner, agentId, name)).find((v) => Number(v.repair_of) === Number(row.version)
+        && v.repair_step === step && unversioned(v.routine) === unversioned(next));
+    const had = await madeBefore();
+    if (had) return { row: had, change, created: false };
     const made = await insert(s, { owner, agentId, routine: next, repairOf: Number(row.version), repairStep: step });
-    return { row: made, change: { step, before: on.match, after: next.steps.find((x) => x.id === step).match } };
+    if (made) return { row: made, change, created: true };
+    // Another version took that number between the read and the insert: the same repair is that one, another is refused.
+    const raced = await madeBefore();
+    return raced ? { row: raced, change, created: false } : fail('Another version of this routine was just kept: look again before repairing.', 409);
 }
 
 /** Every version (newest first), the current one (the newest approved) and the repair on offer for it. */
