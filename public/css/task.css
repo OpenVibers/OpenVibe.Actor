@@ -275,3 +275,21 @@
 .rel-what b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .rel-cmp { min-height: 36px; }
 html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="off"] .rel-fold > summary::after { transition: none; }
+
+/* The run header on a phone (plan 247): state, cost and Stop, one line that sticks under the site bar (or at the top
+   while the bar is tucked away). It is in the page's flow, so it covers nothing at rest; a plan step, its evidence or
+   anything else jumped to keeps a scroll margin of the header's height, so it lands below it. Wider screens use the
+   task head and the outcome card. */
+.run-bar { display: none; }
+@media (max-width: 760px) {
+  .task.has-run-bar { --run-top: var(--ovnav-real-h, 52px); --run-bar-h: 56px; }
+  html.ov-nav-hidden .task.has-run-bar { --run-top: 0px; }
+  .run-bar { position: sticky; top: var(--run-top); z-index: 9; display: flex; align-items: center; gap: 10px; box-sizing: border-box; height: var(--run-bar-h); min-width: 0;
+    margin: 0 0 1rem; padding: 6px 6px 6px 12px; border-radius: 14px; border: 1px solid var(--border, #1f2d47); background: var(--bg-card, #131c2e);
+    box-shadow: 0 8px 20px -14px color-mix(in srgb, var(--text-primary, #e6edf7) 30%, transparent); transition: top .32s cubic-bezier(.2, .7, .2, 1); }
+  .run-bar .pill { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-bar-cost { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .88rem; font-variant-numeric: tabular-nums; color: var(--text-secondary, #96a7c2); }
+  .run-bar-stop { flex: none; margin: 0; }
+  .run-bar-stop .sc-btn { min-width: 64px; min-height: 44px; }
+  .task.has-run-bar :is([id], .ps, .ev-item) { scroll-margin-top: calc(var(--run-bar-h) + 16px); }
+}

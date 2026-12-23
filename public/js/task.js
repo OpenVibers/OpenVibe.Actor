@@ -9,6 +9,7 @@
   'use strict';
   var LABEL = { tool_call: 'Used', tool_result: 'Got', text: 'Note' };
   var STATE = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking the answer' };
+  var BAR_STATE = { queued: 'Waiting to start', running: 'Working', verifying: 'Checking the answer', needs_you: 'Waiting for you' };
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -182,6 +183,9 @@
     var box = document.getElementById('attempts');
     var liveState = document.getElementById('live-state');
     var cost = document.getElementById('task-cost');
+    // The phone's run header (plan 247) follows the same state and cost as the head.
+    var barState = document.getElementById('run-bar-state');
+    var barCost = document.getElementById('run-bar-cost');
     var current = box.lastElementChild ? box.lastElementChild.querySelector('.tl') : null;
     var lastCheckFailed = false;
 
@@ -279,9 +283,16 @@
     var src = new EventSource('/api/v1/tasks/' + encodeURIComponent(id) + '/events?after=' + encodeURIComponent(art.getAttribute('data-last') || '0'));
     src.addEventListener('output', function (m) { try { onOutput(JSON.parse(m.data)); } catch (err) { /* a malformed event is skipped */ } });
     src.addEventListener('state', function (m) {
-      try { var ev = JSON.parse(m.data), s = ev.state; if (liveState && STATE[s]) liveState.textContent = STATE[s] + '…'; if (view && art.dataset.agentUi !== '1') view.push(ev); } catch (err) { /* ignore */ }
+      try {
+        var ev = JSON.parse(m.data), s = ev.state;
+        if (liveState && STATE[s]) liveState.textContent = STATE[s] + '…';
+        if (barState && BAR_STATE[s]) { barState.textContent = BAR_STATE[s]; barState.className = 'pill pill-' + s; }
+        if (view && art.dataset.agentUi !== '1') view.push(ev);
+      } catch (err) { /* ignore */ }
       fetch('/api/v1/tasks/' + encodeURIComponent(id), { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (t) {
-        if (t && t.cost && cost) cost.textContent = cost.textContent.replace(/^\$[0-9.]+/, '$' + (t.cost.usd < 0.01 ? t.cost.usd.toFixed(4) : t.cost.usd.toFixed(2)));
+        if (!t || !t.cost) return;
+        var spent = '$' + (t.cost.usd < 0.01 ? t.cost.usd.toFixed(4) : t.cost.usd.toFixed(2));
+        [cost, barCost].forEach(function (n) { if (n) n.textContent = n.textContent.replace(/^\$[0-9.]+/, spent); });
       }).catch(function () {});
     });
     src.addEventListener('end', function () { src.close(); window.location.reload(); });
