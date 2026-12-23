@@ -8,7 +8,9 @@
   the saved amount, up to $1000 or 1440 minutes), or Not now. The saved limit never changes; a new UTC day or a change
   to the saved limits ends the raise. No Ask when the account allowance, a goal's budget or the schedule is what stops
   it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0092_actor_limit_today.sql` (expand).
-  Test: `test/actor-day-limit-ask.test.js`.
+  An answer names the UTC day of its Ask and holds for that day only; the raise is offered only when it alone would
+  start a goal (not when the other limit, the day's task count or the operator's ceiling is used up), and it is kept
+  only together with the run it starts. Test: `test/actor-day-limit-ask.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

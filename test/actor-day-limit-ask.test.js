@@ -10,6 +10,8 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
     const t = await boot({ now: () => clock, env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
     const api = (user, path = '', json, method) => t.get('/api/v1/me/actor' + path, { as: user, json, method, headers: SAME });
     const day = () => new Date(clock).toISOString().slice(0, 10);
+    // An answer names the UTC day of the Ask it answers, as the button on /you does.
+    const answer = (user, body) => api(user, '/limits/today', { day: day(), ...body });
     const use = (a, g, usd, ms) => t.ctx.s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
         ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms`, [a.id, g.id, a.owner, day(), usd, ms]);
     try {
@@ -25,24 +27,28 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await use(a, goal, 1, 0);
         assert.deepEqual(await t.ctx.day.tick(), [], 'the money limit stops the day');
         let now = (await api(bea)).json();
-        assert.deepEqual(now.now.limit_stop, { limit: 'usd', cap: 1, to: 2, used: 1 });
+        assert.deepEqual(now.now.limit_stop, { limit: 'usd', cap: 1, to: 2, day: '2026-12-22', used: 1 });
         assert.match(now.now.current_step, /today’s money limit/);
         const page = await t.get('/you', { as: bea });
         assert.equal(page.status, 200);
         assert.match(page.text, /data-limit-ask="usd"/);
         assert.match(page.text, /Today’s money limit stopped your Actor\./);
         assert.match(page.text, /Raise to \$2\.00 for today/);
+        assert.match(page.text, /data-limit="usd" data-limit-day="2026-12-22" data-limit-to="2"/, 'the button carries the day it was shown for');
         assert.match(page.text, /data-state="waiting"/);
         assert.equal((await api(other)).json().now.limit_stop, null, 'one person’s limit is not another’s');
-        assert.equal((await api(other, '/limits/today', { limit: 'usd', decision: 'raise', to: 2 })).status, 409, 'nobody else raises it');
+        assert.equal((await answer(other, { limit: 'usd', decision: 'raise', to: 2 })).status, 409, 'nobody else raises it');
 
         // The person agrees to the amount on the button, and only that one limit.
-        assert.equal((await api(bea, '/limits/today', { limit: 'usd', decision: 'raise', to: 1000 })).status, 409);
-        assert.equal((await api(bea, '/limits/today', { limit: 'minutes', decision: 'raise', to: 120 })).status, 409);
+        assert.equal((await answer(bea, { limit: 'usd', decision: 'raise', to: 1000 })).status, 409);
+        assert.equal((await answer(bea, { limit: 'minutes', decision: 'raise', to: 120 })).status, 409);
         for (const bad of [{}, { limit: 'runs', decision: 'raise', to: 2 }, { limit: 'usd', decision: 'raise' }, { limit: 'usd', decision: 'yes' }, { limit: 'usd', decision: 'raise', to: 2, extra: 1 }]) {
-            assert.equal((await api(bea, '/limits/today', bad)).status, 422, JSON.stringify(bad));
+            assert.equal((await answer(bea, bad)).status, 422, JSON.stringify(bad));
         }
-        const raised = await api(bea, '/limits/today', { limit: 'usd', decision: 'raise', to: 2 });
+        // An answer that does not say which day's Ask it answers is refused.
+        assert.equal((await api(bea, '/limits/today', { limit: 'usd', decision: 'raise', to: 2 })).status, 422, 'an answer names its day');
+        assert.equal((await answer(bea, { limit: 'usd', decision: 'raise', to: 2, day: 'today' })).status, 422);
+        const raised = await answer(bea, { limit: 'usd', decision: 'raise', to: 2 });
         assert.equal(raised.status, 200, raised.text);
         now = raised.json();
         assert.equal(now.now.caps_today.usd, 2);
@@ -75,9 +81,9 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await use(a, goal, 0, 60 * 60000);
         now = (await api(bea)).json();
         assert.equal(now.now.caps_today.usd, 1);
-        assert.deepEqual(now.now.limit_stop, { limit: 'minutes', cap: 60, to: 120, used: 60 });
+        assert.deepEqual(now.now.limit_stop, { limit: 'minutes', cap: 60, to: 120, day: '2026-12-23', used: 60 });
         assert.match((await t.get('/you', { as: bea })).text, /Raise to 120 min for today/);
-        assert.equal((await api(bea, '/limits/today', { limit: 'minutes', decision: 'not_now' })).status, 200);
+        assert.equal((await answer(bea, { limit: 'minutes', decision: 'not_now' })).status, 200);
         assert.equal((await api(bea)).json().now.limit_stop, null, 'not now is quiet for the rest of today');
         assert.doesNotMatch((await t.get('/you', { as: bea })).text, /data-limit-ask/);
         assert.deepEqual(await t.ctx.day.tick(), [], 'not now raises nothing');
@@ -94,5 +100,78 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await api(bea, '', { caps: { usd: 0, minutes: 60, balance_floor_usd: 0 } }, 'PATCH');
         await api(bea, '/resume', {});
         assert.equal((await api(bea)).json().now.limit_stop, null);
+
+        // A person stopped by today's money limit, with a goal due, as /you shows it.
+        const stopped = async (name, usd = 1, ms = 0) => {
+            const user = t.network.addUser(name);
+            const actor = (await api(user)).json();
+            await api(user, '', { caps: { usd: 1, minutes: 60, balance_floor_usd: 0 } }, 'PATCH');
+            const g = (await api(user, '/goals', { text: 'Brief me on the news', lane: 'brief_me', budget: { usd: 5, minutes: 300 } })).json();
+            await api(user, '/resume', {});
+            await use(actor, g, usd, ms);
+            return { user, actor, goal: g };
+        };
+        const limitToday = async (actor) => (await t.ctx.s.db.maybe('SELECT limit_today FROM actors WHERE id=$1', [actor.id])).limit_today;
+
+        // Review 1: an answer holds only for the day it was shown. Yesterday's "$1 → $2" never raises today's limit,
+        // even once today's Ask offers the same amounts again.
+        const dan = await stopped('dan');
+        const shownOn = day();
+        assert.equal((await answer(dan.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 200);
+        const danTask = (await api(dan.user)).json().active_task;
+        assert.ok(danTask);
+        await t.waitFor(danTask);
+        await t.ctx.day.tick();
+        clock += 86400000;
+        await api(dan.user, '/goals/' + dan.goal.id, { next_due_at: new Date(clock).toISOString() }, 'PATCH');
+        await use(dan.actor, dan.goal, 1, 0);
+        assert.deepEqual((await api(dan.user)).json().now.limit_stop, { limit: 'usd', cap: 1, to: 2, day: day(), used: 1 }, 'today asks again, for today');
+        const late = await api(dan.user, '/limits/today', { limit: 'usd', decision: 'raise', to: 2, day: shownOn });
+        assert.equal(late.status, 409, 'yesterday’s answer does not raise today’s limit');
+        assert.equal((await api(dan.user, '/limits/today', { limit: 'usd', decision: 'raise', to: 2 })).status, 422, 'nor does an answer without its day');
+        assert.equal((await api(dan.user, '/limits/today', { limit: 'usd', decision: 'not_now', day: shownOn })).status, 409);
+        let danNow = (await api(dan.user)).json();
+        assert.equal(danNow.now.caps_today.usd, 1);
+        assert.equal(danNow.active_task, null);
+        assert.equal((await limitToday(dan.actor)).day, shownOn, 'nothing was written for today');
+        assert.match((await t.get('/you', { as: dan.user })).text, new RegExp('data-limit-day="' + day() + '"'));
+        assert.equal((await answer(dan.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 200, 'today’s own answer raises it');
+
+        // Review 2: money and minutes both used up. Raising the money alone starts nothing, so it is not offered, and an
+        // answer that asks for it anyway changes nothing.
+        const eve = await stopped('eve', 1, 60 * 60000);
+        assert.equal((await api(eve.user)).json().now.limit_stop, null, 'no $2 offer that would leave no minutes');
+        assert.doesNotMatch((await t.get('/you', { as: eve.user })).text, /data-limit-ask/);
+        assert.equal((await answer(eve.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 409);
+        assert.equal((await answer(eve.user, { limit: 'minutes', decision: 'raise', to: 120 })).status, 409);
+        assert.equal(await limitToday(eve.actor), null);
+        assert.equal((await api(eve.user)).json().now.caps_today.usd, 1);
+
+        // Review 3: the day's task count is used up. Task creation would refuse the run, so there is no Ask and no raise.
+        const fay = await stopped('fay');
+        assert.equal((await api(fay.user)).json().now.limit_stop.limit, 'usd', 'the Ask shows while a run could start');
+        await t.ctx.s.db.query(`INSERT INTO spend_daily (requester,day,usd,tasks) VALUES ($1,$2,0,$3)
+            ON CONFLICT (requester,day) DO UPDATE SET tasks=EXCLUDED.tasks`, [fay.actor.owner, day(), t.config.allowance.tasksPerDay]);
+        assert.equal((await api(fay.user)).json().now.limit_stop, null, 'no Ask once the day’s tasks are used up');
+        assert.equal((await answer(fay.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 409);
+        assert.equal(await limitToday(fay.actor), null, 'the raise is not kept');
+
+        // Review 3: the operator's ceiling over everyone. When it fills between the Ask and the answer (here, the preview
+        // reads it before another task's spend lands), task creation refuses the run and the raise is undone with it.
+        const gus = await stopped('gus');
+        assert.equal((await api(gus.user)).json().now.limit_stop.limit, 'usd');
+        await t.ctx.s.db.query(`INSERT INTO spend_daily (requester,day,usd,tasks) VALUES ('*',$1,$2,0)
+            ON CONFLICT (requester,day) DO UPDATE SET usd=EXCLUDED.usd`, [day(), t.config.spendCapUsdPerDay]);
+        const store = require('../server/tasks/store');
+        const spendToday = store.spendToday;
+        store.spendToday = async (s, who) => who === '*' ? { usd: 0, tasks: 0, reserved: 0 } : spendToday(s, who);
+        let refused;
+        try { refused = await answer(gus.user, { limit: 'usd', decision: 'raise', to: 2 }); } finally { store.spendToday = spendToday; }
+        assert.equal(refused.status, 409, 'no success without a run');
+        const gusNow = (await api(gus.user)).json();
+        assert.equal(gusNow.active_task, null);
+        assert.equal(gusNow.now.caps_today.usd, 1, 'the limit stays as it was');
+        assert.equal(await limitToday(gus.actor), null);
+        assert.equal(gusNow.now.limit_stop, null, 'and with the ceiling reached, the Ask is gone');
     } finally { await t.close(); }
 })().then(() => done()).catch((err) => { process.stderr.write((err.stack || String(err)) + '\n'); process.exit(1); });

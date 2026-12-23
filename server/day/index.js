@@ -240,6 +240,13 @@ function createDay(ctx) {
         const used = await usage(a.id);
         const balance = await tasks.spendToday(s, a.owner);
         const available = Math.max(0, config.allowance.perDayUsd - balance.usd - balance.reserved - a.caps.balance_floor_usd);
+        // Task creation's other gates (tasks/create.js), the same rules: the day's task count, and the operator's ceiling
+        // over everyone with what open tasks may still spend. A run they would refuse is not picked, so nothing offers it.
+        if (balance.tasks >= config.allowance.tasksPerDay) return null;
+        const everyone = await tasks.spendToday(s, '*');
+        const open = await s.db.maybe('SELECT COALESCE(sum(budget_task), 0) AS reserved FROM tasks WHERE state = ANY($1)', [tasks.OPEN]);
+        if (everyone.usd >= config.spendCapUsdPerDay) return null;
+        const capacity = config.spendCapUsdPerDay - everyone.usd - Number(open.reserved);
         const usd = Math.min(caps.usd - used.usd, available, config.allowance.perTaskUsd);
         const minutes = caps.minutes - used.minutes;
         if (usd <= 0.000001 || minutes < 1 / 6) return null;
@@ -248,45 +255,51 @@ function createDay(ctx) {
             const spent = await usage(a.id, g.id);
             const money = Math.min(usd, g.budget.usd - spent.usd);
             const time = Math.min(minutes, g.budget.minutes - spent.minutes, config.taskTimeoutMs / 60000);
-            if (money > 0.000001 && time >= 1 / 6) return { goal: g, usd: money, ms: Math.floor(time * 60000) };
+            if (money > 0.000001 && time >= 1 / 6) return money > capacity + 1e-9 ? null : { goal: g, usd: money, ms: Math.floor(time * 60000) };
         }
         return null;
     }
     // Plan item 250: the Actor's own daily limit is what keeps a due goal from starting, and raising it would start one.
-    // Not when the account's allowance, its floor, a goal's own budget or the schedule stops it: raising would not help.
+    // Not when the account's allowance, its floor, the day's task count, the operator's ceiling, a goal's own budget or the
+    // schedule stops it: raising would not help.
     async function limitStop(a) {
-        if (!a.enabled || a.active_task) return null;
+        if (!a || !a.enabled || a.active_task || config.drill || !checkpoints || !checkpoints.enabled) return null;
         const day = dayOf(s.now());
         const caps = limits.capsToday(a, day);
         const use = await usage(a.id);
         const limit = limits.used(caps, use);
         const o = limit && limits.offer(a, day, limit);
         if (!o) return null;
-        // With the offered raise (and the other limit set aside, if it is used up too), would a goal start?
-        const open = { ...caps, [limit]: o.to };
-        const other = limits.used(open, use);
-        if (other && !limits.offer(a, day, other)) return null;
-        if (other) open[other] = limits.MAX[other];
-        if (!(await pick(a, open))) return null;
-        return { ...o, used: limit === 'usd' ? Math.round(use.usd * 100) / 100 : Math.round(use.minutes) };
+        // Would a goal start with the offered raise alone, every other limit as it is today? If the other limit is used up
+        // too, this raise starts nothing, so it is not offered.
+        if (!(await pick(a, { ...caps, [limit]: o.to }))) return null;
+        // The Ask is for this UTC day: an answer is bound to it, so it never raises another day's limit.
+        return { ...o, day, used: limit === 'usd' ? Math.round(use.usd * 100) / 100 : Math.round(use.minutes) };
     }
     async function answerLimit(owner, body) {
         await ensure(owner);
         const keys = object(body) ? Object.keys(body) : [];
-        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to'].includes(k)) || !limits.LIMITS.includes(body.limit)
-            || !['raise', 'not_now'].includes(body.decision) || (body.decision === 'raise' && !Number.isFinite(body.to))) fail('Choose a limit and whether to raise it for today.');
-        const raised = await s.tx(async () => {
+        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to', 'day'].includes(k)) || !limits.LIMITS.includes(body.limit)
+            || !['raise', 'not_now'].includes(body.decision) || (body.decision === 'raise' && !Number.isFinite(body.to))
+            || typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)) fail('Choose a limit and whether to raise it for today.');
+        await s.tx(async () => {
+            // Task creation's locks first, in its order (the day's spend rows, then the Actor): the raise and the run it
+            // starts commit together, or neither does.
+            await tasks.lockSpendToday(s, owner);
             const a = await s.db.maybe('SELECT * FROM actors WHERE owner=$1 FOR UPDATE', [owner]);
+            // The Ask the person saw was for one UTC day; an answer to it never counts on another.
+            if (body.day !== dayOf(s.now())) fail('That Ask was for another day. Look at today’s limits again.', 409);
             const stop = await limitStop(a);
             if (!stop || stop.limit !== body.limit) fail('That limit is not what stops your Actor now.', 409);
             // The person agrees to the amount they saw; anything else changed under them.
             if (body.decision === 'raise' && body.to !== stop.to) fail('That limit changed. Look at it again before you raise it.', 409);
-            const next = limits.answer(a, dayOf(s.now()), body.limit, body.decision, stop.to);
-            await s.db.query(`UPDATE actors SET limit_today=$2::jsonb,next_due_at=CASE WHEN $3 THEN $4 ELSE next_due_at END,updated_at=$4 WHERE id=$1`,
-                [a.id, JSON.stringify(next), body.decision === 'raise', s.iso()]);
-            return body.decision === 'raise';
+            const next = limits.answer(a, stop.day, body.limit, body.decision, stop.to);
+            await s.db.query('UPDATE actors SET limit_today=$2::jsonb,updated_at=$3 WHERE id=$1', [a.id, JSON.stringify(next), s.iso()]);
+            if (body.decision !== 'raise') return;
+            // A raise is kept only with the run it starts: when task creation refuses it, the raise is undone with it.
+            const started = await startOne(await s.db.maybe('SELECT * FROM actors WHERE id=$1', [a.id]));
+            if (!started) fail('Your Actor could not start with that raise, so your limit stays as it was.', 409);
         });
-        if (raised) await tick();
         return now(owner);
     }
     async function startOne(a) {
@@ -313,7 +326,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
                 if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id]);
             } });
-        if (out.status === 201) { engine.submit(out.task.id); return out.task; }
+        // Inside a raise's transaction (answerLimit) the engine starts the task only once both have committed.
+        if (out.status === 201) { const go = () => engine.submit(out.task.id); if (s.db.inTransaction && s.db.inTransaction()) s.db.afterCommit(go); else go(); return out.task; }
         return null;
     }
     async function taskState(task) {
