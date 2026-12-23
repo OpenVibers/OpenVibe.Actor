@@ -299,6 +299,36 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             state.hang = false;
         });
 
+        await check('stale-holds: a child an earlier attempt of the task left open holds no money when the task runs again', async () => {
+            // The first attempt ran and is over; a process that stopped before its children's ends were written left two
+            // of them open: one from this release (it holds what the root had left) and one from the release before it
+            // (no budget column, so it reads as "holds everything").
+            const r = await create({ task: 'Resumed work', level: 'ask' });
+            const row = await t.waitFor(r.json().id);
+            const root = await rootOf(row.id);
+            await s.db.query(`UPDATE actor_assignments SET state = 'running', ended_at = NULL WHERE id = $1`, [root.id]);
+            const kept = await assignments.openChild(s, { owner, parent: root, mode: 'consult', taskId: row.id, state: 'running' });
+            assert.ok(kept && kept.id && kept.grant_budget_usd > 0, JSON.stringify(kept));
+            const older = await assignments.openChild(s, { owner, parent: root, mode: 'consult', taskId: row.id, state: 'running', grant: { budget_usd: 0 } });
+            await s.db.query('UPDATE actor_assignments SET grant_tools = NULL, grant_budget_usd = NULL WHERE id = $1', [older.id]);
+            // The task runs again (a resume after the stop); its first hand-off asks for a small part of its budget.
+            await store.updateTask(s, row.id, { state: 'queued', finished_at: null });
+            let handed = null;
+            state.probe = async (args) => { handed = await args.assign({ mode: 'consult', state: 'running', grant: { tools: [], budget_usd: 0.001 } }); };
+            try {
+                t.ctx.engine.submit(row.id);
+                await t.waitFor(row.id, ['succeeded', 'failed', 'cancelled']);
+            } finally {
+                state.probe = null;
+            }
+            assert.ok(handed && handed.id, `the resumed task's hand-off is admitted (${JSON.stringify(handed)})`);
+            assert.strictEqual(handed.grant_budget_usd, 0.001);
+            for (const id of [kept.id, older.id]) {
+                const left = await s.db.maybe('SELECT state, ended_at FROM actor_assignments WHERE id = $1', [id]);
+                assert.ok(left.state === 'failed' && left.ended_at, `the earlier attempt's open child is ended (${JSON.stringify(left)})`);
+            }
+        });
+
         await check('a person\'s task whose tree cannot be read hands nothing on', async () => {
             const original = assignments.ensureForTask;
             let handed = null;

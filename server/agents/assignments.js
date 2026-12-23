@@ -18,6 +18,7 @@
  *   closeChild(s, owner, id, state, { spentUsd }) → the node, ended once (the first end stays)
  *   tree(s, owner, id)                         → { assignment, children } | null (owner-only)
  *   cancelTree(s, owner, id)                   → { assignment, cancelled } | null (owner-only)
+ *   endLeftOpen(s, root, taskId)               → the children an earlier attempt of the task left open, ended
  *   syncTaskState(s, task) / syncSpent(s, root) / spendOf(s, root)
  *   wire(row, budget), ID, ORIGINS, MODES, REPLIES, STATES, TERMINAL
  */
@@ -288,6 +289,23 @@ async function syncTaskState(s, task) {
     for (const r of roots) await syncSpent(s, r.root);
 }
 
+/**
+ * A run of a task starts: nothing an earlier attempt of the same task opened below its root can still be running (one
+ * task runs one attempt at a time). A process that stopped before a child's end was written (a crash, or a deploy that
+ * closed the store first) leaves that child open, and an open child holds its budget (one from the release before
+ * plan 246 holds everything), so the run's own hand-offs would be refused for money nobody uses. Those children end
+ * here, as failed, under the root's lock like an admission. Returns the nodes it ended.
+ */
+async function endLeftOpen(s, root, taskId) {
+    if (!root || !root.id || !taskId) return [];
+    return s.tx(async () => {
+        await s.db.maybe('SELECT id FROM actor_assignments WHERE id = $1 AND owner = $2 FOR UPDATE', [root.id, root.owner]);
+        return s.db.many(`UPDATE actor_assignments SET state = 'failed', updated_at = $4, ended_at = COALESCE(ended_at, $4)
+            WHERE root = $1 AND owner = $2 AND task_id = $3 AND depth > 0 AND state IN ('queued', 'running', 'waiting') RETURNING *`,
+        [root.id, root.owner, taskId, s.iso()]);
+    });
+}
+
 /** Write the tree's spend onto the root (a read of the tree also computes it live). */
 async function syncSpent(s, rootId) {
     const spent = await spendOf(s, rootId);
@@ -297,5 +315,5 @@ async function syncSpent(s, rootId) {
 
 module.exports = {
     ID, ORIGINS, MODES, REPLIES, STATES, TERMINAL, stateOf, effectiveLevel, wire,
-    byId, ensureForTask, openChild, closeChild, tree, cancelTree, syncTaskState, syncSpent, spendOf, budgetOf,
+    byId, ensureForTask, openChild, closeChild, endLeftOpen, tree, cancelTree, syncTaskState, syncSpent, spendOf, budgetOf,
 };

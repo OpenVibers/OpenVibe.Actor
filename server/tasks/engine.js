@@ -481,6 +481,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             taskLevel = 'ask';
             log.warn && log.warn('[Actor] task agent/level:', id, (err && err.message) || err);
         }
+        // What an earlier attempt of this task left open below its root ends now: it holds no money for this run.
+        if (assignment) {
+            await assignments.endLeftOpen(s, assignment, id)
+                .catch((err) => log.warn && log.warn('[Actor] assignment left open:', id, (err && err.message) || err));
+        }
         // HO7: what this agent may spend this week. The spending tool is offered only when the person set a
         // weekly allowance on the agent's page (0 = off: the tool is not there at all).
         const spendAllowance = taskAgent
