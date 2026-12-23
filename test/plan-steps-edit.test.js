@@ -372,7 +372,7 @@ const SAME = { origin: 'https://openvibe.actor' };
             smart: async (req, n) => (n < 2 ? { tools: [lookup(`q${n}`)] } : { text: 'Done [E1].' }),
             tool: async (input) => { if (input.q === 'q1') { inTool.open(); await release.promise; } return { ok: true }; },
         });
-        const running = h.loop.run(h.args());
+        const running = h.loop.run(h.args({ attempt: 0 }));
         await inTool.promise;
         const before = table.last();
         assert.ok(before && !before.state.planNote, 'a checkpoint was written before the edit');
@@ -399,14 +399,22 @@ const SAME = { origin: 'https://openvibe.actor' };
         const inCall = gate();
         const hold = gate();
         const resumed = harness({ checkpoints: table2, smart: async () => { inCall.open(); await hold.promise; return { text: 'Done.' }; } });
-        const going = resumed.loop.run(resumed.args({ resume: table2.last() }));
+        const going = resumed.loop.run(resumed.args({ resume: table2.last(), attempt: 1 }));
         await inCall.promise;
         assert.strictEqual((await resumed.control.editSteps('Only the new step')).ok, true);
         const cut2 = table2.last();
         assert.deepStrictEqual(cut2.state.plan.steps.map((st) => st.goal), ['Find the facts', 'Only the new step'], 'a resumed run\'s edit is in its checkpoint too');
         assert.match(String(cut2.state.planNote), /1\. Only the new step$/);
+        // The edit is written onto the resume checkpoint as a whole (main's AW-06 owner records too): the read the
+        // first attempt finished stays its own, in the edited checkpoint and in the resumed run's later ones.
+        const firstRead = (snap) => (snap.seen || []).filter((r) => r.call_id === 'q0').map((r) => `${r.kind}:${r.task_id}:${r.attempt}`);
+        assert.deepStrictEqual(firstRead(before.state), ['read:tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ:0'], 'the first attempt\'s checkpoint names who read q0');
+        assert.deepStrictEqual(firstRead(cut2.state), firstRead(before.state), 'a step edit on a resumed run keeps who saw each read');
         hold.open();
         await going;
+        const after2 = table2.last();
+        assert.deepStrictEqual(firstRead(after2.state), firstRead(before.state), 'the resumed attempt does not take the first attempt\'s read');
+        assert.strictEqual(after2.state.planEdits, 1, 'and its own later checkpoint keeps the plan revision');
     });
 
     const t = await boot();

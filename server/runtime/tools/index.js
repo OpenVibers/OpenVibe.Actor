@@ -143,6 +143,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
 
     /** Is this connector off for the requester of this run (the owner's switch, then the person's own)? */
     const connectorOff = (ctx, id) => {
+        if (!connectors.isConnectorId(id)) return true;
         const sw = ctx && ctx.connectorSwitches;
         return Boolean(sw && sw.off && sw.off.has(id));
     };
@@ -182,16 +183,16 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         if (!tool) return { text: JSON.stringify({ error: `unknown tool ${name}` }), data: null, sources: [], isError: true };
         if (!allowedBy(tool.scope, ctx)) return { text: JSON.stringify({ error: `tool ${name} is not available for this task` }), data: null, sources: [], isError: true };
         // The connectors (plan §Z.6): a tool whose connector is off for this requester does not run, and the model is
-        // told in one plain line where to turn it on. A connector with a daily cap counts this call before it runs.
-        if (tool.connector) {
-            const sw = ctx && ctx.connectorSwitches;
-            if (sw && sw.off && sw.off.has(tool.connector)) {
-                return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector) }), isError: true });
+        // told in one plain line why and where it can be turned on. A connector that is not in the manifest never runs.
+        const sw = tool.connector != null ? (ctx && ctx.connectorSwitches) : null;
+        if (tool.connector != null) {
+            if (!connectors.isConnectorId(tool.connector)) {
+                return normalize({ text: JSON.stringify({ error: `tool ${name} names no known connector, so it does not run` }), isError: true });
             }
-            const cap = sw && sw.connectors && sw.connectors[tool.connector] ? sw.connectors[tool.connector].cap : null;
-            if (cap != null && sw && typeof sw.take === 'function') {
-                const taken = await sw.take(tool.connector, cap);
-                if (!taken.ok) return normalize({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
+            const state = sw && sw.connectors ? sw.connectors[tool.connector] : null;
+            if (sw && sw.off && sw.off.has(tool.connector)) {
+                const why = sw.unknown ? 'unknown' : (state && state.offForEveryone ? 'everyone' : null);
+                return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, why) }), isError: true });
             }
         }
         if (!require('../../chat-apps/policy').allowed(tool, ctx.chatPolicy)) return normalize({ text: 'This tool is unavailable in this chat.', isError: true });
@@ -250,6 +251,17 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
                 }
                 const stopped = gateAnswer(ask);
                 if (stopped) return stopped;
+            }
+        }
+        // The call is authorized: only now is it counted against the connector's daily limit (a call refused by a rule,
+        // a policy or the person was never made, so it is never counted). The count checks the owner's switch and
+        // limit as they are now, on the UTC day the call is made, in one statement.
+        if (sw && typeof sw.take === 'function') {
+            const taken = await sw.take(tool.connector);
+            if (!taken || taken.ok !== true) {
+                if (taken && taken.off) return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true });
+                const cap = taken && taken.cap != null ? taken.cap : (sw.connectors && sw.connectors[tool.connector] ? sw.connectors[tool.connector].cap : null);
+                return normalize({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
             }
         }
         const signal = ctx.signal;

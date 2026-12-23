@@ -46,6 +46,9 @@ const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
+const handoffs = require('./handoff');
+// A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
+const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
 const taskNotices = require('../notify/task-notices');
 const agentCard = require('../notify/agent-card');
@@ -54,6 +57,7 @@ const learn = require('../runtime/brain/learn');
 const canvases = require('../canvases');
 // The connectors of a run (plan §Z.6): the owner's switches and the person's own.
 const connectors = require('../runtime/connectors');
+const { attemptOf } = require('../runtime/checkpoint-state');
 
 const { engineOf, label: engineLabel, createEngines } = require('../engines');
 
@@ -267,8 +271,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (mailReplies) await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
             // "Tell me when it's done" (stage V2-6): done or failed, once per task. Cancelled is the person's own action.
             // A routine's run is the exception (plan HO4): its answer already goes into the conversation that made the
-            // trigger, so the person is told through notifications only when the routine asked for it.
-            if (ended && (state === 'succeeded' || state === 'failed')) {
+            // trigger, so the person is told through notifications only when the routine asked for it. Work still on
+            // their machine (an unfinished Codes hand-off) is not done, so no "done" notice goes out for it.
+            if (ended && (state === 'failed' || (state === 'succeeded' && !handoffs.isUnfinished(patch.result)))) {
                 const routine = triggers && typeof triggers.tellsPerson === 'function' ? await triggers.tellsPerson(row).catch(() => null) : null;
                 if (routine !== false) await tellPerson(row, state);
             }
@@ -564,8 +569,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 return null;
             }
             receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
-            const result = { answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
-                route: { road: 'own-computer', where, because: 'the free AI was used up' } };
+            const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
+                route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
         const askBeforeCodesTask = async (agentId, cls) => {
@@ -862,9 +867,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (!resume && !fork) context.push(...await canvases.takeNoticesForTask(s, row));
                     // The connectors of this run (plan §Z.6): the owner's switch for the site and this person's own.
                     // A task with no signed-in requester (a chat ask, a watch) uses the site switches and the defaults.
-                    const switches = await connectors.load(s, { requester: fromChat ? null : row.requester }).catch((err) => {
-                        log.warn('[Actor] the connector switches could not be read:', (err && err.message) || err);
-                        return null;
+                    // Switches that cannot be read turn every connector off for this run: no connector runs on a guess
+                    // (the owner may have turned it off; spending, saved logins and email wait for the person).
+                    const switchesFor = fromChat ? null : row.requester;
+                    const switches = await connectors.load(s, { requester: switchesFor }).catch((err) => {
+                        log.warn('[Actor] the connector switches could not be read; every connector is off for this run:', (err && err.message) || err);
+                        return connectors.unknown({ requester: switchesFor });
                     });
                     out = await metered(() => withChoice(models, choice, async () => loop.run({
                         task: row.task, requester: fromChat ? null : row.requester, taskId: id, mode: row.mode, signal,
@@ -886,6 +894,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         chatPolicy, approveChatTool: chatPolicy ? (tool, input) => require('../chat-apps/policy').approve(s, { taskId: id, owner: row.requester, tool, input, signal }) : null,
                         personText, agentId: ownAgent, notifyTask,
                         askPerson, control, resume, fork, spent: () => spent,
+                        // Which attempt of this task runs now (plan 18, AW-06): each read and action is noted with it. A
+                        // resume whose row never counted its resumes is an unknown attempt (null), not attempt 0.
+                        attempt: attemptOf(row.resumes, { resuming: !!resume }),
                         waits, waitEvent: wakePayload, attachments,
                         // What this agent may spend this week (plan HO7): the spending tool is offered only
                         // when the person set a weekly allowance on the agent's page.
@@ -1091,7 +1102,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         // The files and charts travel with each tool result that made them (the loop's tool_result events),
                         // and the result carries them all; a live page shows them as they land.
                         if (verdict.unchecked) result.checked = false;
-                        return await setState(id, 'succeeded', { result, finished_at: iso() });
+                        return await setState(id, 'succeeded', { result: withHandoff(result, out), finished_at: iso() });
                     }
                     if (verdict.unavailable) {
                         await finalPlan('the answer could not be checked');
@@ -1156,9 +1167,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     continue;
                 }
                 await setState(id, 'verifying', { agentForEvent: agentId });
+                // Work still on the person's machine (Actor's time ran out, or Codes' state is not known): its answer is
+                // a follow link, not work to check, and a failed check must never hand the same task to another agent.
+                const unfinished = agentId === 'codes' ? handoffs.unfinishedOf(out) : null;
                 // Work on the person's own machine with no allowance left to pay a checker (tasks/create.js ownMachine):
                 // delivered as written, and it says so, rather than failing on a cent the person was never asked for.
-                let verdict = agentId === 'codes' && budgetLeft() <= 1e-9
+                let verdict = unfinished ? { ok: false, unavailable: true, reason: 'the work is not finished on your machine yet, so there is nothing to check', cost_usd: 0 }
+                    : agentId === 'codes' && budgetLeft() <= 1e-9
                     ? { ok: false, unavailable: true, reason: 'nothing was left of today\'s free allowance for a second opinion, and the work ran on your machine', cost_usd: 0 }
                     : await check({ task: row.task, answer: out.text, sources: out.sources || [], evidence: out.evidence || [], agentId, mode: row.mode, checkers: adapters.checkers, signal, now: () => now(),
                         // Model-agnostic (11-21): OpenVibe.AI's Decisions API and check tier when this server has it.
@@ -1174,7 +1189,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (row.via && /^agent:agt_/.test(row.via)) answer = await absorbClosingLines(answer, row, id, out);
                     const result = { answer, sources: out.sources || [], agent: agentId, model: out.model || catalog.modelOf(agent, config) || null, offer: out.offer || null, class: cls, artifacts: Array.isArray(out.artifacts) ? out.artifacts : [], checked: { by: verdict.by, cross_family: !!verdict.cross, reason: verdict.reason } };
                     if (verdict.unchecked) result.checked = false;
-                    return await setState(id, 'succeeded', { result, finished_at: iso() });
+                    return await setState(id, 'succeeded', { result: unfinished ? withHandoff(result, out) : result, finished_at: iso() });
                 }
                 if (verdict.unavailable) {
                     return await setState(id, 'failed', { error_code: 'actor.check.unavailable', error_detail: `The answer could not be checked (${verdict.reason}), so it was not delivered.`, finished_at: iso() });

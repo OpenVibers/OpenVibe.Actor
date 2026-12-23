@@ -141,20 +141,23 @@ function createConnectorApi(ctx) {
             if (item.enabled !== undefined && item.enabled !== null && typeof item.enabled !== 'boolean') {
                 return problem(req, res, 422, 'actor.connector.invalid', 'enabled is true or false.');
             }
-            if (item.daily_cap !== undefined && item.daily_cap !== null) {
-                const cap = Number(item.daily_cap);
-                if (!Number.isInteger(cap) || cap < 0 || cap > 100000) {
-                    return problem(req, res, 422, 'actor.connector.invalid', 'daily_cap is a whole number of calls a day, or null for no limit.');
-                }
+            // A JSON whole number from 1 to 100000, or null for no limit. Zero is refused, never read as "no limit" (no
+            // calls at all is `enabled: false`), and nothing is coerced: "5", true or [5] is not a number of calls.
+            if (item.daily_cap !== undefined && item.daily_cap !== null
+                && (typeof item.daily_cap !== 'number' || !Number.isInteger(item.daily_cap) || item.daily_cap < 1 || item.daily_cap > 100000)) {
+                return problem(req, res, 422, 'actor.connector.invalid', 'daily_cap is a whole number of calls a day from 1 to 100000, or null for no limit. To allow no calls, set enabled to false.');
             }
         }
-        for (const item of list) {
-            await connectors.setOwnerSwitch(s, item.id, {
-                enabled: item.enabled === undefined ? null : item.enabled,
-                dailyCap: item.daily_cap === undefined ? undefined : (item.daily_cap === null ? null : Number(item.daily_cap)),
-                who: req.principal.requester,
-            });
-        }
+        // Every item was checked above; they are saved together, so a failure part-way saves none of them.
+        await s.tx(async () => {
+            for (const item of list) {
+                await connectors.setOwnerSwitch(s, item.id, {
+                    enabled: item.enabled === undefined ? null : item.enabled,
+                    dailyCap: item.daily_cap === undefined ? undefined : item.daily_cap,
+                    who: req.principal.requester,
+                });
+            }
+        });
         res.json({ connectors: await ownerList() });
     });
 
