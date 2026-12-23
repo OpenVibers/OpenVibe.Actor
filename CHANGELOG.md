@@ -11,6 +11,11 @@
   keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
   to the task are described. A task that never touches a computer no longer carries those schemas on every turn.
   Test: `test/desk-tool-details.test.js`.
+- **The older runtime too:** with the same switch, the `openvibe-runtime` adapter (`agents/tools.js`) offers the same
+  short lines and its own `tool_details`, describing only the computer tools that task is offered. The approval answers
+  come from the gate that runtime really asks: it asks before every call, so its `computer_list`, `computer_read` and
+  `computer_screen` say they go to the gate, where the loop's say they do not. Test:
+  `test/desk-tool-details-runtime.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
