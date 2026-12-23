@@ -20,7 +20,9 @@
   behind tools_code, and the resume offers at most those, within the turn's `tools` and without the fork's removed
   tool; a checkpoint from the previous release is bounded by the turn's `tools`. The fork form now lists those reads
   too, so the owner can take one off (before, it offered only the allow-list and refused a read on submit).
-  `test/resume-code-mode-allow.test.js`.
+  A fork goes on in code mode when its checkpoint names those reads: the fork's own row names no engine, so it used to
+  start with no tools at all (taking `lookup` off also took `calculate` and `convert` away). A fork from a checkpoint
+  of the previous release still gets no reads, never more than it had. `test/resume-code-mode-allow.test.js`.
 
 
 ## Unreleased — an error on /you stands by what failed (plan 55)

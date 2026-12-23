@@ -175,6 +175,9 @@ function bootRegistry() {
             formChange = typeof row.fork_change === 'string' ? JSON.parse(row.fork_change) : row.fork_change;
             assert.deepStrictEqual(formChange, { kind: 'tool', tool: 'lookup' });
             assert.strictEqual(Number(row.fork_of_step), saved.step);
+            // The fork's own row names no engine, so the engine starts its loop with codeMode false (engine.js: codeMode
+            // comes from the row's engine): the checks below run the fork that way.
+            assert.strictEqual(row.engine == null, true, 'a fork from the form carries no engine of its own');
         } finally { await t.close(); }
     });
 
@@ -188,12 +191,31 @@ function bootRegistry() {
             script('return await tools.lookup({});', 'f2'),
             { text: 'Done without the lookup.' },
         ], cps);
-        await loop.run(args({ taskId: F, attempt: 0, fork: { step: saved.step, checkpoint: { state: saved.state }, change: formChange } }));
+        await loop.run(args({ taskId: F, attempt: 0, codeMode: false, fork: { step: saved.step, checkpoint: { state: saved.state }, change: formChange } }));
         const after = cps.last(F);
         const tool = after.state.messages.filter((m) => m.role === 'tool');
+        const first = after.state.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'f1');
+        assert.ok(first && !JSON.parse(first.content).error, `the fork runs on in code mode, with its other reads (${first && first.content})`);
         const seen = JSON.parse(JSON.parse(tool[tool.length - 2].content).result).result;
         assert.deepStrictEqual(seen, ['calculate', 'convert'], 'the fork offers the caller\'s tools without the one it took off');
         assert.ok(!ran.includes('lookup'), 'the tool the fork took off ran');
+    });
+
+    await ok('a fork from a checkpoint of the previous release (no list of reads): no read comes back, so it is never wider', async () => {
+        assert.ok(saved, 'the first check left a checkpoint');
+        ran.length = 0;
+        const legacy = JSON.parse(JSON.stringify(saved.state));
+        delete legacy.codeReads;
+        // What the model is offered on each call of the fork.
+        const offered = [];
+        const inner = models([script('return await tools.memory_read({});', 'g1'), { text: 'Done.' }]);
+        const watched = { resolve: inner.resolve, async chat(req) { offered.push((req.tools || []).map((t) => t.function.name)); return await inner.chat(req); } };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' }), models: watched, registry, checkpoints: checkpointStore(), log: { warn() {}, log() {} } });
+        await loop.run(args({ taskId: F, attempt: 0, codeMode: false, fork: { step: saved.step, checkpoint: { state: legacy }, change: { kind: 'instruction', instruction: 'Answer in one line.' } } }));
+        const names = new Set(offered.flat());
+        for (const read of Object.keys(tools)) assert.ok(!names.has(read), `the fork was offered ${read}, which the old checkpoint does not name`);
+        assert.ok(!names.has('tools_code'), 'the fork was offered a script over reads the old checkpoint does not name');
+        assert.deepStrictEqual(ran, []);
     });
 
     say(failures.length ? `\n${failures.length} failed` : '\nall passed');

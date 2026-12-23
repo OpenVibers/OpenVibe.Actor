@@ -1275,7 +1275,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
         // The reads come back only within what the run had: the checkpoint's own list (an older checkpoint has none),
         // the caller's allow-list for this turn, and without the tool a fork took off.
-        if (codeMode || state.codeMode) {
+        // A fork's own row names no engine, so its caller passes codeMode false: a checkpoint that lists its code-mode
+        // reads is a code-mode run, and the fork goes on as one (an older checkpoint, which lists none, gets no reads).
+        if (codeMode || state.codeMode || Array.isArray(state.codeReads)) {
             const savedReads = Array.isArray(state.codeReads) ? new Set(state.codeReads) : null;
             const turnAllowed = Array.isArray(allowedTools) ? new Set(allowedTools) : null;
             const takenOff = fork && fork.change && fork.change.kind === 'tool' ? fork.change.tool : null;
