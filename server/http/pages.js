@@ -705,6 +705,8 @@ ${raw(foldBlock({
         'actor.budget.day_spent': 'You have used today\'s free allowance. It comes back at midnight UTC. Add your own model key at /chat/model, and Actor runs on it without charging the allowance.',
         'actor.capacity.spent': 'Actor has used today\'s free capacity across everyone. It resets at midnight UTC.',
         acting: 'That step was stopped mid-action, so it cannot be forked. Pick an earlier saved step.',
+        'actor.skill.not_runnable': 'This run\'s skill is not offered any more as it was when the run started, so a fork of it cannot start. Start it again from Skills.',
+        'actor.skill.unavailable': 'The skills catalogue could not be read, so a fork of this skill run cannot start right now. Try again in a moment.',
     }[code] || 'That fork could not start. Try again in a moment.');
 
     r.get('/tasks/:id/fork', async (req, res) => {

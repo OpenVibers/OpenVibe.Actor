@@ -10,6 +10,12 @@
   plain words, and no task is made. The Dock's item (`GET /api/v1/actions`), the conversation's Try again and the task
   page's Try again in Best mode make the same decision; a catalogue that cannot be read offers no Retry. Test:
   `test/skill-retry.test.js` (also owner-only retry, and Network's retry recorded as `via service:network`).
+- **Checked where the task starts, too:** the same rule now runs where every task is made (`createTask`), right before
+  it is written. A Try again form drawn while the skill was offered and sent after it was withdrawn, a fork from a
+  saved step of a skill run, and the run's words sent again to `POST /api/v1/tasks`, `/chat` or `/tasks` now answer
+  `409 actor.skill.not_runnable` (`503 actor.skill.unavailable` when the catalogue cannot be read) and start nothing.
+  A copy made by Try again, which carries no skill mark, is known by the line its words start with, so its Retry and
+  its Dock item are checked as well.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

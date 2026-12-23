@@ -10,12 +10,14 @@ const assert = require('assert');
 const crypto = require('crypto');
 const { ids, serviceAuth } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/boot');
+const store = require('../server/tasks/store');
 const skills = require('../server/skills');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 
 (async () => {
-    const t = await boot();
+    // Checkpoints on, so a fork from a saved step (the durable runs' twin of Try again) can be tried too.
+    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
     try {
         const alice = t.network.addUser('retry-alice');
         const bob = t.network.addUser('retry-bob');
@@ -30,12 +32,12 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         const listing = (await skills.get(t.ctx.s, 'research-brief')).skill;
         const listingRow = await db.maybe('SELECT id, skill, skill_text FROM actor_skill_listings WHERE slug = $1', ['research-brief']);
         // A failed skill run, as POST /runs writes it: the first line pins slug@version, the instructions follow.
-        async function failedRun(requester = `user:${alice.subject}`) {
+        async function failedRun(requester = `user:${alice.subject}`, { slug = listing.slug } = {}) {
             const id = ids.newId('task');
             const text = `Use the skill “${listing.name}” (${listing.slug}@${listing.version}) for this request.\n\n${listing.instructions}\n\nPerson's input: {"title":"Trams"}\n\nAsk the person for missing details before acting. Keep the result for their review.`;
             await db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, error_code, error_detail, created_at, finished_at, skill_slug, skill_name, skill_subject_title)
                 VALUES ($1, $2, $3, 'cheapest', 0.001, 1, 'failed', 'actor.agents.exhausted', 'No agent finished this task.', $4, $4, $5, $6, 'Trams')`,
-            [id, requester, text, new Date().toISOString(), listing.slug, listing.name]);
+            [id, requester, text, new Date().toISOString(), slug, slug ? listing.name : null]);
             return id;
         }
         const retry = (id, o = {}) => t.get(`/api/v1/tasks/${id}/retry`, { as: alice, json: {}, headers: SAME, ...o });
@@ -119,6 +121,95 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
                 await setVersion(listing.version);
             }
             assert.deepStrictEqual((await dockActions(id)).actions, ['open', 'retry'], 'back at its version, it is offered again');
+        });
+
+        // The twins of the retry route. Each starts the run's old words as a new task, so each asks the catalogue again
+        // at the moment it starts, not only when its page was drawn.
+        await check('a Try again form drawn while the skill was offered, sent after it was archived, starts nothing', async () => {
+            const id = await failedRun();
+            const chat = await t.get(`/chat/${id}`, { as: alice });
+            const details = await taskPage(id);
+            assert.ok(chat.text.includes('ct-retry') && details.includes('Try again in Best mode'), 'both pages offer Try again while it is offered');
+            const text = (await db.maybe('SELECT task FROM tasks WHERE id = $1', [id])).task;
+            await setCurator('archived');
+            try {
+                const before = await count();
+                const fromChat = await t.get('/chat', { as: alice, form: { task: text, mode: 'best' }, headers: SAME });
+                assert.ok(fromChat.status >= 400 && fromChat.status < 500, `the conversation's Try again is refused (${fromChat.status})`);
+                assert.ok(fromChat.text.includes('not offered any more'), 'and says why');
+                const fromPage = await t.get('/tasks', { as: alice, form: { task: text, mode: 'best' }, headers: SAME });
+                assert.ok(fromPage.status >= 400 && fromPage.status < 500, `the task page's Try again is refused (${fromPage.status})`);
+                assert.ok(fromPage.text.includes('not offered any more'), 'and says why');
+                const viaApi = await t.get('/api/v1/tasks', { as: alice, json: { task: text, mode: 'best' }, headers: SAME });
+                assert.deepStrictEqual([viaApi.status, viaApi.json().code], [409, 'actor.skill.not_runnable'], viaApi.text);
+                assert.strictEqual(await count(), before, 'no task was made');
+            } finally {
+                await setCurator('active');
+            }
+        });
+
+        await check('a copy of a skill run that lost its skill mark (made by Try again) is still checked on Retry and in the Dock', async () => {
+            const id = await failedRun(`user:${alice.subject}`, { slug: null });
+            await setCurator('archived');
+            try {
+                const before = await count();
+                const res = await retry(id);
+                assert.deepStrictEqual([res.status, res.json().code], [409, 'actor.skill.not_runnable'], res.text);
+                assert.strictEqual(await count(), before, 'no task was made');
+                assert.deepStrictEqual((await dockActions(id)).actions, ['open'], 'the Dock offers no Retry');
+                const page = await t.get(`/chat/${id}`, { as: alice });
+                assert.ok(!page.text.includes('ct-retry'), 'the conversation offers no Try again');
+                assert.ok(!(await taskPage(id)).includes('Try again in Best mode'), 'the task page neither');
+            } finally {
+                await setCurator('active');
+            }
+            const res = await retry(id);
+            assert.strictEqual(res.status, 201, `offered again, it may run again: ${res.text}`);
+            await t.waitFor(res.json().run.id);
+        });
+
+        await check('a fork from a saved step of a skill run that was archived starts nothing', async () => {
+            const id = await failedRun();
+            await t.ctx.checkpoints.save({ taskId: id, step: 1, state: { v: 1 } });
+            await setCurator('archived');
+            try {
+                const before = await count();
+                const res = await t.get(`/tasks/${id}/fork`, { as: alice, form: { step: '1', change: 'instruction', instruction: 'Keep it short.' }, headers: SAME });
+                assert.strictEqual(res.status, 303, res.text);
+                assert.ok(String(res.headers.get('location')).startsWith(`/tasks/${id}/fork?step=1&error=`), `sent back to the dialog (${res.headers.get('location')})`);
+                assert.strictEqual(await count(), before, 'no task was made');
+                const dialog = await t.get(String(res.headers.get('location')), { as: alice });
+                assert.ok(dialog.text.includes('not offered any more'), 'the dialog says why');
+            } finally {
+                await setCurator('active');
+            }
+        });
+
+        await check('a catalogue that cannot be read starts no copy of a skill run from the pages or the API', async () => {
+            const id = await failedRun();
+            const text = (await db.maybe('SELECT task FROM tasks WHERE id = $1', [id])).task;
+            const real = skills.rerunnable;
+            skills.rerunnable = async () => { throw new Error('catalogue down'); };
+            try {
+                const before = await count();
+                const viaApi = await t.get('/api/v1/tasks', { as: alice, json: { task: text, mode: 'best' }, headers: SAME });
+                assert.strictEqual(viaApi.status, 503, viaApi.text);
+                const fromChat = await t.get('/chat', { as: alice, form: { task: text, mode: 'best' }, headers: SAME });
+                assert.strictEqual(fromChat.status, 503, 'the conversation says it cannot start now');
+                assert.strictEqual(await count(), before, 'no task was made');
+                const plain = await t.get('/api/v1/tasks', { as: alice, json: { task: 'What is two plus two?', mode: 'cheapest' }, headers: SAME });
+                assert.strictEqual(plain.status, 201, `a task that is not a skill run never asks the catalogue: ${plain.text}`);
+                await t.waitFor(plain.json().id);
+            } finally {
+                skills.rerunnable = real;
+            }
+        });
+
+        await check('the pin is read off the words whatever the skill\'s name holds, and only off a skill run\'s words', () => {
+            assert.deepStrictEqual(skills.pinOf('Use the skill “Two\nlines” (a-b@2.0.0) for this request.\n\nWords'), { slug: 'a-b', version: '2.0.0' });
+            assert.deepStrictEqual(skills.pinOf('Use the skill “A (x@9.9.9) for this request.” (research-brief@1.0.0) for this request.\n\nWords'), { slug: 'research-brief', version: '1.0.0' });
+            assert.strictEqual(skills.pinOf('What is two plus two?'), null);
+            assert.strictEqual(skills.pinOf('Please: Use the skill “A” (a@1.0.0) for this request.'), null);
         });
 
         await check('a catalogue that cannot be read is not read as offered', async () => {

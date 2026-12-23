@@ -18,6 +18,7 @@ const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
 const triggerStore = require('../triggers/store');
 const runTokens = require('../triggers/tokens');
+const skills = require('../skills');
 
 /**
  * The sharing system (design 2026-11-06), injected once by server/app.js. A run is its owner's until the Share sheet
@@ -170,6 +171,16 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     if (body.idempotency_key && !watchDelivery) {
         const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
         if (prior) return prior;
+    }
+    // A skill run's words (the first line POST /runs writes) start a task only while the registry still offers that
+    // skill to this person, at that version: Try again from a page drawn before it was withdrawn, a fork, the retry
+    // route and the words sent again all come through here. A registry that cannot be read starts nothing.
+    if (skills.pinOf(body.task)) {
+        let may;
+        try { may = await skills.rerunnable(s, { task: body.task }, principal.requester); } catch (err) {
+            return { status: 503, code: 'actor.skill.unavailable', detail: 'The skills catalogue could not be read, so this skill run cannot start right now. Try again in a moment.' };
+        }
+        if (!may.ok) return { status: 409, code: 'actor.skill.not_runnable', detail: may.why };
     }
     const retryAfter = untilMidnight(s.now());
     // A follow-up that says the answer was wrong teaches the router a failure and leaves the person a suggested

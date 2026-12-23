@@ -162,7 +162,7 @@ function createApi(ctx) {
         // or has changed, keeps Open only. A catalogue that cannot be read offers no Retry rather than a false one.
         const skillRuns = new Map();
         for (const row of rows) {
-            if (!row.skill_slug || !['failed', 'cancelled'].includes(row.state)) continue;
+            if (!(row.skill_slug || skills.pinOf(row.task)) || !['failed', 'cancelled'].includes(row.state)) continue;
             let may = { ok: false };
             try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
             skillRuns.set(row.id, may.ok);
