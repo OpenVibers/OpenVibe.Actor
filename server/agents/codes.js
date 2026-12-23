@@ -14,8 +14,11 @@
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
  * out, the answer says so and links the task's live page, and carries `handoff` { state, task_id, url } so the task is
  * shown as not finished (tasks/handoff.js); when the task is cancelled, the Codes task is cancelled too.
- * Actor restarting (an abort with reason 'shutdown') is not a cancel: the machine goes on, and the boot follows the
- * same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has.
+ * Actor restarting (an abort with reason 'shutdown') is not a cancel for a run the boot follows again (followsOnRestart,
+ * set by the engine only for its own run of a task pinned to Codes, under the resume cap): the machine goes on, and the
+ * boot follows the same task with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it
+ * has. `repo` is the repository that run sent to Codes, so following it never makes another one. Any other run (the
+ * loop's codes_task, a run past the cap) is failed at boot, so a shutdown stops its machine work too, as a cancel does.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
@@ -154,13 +157,15 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, followsOnRestart = false, repo: sentRepo = null }) {
         if (!enabled) throw new ProviderError('OpenVibe.Codes is not connected to this server', { code: 'actor.agent.unavailable' });
         const subject = personOf(requester);
         if (!subject || !USER_SUBJECT.test(subject)) {
             throw new ProviderError(`Coding tasks run on your own machine through OpenVibe.Codes, so they need you signed in on openvibe.actor. You can also start one yourself at ${pages}/run`, { code: 'actor.agent.unavailable' });
         }
-        let repo = repoIn(task);
+        // Following a task Codes already has (a restart): the repository it was sent with. Making the private one again
+        // is refused (its name exists), which said "Name the repository" while the machine went on with the work.
+        let repo = repoIn(sentRepo) || repoIn(task);
         // Nothing named: the work gets a private repository of its own on OpenVibe Git, in the person's namespace
         // (11-18: "Test code something" never reached Codes, because nothing could run without a repository).
         if (!repo) repo = await scratchRepo(task, subject, taskId, emit);
@@ -198,7 +203,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
                 }
             }
         } finally {
-            if (signal && signal.aborted && signal.reason !== 'shutdown' && !TERMINAL.has(t.state)) {
+            if (signal && signal.aborted && !(signal.reason === 'shutdown' && followsOnRestart === true) && !TERMINAL.has(t.state)) {
                 await call('POST', `/tasks/${t.id}/cancel`, subject).catch(() => null);
             }
         }

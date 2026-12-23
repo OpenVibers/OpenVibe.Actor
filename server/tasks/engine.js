@@ -112,6 +112,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     const wakes = new Map();
     // Approved coding tasks the boot follows again on the person's machine (resumeInterrupted), until each runs.
     const refollows = new Set();
+    // How many times the boot resumes (or follows again) one task: the run and the boot read the same number, so a run
+    // that keeps its machine work through a shutdown is exactly one the next boot follows.
+    const maxResumes = () => (config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2);
     let waits = waitsArg;
     // Triggers are created after the engine (they need it to run now); the app sets them once.
     let triggers = triggersArg;
@@ -399,6 +402,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // A coding task the boot follows again has no checkpoint to read: the same Codes task key is its resume.
         const refollow = refollows.delete(id);
         const unrecoverable = (Number(row.resumes) > 0 && !resume && !refollow) || (row.fork_of_step != null && !resume && !fork);
+        // The engine's own Codes run of a task pinned to Codes, under the resume cap, is followed again by the next boot
+        // (resumeInterrupted): a shutdown leaves its machine work going. Any other Codes run is stopped with Actor.
+        const followsOnRestart = row.agent === 'codes' && (Number(row.resumes) || 0) < maxResumes();
+        // Following it again: the repository the first run sent to Codes (a private one it made has a name that exists).
+        let sentRepo = null;
         const meter = async (usd) => {
             const v = Number(usd) || 0;
             if (!v) return;
@@ -558,7 +566,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             await store.updateTask(s, id, { explanation });
             let got;
             try {
-                got = await adapters.run.codes({ task: row.task, requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
+                got = await adapters.run.codes({ task: row.task, requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, followsOnRestart, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
             } catch (e2) {
                 if (signal.aborted) throw e2;
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
@@ -615,6 +623,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     ? 'The step this fork starts from is no longer saved, so it was not started. Fork it again.'
                     : 'The saved step of this task could not be read, so it was not re-run from the beginning. Ask again.';
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
+            }
+            if (refollow) {
+                const sent = await s.db.maybe(`SELECT body->>'input' AS repo FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
+                    AND body->>'step' = 'tool_call' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' ORDER BY seq DESC LIMIT 1`, [id]);
+                sentRepo = (sent && sent.repo) || null;
             }
             // A task with no budget spends nothing: not even a classification call. A resumed task whose saved step is
             // already an answer is still delivered (it owes nothing more).
@@ -1151,7 +1164,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
                     out = await adapters.run[agentId]({ task: row.task, requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
-                        ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}) });
+                        ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}),
+                        ...(agentId === 'codes' ? { followsOnRestart, ...(sentRepo ? { repo: sentRepo } : {}) } : {}) });
                 } catch (err) {
                     if (signal.aborted) throw err;
                     const why = (err && err.message) || String(err);
@@ -1250,16 +1264,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      */
     async function resumeInterrupted() {
         const all = await store.openTasks(s);
-        const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
+        const max = maxResumes();
         const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
         const resumed = [];
         const capped = [];
         const rows = [];
         for (const row of all) {
             if (!(await codesStarted(row))) { rows.push(row); continue; }
+            // Queued: an earlier boot queued the follow and Actor stopped before it ran. It was not interrupted again
+            // (nothing ran), so it neither counts as a resume nor meets the cap: Codes still has the task.
             const resumes = Number(row.resumes) || 0;
-            if (resumes >= max) { capped.push(row.id); continue; }
-            await store.updateTask(s, row.id, { state: 'queued', resumes: resumes + 1, finished_at: null });
+            const waited = row.state === 'queued';
+            if (!waited && resumes >= max) { capped.push(row.id); continue; }
+            await store.updateTask(s, row.id, { state: 'queued', resumes: waited ? resumes : resumes + 1, finished_at: null });
             await emit(row.id, { kind: 'state', state: 'queued' });
             await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text: 'Actor restarted. Your machine went on with the coding task, and Actor follows the same task again.' });
             refollows.add(row.id);
@@ -1308,12 +1325,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * Actor restarts: the person's machine goes on. The boot follows it again with the same task key (the Actor task
      * id), and Codes answers with the task it already has, so nothing starts twice. A task that never reached Codes is
      * failed as before: a restart never sends work the machine did not already have.
+     * Only the engine's own Codes run counts (events by 'codes'; queued is a follow an earlier boot queued): the loop's
+     * codes_task is stopped with Actor (agents/codes.js followsOnRestart), so there is nothing to follow.
      */
     async function codesStarted(row) {
-        if (row.agent !== 'codes' || !['running', 'verifying'].includes(row.state)) return false;
+        if (row.agent !== 'codes' || !['queued', 'running', 'verifying'].includes(row.state)) return false;
         if (waits && await waits.hasOpenWait(row.id)) return false;
         const seen = await s.db.maybe(`SELECT 1 AS ok FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
-            AND body->>'step' = 'tool_result' AND body->>'tool' = 'codes.task.start' LIMIT 1`, [row.id]);
+            AND body->>'step' = 'tool_result' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' LIMIT 1`, [row.id]);
         return Boolean(seen);
     }
 

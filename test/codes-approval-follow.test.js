@@ -38,33 +38,41 @@ function fakeCodes() {
         }
         if (u.pathname === `/api/v1/tasks/${CODES_TASK}` && (init.method || 'GET') === 'GET') return reply(200, task(reads++ ? 'succeeded' : 'running'));
         if (u.pathname.endsWith('/cancel')) return reply(200, task('cancelled'));
+        if (u.pathname === '/oauth/token') return reply(200, { access_token: 'svc', token_type: 'Bearer', expires_in: 3600 });
+        // OpenVibe.Git: a repository of that name exists already (Actor made it before it restarted).
+        if (u.host === 'git.test' && u.pathname === '/api/v1/repos' && init.method === 'POST') return reply(409, { detail: 'That repository already exists.' });
         return reply(404, { code: 'not_found' });
     };
     return { byKey, calls, fetchImpl };
 }
 
 (async () => {
-    await check('Actor restarting does not cancel the task on the machine; a real cancel still does', async () => {
+    await check('Actor restarting does not cancel a task the boot follows again; any other restart or cancel still does', async () => {
         const config = { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test' } };
         const tokens = { authHeaders: async () => ({ Authorization: 'Bearer svc' }) };
-        for (const reason of ['shutdown', 'cancelled']) {
+        // followsOnRestart: only the engine's own Codes run of a task pinned to Codes, under the resume cap, is followed
+        // again at boot. Every other run (the loop's codes_task, a run past the cap) is failed at boot, so its
+        // machine work must stop with it, as before: otherwise the person is told "ask again" while the first one runs.
+        for (const [reason, follows, expected] of [['shutdown', true, 0], ['shutdown', false, 1], ['shutdown', undefined, 1], ['cancelled', true, 1]]) {
             const fake = fakeCodes();
             const ac = new AbortController();
             const codes = createCodes({ config, tokens, fetchImpl: fake.fetchImpl, pollMs: 1, sleep: async () => { ac.abort(reason); } });
-            await assert.rejects(codes.adapter({ task: 'In https://github.com/ada/site fix the bug.', requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_01M4XENCR31NXDJQYDCCW2J9AA', signal: ac.signal, emit: async () => {} }), /cancelled/);
+            await assert.rejects(codes.adapter({ task: 'In https://github.com/ada/site fix the bug.', requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_01M4XENCR31NXDJQYDCCW2J9AA', signal: ac.signal, emit: async () => {}, ...(follows === undefined ? {} : { followsOnRestart: follows }) }), /cancelled/);
             const cancels = fake.calls.filter((c) => c.path.endsWith('/cancel')).length;
-            assert.strictEqual(cancels, reason === 'shutdown' ? 0 : 1, reason);
+            assert.strictEqual(cancels, expected, `${reason}, followed again: ${follows}`);
         }
     });
 
     const fake = fakeCodes();
-    const config = { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test' } };
+    const config = { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test', gitUrl: 'http://git.test' } };
     const codes = createCodes({ config, tokens: { authHeaders: async () => ({ Authorization: 'Bearer svc' }) }, fetchImpl: fake.fetchImpl, pollMs: 1, sleep: async () => {} });
+    // The adapter the engine calls; the shutdown check swaps in one whose wait lasts until Actor stops.
+    let codesNow = codes;
     const t = await boot({
         env: { ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
         adapters: {
             checkers: { openai: async () => ({ text: '{"ok":true,"reason":"reports the change"}', cost_usd: 0 }) },
-            run: { codes: (args) => codes.adapter(args) },
+            run: { codes: (args) => codesNow.adapter(args) },
         },
     });
     try {
@@ -173,6 +181,60 @@ function fakeCodes() {
             assert.match(said, /Actor restarted\. Your machine went on with the coding task/);
             assert.match(said, /Following the same coding task on your machine: nothing new was started\./);
             assert.strictEqual((await db.maybe('SELECT state FROM tasks WHERE id = $1', [unsent])).state, 'failed');
+        });
+
+        // A row as Actor left it when it stopped: a coding task pinned to Codes whose start Codes confirmed. `by` is the
+        // agent that wrote the events (the engine's own Codes run writes 'codes'; the loop's codes_task writes the loop's).
+        const leftOpen = async (id, { task, state = 'running', resumes = 0, repo, by = 'codes' }) => {
+            const db = t.ctx.s.db;
+            const at = new Date().toISOString();
+            await db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at, agent, level, resumes)
+                VALUES ($1, $2, $3, 'balanced', 0, 1, $4, $5, 'codes', 'full', $6)`, [id, owner, task, state, at, resumes]);
+            await db.query('INSERT INTO task_events (task_id, seq, body) VALUES ($1, 1, $2::jsonb), ($1, 2, $3::jsonb)', [id,
+                JSON.stringify({ kind: 'output', step: 'tool_call', tool: 'codes.task.start', agent: by, input: repo, at }),
+                JSON.stringify({ kind: 'output', step: 'tool_result', tool: 'codes.task.start', agent: by, text: `Your machine is working on it: https://openvibe.codes/run/tasks/${CODES_TASK}`, at })]);
+            await db.query('UPDATE tasks SET last_seq = 2 WHERE id = $1', [id]);
+            fake.byKey.clear();
+            fake.byKey.set(id, 'running');
+            fake.calls.length = 0;
+        };
+        const startsOf = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks');
+
+        await check('after a restart, work in a repository Actor made for it is followed in that repository, not refused', async () => {
+            // "Write a small script" names no repository: the first run made a private one on OpenVibe Git and sent that
+            // to Codes. Making it again at boot is refused (the name exists), and the boot said "Name the repository to
+            // work on" and failed the task while the machine went on with it.
+            const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9D1';
+            const made = 'https://git.openvibe.codes/ada/small-script-j9d1';
+            await leftOpen(id, { task: 'Write a small script that prints the date.', repo: made });
+            const boot = await t.ctx.engine.resumeInterrupted();
+            assert.ok(boot.resumed.includes(id), JSON.stringify(boot));
+            const row = await t.waitFor(id);
+            assert.strictEqual(row.state, 'succeeded', `${row.error_code}: ${row.error_detail}`);
+            assert.deepStrictEqual(startsOf().map((c) => [c.body.idempotency_key, c.body.repo]), [[id, made]], 'the same key, in the same repository');
+            assert.ok(!fake.calls.some((c) => c.path === '/api/v1/repos'), 'no second repository is made');
+            assert.strictEqual(fake.byKey.size, 1, 'one Codes task');
+        });
+
+        await check('restarted again before the follow ran, the task is still followed, and that wait does not count as a resume', async () => {
+            // The boot queued the follow, and Actor stopped again before it ran (the queue was full, or a second
+            // deploy). Codes still has the task: failing it said "ask again" while the machine went on.
+            const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9D2';
+            await leftOpen(id, { task: 'In https://github.com/ada/site fix the failing bug.', state: 'queued', resumes: 2, repo: 'https://github.com/ada/site' });
+            const boot = await t.ctx.engine.resumeInterrupted();
+            assert.ok(boot.resumed.includes(id), JSON.stringify(boot));
+            const row = await t.waitFor(id);
+            assert.strictEqual(row.state, 'succeeded', `${row.error_code}: ${row.error_detail}`);
+            assert.strictEqual(Number(row.resumes), 2, 'a follow that never ran is not one more interruption');
+            assert.deepStrictEqual(startsOf().map((c) => c.body.idempotency_key), [id]);
+        });
+
+        await check('a coding step of the loop is not followed at boot: its shutdown stopped it on the machine', async () => {
+            const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9D3';
+            await leftOpen(id, { task: 'In https://github.com/ada/site fix the failing bug.', repo: 'https://github.com/ada/site', by: 'openvibe-runtime' });
+            const boot = await t.ctx.engine.resumeInterrupted();
+            assert.ok(boot.failed.includes(id), JSON.stringify(boot));
+            assert.strictEqual(startsOf().length, 0, 'nothing is sent to Codes');
         });
 
         // The task page's pill and the chat's card for one turn, as its owner (or as `as`) sees them.
@@ -300,6 +362,47 @@ function fakeCodes() {
             } finally { approvalFollow.waitingTurns = turns; }
             const chat = await t.get(`/chat/${waiting.id}`, { as: ada });
             assert.match(new RegExp(`href="/chat/${waiting.id}"[^]*?</a>`).exec(chat.text)[0], /is-needs/, 'readable again, it is marked as needing the person');
+        });
+
+        // Last: it stops this engine.
+        await check('shutdown: a task the boot follows keeps running on the machine; one past the resume cap is stopped there', async () => {
+            // Before, every shutdown left the machine working, but the boot fails a task past the cap ("interrupted
+            // twice … Ask again"): the person asked again while the first coding task still ran on their machine.
+            const db = t.ctx.s.db;
+            const ids = { kept: 'tsk_01M4XENCR31NXDJQYDCCW2J9E1', capped: 'tsk_01M4XENCR31NXDJQYDCCW2J9E2' };
+            const codesId = { [ids.kept]: 'tsk_01M4XENCR31NXDJQYDCCW2J9F1', [ids.capped]: 'tsk_01M4XENCR31NXDJQYDCCW2J9F2' };
+            const calls = [];
+            const reply = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+            const fetchImpl = async (url, init = {}) => {
+                const u = new URL(url);
+                const body = init.body ? JSON.parse(init.body) : null;
+                calls.push({ method: init.method || 'GET', path: u.pathname, body });
+                const id = body && codesId[body.idempotency_key];
+                return reply({ task: { id: id || u.pathname.split('/')[4], state: 'running', url: `https://openvibe.codes/run/tasks/${id}` }, created: true });
+            };
+            let waiting = 0;
+            let bothWait;
+            const both = new Promise((ok) => { bothWait = ok; });
+            const ended = [];
+            // The machine works until Actor stops: each run waits on its own signal.
+            const blocking = createCodes({ config, tokens: { authHeaders: async () => ({ Authorization: 'Bearer svc' }) }, fetchImpl, pollMs: 1,
+                sleep: (ms, signal) => { if (++waiting === 2) bothWait(); return new Promise((ok) => signal.addEventListener('abort', ok, { once: true })); } });
+            codesNow = { adapter: (args) => { const p = blocking.adapter(args); ended.push(p.catch(() => null)); return p; } };
+            // capped: Actor restarted once already and the boot follows it again, now at the cap (2). kept: a new task.
+            await leftOpen(ids.capped, { task: 'In https://github.com/ada/site fix the failing bug.', resumes: 1, repo: 'https://github.com/ada/site' });
+            assert.ok((await t.ctx.engine.resumeInterrupted()).resumed.includes(ids.capped));
+            await db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at, agent, level)
+                VALUES ($1, $2, 'In https://github.com/ada/site fix the failing bug.', 'balanced', 0, 1, 'queued', $3, 'codes', 'full')`, [ids.kept, owner, new Date().toISOString()]);
+            t.ctx.engine.submit(ids.kept);
+            // Both reach the machine and wait there; a run that ends first instead fails the check rather than hanging it.
+            await Promise.race([both, ...Object.values(ids).map((id) => t.waitFor(id).then((row) => { throw new Error(`${id} ended ${row.state}: ${row.error_detail}`); }))]);
+            await t.ctx.engine.stop();
+            await Promise.all(ended);
+            const cancelled = calls.filter((c) => c.path.endsWith('/cancel')).map((c) => c.path);
+            assert.deepStrictEqual(cancelled, [`/api/v1/tasks/${codesId[ids.capped]}/cancel`], 'only the task the boot will not follow is stopped on the machine');
+            const boot = await t.ctx.engine.resumeInterrupted();
+            assert.ok(boot.resumed.includes(ids.kept), JSON.stringify(boot));
+            assert.ok(boot.failed.includes(ids.capped), JSON.stringify(boot));
         });
     } finally { await t.close(); }
     done();
