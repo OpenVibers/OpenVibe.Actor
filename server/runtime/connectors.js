@@ -190,10 +190,15 @@ function get(id) {
     return BY_ID.get(id) || null;
 }
 
-/** The line the loop shows when a tool's connector is off. */
-function offMessage(id) {
+/**
+ * The line the loop shows when a tool's connector is off. `why` says whose switch it is: the person's own (the default),
+ * `everyone` (the owner's switch, or a limit that cannot be counted), or `unknown` (the switches could not be read).
+ */
+function offMessage(id, why = null) {
     const c = BY_ID.get(id);
     const name = c ? c.name : 'That connector';
+    if (why === 'unknown') return `${name} did not run: the connector switches could not be read, so no connector runs in this task. Try again in a moment.`;
+    if (why === 'everyone') return `${name} is off for everyone on this Actor: only its owner can turn it on`;
     return `${name} is off for your agent: turn it on in Settings → Connectors`;
 }
 
@@ -215,7 +220,11 @@ const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
  * Returns { requester, connectors, off, take }:
  *   connectors[id] = { id, name, service, what, risk, default, ownerEnabled, personEnabled, enabled, cap, calls }
  *   off            = the ids that are off for this requester (the registry leaves their tools out)
- *   take(id, cap)  = count one call and say whether it may run (the daily cap)
+ *   take(id)       = count one call that is about to run and say whether it may (the owner's switch and daily cap as
+ *                    they are now, on the UTC day it runs)
+ *
+ * `enabled` is what dispatch does: a connector whose stored limit is not a positive number (the table refuses one,
+ * so this is a safeguard) is off, never unlimited and never on-but-refused.
  */
 async function load(s, { requester = null, now = null } = {}) {
     const clock = now != null ? now : (typeof s.now === 'function' ? s.now() : Date.now());
@@ -238,9 +247,11 @@ async function load(s, { requester = null, now = null } = {}) {
         const ownerEnabled = own ? own.enabled !== false : true;
         const own2 = personById.get(c.id) || null;
         const personEnabled = own2 && own2.enabled != null ? own2.enabled === true : null;
-        const cap = own && own.daily_cap != null ? Number(own.daily_cap) : null;
+        const stored = own && own.daily_cap != null ? Number(own.daily_cap) : null;
+        // A stored limit is always 1 or more (the table's check); anything else is no calls at all, never no limit.
+        const cap = stored == null ? null : (Number.isInteger(stored) && stored > 0 ? stored : 0);
         // The owner's switch wins; the person's own switch is read only while the owner left the connector on.
-        const enabled = !isPaused(c) && ownerEnabled && (personEnabled == null ? c.default : personEnabled);
+        const enabled = !isPaused(c) && ownerEnabled && cap !== 0 && (personEnabled == null ? c.default : personEnabled);
         connectors[c.id] = {
             id: c.id,
             name: c.name,
@@ -251,35 +262,68 @@ async function load(s, { requester = null, now = null } = {}) {
             ownerEnabled,
             personEnabled,
             enabled,
-            offForEveryone: !ownerEnabled,
-            cap: Number.isFinite(cap) && cap > 0 ? cap : null,
+            offForEveryone: !ownerEnabled || cap === 0,
+            cap,
             calls: callsById.get(c.id) || 0,
             tools: [],
         };
         if (!enabled) off.add(c.id);
     }
 
-    /** Count one call of a connector for this person and say whether it may run. */
-    async function take(id, cap) {
-        if (!requester) return { ok: true, used: 0 };
-        const limit = cap == null ? null : Number(cap);
+    /**
+     * Count one call of a connector for this person, just before it runs, and say whether it may run. The owner's switch
+     * and limit are read as they are now (a change in the middle of a run counts at once), and the call is counted on
+     * the UTC day it is made (a run that crosses midnight counts on the new day). One statement both checks the limit
+     * and counts, so two calls at the same moment can never both take the last one. Every call is counted, with a
+     * limit or not, so a limit set later in the day sees the calls already made.
+     * Returns { ok, used, cap, off }: `off` when the owner turned it off (or its limit cannot be counted).
+     */
+    async function take(id, { now: at = null } = {}) {
+        const clockNow = at != null ? at : (typeof s.now === 'function' ? s.now() : Date.now());
+        const today = dayOf(clockNow);
         return await s.tx(async () => {
+            const own = await s.db.maybe('SELECT enabled, daily_cap FROM actor_connector_settings WHERE connector_id = $1', [id]);
+            const stored = own && own.daily_cap != null ? Number(own.daily_cap) : null;
+            const limit = stored == null ? null : (Number.isInteger(stored) && stored > 0 ? stored : 0);
+            if (!isConnectorId(id) || isPaused(BY_ID.get(id)) || (own && own.enabled === false) || limit === 0) {
+                return { ok: false, used: 0, cap: limit, off: true };
+            }
+            if (!requester) return { ok: true, used: 0, cap: limit };
             const row = await s.db.maybe(
-                'SELECT calls FROM actor_connector_calls WHERE requester = $1 AND connector_id = $2 AND day = $3 FOR UPDATE',
-                [requester, id, day],
+                `INSERT INTO actor_connector_calls AS c (requester, connector_id, day, calls) VALUES ($1, $2, $3, 1)
+                 ON CONFLICT (requester, connector_id, day) DO UPDATE SET calls = c.calls + 1
+                 WHERE $4::integer IS NULL OR c.calls < $4::integer
+                 RETURNING calls`,
+                [requester, id, today, limit],
             );
-            const used = row ? Number(row.calls) || 0 : 0;
-            if (limit != null && used >= limit) return { ok: false, used };
-            await s.db.query(
-                `INSERT INTO actor_connector_calls (requester, connector_id, day, calls) VALUES ($1, $2, $3, 1)
-                 ON CONFLICT (requester, connector_id, day) DO UPDATE SET calls = actor_connector_calls.calls + 1`,
-                [requester, id, day],
-            );
-            return { ok: true, used: used + 1 };
+            if (row) return { ok: true, used: Number(row.calls) || 0, cap: limit };
+            const full = await s.db.maybe('SELECT calls FROM actor_connector_calls WHERE requester = $1 AND connector_id = $2 AND day = $3', [requester, id, today]);
+            return { ok: false, used: full ? Number(full.calls) || 0 : 0, cap: limit };
         });
     }
 
     return { requester, connectors, off, take };
+}
+
+/**
+ * The switches of a run whose switches could not be read: every connector is off for it (the owner may have turned one
+ * off, and spending, saved logins and email wait for the person), so nothing runs on a guess. Core tools still run.
+ */
+function unknown({ requester = null } = {}) {
+    const connectors = {};
+    for (const c of CONNECTORS) {
+        connectors[c.id] = {
+            id: c.id, name: c.name, service: c.service, what: c.what, risk: c.risk, default: c.default,
+            ownerEnabled: null, personEnabled: null, enabled: false, offForEveryone: false, cap: null, calls: 0, tools: [],
+        };
+    }
+    return {
+        requester,
+        unknown: true,
+        connectors,
+        off: new Set(CONNECTOR_IDS),
+        take: async () => ({ ok: false, used: 0, cap: null, off: true }),
+    };
 }
 
 /** The owner's switch for one connector (its row, or the default). */
@@ -299,7 +343,7 @@ async function ownerSwitch(s, id, { now = Date.now() } = {}) {
     };
 }
 
-/** The owner's switch, saved. `dailyCap` null means no cap. */
+/** The owner's switch, saved. `dailyCap` null means no cap; otherwise 1 or more (0 is refused before it gets here). */
 async function setOwnerSwitch(s, id, { enabled = null, dailyCap = undefined, who = null, now = Date.now() } = {}) {
     const at = new Date(now).toISOString();
     const row = await s.db.maybe('SELECT connector_id FROM actor_connector_settings WHERE connector_id = $1', [id]);
@@ -347,6 +391,7 @@ module.exports = {
     offMessage,
     capMessage,
     load,
+    unknown,
     ownerSwitch,
     setOwnerSwitch,
     setPersonSwitch,

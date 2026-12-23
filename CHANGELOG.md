@@ -1,6 +1,28 @@
 # Changelog
 
 
+## Unreleased — an error on /you stands by what failed (plan 55)
+
+- **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
+  notice at the top of the page: a message that could not be sent in the docked composer's own note line (the words
+  stay in the box), a failed Pause or rename under the status bar, a goal that could not be saved inside its sheet
+  (scrolled into sight), and a failed button, switch or screen action under its row. One error at a time; the next
+  action clears it, and the page's 15-second refresh leaves a section that shows one alone. The top notice keeps the
+  short "done" lines. Browser test: `test/actor-you-errors-chrome.test.js` (390 and 1280, dark and light).
+
+## Unreleased — room for the answer after the reasoning (plan 258)
+
+- **No empty answers from reasoning:** a model call Actor makes straight to a provider whose reasoning spent its whole
+  allowance (it stopped at the limit with no text and no tool call) may be made once more with 4096 tokens more for the
+  answer. One owner per retry: a call OpenVibe.AI serves (a person's own key, the router, Exchange) is never made again
+  by Actor, because AI's provider already does that, and the retry never falls to the person's own key. The retry is
+  made only when the caller admits it: the agent loop counts the first call at once and admits the retry only when the
+  task's budget has something left after it; a caller that admits nothing gets no retry. No retry when the whole room
+  does not fit under the 16000 ceiling, or when the call stopped below the allowance it was sent (the model's own
+  ceiling). The result carries both calls' cost and usage, and `answer_room` says what happened; a blank, refused or
+  filtered retry gives no text. A retry that fails (a refusal, a timeout, a cancel) carries the first call's cost on
+  its error, and the loop settles it, so no known cost is lost or counted twice. Never a third call.
+
 ## Unreleased — a notice wears the agent's face (plan §AB.31)
 
 - **The agent on a notification:** every notice Actor sends to the Network (a step only the person can do, a task that

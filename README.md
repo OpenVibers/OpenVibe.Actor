@@ -52,7 +52,7 @@ Rate cards are typed in by a person from each provider's price page, with the pa
 | `GET /api/v1/tasks` | `actor.task.list` | `actor.task-list-result@1` |
 | `GET /api/v1/agents` | public / person | no person: the agent-system catalog (`actor.agent-list-result@2`); a signed-in person: their own contacts, Vibe first (`actor.agent-list@1`) |
 | `GET /api/v1/agent-systems` | public | the agent-system catalog for any caller, including a signed-in person (`actor.agent-list-result@2`) |
-| `GET /api/v1/agents/presets` | public | the four presets a create can copy: Researcher, Inbox, Studio editor, Party host |
+| `GET /api/v1/agents/presets` | public | the four presets a create can copy: Researcher, Inbox, Studio editor, Party host, each with a `sample` (`{ ask, result }`: an example, never copied into an agent) |
 | `POST /api/v1/agents`, `GET/PATCH/DELETE /api/v1/agents/:id`, `PUT /api/v1/agents/:id/level` | `actor.agent.manage` (signed in) | a person's agent contacts (`actor.agent@1`): create from a preset, read, change, delete (Vibe refuses `actor.agent.vibe`) and set the approval level (`actor.level-change@1`); the default is `ask` |
 | `GET /api/v1/stats/tools`, `GET /api/v1/stats/models` | public | live numbers per tool and model over the last 7 days (n, success rate, p50/p90 ms, mean cost, last failure); only rows with n >= 20 |
 | `GET/POST /api/v1/me/agents` (signed in) | `actor.agent.manage` for a token | list or create your personal agents; signed-out GET keeps the public catalog |
@@ -265,7 +265,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md).
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.484.0
-- openvibe-sdk: v0.227.0
-- openvibe-shared: v4.486.0
+- openvibe-contracts: v0.488.0
+- openvibe-sdk: v0.237.0
+- openvibe-shared: v4.491.0
 <!-- versions:end -->

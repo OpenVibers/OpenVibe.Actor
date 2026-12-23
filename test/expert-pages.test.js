@@ -45,7 +45,7 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
             // Every thing it asks about is a thing done (UI note #1304: "before spending money, a password or key, …").
             assert.match(r.text, /asks you before spending money, using a password or key, deleting something, messaging someone new, or posting as you\./);
             assert.ok(r.text.includes('Starts when you go live'));
-            assert.ok(r.text.includes('href="/experts/bp_stream_producer/install"'));
+            assert.ok(r.text.includes('href="/experts/bp_stream_producer/install?version=1"'));
             assert.strictEqual((await t.get('/experts/bp_nope_nope')).status, 404);
             assert.strictEqual((await t.get('/experts/not-an-id')).status, 404);
         });
@@ -62,10 +62,10 @@ const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
         });
 
         await check('install: without the yes it says so and keeps the channel; with it, the person\'s own agent', async () => {
-            const no = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { input_channel: 'ada' } });
+            const no = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'ada' } });
             assert.strictEqual(no.status, 422);
             assert.ok(no.text.includes('Say yes to what it may do first.') && no.text.includes('value="ada"'));
-            const yes = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { input_channel: 'ada', agreed: 'all' } });
+            const yes = await t.get('/experts/bp_stream_producer/install', { as: ada, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'ada', agreed: 'all' } });
             assert.strictEqual(yes.status, 303, yes.text.slice(0, 400));
             assert.match(yes.headers.get('location'), /^\/me\/agents\/agt_[A-Za-z0-9]+\?installed=1$/);
             const row = await t.ctx.s.db.one("SELECT blueprint_id, version FROM agent_installs WHERE owner = $1", [`user:${ada.subject}`]);

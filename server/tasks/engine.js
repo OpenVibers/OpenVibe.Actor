@@ -45,6 +45,9 @@ const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
+const handoffs = require('./handoff');
+// A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
+const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
 const taskNotices = require('../notify/task-notices');
 const agentCard = require('../notify/agent-card');
@@ -53,6 +56,7 @@ const learn = require('../runtime/brain/learn');
 const canvases = require('../canvases');
 // The connectors of a run (plan §Z.6): the owner's switches and the person's own.
 const connectors = require('../runtime/connectors');
+const { attemptOf } = require('../runtime/checkpoint-state');
 
 const { engineOf, label: engineLabel, createEngines } = require('../engines');
 
@@ -266,8 +270,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (mailReplies) await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
             // "Tell me when it's done" (stage V2-6): done or failed, once per task. Cancelled is the person's own action.
             // A routine's run is the exception (plan HO4): its answer already goes into the conversation that made the
-            // trigger, so the person is told through notifications only when the routine asked for it.
-            if (ended && (state === 'succeeded' || state === 'failed')) {
+            // trigger, so the person is told through notifications only when the routine asked for it. Work still on
+            // their machine (an unfinished Codes hand-off) is not done, so no "done" notice goes out for it.
+            if (ended && (state === 'failed' || (state === 'succeeded' && !handoffs.isUnfinished(patch.result)))) {
                 const routine = triggers && typeof triggers.tellsPerson === 'function' ? await triggers.tellsPerson(row).catch(() => null) : null;
                 if (routine !== false) await tellPerson(row, state);
             }
@@ -556,8 +561,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 return null;
             }
             receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
-            const result = { answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
-                route: { road: 'own-computer', where, because: 'the free AI was used up' } };
+            const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
+                route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
         const askBeforeCodesTask = async (agentId, cls) => {
@@ -597,8 +602,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         let floor = null;
         const raise = (agent) => { if (agent && agent.quality === 'high') floor = 'high'; else if (agent && agent.quality === 'standard' && floor !== 'high') floor = 'standard'; };
         try {
-            // A resume keeps what the run already spent; a fresh task starts its counter at zero.
-            await setState(id, 'running', resume ? {} : { cost_usd: 0, free_usd: 0 });
+            // A resume keeps what the run already spent; otherwise the row says what the counter starts from: zero for a
+            // fresh task, and what it already spent for one that runs again after a person answered. Zeroing that here
+            // lost the earlier spend whenever the rest cost nothing (a step on the person's own computer meters $0).
+            await setState(id, 'running', resume ? {} : { cost_usd: spent, free_usd: spent });
             if (unrecoverable) {
                 const why = row.fork_of_step != null
                     ? 'The step this fork starts from is no longer saved, so it was not started. Fork it again.'
@@ -614,9 +621,56 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (budget <= 0 && !ownWork && !(resume && resume.state && resume.state.answered)) {
                 return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: 'This task has a $0 budget, so nothing ran. Give it a budget above $0.', finished_at: iso() });
             }
-            // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
-            // chose its route, so it does not pay to classify again.
+            // Resolve the model route (a goal's brain, a task override or the person's own choice) before any model call.
+            // An explicit key, Link or pinned model is never classified on the Auto route or billed to Auto's meter; Auto
+            // still classifies, on the selected Auto route, as before.
             const chosenEngine = engineOf(row);
+            const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
+            const canFallback = (choice) => row.mode !== 'private' && row.agent !== 'open-model'
+                && autoRoute(tier, choice, config.ai?.models?.[tier]);
+            // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
+            // nothing of the person's own — never their computers, robots or code on their machine.
+            const chatContext = await s.db.maybe('SELECT * FROM actor_chat_tasks WHERE task_id = $1', [id]);
+            const chatPolicy = chatContext ? chatContext.policy : null;
+            const fromChat = row.via === 'chat' || (chatPolicy && chatPolicy !== 'dm');
+            // Where the person's tasks run (plan L55 C3, /chat/model): 'computer' sends every model call of the loop to
+            // the model on their own computer, and a coding task to Codes on their machine. Never in private mode (the
+            // open model on OpenVibe's server is the point) nor for a public chat's ask.
+            const runsOn = row.mode === 'private' || fromChat || !String(row.requester || '').startsWith('user:')
+                ? 'openvibe' : await modelPrefs.runsOnFor(s, row.requester).catch(() => 'openvibe');
+            // The model the loop will actually use, with existing precedence: day brain/override, person's saved choice,
+            // runs-on-computer, task model override, then the content tier. A goal's brain can be pinned even with no row model.
+            let explicitSelection = false;
+            const resolveChoice = async () => {
+                let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
+                let explicit = Boolean(chosen && (chosen.provider || !autoModel(chosen.model)));
+                // Day uses its own brain selector. A chat-level machine preference must not override it.
+                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') {
+                    chosen = modelPrefs.computerChoice(row.requester);
+                    explicit = false;   // Runs on: computer is a placement, not an explicit model selection.
+                }
+                const subject = subjectOf(row.requester);
+                if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
+                if (typeof row.model === 'string' && row.model.trim()) {
+                    const model = row.model.trim().slice(0, 256);
+                    chosen = { ...(chosen || {}), model };
+                    explicit = Boolean(chosen.provider || !autoModel(model));
+                }
+                if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
+                explicitSelection = explicit;
+                return chosen;
+            };
+            let choice = await resolveChoice();
+            // An explicit key, their own computer or a pinned model is not Auto: the classifier must not send the task
+            // to another provider or funding source (nor charge Auto when that credential is missing or denied).
+            const explicitRoute = Boolean(choice && (choice.provider || !autoModel(choice.model)));
+            // An ordinary task whose model the person explicitly selected keeps that model and loop even when its
+            // explanatory text classifies as code; Codes/unified coding is for Auto-routed coding work.
+            const explicitModel = explicitSelection && !ownWork && !row.agent && (!chosenEngine || chosenEngine.kind === 'agent');
+
+            // What kind of task this is. Private mode never sends the text anywhere to find out. A resumed run already
+            // chose its route, so it does not pay to classify again. An explicit route uses the free heuristic and
+            // dispatches directly under that route.
             let cls;
             if (resume || fork) {
                 cls = 'answer';
@@ -624,40 +678,27 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             } else if (ownWork) {
                 // Pinned to Codes: a coding task, without paying a model to say so.
                 cls = 'code';
-            } else if (chosenEngine?.kind === 'a2a' || row.mode === 'private' || (!adapters.checkers.deepseek && !decisionsHere())) {
+            } else if (chosenEngine?.kind === 'a2a' || row.mode === 'private' || explicitRoute || (!adapters.checkers.deepseek && !decisionsHere())) {
                 // An outside agent answers on its own; no model call just to classify its text.
                 cls = heuristic(row.task);
             } else {
                 // The Decisions API first (plan §AD.27 item 6), then the cheap model, then the heuristic. With OpenVibe.AI on,
                 // the cheap model is its fast tier (any maker), not a provider key of Actor's own (11-21: model-agnostic).
                 const quick = decisionsHere() && typeof models.chat === 'function' ? (args) => models.chat({ tier: 'fast', ...args }) : (adapters.checkers.deepseek || null);
+                // Auto classification keeps its pre-existing behaviour: no person/own-key route is held in the choice
+                // store while it asks (an explicit-key, Link or pinned-model route above already skipped this branch).
                 const c = await classify(row.task, { chat: quick, decide: decisionsHere() ? models.decide : null, signal });
                 await meter(c.cost_usd);
                 cls = c.class;
             }
             // The engine the person chose (server/engines; the owner, 11-16: "use an agent or harness or model system or a
             // decisions API or swap between and benchmark"). A harness is a coding run whatever the class says.
-            // Apply the same route constraint before a turn and after a refusal. A refused pin is
-            // not permission to replace the requested model with a key or a Codes harness.
-            const tier = row.mode === 'best' && chosenEngine?.kind !== 'model' ? 'best' : 'smart';
-            const canFallback = (choice) => row.mode !== 'private' && row.agent !== 'open-model'
-                && autoRoute(tier, choice, config.ai?.models?.[tier]);
             if (chosenEngine && chosenEngine.kind === 'harness') cls = 'code';
             if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', text: `This is a "${cls}" task.` });
-            // Asked in a public chat (chat/asks.js): the answer is posted where everyone reads it, so only what needs
-            // nothing of the person's own — never their computers, robots or code on their machine.
-            const chatContext = await s.db.maybe('SELECT * FROM actor_chat_tasks WHERE task_id = $1', [id]);
-            const chatPolicy = chatContext ? chatContext.policy : null;
-            const fromChat = row.via === 'chat' || (chatPolicy && chatPolicy !== 'dm');
             if (chatPolicy && (!loop || !models)) return await setState(id, 'failed', { error_code: 'actor.chat.unavailable', error_detail: 'The chat agent is unavailable.', finished_at: iso() });
             if (fromChat && !chatPolicy && !PUBLIC_CLASSES.includes(cls)) {
                 return await setState(id, 'failed', { error_code: 'actor.task.not_public', error_detail: 'Asked in a public chat, Actor uses public tools only: ask on openvibe.actor to use your own computers, robots or code.', finished_at: iso() });
             }
-            // Where the person's tasks run (plan L55 C3, /chat/model): 'computer' sends every model call of the loop to
-            // the model on their own computer, and a coding task to Codes on their machine. Never in private mode (the
-            // open model on OpenVibe's server is the point) nor for a public chat's ask.
-            const runsOn = row.mode === 'private' || fromChat || !String(row.requester || '').startsWith('user:')
-                ? 'openvibe' : await modelPrefs.runsOnFor(s, row.requester).catch(() => 'openvibe');
 
             // A product conversation turn (one-engine slice): the registry tool names the run may call, stored at
             // creation. A turn always runs in the loop below, the path that honors the list — a code-classified
@@ -668,23 +709,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
             const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
-                && !(ownWork && budget <= 1e-9);
+                && !(ownWork && budget <= 1e-9) && !explicitModel;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
-                && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode);
-            // Resolve the model the loop will actually use before considering the allowance road. A goal's brain or
-            // override can be pinned even when the task row has no model. Keep the existing choice precedence.
+                && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode || explicitModel);
+            // Resolve the model the loop will actually use before considering the allowance road.
+            if (!useLoop) choice = null;
             let preflightKey = null;
-            const resolveChoice = async () => {
-                let chosen = dayRun ? await day.modelChoice(id) : await modelPrefs.choiceFor(s, row.requester).catch(() => null);
-                // Day uses its own brain selector. A chat-level machine preference must not override it.
-                if (!dayRun && runsOn === 'computer' && chosen?.provider !== 'link') chosen = modelPrefs.computerChoice(row.requester);
-                const subject = subjectOf(row.requester);
-                if (!chosen?.subject && subject) chosen = { ...(chosen || {}), subject };
-                if (typeof row.model === 'string' && row.model.trim()) chosen = { ...(chosen || {}), model: row.model.trim().slice(0, 256) };
-                if (row.tier === 'uncensored') chosen = { ...(chosen || {}), policy: 'uncensored' };
-                return chosen;
-            };
-            let choice = useLoop ? await resolveChoice() : null;
             const usePreflightKey = (chosen) => preflightKey && canFallback(chosen)
                 ? { ...chosen, provider: preflightKey.provider, subject: preflightKey.subject, model: null } : chosen;
             const stillAuto = async () => {
@@ -830,9 +860,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (!resume && !fork) context.push(...await canvases.takeNoticesForTask(s, row));
                     // The connectors of this run (plan §Z.6): the owner's switch for the site and this person's own.
                     // A task with no signed-in requester (a chat ask, a watch) uses the site switches and the defaults.
-                    const switches = await connectors.load(s, { requester: fromChat ? null : row.requester }).catch((err) => {
-                        log.warn('[Actor] the connector switches could not be read:', (err && err.message) || err);
-                        return null;
+                    // Switches that cannot be read turn every connector off for this run: no connector runs on a guess
+                    // (the owner may have turned it off; spending, saved logins and email wait for the person).
+                    const switchesFor = fromChat ? null : row.requester;
+                    const switches = await connectors.load(s, { requester: switchesFor }).catch((err) => {
+                        log.warn('[Actor] the connector switches could not be read; every connector is off for this run:', (err && err.message) || err);
+                        return connectors.unknown({ requester: switchesFor });
                     });
                     out = await metered(() => withChoice(models, choice, async () => loop.run({
                         task: row.task, requester: fromChat ? null : row.requester, taskId: id, mode: row.mode, signal,
@@ -854,6 +887,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         chatPolicy, approveChatTool: chatPolicy ? (tool, input) => require('../chat-apps/policy').approve(s, { taskId: id, owner: row.requester, tool, input, signal }) : null,
                         personText, agentId: ownAgent, notifyTask,
                         askPerson, control, resume, fork, spent: () => spent,
+                        // Which attempt of this task runs now (plan 18, AW-06): each read and action is noted with it. A
+                        // resume whose row never counted its resumes is an unknown attempt (null), not attempt 0.
+                        attempt: attemptOf(row.resumes, { resuming: !!resume }),
                         waits, waitEvent: wakePayload, attachments,
                         // What this agent may spend this week (plan HO7): the spending tool is offered only
                         // when the person set a weekly allowance on the agent's page.
@@ -920,6 +956,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     }
                     const detail = (err && err.message) || String(err);
                     const code = err && err.code === 'actor.model.unavailable' ? 'actor.model.unavailable'
+                        // An explicit key/Link the person chose explains itself; never rewritten as another route's failure.
+                        : err && (err.code === 'actor.model.no_own_key' || err.code === 'actor.model.not_allowed') ? err.code
                         : err && err.code === 'actor.budget.exceeded' ? 'actor.budget.exceeded'
                             : err && err.code === 'actor.checkpoint.invalid' ? 'actor.checkpoint.invalid'
                                 : err && err.code === 'actor.acting.unresolved' ? 'actor.acting.unresolved'
@@ -1057,7 +1095,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         // The files and charts travel with each tool result that made them (the loop's tool_result events),
                         // and the result carries them all; a live page shows them as they land.
                         if (verdict.unchecked) result.checked = false;
-                        return await setState(id, 'succeeded', { result, finished_at: iso() });
+                        return await setState(id, 'succeeded', { result: withHandoff(result, out), finished_at: iso() });
                     }
                     if (verdict.unavailable) {
                         await finalPlan('the answer could not be checked');
@@ -1122,9 +1160,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     continue;
                 }
                 await setState(id, 'verifying', { agentForEvent: agentId });
+                // Work still on the person's machine (Actor's time ran out, or Codes' state is not known): its answer is
+                // a follow link, not work to check, and a failed check must never hand the same task to another agent.
+                const unfinished = agentId === 'codes' ? handoffs.unfinishedOf(out) : null;
                 // Work on the person's own machine with no allowance left to pay a checker (tasks/create.js ownMachine):
                 // delivered as written, and it says so, rather than failing on a cent the person was never asked for.
-                let verdict = agentId === 'codes' && budgetLeft() <= 1e-9
+                let verdict = unfinished ? { ok: false, unavailable: true, reason: 'the work is not finished on your machine yet, so there is nothing to check', cost_usd: 0 }
+                    : agentId === 'codes' && budgetLeft() <= 1e-9
                     ? { ok: false, unavailable: true, reason: 'nothing was left of today\'s free allowance for a second opinion, and the work ran on your machine', cost_usd: 0 }
                     : await check({ task: row.task, answer: out.text, sources: out.sources || [], evidence: out.evidence || [], agentId, mode: row.mode, checkers: adapters.checkers, signal, now: () => now(),
                         // Model-agnostic (11-21): OpenVibe.AI's Decisions API and check tier when this server has it.
@@ -1140,7 +1182,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (row.via && /^agent:agt_/.test(row.via)) answer = await absorbClosingLines(answer, row, id, out);
                     const result = { answer, sources: out.sources || [], agent: agentId, model: out.model || catalog.modelOf(agent, config) || null, offer: out.offer || null, class: cls, artifacts: Array.isArray(out.artifacts) ? out.artifacts : [], checked: { by: verdict.by, cross_family: !!verdict.cross, reason: verdict.reason } };
                     if (verdict.unchecked) result.checked = false;
-                    return await setState(id, 'succeeded', { result, finished_at: iso() });
+                    return await setState(id, 'succeeded', { result: unfinished ? withHandoff(result, out) : result, finished_at: iso() });
                 }
                 if (verdict.unavailable) {
                     return await setState(id, 'failed', { error_code: 'actor.check.unavailable', error_detail: `The answer could not be checked (${verdict.reason}), so it was not delivered.`, finished_at: iso() });
@@ -1206,7 +1248,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const rows = await store.openTasks(s);
         if (!checkpoints || !checkpoints.enabled) {
             const failed = await store.failInterrupted(s);
-            for (const id of failed) await enqueueFailed(id);
+            for (const id of failed) await interrupted(id);
             return { resumed: [], failed, requeued: [] };
         }
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
@@ -1240,8 +1282,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
         const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
         const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
-        for (const id of [...gone, ...lost]) await enqueueFailed(id);
+        for (const id of [...gone, ...lost]) await interrupted(id);
         return { resumed, failed: [...gone, ...lost], requeued };
+    }
+
+    /**
+     * A task failed at boot ends like any other: its webhooks hear it and, when the work fabric started it, its
+     * Ticket gets the failed report. Without that report the task stays active on the Ticket and holds it open.
+     */
+    async function interrupted(id) {
+        await enqueueFailed(id);
+        if (!fabric) return;
+        const row = await store.getTask(s, id).catch(() => null);
+        if (row) await fabric(row).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
     }
 
     async function enqueueFailed(id) {
