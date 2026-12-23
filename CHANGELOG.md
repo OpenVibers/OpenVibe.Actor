@@ -1,6 +1,18 @@
 # Changelog
 
 
+## Unreleased — pick up a desk run on another placement (plan 129)
+
+- **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
+  shows "Pick up this desk run": Resume goes on from the newest saved step that did not stop mid-action, Fork starts
+  from the step picked. Either one is a new task with its own budget; the old task stays as it is. A placement picker
+  lists the seven typed placements (a browser, apps, a whole desktop, an app you have open, a terminal, no computer,
+  another agent's computer). The one the run had is picked; one the run had no tool for is greyed out with the reason,
+  and "an app you have open" and "another agent's computer" say "Not here yet." A placement only takes tools away
+  (a terminal drops the desk tools, no computer drops every computer tool) and the new run is told where to go on.
+  Owner-only, same-origin, a plain form. Off unless `ACTOR_DESK_PICKUP=1`, and it needs checkpoints. Test:
+  `test/desk-pickup.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one

@@ -27,6 +27,7 @@ const handoffs = require('../tasks/handoff');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
+const placements = require('../agents/placements');
 const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
@@ -310,6 +311,35 @@ function forkDialog(row, checkpoint, { tiers = [], tools = [], actingAfter = [] 
 <p class="fork-estimate"><b>Estimate:</b> about ${usd(forkEstimate(row, checkpoint, 'smart'))} typical for this run, and at most ${usd(perTask)}. The real cost is metered, and shown when it ends.</p>
 ${actingAfter.length ? html`<p class="fork-again"><b>A fork can do these again:</b> ${actingAfter.map((name) => `${toolLabel(name)} (${name})`).join(', ')}. They change something in the world; check them yourself after the fork, or take one off the allowed list below.</p>` : ''}
 <div class="fork-actions"><button class="sc-btn sc-primary" type="submit">Fork this run</button> <a class="sc-btn" href="/tasks/${row.id}">Cancel</a></div>
+</form>
+</section>`;
+}
+
+/**
+ * Pick up a desk run (plan 129): a paused or interrupted desk run, resumed from its last clean saved step or forked from
+ * another one, on the placement the person picks. Every typed placement is listed; the ones this run cannot use say
+ * why and cannot be picked. A plain form: it works with no script.
+ */
+const PICKUP_PROBLEM = {
+    placement: 'Pick where it runs: one of the places that is not greyed out.',
+    step: 'That step is not saved, or it stopped mid-action. Pick another one.',
+    'actor.allowance.exhausted': 'You have used today\'s free tasks. They come back at midnight UTC.',
+    'actor.budget.day_spent': 'You have used today\'s free allowance. It comes back at midnight UTC.',
+    'actor.capacity.spent': 'Actor has used today\'s free capacity across everyone. It resets at midnight UTC.',
+};
+function pickUpCard(row, { kinds, current, steps, last, problem }) {
+    const why = row.state === 'cancelled' ? 'It was stopped' : 'Actor restarted while it ran';
+    const picked = kinds.some((k) => k.ready && k.kind === current) ? current : (kinds.find((k) => k.ready) || {}).kind;
+    return html`<section class="fork-card pickup-card" id="pick-up" aria-labelledby="h-pickup">
+<h2 id="h-pickup">Pick up this desk run</h2>
+${problem ? notice(problem, 'warn') : ''}
+<p>${why} at step ${last}. Resume goes on from there; Fork starts again from the step you pick. Either one is a new task with its own budget, up to <b>${usd(Number(row.budget_task) || 0.05)}</b>. This task stays as it is.</p>
+<form method="post" action="/tasks/${row.id}/pick-up" class="fork-form">
+<fieldset class="fork-changes"><legend>Where it runs</legend>
+${kinds.map((k) => html`<label class="fork-change${k.ready ? '' : ' is-off'}"><input type="radio" name="placement" value="${k.kind}"${k.kind === picked ? raw(' checked') : ''}${k.ready ? '' : raw(' disabled')}><span><b>${k.label}${k.kind === current ? ' (before)' : ''}</b><small>${k.ready ? k.says : `${k.says} ${k.why}`}</small></span></label>`)}
+</fieldset>
+<div class="fork-row"><label for="pickup-step">Fork from</label><select id="pickup-step" name="step">${steps.map((st) => html`<option value="${st}"${st === last ? raw(' selected') : ''}>Step ${st}</option>`)}</select></div>
+<div class="fork-actions"><button class="sc-btn sc-primary" type="submit" name="do" value="resume">Resume</button><button class="sc-btn" type="submit" name="do" value="fork">Fork</button></div>
 </form>
 </section>`;
 }
@@ -784,6 +814,51 @@ ${raw(foldBlock({
         return res.redirect(303, `/tasks/${out.task.id}`);
     });
 
+    // Pick up a desk run (plan 129), behind ACTOR_DESK_PICKUP and checkpoints. Owner-only, same-origin; a paused
+    // (stopped) or interrupted task that started a desk. Resume is the newest saved step that did not stop mid-action.
+    const pickupOn = Boolean(config.deskPickup) && checkpointsOn;
+    const pickable = (row) => row && (row.state === 'cancelled' || (row.state === 'failed' && row.error_code === 'actor.task.interrupted'));
+    async function pickUp(row, events) {
+        if (!pickupOn || !pickable(row)) return null;
+        const current = placements.lastDeskKind(events || await store.eventsAfter(s, row.id, 0));
+        if (!current) return null;
+        const saved = await checkpoints.list(row.id).catch(() => []);
+        let resume = null;
+        for (const cp of [...saved].reverse()) {
+            const at = await checkpoints.at(row.id, cp.step).catch(() => null);
+            if (at && !(Array.isArray(at.state && at.state.acting) && at.state.acting.length)) { resume = at; break; }
+        }
+        if (!resume) return null;
+        const allow = resume.state && Array.isArray(resume.state.allow) ? resume.state.allow : (resume.state && Array.isArray(resume.state.tools) ? resume.state.tools : []);
+        return { current, kinds: placements.list(allow), steps: saved.map((cp) => Number(cp.step)), last: Number(resume.step) };
+    }
+
+    r.post('/tasks/:id/pick-up', require('express').urlencoded({ extended: false, limit: '8kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('This must be sent from openvibe.actor itself.');
+        const parent = await store.getTask(s, req.params.id);
+        if (!parent || parent.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        const offer = await pickUp(parent);
+        if (!offer) return res.status(404).type('text/plain').send('This task cannot be picked up.');
+        const back = (code) => res.redirect(303, `/tasks/${parent.id}?view=details&pickup=${encodeURIComponent(code)}#pick-up`);
+        const body = req.body || {};
+        const placement = String(body.placement || '');
+        if (!offer.kinds.some((k) => k.ready && k.kind === placement)) return back('placement');
+        const from = body.do === 'fork' ? 'fork' : 'resume';
+        const step = from === 'resume' ? offer.last : Number(body.step);
+        const checkpoint = offer.steps.includes(step) ? await checkpoints.at(parent.id, step).catch(() => null) : null;
+        if (!checkpoint || (Array.isArray(checkpoint.state && checkpoint.state.acting) && checkpoint.state.acting.length)) return back('step');
+        const out = await createTask({
+            s, config, engine,
+            principal: { requester: requesterOf(req), project: null },
+            body: { task: parent.task, mode: parent.mode },
+            parentId: parent.id, forkOfStep: step, forkChange: { kind: 'placement', placement, from },
+        });
+        if (out.code) return back(out.code);
+        return res.redirect(303, `/tasks/${out.task.id}`);
+    });
+
     r.get('/tasks/:id/compare/:otherId', async (req, res) => {
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         if (!signedIn(req) || !TASK_ID.test(req.params.id) || !TASK_ID.test(req.params.otherId)) return res.redirect(303, '/tasks');
@@ -1137,6 +1212,8 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')
             ? await store.recentSucceeded(s, row.requester, row.id, 4) : [];
+        const pickup = shared ? null : await pickUp(row, events);
+        const pickupProblem = pickup && typeof req.query.pickup === 'string' ? (PICKUP_PROBLEM[req.query.pickup] || 'That could not start. Try again in a moment.') : null;
         const forkProblem = req.query.fork === 'gone' ? 'That saved step is no longer there, so it could not be forked. Pick another step below.' : null;
         const offer = !shared && t.state === 'succeeded' ? await benchOffers.get(s, row.id, requesterOf(req)) : null;
         const skillDraft = !shared && t.state === 'succeeded' && /^agent:agt_/.test(String(row.via || ''))
@@ -1177,6 +1254,7 @@ ${outcome(t, row, { acting: actingCard })}
 ${skillDraft ? require('./skill-draft-card').card(row.via.slice(6), skillDraft) : ''}
 ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
+${pickup ? pickUpCard(row, { ...pickup, problem: pickupProblem }) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
 ${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}

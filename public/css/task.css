@@ -208,6 +208,8 @@
 .fork-again b { color: var(--warning-text, var(--warning, #f59e0b)); }
 .fork-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fork-actions .sc-btn { min-height: 42px; }
+.pickup-card .fork-change.is-off { cursor: not-allowed; color: var(--text-muted, #7386a3); background: transparent; }
+.pickup-card .fork-row select, .pickup-card .fork-actions .sc-btn { min-height: 44px; }
 
 .compare { max-width: 72rem; }
 .cmp-head h1 { margin: 0 0 .25rem; }
