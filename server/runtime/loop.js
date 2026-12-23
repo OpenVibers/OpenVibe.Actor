@@ -229,6 +229,23 @@ function planText(plan, brain = null) {
     return lines.join('\n').slice(0, MAX_PLAN_CHARS);
 }
 
+/**
+ * Each evidence item belongs to the plan step that was in hand when it was gathered (plan 247): the ids not yet on a
+ * step go on the step in hand (else the first one still to do, else the last). A step keeps its ids across a replan,
+ * and the result and the checkpoint carry them with the plan, so the task page shows them under that step.
+ */
+function linkStepEvidence(plan, ledger) {
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    if (!steps.length || !ledger || !Array.isArray(ledger.items)) return;
+    const linked = new Set(steps.flatMap((s) => (Array.isArray(s.evidence) ? s.evidence : [])));
+    const fresh = ledger.items.map((e) => e.id).filter((id) => !linked.has(id));
+    if (!fresh.length) return;
+    const at = steps.findIndex((s) => s.state === 'active');
+    const todo = steps.findIndex((s) => s.state !== 'done');
+    const step = steps[at >= 0 ? at : todo >= 0 ? todo : steps.length - 1];
+    step.evidence = [...(Array.isArray(step.evidence) ? step.evidence : []), ...fresh];
+}
+
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -743,6 +760,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function resultOf(state) {
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger);
         const text = withoutMeta(state.lastText);
         const cits = state.ledger.citations(text);
         return {
@@ -929,6 +947,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
+            // What this turn found belongs to the step in hand, before the plan moves on.
+            if (state.depth === 0) linkStepEvidence(state.plan, state.ledger);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
                 state.plan.steps.forEach((s, i) => {
                     if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }

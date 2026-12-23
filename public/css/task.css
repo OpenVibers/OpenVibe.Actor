@@ -15,6 +15,11 @@
 .ps.is-active { color: var(--text-primary, #e6edf7); font-weight: 650; }
 .ps.is-active .ps-mark { border-color: var(--accent, #3b82f6); animation: ps-pulse 1.4s ease-out infinite; }   /* the step on now: a ring that pulses out, never a spinner */
 .state-succeeded .ps.is-active .ps-mark, .state-failed .ps.is-active .ps-mark, .state-cancelled .ps.is-active .ps-mark { animation: none; border-color: var(--accent, #3b82f6); }
+/* What each step found (plan 247): the same chips as the answer's, on their own line under the step. */
+.ps-ev { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: .8rem; font-weight: 400; color: var(--text-muted, #7386a3); }
+.ps-ev-k { margin-right: 2px; }
+.ps-ev .ev { min-width: 28px; height: 28px; margin: 0; font-size: .78rem; vertical-align: middle; }
+@media (pointer: coarse) { .ps-ev .ev { min-width: 44px; height: 44px; } }
 .plan-assume { margin: .4rem 0 0 32px; font-size: .85rem; color: var(--text-muted, #7386a3); }
 .plan-assume[hidden] { display: none; }
 @keyframes ps-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #3b82f6) 50%, transparent); } to { box-shadow: 0 0 0 7px transparent; } }
