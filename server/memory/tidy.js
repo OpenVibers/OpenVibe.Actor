@@ -202,6 +202,16 @@ function touchable(note) {
     return true;
 }
 
+/** The notes an undo would put back (not the one a merge made). */
+const sourcesOf = (before) => [...new Set((Array.isArray(before) ? before : []).filter((x) => x && x.id && !x.created).map((x) => String(x.id)))];
+
+/** Which of these notes of the person still exist; `lock` holds them until the transaction ends. */
+async function present(s, owner, ids, { lock = false } = {}) {
+    if (!ids.length) return new Set();
+    return new Set((await s.db.many(`SELECT id FROM actor_agent_memory WHERE owner = $1 AND id = ANY($2::text[]) ORDER BY id${lock ? ' FOR UPDATE' : ''}`,
+        [owner, ids])).map((r) => r.id));
+}
+
 /** The state a note is in now, so an undo can put it back exactly as it was. */
 const stateOf = (n) => ({
     id: n.id, status: n.status, pinned: Boolean(n.pinned), pinned_by: n.pinned_by || null,
@@ -214,7 +224,10 @@ const stateOf = (n) => ({
  */
 async function applyProposal(s, { owner, agentId, notes, proposal, now = Date.now(), budget = MAX_CHANGES }) {
     const at = new Date(now).toISOString();
-    const byId = new Map(notes.map((n) => [n.id, n]));
+    // The model took a while: a note the person deleted meanwhile is not merged, retired or pinned, so its words never
+    // come back in a new note. The rest are held until the night's writes land.
+    const still = await present(s, owner, notes.map((n) => String(n.id)), { lock: true });
+    const byId = new Map(notes.filter((n) => still.has(String(n.id))).map((n) => [n.id, n]));
     const applied = [];
     const refused = [];
     let left = budget;
@@ -315,6 +328,12 @@ async function undo(s, owner, changeId, { now = Date.now() } = {}) {
         const age = now - Date.parse(row.created_at || at);
         if (!Number.isFinite(age) || age > UNDO_DAYS * 86_400_000) return { status: 409, error: `This change is older than ${UNDO_DAYS} days: it can no longer be undone.` };
         const before = Array.isArray(row.before_state) ? row.before_state : [];
+        // A note this change would bring back was deleted since: undoing it now would drop the note the merge made and
+        // bring back nothing in its place, or half of what it took. The person deleted it; it stays deleted.
+        const back = sourcesOf(before);
+        if (back.length && (await present(s, owner, back, { lock: true })).size < back.length) {
+            return { status: 409, error: 'A note in this change was deleted, so it can no longer be undone.' };
+        }
         for (const state of before) {
             if (!state || !state.id) continue;
             if (state.created) {
@@ -418,15 +437,21 @@ async function diary(s, owner, { agentId = null, limit = 20 } = {}) {
 /** The changes of a person (newest first), optionally of one agent. */
 async function changes(s, owner, { agentId = null, limit = 20, now = Date.now() } = {}) {
     const rows = await s.db.many(
-        `SELECT id, owner, agent_id, tidy_run_id, kind, note_ids, result_id, detail, created_at, undone_at FROM actor_memory_changes
+        `SELECT id, owner, agent_id, tidy_run_id, kind, note_ids, result_id, detail, before_state, created_at, undone_at FROM actor_memory_changes
           WHERE owner = $1 AND ($2::text IS NULL OR agent_id = $2)
           ORDER BY created_at DESC LIMIT $3`,
         [owner, agentId, limit]);
-    return rows.map((r) => ({
-        ...r,
-        note_ids: Array.isArray(r.note_ids) ? r.note_ids : [],
-        undoable: !r.undone_at && (now - Date.parse(r.created_at || 0)) <= UNDO_DAYS * 86_400_000,
-    }));
+    // A change whose notes were deleted since is not offered an Undo (undo() refuses it too), and says why.
+    const there = await present(s, owner, [...new Set(rows.flatMap((r) => sourcesOf(r.before_state)))]);
+    return rows.map(({ before_state: before, ...r }) => {
+        const forgotten = sourcesOf(before).some((id) => !there.has(id));
+        return {
+            ...r,
+            note_ids: Array.isArray(r.note_ids) ? r.note_ids : [],
+            forgotten,
+            undoable: !r.undone_at && !forgotten && (now - Date.parse(r.created_at || 0)) <= UNDO_DAYS * 86_400_000,
+        };
+    });
 }
 
 /** The last night's run of one agent (or of a person), for the page. */

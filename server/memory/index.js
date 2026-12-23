@@ -154,6 +154,7 @@ async function add(s, { owner, agentId = null, text, kind = 'fact', source = 'pe
                 const oldest = await s.db.maybe("SELECT id FROM actor_agent_memory WHERE agent_id = $1 AND origin = 'agent' ORDER BY created_order LIMIT 1", [agentId]);
                 if (!oldest) return { limit: true, error: 'This agent\'s memory is full of notes you wrote; delete one first.' };
                 await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1', [oldest.id]);
+                await scrubTraces(s, owner, [oldest.id]);
             }
         } else {
             const count = Number(await s.db.value('SELECT count(*) FROM actor_agent_memory WHERE owner = $1 AND agent_id IS NULL', [owner]));
@@ -245,10 +246,42 @@ async function decide(s, owner, id, action) {
     });
 }
 
+/**
+ * Forget means forgotten. The night's tidy keeps a few words about each note it changed (actor_memory_changes.detail:
+ * the merged text, or why it retired a note), and those words are in the account export. When a note is deleted they
+ * go too, in the same transaction: the change row stays with its ids, so the person still sees that a night changed
+ * something, and its Undo is no longer offered (server/memory/tidy.js checks that its notes are all still there).
+ */
+async function scrubTraces(s, owner, ids) {
+    const list = [...new Set((ids || []).map(String).filter(Boolean))];
+    if (!list.length) return 0;
+    const rows = await s.db.many(`UPDATE actor_memory_changes SET detail = NULL
+        WHERE owner = $1 AND detail IS NOT NULL AND (result_id = ANY($2::text[]) OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(note_ids) = 'array' THEN note_ids ELSE '[]'::jsonb END) AS n(id)
+            WHERE n.id = ANY($2::text[])))
+        RETURNING id`, [owner, list]);
+    return rows.length;
+}
+
+/**
+ * Delete notes, and what the tidy kept of them: one note (`id`), or every note of one agent (`agentId` alone, its
+ * "Forget everything"). Every deletion a person asks for goes through here: /memory, the agent's page and the API.
+ * Returns the ids that were deleted.
+ */
+async function forget(s, owner, { id = null, agentId = null } = {}) {
+    if (!OWNER.test(String(owner || ''))) return [];
+    if (id != null && !MEM_ID.test(String(id))) return [];
+    if (id == null && !agentId) return [];
+    return s.tx(async () => {
+        const gone = (await s.db.many(`DELETE FROM actor_agent_memory WHERE owner = $1 AND ($2::text IS NULL OR id = $2) AND ($3::text IS NULL OR agent_id = $3)
+            RETURNING id`, [owner, id, agentId])).map((r) => r.id);
+        await scrubTraces(s, owner, gone);
+        return gone;
+    });
+}
+
 async function remove(s, owner, id) {
-    if (!MEM_ID.test(String(id || ''))) return false;
-    const row = await s.db.maybe('DELETE FROM actor_agent_memory WHERE id = $1 AND owner = $2 RETURNING id', [id, owner]);
-    return Boolean(row);
+    return (await forget(s, owner, { id })).length > 0;
 }
 
 /**
@@ -316,6 +349,6 @@ async function recallLocal(s, owner, query, { limit = MAX_RECALL, now = Date.now
 module.exports = {
     KINDS, STATUSES, SOURCES, MAX_TEXT, MAX_PER_AGENT, MAX_PER_PERSON, MAX_RECALL, MEM_ID,
     norm, looksLikeSecret, instructionWidens, whyRefused, luhn,
-    add, get, own, forAgent, forRun, list, edit, decide, remove, recall, pin, unpin, MOVES,
+    add, get, own, forAgent, forRun, list, edit, decide, remove, forget, scrubTraces, recall, pin, unpin, MOVES,
     setPersonStore, usesPersonStore, rememberForPerson: (...a) => personStore.remember(...a),
 };

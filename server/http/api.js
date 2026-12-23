@@ -765,13 +765,13 @@ function createApi(ctx) {
     });
     r.delete('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
-        const note = personal.MEM_ID.test(req.params.mem) ? await s.db.maybe('DELETE FROM actor_agent_memory WHERE id = $1 AND agent_id = $2 AND owner = $3 RETURNING id', [req.params.mem, row.id, row.owner]) : null;
-        if (!note) return problem(req, res, 404, 'actor.agent.not_found', 'No such note.');
+        const gone = personal.MEM_ID.test(req.params.mem) ? await memoryStore.forget(s, row.owner, { id: req.params.mem, agentId: row.id }) : [];
+        if (!gone.length) return problem(req, res, 404, 'actor.agent.not_found', 'No such note.');
         res.status(204).end();
     });
     r.delete('/me/agents/:id/memory', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
-        await s.db.query('DELETE FROM actor_agent_memory WHERE agent_id = $1 AND owner = $2', [row.id, row.owner]);
+        await memoryStore.forget(s, row.owner, { agentId: row.id });
         res.status(204).end();
     });
 
