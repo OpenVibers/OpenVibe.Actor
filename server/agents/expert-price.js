@@ -9,8 +9,9 @@
  *   createExpertPrices({ config, getKey?, fetchImpl?, now?, ttlMs? }).perRun(doc)
  *     → { usd, model, turns, free } | null   (null: off, no key, the catalog unread, or nothing it may use is priced)
  *
- * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one. The switch
- * is ACTOR_EXPERT_PRICES (off by default): off, the Expert page shows no price.
+ * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one for up to an
+ * hour, after which there is no price until a read succeeds. The switch is ACTOR_EXPERT_PRICES (off by default): off, the
+ * Expert page shows no price.
  */
 
 const bp = require('openvibe-sdk/agents/blueprint');
@@ -20,7 +21,8 @@ const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const TURNS = 4;
 const TOKENS = { tokensIn: 2000, tokensOut: 800 };
 const RETRY_MS = 60_000;
-const NOT_CHAT = new Set(['embedding', 'stt', 'tts', 'image', 'rerank', 'moderation']);
+// A catalog this old is not shown as the price, however many reads failed since: Exchange may have changed its prices.
+const MAX_AGE_MS = 60 * 60_000;
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 // A price is a number of dollars from 0 up; anything else (a negative, a word) is no price, never a cheaper one.
 const priceNum = (v) => { const n = num(v); return n != null && n >= 0 ? n : null; };
@@ -30,7 +32,9 @@ const usable = (o) => o && o.status !== 'down' && o.status !== 'retired';
 function choicesOf(catalog) {
     const out = [];
     for (const m of (catalog && Array.isArray(catalog.models) ? catalog.models : [])) {
-        if (!m || NOT_CHAT.has(String(m.kind || 'chat')) || m.uncensored === true) continue;
+        // Only a chat model runs an Expert's turns. Exchange also lists embedding, stt, image, video, audio and speech
+        // models, and may add kinds: a cheap one of those is never the price of a run.
+        if (!m || String(m.kind || 'chat') !== 'chat' || m.uncensored === true) continue;
         const id = String(m.slug || m.canonical || m.id || '');
         if (!id) continue;
         const caps = Object.entries(m.capabilities || {}).filter(([, on]) => on === true).map(([k]) => k);
@@ -79,7 +83,7 @@ function priceOf(doc, choices) {
     return { usd: paid.choice ? runUsd(paid.choice) : null, model: paid.choice ? paid.choice.name : null, turns: TURNS, free };
 }
 
-function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetch, now = Date.now, ttlMs = 600_000 }) {
+function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetch, now = Date.now, ttlMs = 600_000, maxAgeMs = MAX_AGE_MS }) {
     const ai = (config && config.ai) || {};
     const tokens = !getKey && ai.clientSecret ? createServiceTokenClient({
         tokenUrl: `${config.networkInternalUrl || config.networkUrl}/oauth/token`, clientId: ai.clientId,
@@ -108,7 +112,7 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
             if (!first) first = inFlight;
         }
         if (!kept && inFlight && inFlight === first) await inFlight;
-        return kept ? kept.value : null;
+        return kept && now() - kept.at < maxAgeMs ? kept.value : null;
     }
 
     async function perRun(doc) {
@@ -120,4 +124,4 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
     return { perRun };
 }
 
-module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, TURNS };
+module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, TURNS, MAX_AGE_MS };

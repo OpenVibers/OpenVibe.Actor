@@ -26,6 +26,9 @@ const CATALOG = {
     ],
 };
 
+// Lets a read that went behind the page finish: its stand-in Exchange answers at once, so a few turns are enough.
+const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r)); };
+
 function exchange(catalog = CATALOG) {
     const seen = [];
     let fail = false;
@@ -64,6 +67,17 @@ function exchange(catalog = CATALOG) {
         assert.strictEqual(priceOf(pinned('other/pricey'), choicesOf(CATALOG)), null, 'a model the catalog does not offer: no price');
         assert.strictEqual(priceOf(pinned('acme/talk'), choicesOf(CATALOG)), null, 'a pinned model that cannot use its tools: no price');
         assert.deepStrictEqual(['org/m', 'org/m@rev', 'org/m:q4@rev', 'Org/My Model'].map(slugOfModel), ['org/m', 'org/m', 'org/m', 'org/my-model']);
+    });
+
+    await check('only a chat model prices a run: a cheap video, audio or speech model never does', async () => {
+        // An Expert with no tools (purchase-researcher, job-researcher, compute-buyer) can run on any chat model, so a
+        // non-chat model at a hundredth of the price was the cheapest: "about $0.0002 a run, on Clips".
+        const noTools = require('../experts/purchase-researcher.json');
+        assert.strictEqual(noTools.hands.tools.length, 0);
+        const others = ['video', 'audio', 'speech', 'tts', 'rerank', 'music'].map((kind) => ({ slug: `acme/${kind}`, name: `Clips ${kind}`, kind, capabilities: {}, offers: [offer(0.01, 0.01)] }));
+        const mixed = { models: [...CATALOG.models, ...others] };
+        assert.deepStrictEqual(choicesOf(mixed).map((c) => c.id), ['acme/cheap', 'acme/eyes', 'acme/talk']);
+        assert.deepStrictEqual(priceOf(noTools, choicesOf(mixed)), { usd: 0.00112, model: 'Talk Only', turns: 4, free: false });
     });
 
     await check('a negative or unreadable price is no price, never the cheapest', async () => {
@@ -132,6 +146,24 @@ function exchange(catalog = CATALOG) {
         assert.strictEqual(raced, null, 'the page answered without waiting for the retry');
         assert.strictEqual(n, 2, 'and the retry went out');
         hold(new Response(JSON.stringify(CATALOG), { status: 200, headers: { 'content-type': 'application/json' } }));
+        // Exchange fails for longer than an hour: the last good catalog is no longer shown as the price, and a
+        // successful read brings the price back.
+        const gone = exchange();
+        let t4 = 0;
+        const aged = createExpertPrices({ config: { ai: { exchangeUrl: 'https://api.exchange.test' } }, getKey: async () => 'k', fetchImpl: gone.fetchImpl, now: () => t4 });
+        assert.strictEqual((await aged.perRun(stock)).usd, 0.0144);
+        gone.fail(true);
+        t4 = 59 * 60_000;
+        assert.strictEqual((await aged.perRun(stock)).usd, 0.0144, 'within the hour the last good catalog answers');
+        await settle();
+        t4 = 30 * 24 * 3600_000;
+        assert.strictEqual(await aged.perRun(stock), null, 'a month later, after every read failed: no price');
+        await settle();
+        gone.fail(false);
+        t4 += 61_000;
+        await aged.perRun(stock);
+        await settle();
+        assert.strictEqual((await aged.perRun(stock)).usd, 0.0144, 'Exchange back: the price is back');
         const empty = createExpertPrices({ config: { ai: { exchangeUrl: 'https://api.exchange.test' } }, getKey: async () => 'k', fetchImpl: exchange({ models: [] }).fetchImpl });
         assert.strictEqual(await empty.perRun(stock), null, 'an empty catalog prices nothing');
     });
