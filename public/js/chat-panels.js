@@ -42,7 +42,12 @@
             var box = host.querySelector(part === 'now' ? '[data-ct-now]' : '[data-ct-queue]');
             if (!box || requests.has(box)) return;
             var pending = fetch(part === 'now' ? '/chat/now' : '/chat/waiting', { credentials: 'same-origin' })
-                .then(function (r) { return r.ok ? r.text() : null; })
+                .then(function (r) {
+                    // Signed out (or another account in this browser): nothing of the last person's queue stays on
+                    // screen with live Approve buttons. Any other failure keeps what is shown (null).
+                    if (r.status === 401) return box.hasAttribute('data-ct-now') ? '<section class="ct-now" data-ct-now hidden></section>' : '<section class="ct-waiting" data-ct-queue hidden></section>';
+                    return r.ok ? r.text() : null;
+                })
                 .then(function (h) { paint(host, box, h); })
                 .catch(function () {})
                 .finally(function () { requests.delete(box); });

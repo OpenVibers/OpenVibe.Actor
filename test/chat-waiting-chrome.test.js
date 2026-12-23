@@ -29,7 +29,13 @@ function prefs(base, theme) {
     ] }] };
 }
 async function hit(locator, label, { scroll = true, height = 1 } = {}) {
-    if (scroll) await locator.scrollIntoViewIfNeeded();
+    // CI 50982576993 (retained chat, 390, Paper) left Pay at top 67.6px, under the sticky navbar and thread header, after
+    // scrollIntoViewIfNeeded: that call only moves an element that is wholly outside the viewport, and a sticky bar is not
+    // outside it. Centre it in every scroller instead (the person's own scroll puts it there), then let the frame settle.
+    if (scroll) {
+        await locator.evaluate((e) => e.scrollIntoView({ block: 'center', inline: 'nearest' }));
+        await locator.page().evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    }
     const result = await locator.evaluate((e) => {
         const r = e.getBoundingClientRect(), bar = document.querySelector('#ov-appbar, .ov-appbar, .openvibe-appbar');
         const usable = bar ? bar.getBoundingClientRect().top : innerHeight;
@@ -102,7 +108,7 @@ async function hit(locator, label, { scroll = true, height = 1 } = {}) {
             const compose = page.locator(COMPOSE).first();
             await compose.waitFor();
             async function poll(part, action, arg) {
-                const response = page.waitForResponse((res) => res.url() === t.base + '/chat/' + part && res.ok());
+                const response = page.waitForResponse((res) => res.url() === t.base + '/chat/' + part && (res.ok() || res.status() === 401));
                 await page.clock.fastForward(mounted ? 10100 : 5100);
                 await (await response).finished();
                 await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
@@ -162,6 +168,15 @@ async function hit(locator, label, { scroll = true, height = 1 } = {}) {
                     } finally { spend.check = check; }
                     await poll('waiting', () => !!Array.from(document.querySelectorAll('[data-ct-queue] button')).find((b) => b.textContent === 'Pay'));
                     assert.equal(await payButton.count(), 1, label + ': verified allowance restores Pay');
+                    // The session ends (or another account takes the browser): the next refresh must not leave this person's
+                    // asks, with live Approve and Pay buttons, on screen.
+                    await context.clearCookies();
+                    await poll('waiting', () => document.querySelector('[data-ct-queue]').hidden === true);
+                    assert.equal(await page.locator('[data-ct-queue] button').count(), 0, label + ': a 401 refresh removes every approval control');
+                    assert.equal(await page.locator('[data-ct-queue]').textContent(), '', label + ': and the asks themselves');
+                    // The same tick polls /chat/now as well (both strips are visible), so its 401 has landed or is about to.
+                    await page.waitForFunction(() => document.querySelector('[data-ct-now]').hidden === true);
+                    assert.equal(await page.locator('.ct-now-item').count(), 0, label + ': and the running rows');
                 }
                 assert.deepEqual(errors, [], label + ': no page errors');
                 cells++;

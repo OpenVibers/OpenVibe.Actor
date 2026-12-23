@@ -125,6 +125,62 @@ const approvals = require('../server/agents/approvals');
             assert.ok(!other.text.includes('Dee tip ask') && !other.text.includes('Sam Streamer'), 'another person’s strip stays empty of Dee’s asks');
         });
 
+        await check('a queue that cannot be read is said so (503 / "could not be loaded"), never shown as empty', async () => {
+            const fay = t.network.addUser('fay');
+            const fayOwner = `user:${fay.subject}`;
+            await approvals.request(t.ctx.s, { owner: fayOwner, kind: 'codes.task', summary: 'Fay pending ask', payload: { task: 'x' } });
+            assert.match((await t.get('/chat/waiting', { as: fay })).text, /Fay pending ask/, 'readable: the ask is listed');
+            const count = approvals.pendingCount;
+            approvals.pendingCount = async () => { throw new Error('database unavailable'); };
+            try {
+                const frag = await t.get('/chat/waiting', { as: fay });
+                assert.strictEqual(frag.status, 503, 'the fragment is an error, so an open page keeps the strip it has');
+                assert.strictEqual(frag.text, '');
+                const page = await t.get('/chat', { as: fay });
+                assert.strictEqual(page.status, 200, 'the chat itself still opens');
+                assert.match(page.text, /What is waiting could not be loaded/, 'the page says it could not read the queue');
+                assert.ok(!/data-ct-queue hidden/.test(page.text), 'the strip is not hidden as if nothing waited');
+            } finally { approvals.pendingCount = count; }
+        });
+
+        await check('a step the detail page cautions about is never approved in one tap from a clipped summary', async () => {
+            const gus = t.network.addUser('gus');
+            const gusOwner = `user:${gus.subject}`;
+            const agent = (await personal.create(t.ctx.s, t.config, gusOwner, { name: 'Gus helper', instructions: 'Help Gus.', mode: 'balanced', budget_per_run_usd: 0.01, daily_runs_max: 1, schedule: 'off', status: 'active' })).row;
+            const del = await approvals.request(t.ctx.s, { owner: gusOwner, agentId: agent.id, kind: 'codes.task', summary: 'Delete the old backups', payload: { task: 'rm the backups' } });
+            const pw = await approvals.request(t.ctx.s, { owner: gusOwner, agentId: agent.id, kind: 'computer.input', summary: 'Type the bank password', payload: {}, categories: ['password'] });
+            const mail = await approvals.request(t.ctx.s, { owner: gusOwner, agentId: agent.id, kind: 'send', summary: 'Reply to Sam', payload: { draft: 'Hi' }, fabricReplyKey: 'fabric:reply:1' });
+            const plain = await approvals.request(t.ctx.s, { owner: gusOwner, agentId: agent.id, kind: 'codes.task', summary: 'Read the examples', payload: { task: 'x' } });
+            const frag = (await t.get('/chat/waiting', { as: gus })).text;
+            const row = (a) => frag.match(new RegExp(`<li[^>]*data-ct-panel-row="${a.id}"[^>]*>.*?</li>`, 's'))[0];
+            for (const [a, words] of [[del, /deletes something/], [pw, /password/], [mail, /sends a reply/]]) {
+                assert.doesNotMatch(row(a), /value="approve"/, a.summary + ': no one-tap Approve');
+                assert.match(row(a), words, a.summary + ': says why');
+                assert.match(row(a), /value="decline">Decline/, a.summary + ': can still be declined in place');
+                assert.match(row(a), new RegExp(`href="/me/approvals/${a.id}"`), a.summary + ': links to the whole request');
+            }
+            assert.match(row(plain), /value="approve">Approve</, 'an ordinary ask keeps its one tap');
+        });
+
+        await check('the Now count is the list’s own predicate: a running task off the lists is counted, not dropped', async () => {
+            const hal = t.network.addUser('hal');
+            const halOwner = `user:${hal.subject}`;
+            for (let i = 0; i < 21; i++) {
+                const id = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id, requester: halOwner, task: `Hal running ${i}`, mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: t.ctx.s.iso() });
+                await store.updateTask(t.ctx.s, id, { state: 'running', ...(i === 0 ? { hidden_at: t.ctx.s.iso() } : {}) });
+            }
+            assert.strictEqual(await store.liveCount(t.ctx.s, halOwner, ['running', 'verifying']), 21, 'the hidden one still spends, so it counts');
+            const now = (await t.get('/chat/now', { as: hal })).text;
+            assert.strictEqual((now.match(/class="ct-now-item"/g) || []).length, 20);
+            assert.match(now, /\+1 more running/, 'the oldest (off the lists) is the "+1", exactly');
+            const count = store.liveCount;
+            store.liveCount = async () => { throw new Error('database unavailable'); };
+            try {
+                assert.match((await t.get('/chat/now', { as: hal })).text, /More may be running/, 'an unreadable count says it may be more, never "none"');
+            } finally { store.liveCount = count; }
+        });
+
         await check('the pages and modules the console used are still here (approvals, agents, computers, robots)', async () => {
             assert.strictEqual(typeof require('../server/http/console-pages').createConsolePages, 'function');
             assert.strictEqual(typeof require('../server/http/memory-pages').createMemoryPages, 'function');

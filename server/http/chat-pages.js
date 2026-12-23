@@ -63,6 +63,13 @@ const MODE_LABEL = { cheapest: 'Cheapest', balanced: 'Balanced', best: 'Best', f
 const LIVE_TEXT = { queued: 'Starting', running: 'Working', verifying: 'Checking the answer' };
 // The Now strip is what is running (a queued task is not yet; it has no steps).
 const NOW_STATES = ['running', 'verifying'];
+const LIVE_CAP = 20;   // rows the Now strip lists; the rest is counted exactly ("+N more running")
+// What a strip row says instead of a one-tap Approve (the detail page's own cautions, agent-pages.js CAUTION).
+const REVIEW_FIRST = {
+    delete: 'This deletes something.',
+    password: 'This types a password or a secret.',
+    new_recipient: 'This sends to someone your agent has not written to before.',
+};
 // Composer v2's mode chip: the same modes as the router, in the owner's words (11-12: "Fast/Balanced/Best").
 const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'Best'], ['cheapest', 'Cheapest'], ['private', 'Private']];
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
@@ -418,7 +425,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
      * this person, with the last thing it did and Stop. Hidden when nothing runs; js/chat.js refreshes it from
      * GET /chat/now while a turn is open.
      */
-    function nowStrip(live, total = live.length) {
+    function nowStrip(live, total = live.length) {   // total null: the exact count could not be read
         if (!live.length) return html`<section class="ct-now" data-ct-now hidden></section>`;
         const stepOf = (row, event) => {
             if (!event) return '';
@@ -434,7 +441,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
 <span class="ct-now-step">${stepOf(row, event)}</span>
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
-</li>`)}${total > live.length ? html`<li class="ct-now-more">+${String(total - live.length)} more running</li>` : ''}</ul></section>`;
+</li>`)}${total == null ? (live.length >= LIVE_CAP ? html`<li class="ct-now-more">More may be running</li>` : '') : (total > live.length ? html`<li class="ct-now-more">+${String(total - live.length)} more running</li>` : '')}</ul></section>`;
     }
 
     /**
@@ -446,11 +453,13 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
      * is the cross-service remainder, still open.
      */
     async function waitingFor(requester) {
+        // A failed read is not an empty queue: it throws, and the callers say "could not load" (the page) or
+        // answer 503 (the fragment, so the open page keeps the strip it has) instead of hiding what waits.
         const [nApprovals, asked, nProposals, props] = await Promise.all([
-            approvals.pendingCount(s, requester).catch(() => 0),
-            approvals.list(s, requester).catch(() => []),
-            personal.pendingProposalCount(s, requester).catch(() => 0),
-            personal.pendingProposals(s, requester, 4).catch(() => []),
+            approvals.pendingCount(s, requester),
+            approvals.list(s, requester),
+            personal.pendingProposalCount(s, requester),
+            personal.pendingProposals(s, requester, 4),
         ]);
         const approvalRows = asked.filter((a) => a.state === 'pending').slice(0, 4);
         // A tip row carries what paying it takes from the agent's weekly allowance (the detail page shows the
@@ -490,10 +499,18 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
                 : html`<span>Allowance unavailable. Pay is not available.</span>`;
             return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-tip">${details}${left}</span>${form(html`${pay ? html`<button type="submit" name="decision" value="approve">Pay</button>` : ''}${decline}`)}</li>`;
         }
+        // A step the detail page cautions about (a deletion, a password, a new recipient) or a mail reply whose exact
+        // words only that page shows is never approved from a clipped summary: the strip says so and offers Decline.
+        const caution = a.kind === 'money' ? [] : approvals.floorOf(a).map((c) => REVIEW_FIRST[c]).filter(Boolean);
+        if (a.kind === 'send' && a.fabric_reply_key) caution.push('This sends a reply.');
+        if (caution.length) {
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-review">${caution.join(' ')} Open it to read the whole request before you approve.</span>${form(decline)}</li>`;
+        }
         const label = a.kind === 'money' ? 'Approve for a retry' : 'Approve';
         return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
     }
     function waitingStrip(w) {
+        if (w.failed) return html`<section class="ct-waiting" data-ct-queue><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you</h2><p class="ct-waiting-meta" role="status">What is waiting could not be loaded. Reload to try again; your approvals are in <a href="/me/approvals">Approvals</a>.</p></section>`;
         const total = w.nApprovals + w.nProposals;
         if (!total) return html`<section class="ct-waiting" data-ct-queue hidden></section>`;
         const parts = [];
@@ -886,7 +903,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
 
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
     async function liveFor(requester) {
-        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT 20', [requester, NOW_STATES]);
+        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT $3', [requester, NOW_STATES, LIVE_CAP]);
         const events = await Promise.all(rows.map((row) => store.lastEvent(s, row.id).catch(() => null)));
         return rows.map((row, i) => ({ row, event: events[i] }));
     }
@@ -902,8 +919,8 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
-            shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => 0),
-            shared ? Promise.resolve(null) : waitingFor(requester).catch(() => null),
+            shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => null),
+            shared ? Promise.resolve(null) : waitingFor(requester).catch(() => ({ failed: true })),
         ]);
         const first = turns[0] || null;
         const lastTurn = turns[turns.length - 1] || null;
@@ -1115,8 +1132,10 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
     r.get('/chat/waiting', async (req, res) => {
         res.set('Cache-Control', 'private, no-store');
         if (!signedIn(req)) return res.status(401).type('text/html').send('');
+        // 503, not an empty strip, when the queue cannot be read: the page keeps what it shows (js/chat-panels.js).
         const waiting = await waitingFor(requesterOf(req)).catch(() => null);
-        return res.type('text/html').send(waiting ? String(waitingStrip(waiting)) : '');
+        if (!waiting) return res.status(503).type('text/html').send('');
+        return res.type('text/html').send(String(waitingStrip(waiting)));
     });
 
     // The "Now" strip, refreshed in place by js/chat.js while a turn is open. Its owner only; empty when nothing runs.
@@ -1124,7 +1143,7 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
         res.set('Cache-Control', 'private, no-store');
         if (!signedIn(req)) return res.status(401).type('text/html').send('');
         const live = await liveFor(requesterOf(req));
-        const total = await store.liveCount(s, requesterOf(req), NOW_STATES).catch(() => live.length);
+        const total = await store.liveCount(s, requesterOf(req), NOW_STATES).catch(() => null);
         return res.type('text/html').send(String(nowStrip(live, total)));
     });
 

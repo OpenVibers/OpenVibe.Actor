@@ -117,9 +117,13 @@ async function listTasks(s, requester, { limit = 20, before = null, via = null, 
     return { rows: page, next: rows.length > limit ? page[page.length - 1].id : null };
 }
 
-/** Exact count of a requester's tasks in `states` (default OPEN, not hidden) — listTasks caps its page at `limit`, a badge must not. */
+/**
+ * Exact count of a requester's tasks in `states` (default OPEN). It counts what the Now strip lists: a running task
+ * stays in it even when its conversation was taken off the lists, because it still spends out of sight (listTasks
+ * caps its page at `limit` and skips hidden ones; a badge must not under-count either way).
+ */
 async function liveCount(s, requester, states = OPEN) {
-    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND hidden_at IS NULL AND state = ANY($2)', [requester, states]));
+    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND state = ANY($2)', [requester, states]));
 }
 
 /** Patch a task's columns (only the ones named). */
