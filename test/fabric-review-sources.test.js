@@ -117,6 +117,31 @@ const notificationEvent = (id, extra = {}, subject = A) => ({ event_id: `evt_${i
         assert.equal(e3.s.observe.at(-1).review.source, 'notifications');
         assert.equal(e3.s.observe.at(-1).review.removed, 'expired');
     }
+    // ── #894's newer Feed rules hold for comments and notifications too ──
+    {
+        // A comment the gate refuses (a person the owner did not list) is still a comment: its observe record carries
+        // its own review kind, and opt-out leaves a "not admitted" audit row that says it was a comment.
+        const e = engineOf('comments', 'comments:community');
+        sources.receiveEvent(e, commentEvent(201, { author: { type: 'user', id: B } }));
+        const t = Object.values(e.s.triggers)[0];
+        assert.equal(e.start({ thread: t.threads[0] }), null);
+        const refused = e.s.observe.at(-1);
+        assert.equal(refused.gate.admitted, false);
+        assert.deepEqual(refused.review, { source: 'comments', links: [] }, 'a refused comment is marked as a comment');
+        const off = cfg('comments', 'comments:community'); off.sources.src.enabled = false;
+        e.configure({ sources: off.sources });
+        const audit = e.s.observe.at(-1);
+        assert.equal(audit.gate.admitted, false); assert.equal(audit.review.source, 'comments');
+        assert.match(audit.reason, /^A comment was removed unread/);
+        // A review-only Source keeps no cursor: no comment or notification event id stays in the Source.
+        const c = engineOf('comments', 'comments:community');
+        sources.receiveEvent(c, commentEvent(202));
+        assert.equal(Object.hasOwn(c.s.sources.src, 'cursor'), false, 'a Comments Source keeps no cursor');
+        const n = engineOf('notifications', 'notifications:social');
+        sources.receiveEvent(n, notificationEvent('notif_9'));
+        assert.equal(Object.hasOwn(n.s.sources.src, 'cursor'), false, 'a Notifications Source keeps no cursor');
+        assert(!JSON.stringify(n.s.sources).includes('notif_9'));
+    }
     // ── service: owner stamping and event intake ──
     {
         const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' } });
@@ -130,6 +155,10 @@ const notificationEvent = (id, extra = {}, subject = A) => ({ event_id: `evt_${i
             assert.equal((await f.snapshot(`user:${A}`, agent)).state.sources.src.owner_subject, A, 'service stamps the signed-in owner');
             const out = await f.onEvent(notificationEvent('notif_6'));
             assert.deepEqual(out.map(r => r.status), ['stored']);
+            // A cursor stored before review-only Sources kept none is not carried over by a later configure.
+            await s.db.query(`UPDATE actor_work_fabric SET state = jsonb_set(state, '{sources,src,cursor}', '"evt_notif_old"'::jsonb) WHERE owner = $1 AND agent_id = $2`, [`user:${A}`, agent]);
+            await f.command(`user:${A}`, agent, 'configure', cfg('notifications', 'notifications:social'));
+            assert.equal(Object.hasOwn((await f.snapshot(`user:${A}`, agent)).state.sources.src, 'cursor'), false, 'configure carries no cursor over');
             await f.tick();
             const held = (await f.observe(`user:${A}`, agent)).find(o => o.review);
             assert.deepEqual(held.review, { source: 'notifications', links: ['https://openvibe.network/notifications#notif_6'] });

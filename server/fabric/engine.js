@@ -36,8 +36,10 @@ const reviewRemoved = (kind, why) => {
 function minimalReview(record, why, at) {
     const source = reviewKind(record && record.review && record.review.source) || 'feed';
     const reason = reviewRemoved(source, why);
+    // A request the gate never admitted stays recorded as not admitted; only what it said and where it was goes.
+    const gate = record.gate?.admitted === false ? { admitted: false, strength: 'inferred' } : { admitted: true, strength: 'inferred', basis: null, decision: 'review' };
     return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
-        gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false, scope: null,
+        gate, decision: 'ignore', would_accept: false, scope: null,
         direction: emptyDirection(), rule_assessments: [], would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS },
         demoted_rules: [], reason, review: { source, links: [], removed: why === 'expired' ? 'expired' : 'source_turned_off', removed_at: at } };
 }
@@ -76,6 +78,11 @@ class Engine {
     reviewOnly(ids) {
         return ids.filter(id => Object.hasOwn(this.s.review_only, id) || Boolean(reviewKind(this.s.sources[this.s.triggers[id]?.source]?.kind)));
     }
+    /** The review kind (feed, comments, notifications) of the first held Trigger among these; 'feed' when unknown. */
+    reviewSource(ids) {
+        const id = this.reviewOnly(ids)[0];
+        return reviewKind(own(this.s.review_only, id) || this.s.sources[this.s.triggers[id]?.source]?.kind) || 'feed';
+    }
     /**
      * Finish an evaluation that holds a review-only Trigger before any model or worker sees it: an ignore decision and
      * an observe record with the posts' links that says the request waits for the owner's review.
@@ -83,7 +90,7 @@ class Engine {
     holdForReview(th, thread) {
         const e = th.evaluation;
         const held = this.reviewOnly(e.ids);
-        const source = reviewKind(this.s.review_only[held[0]] || this.s.sources[this.s.triggers[held[0]]?.source]?.kind) || 'feed';
+        const source = this.reviewSource(held);
         const reason = REVIEW_TEXT[source];
         const links = [...new Set(held.map(id => this.s.triggers[id]?.read_pointer).filter(Boolean))];
         th.expiries = 0;
@@ -114,6 +121,16 @@ class Engine {
             else if (!(this.now < this.s.review_until[id])) why.set(id, 'expired');
         }
         if (!why.size) return [];
+        // A post still in the Feed's newest 50 is read again every minute; once its window ended it must never come
+        // back with a fresh one. Its site's start time moves up to the post's own time (sources.js takes only later
+        // posts), so a quiet Feed cannot keep the text past the window. One time per site: nothing of the post stays.
+        for (const [id, reason] of why) {
+            const t = this.s.triggers[id], src = t && this.s.sources[t.source], at = t ? Date.parse(t.occurred_at) : NaN;
+            if (reason !== 'expired' || !src || src.kind !== 'feed' || !Number.isFinite(at)) continue;
+            if (!src.since || typeof src.since !== 'object') src.since = {};
+            const was = Object.hasOwn(src.since, t.source_scope) ? Date.parse(src.since[t.source_scope]) : NaN;
+            if (!(was >= at)) src.since[t.source_scope] = new Date(at).toISOString();
+        }
         const drop = new Set(why.keys());
         const hits = (ids) => (ids || []).some(id => drop.has(id));
         const carries = (w) => [...(Array.isArray(w.payload?.triggers) ? w.payload.triggers : []), w.payload?.trigger].some(t => t && drop.has(t.id));
@@ -322,6 +339,9 @@ class Engine {
                 decision: 'ignore', would_accept: false, scope: null,
                 would_do: { action: 'ignore', summary: 'The gate did not admit this message, so nothing would run.' },
                 estimate: { ...NOTHING_RUNS }, reason: 'Not admitted by the deterministic gate.',
+                // A held request the gate refused is still that source's content (Feed, comment, notification): marked
+                // with its own kind, so opt-out and expiry trim it too and its audit row names what it was.
+                ...(this.reviewOnly(ids).length ? { review: { source: this.reviewSource(ids), links: [] } } : {}),
             });
             return null;
         }
