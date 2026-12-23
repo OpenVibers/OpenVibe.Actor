@@ -219,7 +219,7 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may do</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul>
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
-<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
+<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Install version ${String(doc.version)} and let it do only what is listed above</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
 <a class="ex-btn" href="${here(req, pinned(`/experts/${row.id}`, doc.version))}">Back</a></p>
 </form>`;
