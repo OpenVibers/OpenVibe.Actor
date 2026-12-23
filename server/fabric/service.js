@@ -167,7 +167,8 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
                         source.owner_subject = owner.replace(/^user:/, '');
                         delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
-                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source carries no cursor over (sources.js receiveEvent): no post id stays after opt-out.
+                        if (old?.kind === source.kind && source.kind !== 'feed') { source.cursor = old.cursor; source.message_threads = old.message_threads; }
                         // A Feed Source takes in only what is posted while it is on: each site's time restarts whenever
                         // the owner turns it on again, so a post from a time it was off is never taken in.
                         if (source.kind === 'feed') source.since = sources.feedSince(old, source, s.iso());

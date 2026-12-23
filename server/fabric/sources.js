@@ -78,7 +78,9 @@ function receiveEvent(engine, event, letter) {
         const t = translate(event, id, source, engine.now, letter);
         if (t) {
             results.push(engine.receive(t));
-            source.cursor = event.event_id || event.id || t.id;
+            // A Feed Source keeps no cursor: a card id names the post, and its site's start time (since) already
+            // says what was taken in, so nothing of a post outlives its Trigger in the Source.
+            if (source.kind !== 'feed') source.cursor = event.event_id || event.id || t.id;
             if (source.kind === 'chat' && event.event_type === 'chat.message.created') {
                 source.message_threads ||= {};
                 const p = event.payload;

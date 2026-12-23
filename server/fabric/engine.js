@@ -21,8 +21,10 @@ const FEED_REMOVED = Object.freeze({
  */
 function minimalReview(record, why, at) {
     const reason = FEED_REMOVED[why] || FEED_REMOVED.source_turned_off;
+    // A request the gate never admitted stays recorded as not admitted; only what it said and where it was goes.
+    const gate = record.gate?.admitted === false ? { admitted: false, strength: 'inferred' } : { admitted: true, strength: 'inferred', basis: null, decision: 'review' };
     return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
-        gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false, scope: null,
+        gate, decision: 'ignore', would_accept: false, scope: null,
         direction: emptyDirection(), rule_assessments: [], would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS },
         demoted_rules: [], reason, review: { source: 'feed', links: [], removed: why in FEED_REMOVED ? why : 'source_turned_off', removed_at: at } };
 }
@@ -96,6 +98,16 @@ class Engine {
             else if (!(this.now < this.s.review_until[id])) why.set(id, 'expired');
         }
         if (!why.size) return [];
+        // A post still in the Feed's newest 50 is read again every minute; once its window ended it must never come
+        // back with a fresh one. Its site's start time moves up to the post's own time (sources.js takes only later
+        // posts), so a quiet Feed cannot keep the text past the window. One time per site: nothing of the post stays.
+        for (const [id, reason] of why) {
+            const t = this.s.triggers[id], src = t && this.s.sources[t.source], at = t ? Date.parse(t.occurred_at) : NaN;
+            if (reason !== 'expired' || !src || src.kind !== 'feed' || !Number.isFinite(at)) continue;
+            if (!src.since || typeof src.since !== 'object') src.since = {};
+            const was = Object.hasOwn(src.since, t.source_scope) ? Date.parse(src.since[t.source_scope]) : NaN;
+            if (!(was >= at)) src.since[t.source_scope] = new Date(at).toISOString();
+        }
         const drop = new Set(why.keys());
         const hits = (ids) => (ids || []).some(id => drop.has(id));
         const carries = (w) => [...(Array.isArray(w.payload?.triggers) ? w.payload.triggers : []), w.payload?.trigger].some(t => t && drop.has(t.id));
@@ -304,6 +316,8 @@ class Engine {
                 decision: 'ignore', would_accept: false, scope: null,
                 would_do: { action: 'ignore', summary: 'The gate did not admit this message, so nothing would run.' },
                 estimate: { ...NOTHING_RUNS }, reason: 'Not admitted by the deterministic gate.',
+                // A Feed request the gate refused is still Feed content: marked, so opt-out and expiry trim it too.
+                ...(this.reviewOnly(ids).length ? { review: { source: 'feed', links: [] } } : {}),
             });
             return null;
         }
