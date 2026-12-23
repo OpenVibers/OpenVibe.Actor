@@ -324,5 +324,74 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
     } finally {
         await u.close();
     }
+
+    // Actor restarting is not a Stop (codes.js leaves the work running), so the restarted Actor must not fail the task as
+    // "interrupted, ask again" without its link: asking again is a new Actor task, a new key, and a second Codes task.
+    const cancels = [];
+    let polling = null, settled = null;
+    const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const realCodes = (cfg) => createCodes({
+        config: { ...cfg, services: { ...cfg.services, codesUrl: 'http://codes.test' }, oauth: { clientId: 'actor', clientSecret: 's' } },
+        tokens: { authHeaders: async () => ({}) }, pollMs: 0,
+        fetchImpl: async (url, init = {}) => {
+            const p = new URL(url).pathname;
+            if (p === '/api/v1/tasks' && init.method === 'POST') return reply(201, { task: { id: CODES_TASK, state: 'running', url: PAGE }, created: true });
+            if (p === `/api/v1/tasks/${CODES_TASK}/cancel`) { cancels.push(p); return reply(200, { id: CODES_TASK, state: 'cancelled', url: PAGE }); }
+            if (p === `/api/v1/tasks/${CODES_TASK}`) return reply(200, { id: CODES_TASK, state: 'running', url: PAGE });
+            return reply(404, {});
+        },
+        // The follow waits here until Actor stops.
+        sleep: (ms, signal) => new Promise((resolve) => { if (polling) polling(); signal.addEventListener('abort', resolve, { once: true }); }),
+    }).adapter;
+    let adapter = null;
+    const rs = await boot({
+        env: { ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
+        adapters: { run: { codes: async (args) => { try { return await adapter(args); } finally { settled(); } } } },
+    });
+    try {
+        adapter = realCodes(rs.config);
+        const person = rs.network.addUser('restart-coder');
+        rs.providers.state.cls = 'code';
+        await check('a restart while the machine works keeps the Codes link: not finished, never "interrupted, ask again" (which would start it twice)', async () => {
+            const following = new Promise((resolve) => { polling = resolve; });
+            const ended = new Promise((resolve) => { settled = resolve; });
+            const res = await rs.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the README in https://github.com/octocat/Hello-World', agent: 'codes', level: 'full' } });
+            assert.strictEqual(res.status, 201, res.text);
+            const id = res.json().id;
+            await following;
+            await rs.ctx.engine.stop();
+            await ended;
+            assert.deepStrictEqual(cancels, [], 'a restart sends no cancel: the work goes on on the machine');
+            const out = await rs.ctx.engine.resumeInterrupted();
+            assert.ok(!out.failed.includes(id), 'not failed as interrupted');
+            const row = await rs.waitFor(id);
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+            assert.notStrictEqual(row.error_code, 'actor.task.interrupted');
+            assert.strictEqual(row.result.unfinished, true);
+            assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'unknown', task_id: CODES_TASK, url: PAGE });
+            const chat = await rs.get(`/chat/${row.id}`, { as: person });
+            assert.match(chat.text, /<b>Not finished\.<\/b> It is not known right now whether your machine finished it\./);
+        });
+        await check('a restart before anything reached Codes (or with no page of Codes named) still fails the task as interrupted, as before', async () => {
+            const store = require('../server/tasks/store');
+            const open = async () => {
+                const id = rs.ctx.s.newId('tsk');
+                await store.insertTask(rs.ctx.s, { id, requester: `user:${person.subject}`, task: 'Fix the README in https://github.com/octocat/Hello-World', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: rs.ctx.s.iso() });
+                await store.updateTask(rs.ctx.s, id, { state: 'running' });
+                return id;
+            };
+            const never = await open();
+            const elsewhere = await open();
+            await store.appendEvent(rs.ctx.s, elsewhere, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: https://codes.example/run/tasks/${CODES_TASK}` });
+            const out = await rs.ctx.engine.resumeInterrupted();
+            for (const id of [never, elsewhere]) {
+                assert.ok(out.failed.includes(id));
+                const row = await store.getTask(rs.ctx.s, id);
+                assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.task.interrupted']);
+            }
+        });
+    } finally {
+        await rs.close();
+    }
     done();
 })();

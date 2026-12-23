@@ -1304,9 +1304,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function resumeInterrupted() {
         const rows = await store.openTasks(s);
         if (!checkpoints || !checkpoints.enabled) {
+            const linked = await keepHandedOff(rows.map((row) => row.id));
             const failed = await store.failInterrupted(s);
             for (const id of failed) await interrupted(id);
-            return { resumed: [], failed, requeued: [] };
+            return { resumed: [], failed, requeued: [], linked };
         }
         const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
         const resumed = [];
@@ -1337,10 +1338,33 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             submit(row.id);
         }
         const cappedDetail = 'Actor was interrupted twice while this task ran, so it was not resumed a third time (interrupted twice). Ask again.';
-        const gone = capped.length ? await store.failInterrupted(s, { ids: capped, detail: cappedDetail }) : [];
-        const lost = failed.length ? await store.failInterrupted(s, { ids: failed }) : [];
+        const linked = await keepHandedOff([...capped, ...failed]);
+        const left = (ids) => ids.filter((id) => !linked.includes(id));
+        const gone = left(capped).length ? await store.failInterrupted(s, { ids: left(capped), detail: cappedDetail }) : [];
+        const lost = left(failed).length ? await store.failInterrupted(s, { ids: left(failed) }) : [];
         for (const id of [...gone, ...lost]) await interrupted(id);
-        return { resumed, failed: [...gone, ...lost], requeued };
+        return { resumed, failed: [...gone, ...lost], requeued, linked };
+    }
+
+    /**
+     * A run the restart cut that had handed work to the person's machine: Actor's restart is not a Stop, so the Codes
+     * task goes on there. Failing the row "interrupted, ask again" would drop the link and invite a new Actor task (a new
+     * key), so a second Codes task on the same work. The row ends not finished with the link instead, its state not known
+     * (Actor no longer follows it). → the ids it ended so.
+     */
+    async function keepHandedOff(ids) {
+        const kept = [];
+        // Only a page of OpenVibe.Codes itself is kept as the link (the start's answer names the task there).
+        const pages = String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
+        for (const id of ids) {
+            const link = handoffs.startedIn(await store.eventsAfter(s, id, 0).catch(() => []));
+            if (!link || !link.url.startsWith(`${pages}/`)) continue;
+            const answer = `Actor restarted while your machine was working on this, and no longer follows it. Follow it on OpenVibe.Codes: ${link.url}`;
+            await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: answer });
+            await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link }, finished_at: iso() });
+            kept.push(id);
+        }
+        return kept;
     }
 
     /**

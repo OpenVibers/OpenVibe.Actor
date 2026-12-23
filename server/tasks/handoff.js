@@ -14,6 +14,8 @@
  *   cancelledOf(x)     → { to: 'codes', state: 'cancelled', task_id, url, stop: true } | null   a Codes task stopped on
  *                        the machine (or by a Stop Codes confirmed), from an error's handoff, an answer's, or the loop's
  *                        last one: Actor's task ends cancelled with the link, never failed, never handed to another agent
+ *   startedIn(events)  → { to: 'codes', state: 'unknown', task_id, url } | null   the last Codes task a run's own events
+ *                        say Codes took (codes.task.start's answer): what a restarted Actor keeps instead of failing it
  *   isUnfinished(result) → boolean
  *   words(handoff)     → the one plain line for the person
  */
@@ -75,7 +77,26 @@ function cancelledOf(x) {
     return stoppedOf({ handoff: h });
 }
 
+/**
+ * A run Actor's restart cut (a restart is not a Stop, so codes.js left the work on the machine): its stored events still
+ * name the Codes task it was following, so the row keeps that link, not known (Actor no longer follows it), instead of
+ * "interrupted, ask again", which would start the same work a second time under a new key.
+ */
+function startedIn(events) {
+    const list = Array.isArray(events) ? events : [];
+    for (let i = list.length - 1; i >= 0; i--) {
+        const e = list[i];
+        if (!e || e.step !== 'tool_result' || e.tool !== 'codes.task.start' || typeof e.text !== 'string') continue;
+        const at = e.text.indexOf(': ');
+        if (at < 0) continue;
+        const url = e.text.slice(at + 2).trim();
+        const id = /\/(tsk_[0-9A-HJKMNP-TV-Z]{26})(?:[/?#]|$)/.exec(url);
+        return normal({ state: 'unknown', task_id: id ? id[1] : null, url });
+    }
+    return null;
+}
+
 const isUnfinished = (result) => Boolean(result && result.unfinished === true && result.handoff && result.handoff.url);
 const words = (handoff) => WORDS[handoff && handoff.state] || WORDS.unknown;
 
-module.exports = { unfinishedOf, openOf, stoppedOf, cancelledOf, isUnfinished, words };
+module.exports = { unfinishedOf, openOf, stoppedOf, cancelledOf, startedIn, isUnfinished, words };
