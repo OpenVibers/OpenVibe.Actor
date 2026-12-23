@@ -134,7 +134,8 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
         assert.strictEqual(out.done, false, JSON.stringify(out));
         assert.deepStrictEqual(out.field, { state: 'unchecked' });
         assert.match(out.note, /could not be outlined or checked \(a sign-in or code field is not guided here\)\. Do not take it as done/);
-        assert.ok(!calls.some((c) => c.action === 'guide_check' || c.action === 'guide_end'), 'nothing to check or end');
+        assert.ok(!calls.some((c) => c.action === 'guide_check'), 'nothing to check');
+        assert.deepStrictEqual(calls.filter((c) => c.action === 'guide_end').length, 1, 'ended once all the same: a refusal may come after Link drew it');
         // No field asked for: the plain hand-off is unchanged.
         const plain = fakePcs({ turns: [DRIVING, BACK], states: [{ state: 'waiting' }] });
         assert.strictEqual((await handToPerson(ME, { machine: PC, what: 'Sign in.' }, ctxFor(run()), { pcs: plain.pcs })).done, true);
@@ -163,7 +164,7 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
             const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, ctxFor(run()), { pcs });
             assert.strictEqual(out.done, false, JSON.stringify(out));
             assert.strictEqual(out.field.state, 'unchecked');
-            assert.deepStrictEqual(seen, ['guide'], 'Bot was asked once and said no; nothing to end');
+            assert.deepStrictEqual(seen, ['guide', 'guide_end'], 'Bot was asked once and said no; the end is sent anyway, and refused too');
         } finally {
             server.close();
         }
@@ -205,6 +206,22 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
         const guided = await tool.run({ machine: PC, what: 'Add your photo.', field: FIELD }, ctx(true));
         assert.deepStrictEqual([guided.data.done, guided.data.field.state], [true, 'ready']);
         assert.ok(on.calls.some((c) => c.action === 'guide'), 'switch on: outlined');
+
+        // A desk host (an OpenVibe.Run session) has no guide: a field there is refused before the person is called, so a
+        // hand-back is never reported done for a field nothing outlined or checked.
+        const SES = 'run:ses_01M4W5JBFEG3QG9ER8W1A2K0RX';
+        current = { ...fakePcs({ turns: [IDLE], states: [{ state: 'ready' }] }).pcs, isSession: (m) => m === SES };
+        const stopped = new AbortController();
+        stopped.abort();
+        const said = [];
+        const host = await tool.run({ machine: SES, what: 'Add your photo.', field: FIELD }, { ...ctx(true), signal: stopped.signal, emit: async (e) => said.push(e) });
+        assert.strictEqual(host.isError, true, host.text);
+        assert.match(JSON.parse(host.text).error, /desk host cannot outline or check it/);
+        assert.strictEqual(said.length, 0, 'the person was not called');
+        // Switch off, the field is not used: the desk host's plain hand-off is unchanged.
+        const offHost = await tool.run({ machine: SES, what: 'Add your photo.', field: FIELD }, { ...ctx(false), signal: stopped.signal, emit: async (e) => said.push(e) });
+        assert.ok(!offHost.isError, offHost.text);
+        assert.match(said[0].text, /^Needs you/);
     });
 
     await ok('the task is cancelled while the person works: the outline is still taken away (a real fetch, the task signal aborted)', async () => {
@@ -232,6 +249,41 @@ const run = () => { const r = deskRun('tsk_1'); r.used.add(PC); return r; };
             assert.deepStrictEqual(seen, ['guide', 'guide_check', 'guide_end'], 'guide_end reached the machine');
         } finally {
             server.close();
+        }
+    });
+
+    await ok('the guide\'s answer is lost (the task cancelled while Link draws it, or Bot answers 504): the outline is still taken away', async () => {
+        const http = require('http');
+        for (const how of ['cancel', '504']) {
+            const seen = [];
+            const ctl = new AbortController();
+            const server = http.createServer((req, res) => {
+                let body = '';
+                req.on('data', (c) => { body += c; });
+                req.on('end', () => {
+                    res.setHeader('content-type', 'application/json');
+                    if (req.url.includes('/desk-turn')) return res.end(JSON.stringify({ person_driving: true, last_person_at: new Date().toISOString() }));
+                    const action = JSON.parse(body).value.action;
+                    seen.push(action);
+                    if (action === 'guide') {
+                        // Link has drawn the outline; its answer never reaches Actor.
+                        if (how === 'cancel') { ctl.abort(); return; }
+                        res.statusCode = 504;
+                        return res.end(JSON.stringify({ code: 'bot.timeout', detail: 'the machine did not answer in time' }));
+                    }
+                    return res.end(JSON.stringify({ result: 'ack', data: action === 'guide_end' ? { done: true, was_shown: true } : { state: 'waiting' } }));
+                });
+            });
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            try {
+                const pcs = createComputers({ config: { ...config, services: { ...config.services, botUrl: `http://127.0.0.1:${server.address().port}` } }, fetchImpl: globalThis.fetch, tokens });
+                const out = await handToPerson(ME, { machine: PC, what: 'Add your photo.', field: FIELD }, { ...ctxFor(run()), waitForPerson: () => 300, signal: ctl.signal }, { pcs });
+                assert.strictEqual(out.done, false, `${how}: ${JSON.stringify(out)}`);
+                assert.deepStrictEqual(seen, ['guide', 'guide_end'], `${how}: guide_end reached the machine`);
+            } finally {
+                server.closeAllConnections();
+                server.close();
+            }
         }
     });
 

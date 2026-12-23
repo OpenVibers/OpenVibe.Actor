@@ -182,6 +182,7 @@ async function handToPerson(person, a, ctx, core) {
     const end = started + granted;
     let took = false;
     let guided = false;
+    let sent = false;   // a guide went out: Link may have drawn it even when its answer was lost (cancel, timeout, 5xx)
     let refused = null;
     let check = null;   // the field's newest state ({ state, width?, height? })
     let before = null;  // its last state before the page changed
@@ -198,6 +199,7 @@ async function handToPerson(person, a, ctx, core) {
                 fresh = false;
                 if (field && took && !guided && !refused) {
                     // The person took the desk: outline the field and say why (Link answers its state at once).
+                    sent = true;
                     const g = await guide({ action: 'guide', field });
                     if (g.error) refused = String(g.error).slice(0, 200);
                     else { guided = true; check = fieldOf(g); known = fresh = true; }
@@ -231,7 +233,7 @@ async function handToPerson(person, a, ctx, core) {
             await pause(pollMs);
         }
     } finally {
-        if (guided) await guide({ action: 'guide_end' }, AbortSignal.timeout(GUIDE_END_MS));
+        if (sent) await guide({ action: 'guide_end' }, AbortSignal.timeout(GUIDE_END_MS));
     }
     if (guided && !fresh && took) return { done: false, field: check, note: 'The person used the desk, but the field could not be checked after that: look at it yourself (computer_browser read or computer_screen), and do not go on until that step is done.', watch };
     return { done: false, ...(check ? { field: check } : {}), note: took ? 'The person was still using the desk when the wait ended: look at it, and tell them what is left if it is not done.' : `The person did not take the desk in ${Math.round(granted / 60000)} minutes: tell them in your answer what is left for them to do, with the link.`, watch };

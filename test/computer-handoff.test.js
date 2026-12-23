@@ -133,6 +133,27 @@ const COMPUTER = { session_id: SESSION, machine: 'a shared desk host', where: 'n
             assert.ok(!driving.is(id));
         });
 
+        await check('a double click (two calls at once) is still one step and one steer', async () => {
+            const before = (await handoffs(id)).length;
+            const steered = [];
+            const real = t.ctx.engine.steer;
+            t.ctx.engine.steer = async (...a) => { steered.push(a); return null; };
+            // A busy database: the newest hand-off is read, then the other calls run before this one writes (the event
+            // loop turns over; no clock is involved).
+            const readLast = store.lastHandoff;
+            store.lastHandoff = async (...a) => { const last = await readLast(...a); for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); return last; };
+            try {
+                const takes = await Promise.all([1, 2, 3].map(() => t.get(`/api/v1/tasks/${id}/takeover`, { as: kim, method: 'POST', headers: SAME })));
+                assert.deepStrictEqual(takes.map((r) => r.status), [200, 200, 200]);
+                const backs = await Promise.all([1, 2, 3].map(() => t.get(`/api/v1/tasks/${id}/giveback`, { as: kim, json: { note: 'carry on' }, headers: SAME })));
+                assert.deepStrictEqual(backs.map((r) => r.status), [200, 200, 200]);
+            } finally { t.ctx.engine.steer = real; store.lastHandoff = readLast; }
+            const now = await handoffs(id);
+            assert.deepStrictEqual(now.slice(before).map((x) => x.slice(0, 12)), ['You took ove', 'You gave the'], 'one take-over step and one hand-back step');
+            assert.strictEqual(steered.length, 1, 'the note steered the task once');
+            assert.ok(!driving.is(id));
+        });
+
         await check('the desk is the person\'s own: a service acting for them, even one that started the task, cannot take or hand it back', async () => {
             const mint = (cap) => { const now = Math.floor(Date.now() / 1000); return serviceAuth.signServiceToken({ iss: t.network.url, sub: 'svc:chat', actor_type: 'service', aud: ['openvibe.actor'], cap, iat: now, exp: now + 300, jti: crypto.randomUUID() }, t.network.privatePem); };
             const bearer = mint(['actor.task.create', 'actor.task.read']);

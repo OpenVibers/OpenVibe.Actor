@@ -8,7 +8,7 @@ const machine = { type: 'string', description: 'the machine id (dev_…) from li
 // A guided hand-off (plan item 24): the one field the person should use on your browser's page, outlined for them with why.
 const field = {
     type: 'object',
-    description: 'optional, on a computer\'s desk: the one field on your browser\'s page the person should use, such as a photo to upload. It is outlined for them with why when they take over, and you go on only when it is ready (the right kind of file, shape and size, in that field). Never a password or code field: hand a sign-in over whole.',
+    description: 'optional, on a desk on the person\'s own computer (not a desk host): the one field on your browser\'s page the person should use, such as a photo to upload. It is outlined for them with why when they take over, and you go on only when it is ready (the right kind of file, shape and size, in that field). Never a password or code field: hand a sign-in over whole.',
     properties: {
         selector: { type: 'string', description: 'the CSS selector of that one field, for example input[name="avatar"]' },
         why: { type: 'string', description: 'one short sentence shown next to the field (at most 160 characters), for example "Add your profile photo here."' },
@@ -38,6 +38,11 @@ module.exports = {
         // A desk on a desk host (an OpenVibe.Run session) is not the person's to take over yet.
         const desks = ctx.state && ctx.state.desks;
         const target = input.machine === 'any' && desks ? desks.placed : input.machine;
+        // A field is outlined and checked only on a desk on the person's own computer (Link's guide). A desk host has no
+        // guide: refused before the person is called, so a hand-back there is never taken for a field that was ready.
+        if (guidedOn(ctx) && input.field != null && core.pcs.isSession && core.pcs.isSession(target)) {
+            return { text: json({ error: 'field is for a desk on the person\'s own computer: a desk host cannot outline or check it. Hand the step over without field, then look at the field yourself before you go on.' }), isError: true };
+        }
         if (ctx.day && core.pcs.isSession && core.pcs.isSession(target)) {
             return ctx.day.ask(ctx.taskId, { kind: 'sign_in', text: input.what, options: ['Sign in on its screen', 'Done'], session_id: target.slice(4) });
         }

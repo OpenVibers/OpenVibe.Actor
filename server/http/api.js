@@ -1150,12 +1150,22 @@ function createApi(ctx) {
             if (lease && lease.error) return problem(req, res, 502, 'actor.session.control_failed', lease.error);
         }
         const at = s.iso();
-        // The same call again (a double click, a retry, a replay) changes nothing more: one step per hand-off, and a
-        // hand-back steers the task once. The lease above is idempotent and stays.
-        const last = await store.lastHandoff(s, row.id);
-        const again = take ? last === 'take' : last !== 'take';
         const now = take ? (driving.take(row.id, s.now()), true) : (driving.give(row.id), false);
-        if (again) {
+        // The same call again (a double click, a retry, a replay) changes nothing more: one step per hand-off, and a
+        // hand-back steers the task once. The lease above is idempotent and stays. The task's row is locked while the
+        // newest hand-off is read and the new one written, so two calls at once are one after the other: the second
+        // sees the first's step. Only the call that wrote it steers.
+        const event = await s.tx(async () => {
+            await s.db.query('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            const last = await store.lastHandoff(s, row.id);
+            if (take ? last === 'take' : last !== 'take') return null;
+            return store.appendEvent(s, row.id, {
+                at, kind: 'output', step: 'handoff',
+                text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
+                ...(computer ? { computer } : {}),
+            });
+        });
+        if (!event) {
             const same = await wireTask(row);
             if (computer) same.computer = { ...computer, driving: Boolean(now) };
             if (desk) same.desk = desk;
@@ -1164,11 +1174,6 @@ function createApi(ctx) {
         if (!take && typeof note === 'string' && note.trim()) {
             await engine.steer(row.id, note.trim().slice(0, 1000)).catch(() => null);
         }
-        const event = await store.appendEvent(s, row.id, {
-            at, kind: 'output', step: 'handoff',
-            text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
-            ...(computer ? { computer } : {}),
-        });
         stream.publish(row.id, event);
         try {
             await timeline.upsert(s, row.requester, {
