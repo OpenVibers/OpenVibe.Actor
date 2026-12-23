@@ -138,4 +138,8 @@ retry after a cut-off approve returns the same task, and `actor_feed_approvals` 
 and record) links it. A record's id is numbered per agent, so a request is always named by its agent and its id
 (`/me/feed-requests/<agent>/<record>/approve`); the list reads the agent's aggregate and its SQL mirror, which drops a
 record whose id another agent's record already took. A request the fabric removed (its Source turned off, or its review
-window ended) is not listed and cannot be approved.
+window ended) is not listed and cannot be approved; one past its window (`review_until`, and never more than 14 days
+after it was held) is read as removed at once, before the fabric's tick sweeps it. Requests still waiting are listed
+first, then the approved ones, 50 to a page (`?from=`). The approved task runs at full access, but the always-ask floor
+still asks for words that delete, pay, enter a password or write to a new recipient, whether or not they name a
+repository (`tasks/engine.js` askBeforeCodesTask).

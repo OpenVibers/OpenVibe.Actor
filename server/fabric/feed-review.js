@@ -13,8 +13,14 @@
  * mirror keeps the older ones, but drops a record whose id another agent's record already took (actor_fabric_observe's
  * key is the id alone), so both are read.
  *
- *   list(s, owner, { limit })                → [{ id, agent_id, agent_name, at, link, text, task_id }]
+ * A held request has a review window (the fabric's `review_until` per Trigger, epoch ms, and never more than
+ * REVIEW_DAYS after it was held). The fabric's tick sweeps a lapsed request away, but until it runs the words and the
+ * link are still there; a request past its window is read as removed here too, so it is neither listed nor approved.
+ *
+ *   list(s, owner, { limit, from })          → [{ id, agent_id, agent_name, at, link, text, task_id }]
  *   approve(ctx, owner, agentId, observeId)  → { task } | { error, status }
+ *
+ * The list puts the requests still waiting first (newest first), then the approved ones; `from` pages through them.
  */
 const { createTask } = require('../tasks/create');
 
@@ -23,10 +29,25 @@ const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v) || {};
 const isFeed = (record) => record && record.review && record.review.source === 'feed' && !record.review.removed;
 // The SQL rows read beside the aggregates: held requests live 14 days at most, so this bounds a page, not a person.
 const SQL_ROWS = 2000;
+// The longest a Feed request waits for review (the fabric's own window, plan new 124): past it, it is gone.
+const REVIEW_DAYS = 14;
+const REVIEW_MS = REVIEW_DAYS * 86_400_000;
+
+/** When a held request's review window ends: the earliest of its Triggers' windows and REVIEW_DAYS after it was held. */
+function reviewEnds(record, until) {
+    const ends = (Array.isArray(record.trigger_ids) ? record.trigger_ids : [])
+        .map((t) => (Object.hasOwn(until, t) ? Number(until[t]) : NaN)).filter(Number.isFinite);
+    const held = Date.parse(record.at);
+    // A record with no time of its own has no window to keep it, so it has already lapsed.
+    ends.push(Number.isFinite(held) ? held + REVIEW_MS : -Infinity);
+    return Math.min(...ends);
+}
 
 /** The held Feed requests of one owner, newest first; each with its post link and its words. */
-async function list(s, owner, { limit = 50, agent = null, id = null } = {}) {
+async function list(s, owner, { limit = 50, from = 0, agent = null, id = null } = {}) {
     const max = Math.max(1, Math.min(200, Number(limit) || 50));
+    const skip = Math.max(0, Math.min(100_000, Math.floor(Number(from)) || 0));
+    const now = typeof s.now === 'function' ? s.now() : Date.now();
     const aggregates = await s.db.many(`SELECT f.agent_id, f.state, a.name AS agent_name FROM actor_work_fabric f
         JOIN actor_agents a ON a.id = f.agent_id AND a.owner = f.owner
         WHERE f.owner = $1 AND ($2::text IS NULL OR f.agent_id = $2)`, [owner, agent]);
@@ -53,20 +74,25 @@ async function list(s, owner, { limit = 50, agent = null, id = null } = {}) {
         if (!isFeed(record)) continue;
         const review = record.review;
         const link = (Array.isArray(review.links) ? review.links : []).find((l) => typeof l === 'string' && HTTPS.test(l));
-        const triggers = agents.get(agentId).state.triggers || {};
+        const { triggers = {}, review_until: until = {} } = agents.get(agentId).state;
+        // Past its review window: removed, even before the fabric's tick has swept it.
+        if (!(now < reviewEnds(record, until || {}))) continue;
         const words = (Array.isArray(record.trigger_ids) ? record.trigger_ids : []).map((t) => (Object.hasOwn(triggers, t) ? triggers[t].text : null)).filter((t) => typeof t === 'string' && t.trim());
         // No link or no words left: the request was removed, and only its audit row stays.
         if (!link || !words.length) continue;
         out.push({ id: String(record.id), agent_id: agentId, agent_name: agents.get(agentId).name, at: record.at, seq: Number(record.seq) || 0, link, text: words.join('\n\n').slice(0, 8000), task_id: null });
     }
-    out.sort((a, b) => (String(b.at || '') > String(a.at || '') ? 1 : String(b.at || '') < String(a.at || '') ? -1 : b.seq - a.seq));
-    const shown = out.slice(0, max);
-    if (shown.length) {
-        const approved = new Map((await s.db.many('SELECT agent_id, observe_id, task_id FROM actor_feed_approvals WHERE owner = $1 AND agent_id = ANY($2::text[])',
-            [owner, [...new Set(shown.map((r) => r.agent_id))]])).map((r) => [key(r.agent_id, r.observe_id), r.task_id]));
-        for (const r of shown) r.task_id = approved.get(key(r.agent_id, r.id)) || null;
+    // Which were approved is read for every held request before any is cut: a page of newer approved ones never
+    // hides an older request that still waits.
+    if (out.length) {
+        const approved = new Map((await s.db.many(`SELECT agent_id, observe_id, task_id FROM actor_feed_approvals
+            WHERE owner = $1 AND agent_id = ANY($2::text[]) AND observe_id = ANY($3::text[])`,
+        [owner, [...new Set(out.map((r) => r.agent_id))], [...new Set(out.map((r) => r.id))]])).map((r) => [key(r.agent_id, r.observe_id), r.task_id]));
+        for (const r of out) r.task_id = approved.get(key(r.agent_id, r.id)) || null;
     }
-    return shown.map(({ seq, ...r }) => r);
+    const newest = (a, b) => (String(b.at || '') > String(a.at || '') ? 1 : String(b.at || '') < String(a.at || '') ? -1 : b.seq - a.seq);
+    out.sort((a, b) => (a.task_id ? 1 : 0) - (b.task_id ? 1 : 0) || newest(a, b));
+    return out.slice(skip, skip + max).map(({ seq, ...r }) => r);
 }
 
 /**
@@ -87,7 +113,8 @@ async function approve(ctx, owner, agentId, observeId) {
     if (!request) return { error: 'No such Feed request of yours, or it was removed.', status: 404 };
     if (request.task_id) return { error: 'You already approved this request.', status: 409, task_id: request.task_id };
     // The owner just approved these exact words, so the task does not ask again (as approvals.js does for a
-    // codes.task); the always-ask floor still applies (the words may still ask for a deletion or a payment). The key
+    // codes.task); the always-ask floor still applies (the words may still ask for a deletion or a payment, and
+    // tasks/engine.js askBeforeCodesTask asks for those whether or not they name a repository). The key
     // makes two clicks, or a retry after an approve that was cut off, start the one task (tasks/create.js replayTask).
     const out = await createTask({ s, config, engine, webhooks, principal: { requester: owner, via: null, project: null }, body: { task: workOf(request), agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: approvalKey(request.agent_id, request.id) }, ownMachine: true });
     if (!out || !out.task) return { error: (out && out.detail) || 'The task could not start.', status: (out && out.status) || 422 };
@@ -96,4 +123,4 @@ async function approve(ctx, owner, agentId, observeId) {
     return { task: out.task };
 }
 
-module.exports = { list, approve, workOf };
+module.exports = { list, approve, workOf, REVIEW_DAYS };

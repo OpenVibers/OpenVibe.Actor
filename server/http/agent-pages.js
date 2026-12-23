@@ -291,8 +291,13 @@ ${buttons}`, status, a.state === 'pending' && a.kind === 'device.camera' ? { sty
     // ── Requests from the Feed (plan new 124) ───────────────────────────────────────────────────────────
     // What the work fabric held from a Feed Source: each request with its post, and one approve that starts it as a
     // coding task on the owner's own machine. Only while the work fabric is on; otherwise the page does not exist.
+    // The requests still waiting come first; FEED_PAGE at a time, with a link to the next page while there are more.
+    const FEED_PAGE = 50;
     const feedPage = async (req, res, notice = null, status = 200) => {
-        const rows = await feedReview.list(s, owner(req));
+        const from = Math.max(0, Math.min(100_000, Math.floor(Number(req.method === 'GET' ? req.query.from : 0)) || 0));
+        const found = await feedReview.list(s, owner(req), { limit: FEED_PAGE + 1, from });
+        const rows = found.slice(0, FEED_PAGE);
+        const more = found.length > FEED_PAGE;
         page(req, res, 'Feed requests', html`<header class="pa-head"><h1>Feed requests</h1>
 <p class="pa-lede">Posts on the Feed that ask for work. Nothing starts until you approve one.</p></header>
 ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
@@ -301,7 +306,8 @@ ${rows.length ? html`<ul class="pa-feed">${rows.map((f) => html`<li class="pa-pa
 <p class="pa-when">Held ${time(f.at)} for <a class="pa-link" href="/me/agents/${f.agent_id}">${f.agent_name}</a> · <a class="pa-link" href="${f.link}" rel="noopener noreferrer nofollow" target="_blank">See the post</a></p>
 ${f.task_id ? html`<p class="pa-hint">You approved it. <a class="pa-link" href="/tasks/${f.task_id}">See the task</a></p>`
         : html`<form method="post" action="/me/feed-requests/${f.agent_id}/${f.id}/approve" class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></form>`}</li>`)}</ul>`
-        : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: 'Requests from the Feed sites your agents take in appear here.' }))}
+        : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: from ? 'Nothing more on this page.' : 'Requests from the Feed sites your agents take in appear here.' }))}
+${from || more ? html`<p class="pa-actions">${from ? html`<a class="pa-link" href="/me/feed-requests${from > FEED_PAGE ? `?from=${String(from - FEED_PAGE)}` : ''}">Newer requests</a> ` : ''}${more ? html`<a class="pa-link" href="/me/feed-requests?from=${String(from + FEED_PAGE)}">Older requests</a>` : ''}</p>` : ''}
 <p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown. Someone else wrote them: read them first.</p>`, status);
     };
     r.get('/me/feed-requests', async (req, res, next) => {

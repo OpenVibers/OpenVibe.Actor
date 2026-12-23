@@ -567,15 +567,21 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         const askBeforeCodesTask = async (agentId, cls) => {
             const repo = codesRepoIn(row.task);
-            if (!taskAgent || !repo) return null;
+            if (!taskAgent) return null;
+            const where = repo || 'a new private repository';
+            const summary = `Start a coding task on your machine in ${where}`;
+            // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
+            // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
+            // that delete or pay never reach their machine unasked, at any level, with or without a repository.
+            if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
             const asked = await askForApproval({
-                kind: 'codes.task', summary: `Start a coding task on your machine in ${repo}`,
+                kind: 'codes.task', summary,
                 payload: { task: row.task }, act: 'edit', agent: agentId,
-                target: require('../agents/actions').repoTarget(repo),
+                target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });
             if (!asked.asked) return null;
             const result = {
-                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${repo}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
+                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
                 sources: [asked.url], agent: agentId, model: null, class: cls,
                 approval: { id: asked.ask.id, url: asked.url },
                 checked: { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' },
