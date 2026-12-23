@@ -198,7 +198,9 @@ const CONTENT_BUDGET = 4 * 1024 * 1024;
 
 /**
  * The content of the person's artifacts (stage V2-4): every file they made, as base64, newest first, until the
- * budget is spent. The rows themselves are in artifacts.json; this is the part that carries the bytes.
+ * budget is spent. The rows themselves are in artifacts.json; this is the part that carries the bytes. A file whose
+ * bytes did not fit is left out and the file is marked truncated, so the export's README names it as cut (an empty
+ * list when none fitted, so there is a file to name).
  */
 async function exportFiles(db, subject) {
     const rows = await db.many(
@@ -208,15 +210,16 @@ async function exportFiles(db, subject) {
     );
     const out = [];
     let budget = CONTENT_BUDGET;
+    let cut = false;
     for (const r of rows || []) {
         const bytes = Buffer.isBuffer(r.bytes) ? r.bytes : Buffer.from(r.bytes || []);
         const content = bytes.toString('base64');
-        if (content.length > budget) continue;
+        if (content.length > budget) { cut = true; continue; }
         budget -= content.length;
         out.push({ id: r.id, name: r.name, mime: r.mime, size: Number(r.size) || bytes.length, content_base64: content });
     }
-    if (!out.length) return [];
-    return [{ name: 'artifacts-content.json', content: out }];
+    if (!out.length && !cut) return [];
+    return [{ name: 'artifacts-content.json', truncated: cut, content: out }];
 }
 
 /**
@@ -224,15 +227,16 @@ async function exportFiles(db, subject) {
  * no person column of its own (it is keyed by task_id and has no text), so it is exported by joining the task's
  * requester and is not a table-map entry. The rows go with the task on deletion (ON DELETE CASCADE).
  */
-async function exportSpans(db, subject) {
+async function exportSpans(db, subject, { rowLimit = 5000 } = {}) {
+    const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT s.id, s.task_id, s.parent_id, s.kind, s.name, s.tier, s.family, s.started_at, s.ms, s.cost_usd,
                 s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step
            FROM actor_spans s JOIN tasks t ON t.id = s.task_id
-          WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT 5000`,
-        [[`user:${subject}`]],
+          WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT $2`,
+        [[`user:${subject}`], limit + 1],
     );
-    return rows.length ? [{ name: 'spans.json', content: rows }] : [];
+    return rows.length ? [{ name: 'spans.json', truncated: rows.length > limit, content: rows.slice(0, limit) }] : [];
 }
 
 /**
@@ -241,14 +245,15 @@ async function exportSpans(db, subject) {
  * checkpoint has no person column; it is exported by joining the task's requester and goes with the task on deletion
  * (ON DELETE CASCADE).
  */
-async function exportCheckpoints(db, subject) {
+async function exportCheckpoints(db, subject, { rowLimit = 5000 } = {}) {
+    const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT c.task_id, c.step, c.created_at
            FROM actor_checkpoints c JOIN tasks t ON t.id = c.task_id
-          WHERE t.requester = ANY($1::text[]) ORDER BY c.created_at DESC LIMIT 5000`,
-        [[`user:${subject}`]],
+          WHERE t.requester = ANY($1::text[]) ORDER BY c.created_at DESC LIMIT $2`,
+        [[`user:${subject}`], limit + 1],
     );
-    return rows.length ? [{ name: 'checkpoints.json', content: rows }] : [];
+    return rows.length ? [{ name: 'checkpoints.json', truncated: rows.length > limit, content: rows.slice(0, limit) }] : [];
 }
 
 /** The parts a table map cannot say: the bytes of the person's files, the trace of their tasks, their saved steps. */
@@ -290,7 +295,7 @@ async function exportFabric(db, subject, { rowLimit = 5000 } = {}) {
 
 async function exportExtra(db, subject, opts = {}) {
     const mentionFirings = await db.many('SELECT f.trigger_id, f.conversation, f.turn_task_id, f.task_id, f.fired_at FROM actor_mention_firings f JOIN actor_triggers t ON t.id = f.trigger_id WHERE t.owner = $1 ORDER BY f.fired_at DESC', [subject]);
-    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject, opts)),
+    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject, opts)), ...(await exportCheckpoints(db, subject, opts)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject, opts)),
         ...(mentionFirings.length ? [{ name: 'mention-firings.json', content: mentionFirings }] : [])];
 }
 
