@@ -7,6 +7,33 @@ const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
 const { liveBoard, stepRecorder } = require('../server/runtime/subagent');
+const { createLoop } = require('../server/runtime/loop');
+const configLib = require('../server/config');
+
+/** The real loop on a task, whose parent hands a goal to a sub-agent that waits before its first step until let go. */
+function realLoop(taskId, goal) {
+    const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+    const reply = ({ text = '', tools = [] } = {}) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) },
+        text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake' });
+    let release; const gate = new Promise((r) => { release = r; });
+    let reached; const started = new Promise((r) => { reached = r; });
+    let parentTurn = 0;
+    const models = {
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        async chat(req) {
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }] }) });
+            if (String((req.messages[0] || {}).content || '').includes('You are a sub-agent')) { reached(); await gate; return reply({ text: 'ok' }); }
+            return reply(parentTurn++ === 0 ? { tools: [call('d1', 'delegate', { goal })] } : { text: 'Done.' });
+        },
+    };
+    const registry = { definitions: () => [{ type: 'function', function: { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } } }],
+        run: async () => ({ text: '', data: null, sources: [] }) };
+    const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' }), models, registry, log: { warn() {}, log() {} } });
+    const events = [];
+    const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId, mode: 'best', signal: new AbortController().signal,
+        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { loop, events, started, finish: () => { release(); return run; } };
+}
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
 const ITEM = /<li class="ct-now-item">[\s\S]*?<\/li>/g;
@@ -86,6 +113,27 @@ const stepIn = (item) => ((item || '').match(/<span class="ct-now-step">([\s\S]*
             assert.strictEqual(board.list(id).length, 1, 'the loop has not let go yet');
             assert.deepStrictEqual(await strip(), []);
             board.close(id, 'd7');
+        });
+
+        await check('a credential in the goal the loop holds never shows: the strip says it as its row does', async () => {
+            const key = 'sk-abcdefghijklmnopqrstuvwx';
+            const id2 = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'Log in and read the price of B' }, headers: SAME })).json().id;
+            await t.waitFor(id2);
+            await store.updateTask(s, id2, { state: 'running' });
+            const r = realLoop(id2, `Log in with ${key} and read the price of B`);
+            try {
+                await r.started;
+                t.ctx.loop.workingSubAgents = r.loop.workingSubAgents;
+                const row = r.events.find((e) => e.step === 'tool_call' && e.tool === 'delegate');
+                assert.ok(row && !row.input.includes(key), 'the stored row has it taken out');
+                const now = await t.get('/chat/now', { as: kim });
+                const [li] = (now.text.match(ITEM) || []).filter((x) => x.includes(`/chat/${id2}`));
+                assert.ok(li && !now.text.includes(key), now.text);
+                assert.match(stepIn(li), /^Sub-agent starting: Log in with \[redacted/, li);
+            } finally {
+                await r.finish();
+                t.ctx.loop.workingSubAgents = realWorking;
+            }
         });
     } finally {
         t.ctx.loop.workingSubAgents = realWorking;

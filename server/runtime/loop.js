@@ -660,9 +660,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // Its row goes up as it starts (plan 126, live), so the page can show its steps under it while it works.
                 // The loop holds it as at work from just before its row goes up until its result is written: a row the
                 // loop does not hold (left by a process that died while it worked) is never drawn as at work.
-                working.open(state.taskId, p.call.id, p.args && p.args.goal, null);
+                // Its goal is held as its row shows it, credentials taken out: the chat's Now strip names it until the
+                // child takes its first step.
+                const startArgs = eventArgs(p.name, p.args);
+                working.open(state.taskId, p.call.id, startArgs && startArgs.goal, null);
                 try {
-                    const startArgs = eventArgs(p.name, p.args);
                     await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: startArgs, input: summarize(startArgs) });
                     p.shown = true;
                     // What the child did, kept here whatever it throws: a stop during a fetch throws the signal's reason, a
