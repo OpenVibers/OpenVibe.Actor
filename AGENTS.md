@@ -126,7 +126,7 @@ size budgets (`test/home.test.js`, `test/asset-cache.test.js`); CSP is set in
 with the task event stream unbuffered. Rollback is automatic when `/api/ready` fails. **A stop or a
 deploy marks running tasks `actor.task.interrupted`; they are never re-run behind the person's back.** A task
 that had handed work to the person's machine keeps that Codes link instead (not finished, state not known): a restart
-never cancels the Codes task.
+never cancels the Codes task. A person's Stop reaches it (found from the run's events when its ledger lost the answer) and is said stopped only when Codes confirms; a Stop Codes answers as still queued is asked again, also by a repeat Stop from the task's owner, and a task at its time limit with such a link ends not finished with the link, not failed.
 
 ## Tests
 

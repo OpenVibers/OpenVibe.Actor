@@ -977,8 +977,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (signal && signal.aborted) throw err;
                     // The person chose "Stop the task" on an interrupted action (stage V2-9): end it cancelled, not failed.
                     // A Codes hand-off an earlier step answered stays linked (the loop puts it on the error), as on a Stop.
+                    // A restart can cut the run before its ledger holds the Codes answer: the row's own events still name the task,
+                    // so the Stop is passed on to it from there (stopLink).
                     if (err && err.code === 'actor.task.cancelled') {
-                        const link = handoffs.stoppedOf(err);
+                        const link = await stopLink(row, err);
                         return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
                     }
                     // The route always finds a way (plan §AD.17; the owner, 11-17: "it can use different harnesses …
@@ -1156,7 +1158,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // stays on it, so the stopped task keeps its link in the state it was last known in.
                     if (signal.aborted && err && typeof err === 'object' && !err.handoff) {
                         const open = handoffs.unfinishedOf(out);
-                        if (open) err.handoff = open;
+                        if (open) err.handoff = { ...open, unstopped: true };
                     }
                     throw err;
                 } finally {
@@ -1262,10 +1264,17 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (signal.aborted) {
                 if (signal.reason === 'shutdown') return undefined;    // stop() records it as interrupted
                 // The Stop reached a Codes task: the row keeps its link, in the state Codes left it (cancelled only when confirmed).
-                const link = handoffs.stoppedOf(err);
-                const kept = link ? { result: { handoff: link } } : {};
-                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...kept });
-                return await setState(id, 'failed', { error_code: 'actor.task.timeout', error_detail: `The task ran longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`, finished_at: iso(), ...kept });
+                const link = await stopLink(row, err);
+                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
+                const seconds = Math.round(timeoutMs / 1000);
+                // Said as stopped only where nothing can still be running: no Codes task, or one Codes confirmed ended.
+                if (link && handoffs.isOpen(link)) {
+                    const answer = `The task ran longer than ${seconds} seconds. Actor asked your machine to stop it, but OpenVibe.Codes has not confirmed that it stopped, so it may still be running: ${link.url}`;
+                    await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: answer, is_error: true });
+                    return await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link }, finished_at: iso() });
+                }
+                const endNote = link ? ` Its OpenVibe.Codes task ${link.state === 'cancelled' ? 'was cancelled on your machine' : `had ended (${link.state})`}: ${link.url}` : '';
+                return await setState(id, 'failed', { error_code: 'actor.task.timeout', error_detail: `The task ran longer than ${seconds} seconds and was stopped.${endNote}`.slice(0, 2000), finished_at: iso() });
             }
             log.error('[Actor] task failed unexpectedly:', id, err && err.message);
             return await setState(id, 'failed', { error_code: 'actor.internal', error_detail: 'Something went wrong on Actor\'s side. Nothing more will be charged for this task.', finished_at: iso() });
@@ -1277,20 +1286,84 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
     }
 
+    /** The public base of OpenVibe.Codes: only a page of it is kept as a link (the start's answer names the task there). */
+    const codesPages = () => String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
+
+    /**
+     * The Codes task a row's own events say Codes took, as an open link (state not known): for a Stop that reaches a
+     * run whose ledger holds no answer from Codes (a restart cut it between the start and its recorded result).
+     */
+    async function recoverLink(row) {
+        const link = handoffs.startedIn(await store.eventsAfter(s, row.id, 0).catch(() => []));
+        return link && link.url.startsWith(`${codesPages()}/`) ? link : null;
+    }
+
+    /**
+     * The Stop passed on to that Codes task, once: → the link in the state Codes answered (never 'cancelled' unless Codes
+     * said so; not known when it did not answer or Codes is off here), with `stop`.
+     */
+    async function passStop(row, link) {
+        const stop = adapters.stop && adapters.stop.codes;
+        const said = stop && link.task_id ? await stop({ requester: row.requester, taskId: link.task_id }).catch(() => null) : null;
+        const state = said && typeof said.state === 'string' ? said.state : link.state;
+        return handoffs.stoppedOf({ handoff: { state, task_id: link.task_id, url: link.url } });
+    }
+
+    /**
+     * The link a stopped row keeps, with the Stop passed on where nothing has done it: the adapter that was following the
+     * Codes task passed it on itself (its error's link), a link the loop kept from an earlier step (`unstopped`) or one
+     * found in the row's events (no link on the error) has not had it yet. → the link, or null when no Codes task.
+     */
+    async function stopLink(row, err) {
+        const own = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff : null;
+        if (own && !own.unstopped) return handoffs.stoppedOf(err);
+        const link = own ? handoffs.stoppedOf(err) : await recoverLink(row);
+        if (!link) return null;
+        if (!String(row.requester || '').startsWith('user:')) return handoffs.stoppedOf({ handoff: link });
+        return await passStop(row, link);
+    }
+
+    /**
+     * A repeat Stop on a task that ended with a Stop Codes never confirmed (Codes answers a task it has only reserved as
+     * still queued, and the original submission can still launch): asked again, only for the person the task is
+     * (`by`), and only for a link a Stop was already passed on to. The row keeps what Codes now answers.
+     */
+    async function repeatStop(row, by) {
+        const result = store.parseJson(row.result);
+        const link = result && result.handoff;
+        const stopped = row.state === 'cancelled' || (row.state === 'succeeded' && result && result.unfinished === true);
+        if (!stopped || !link || link.stop !== true || !link.task_id || !handoffs.isOpen(link)) return row;
+        if (!by || by !== row.requester || !String(row.requester).startsWith('user:')) return row;
+        const now2 = await passStop(row, link);
+        if (!now2 || now2.state === link.state) return row;
+        const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
+        await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' ? {} : { is_error: true }) });
+        await store.updateTask(s, row.id, { result: { ...result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) } });
+        return store.getTask(s, row.id);
+    }
+
+    /** The task ends cancelled; a Codes task its events name gets the Stop, and the row keeps its link. */
+    async function endStopped(id) {
+        const row = await store.getTask(s, id);
+        const link = row ? await stopLink(row, null) : null;
+        return setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
+    }
+
     /** Cancel: a queued task ends at once; a running one is aborted and ends cancelled when its call returns. */
     async function cancel(id, by) {
         const row = await store.getTask(s, id);
         // A task waiting for its one question is still running here (its run is in `running`); cancel must abort it.
-        if (!row || !(store.OPEN.includes(row.state) || row.state === 'needs_you')) return row;
+        if (row && !(store.OPEN.includes(row.state) || row.state === 'needs_you')) return await repeatStop(row, by);
+        if (!row) return row;
         await store.updateTask(s, id, { cancel_at: iso(), cancel_by: by || null });
         const i = waiting.indexOf(id);
         if (i >= 0) {
             waiting.splice(i, 1);
-            return setState(id, 'cancelled', { finished_at: iso() });
+            return endStopped(id);
         }
         const ac = running.get(id);
         if (ac) ac.abort('cancelled');
-        else if (day && await day.run(id)) return setState(id, 'cancelled', { finished_at: iso() });
+        else if (day && await day.run(id)) return endStopped(id);
         return store.getTask(s, id);
     }
 
@@ -1354,11 +1427,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      */
     async function keepHandedOff(ids) {
         const kept = [];
-        // Only a page of OpenVibe.Codes itself is kept as the link (the start's answer names the task there).
-        const pages = String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
         for (const id of ids) {
-            const link = handoffs.startedIn(await store.eventsAfter(s, id, 0).catch(() => []));
-            if (!link || !link.url.startsWith(`${pages}/`)) continue;
+            const link = await recoverLink({ id });
+            if (!link) continue;
             const answer = `Actor restarted while your machine was working on this, and no longer follows it. Follow it on OpenVibe.Codes: ${link.url}`;
             await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: answer });
             await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link }, finished_at: iso() });

@@ -40,12 +40,17 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
     });
 
     // The one loop (production: ACTOR_UNIFIED_CODE_RUNS on): codes_task's data.handoff in the run's ledger.
-    let handoff = null, stepOk = true, runThrows = null, reviseWaits = null, runSignal = null;
+    let handoff = null, stepOk = true, runThrows = null, runEvents = [], reviseWaits = null, runSignal = null;
     const notices = [];
+    const stops = [];
+    let stopSays = 'cancelled';
     const loop = {
-        async run({ signal }) {
+        async run({ signal, emit }) {
             runSignal = signal;
-            if (runThrows) throw runThrows;
+            if (runThrows) {
+                for (const e of runEvents) await emit(e);
+                throw runThrows;
+            }
             const items = handoff ? [{ id: 'E1', tool: 'codes_task', text: 'Your machine is working on it.', data: { sources: [PAGE], model: 'openvibe-codes', handoff } }] : [];
             return {
                 text: handoff ? 'I handed it to your machine. [E1]' : 'Done on your machine.',
@@ -66,6 +71,8 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
         },
     };
     const t = await boot({ loop, notifier: { taskEnded: async (n) => { notices.push(n); }, needsYou: async () => {} } });
+    // The Stop passed on to a Codes task by the engine itself (a link the run's ledger does not hold): a stand-in for codes.stop.
+    t.ctx.adapters.stop = { codes: async (args) => { stops.push(args); return stopSays ? { state: stopSays } : null; } };
     try {
         const person = t.network.addUser('coder');
         t.providers.state.cls = 'code';
@@ -148,8 +155,9 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             } finally { t.providers.state.checkOk = true; handoff = null; }
         });
 
-        await check('on the one loop, a Stop during the check\'s revision keeps the open Codes link on the cancelled task', async () => {
+        await check('on the one loop, a Stop during the check\'s revision keeps the open Codes link on the cancelled task (Codes does not answer the Stop)', async () => {
             handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+            stopSays = null;
             t.providers.state.checkOk = false;
             const revising = new Promise((resolve) => { reviseWaits = resolve; });
             try {
@@ -160,7 +168,7 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 const row = await t.waitFor(id, ['cancelled', 'failed', 'succeeded']);
                 assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
                 assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE, stop: true }, 'still running as last known: never said stopped');
-            } finally { t.providers.state.checkOk = true; reviseWaits = null; handoff = null; }
+            } finally { t.providers.state.checkOk = true; reviseWaits = null; handoff = null; stopSays = 'cancelled'; }
         });
 
         await check('on the one loop, "Stop the task" after an interruption (no Stop signal) keeps the Codes link', async () => {
@@ -170,6 +178,53 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
                 assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'running', task_id: CODES_TASK, url: PAGE, stop: true });
             } finally { runThrows = null; }
+        });
+
+        // The run a restart cut holds no Codes answer in its ledger (the loop had not recorded it), but the row's own events
+        // name the task Codes took: "Stop the task" there must still reach it, never cancel without the link (point 3).
+        await check('"Stop the task" on a resumed run whose ledger has no Codes result finds the link in the row\'s events and passes the Stop on', async () => {
+            runThrows = Object.assign(new Error('the person stopped the task after it was interrupted mid-action'), { code: 'actor.task.cancelled' });
+            runEvents = [{ step: 'tool_call', tool: 'codes.task.start', input: 'https://github.com/octocat/Hello-World' }, { step: 'tool_result', tool: 'codes.task.start', text: `Your machine is working on it: ${PAGE}` }];
+            stops.length = 0;
+            try {
+                stopSays = 'cancelled';
+                let row = await start('Fix the wiki in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+                assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'cancelled', task_id: CODES_TASK, url: PAGE, stop: true });
+                assert.deepStrictEqual(stops.map((a) => [a.taskId, a.requester.startsWith('user:')]), [[CODES_TASK, true]], 'the Stop reached the Codes task');
+                stops.length = 0;
+                stopSays = 'queued';   // Codes has only reserved it: not said stopped
+                row = await start('Fix the wiki again in https://github.com/octocat/Hello-World');
+                assert.deepStrictEqual([row.state, row.result.handoff.state, row.result.handoff.stop], ['cancelled', 'queued', true]);
+                assert.strictEqual(stops.length, 1);
+                stopSays = null;        // Codes never answered
+                row = await start('Fix the wiki a third time in https://github.com/octocat/Hello-World');
+                assert.strictEqual(row.result.handoff.state, 'unknown', 'no answer is not a stop');
+                assert.strictEqual(row.result.handoff.task_id, CODES_TASK);
+                // A run with no Codes start in its events passes nothing on.
+                runEvents = [];
+                stops.length = 0;
+                row = await start('Fix the readme in https://github.com/octocat/Hello-World');
+                assert.deepStrictEqual([row.state, row.result], ['cancelled', null]);
+                assert.strictEqual(stops.length, 0);
+            } finally { runThrows = null; runEvents = []; stopSays = 'cancelled'; }
+        });
+
+        await check('a Stop between steps passes on to the Codes task an earlier step left, and keeps what Codes answers', async () => {
+            handoff = { state: 'running', task_id: CODES_TASK, url: PAGE };
+            t.providers.state.checkOk = false;
+            stops.length = 0;
+            const revising = new Promise((resolve) => { reviseWaits = resolve; });
+            try {
+                const r = await t.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the site build in https://github.com/octocat/Hello-World', level: 'full' } });
+                const id = r.json().id;
+                await revising;
+                assert.strictEqual((await t.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME })).status, 202);
+                const row = await t.waitFor(id, ['cancelled', 'failed', 'succeeded']);
+                assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+                assert.deepStrictEqual(row.result.handoff, { to: 'codes', state: 'cancelled', task_id: CODES_TASK, url: PAGE, stop: true });
+                assert.deepStrictEqual(stops.map((a) => a.taskId), [CODES_TASK]);
+            } finally { t.providers.state.checkOk = true; reviseWaits = null; handoff = null; }
         });
 
         await check('a Codes task that ended is shown as before', async () => {
@@ -256,9 +311,12 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
 
     // A start Codes never confirmed, and a Stop: the run keeps the link (AW-05 slice, review of 51f92fed).
     let mode = 'lost', ranCodes = () => {}, unknownCalls = 0, unknownChecks = 0, otherAgent = 0;
+    const repeatStops = [];
+    let repeatSays = ['queued', 'cancelled'];
     const u = await boot({
-        env: { ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
+        env: { ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0', ACTOR_TASK_TIMEOUT_MS: '10000' },
         adapters: {
+            stop: { codes: async (args) => { repeatStops.push(args); return { state: repeatSays[Math.min(repeatStops.length - 1, repeatSays.length - 1)] }; } },
             checkers: {
                 openai: async () => { unknownChecks++; return { text: '{"ok":true,"reason":"fine"}', cost_usd: 0 }; },
                 deepseek: async () => { unknownChecks++; return { text: '{"ok":true,"reason":"fine"}', cost_usd: 0 }; },
@@ -267,11 +325,13 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 codes: async ({ signal }) => {
                     unknownCalls++;
                     ranCodes();
-                    const link = (state) => ({ state, task_id: state === 'unknown' ? null : CODES_TASK, url: state === 'unknown' ? 'https://openvibe.codes/run' : PAGE });
+                    // 'reserved': Codes answered the Stop with the task still queued (no job yet), so it is not known stopped.
+                    const reserved = mode === 'reserved';
+                    const link = (state) => ({ state, task_id: state === 'unknown' && !reserved ? null : CODES_TASK, url: state === 'unknown' && !reserved ? 'https://openvibe.codes/run' : PAGE });
                     if (mode === 'machine-cancelled') throw Object.assign(new Error(`The task was cancelled: stopped on the machine. ${PAGE}`), { code: 'actor.agent.failed', handoff: link('cancelled') });
                     if (mode === 'lost') throw Object.assign(new Error('It is not known whether your machine got the task: OpenVibe.Codes did not confirm it.'), { code: 'actor.agent.failed', handoff: link('unknown') });
                     await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true })));
-                    throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: link(mode === 'cancelled' ? 'cancelled' : 'unknown') });
+                    throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: link(mode === 'cancelled' || mode === 'timeout-cancelled' ? 'cancelled' : 'unknown') });
                 },
                 openai: async () => { otherAgent++; return { text: 'An answer from another agent.', sources: [], model: 'x' }; },
                 deepseek: async () => { otherAgent++; return { text: 'An answer from another agent.', sources: [], model: 'x' }; },
@@ -321,6 +381,64 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 assert.strictEqual(api.result.handoff.url, state === 'cancelled' ? PAGE : 'https://openvibe.codes/run', 'the task API keeps the link');
             });
         }
+        // The task ran past its time while Codes never confirmed the Stop: it is not "stopped" and the link is not hidden (point 4).
+        const timedOut = async (kind, task) => {
+            mode = kind;
+            const real = global.setTimeout;
+            global.setTimeout = (fn, ms, ...rest) => real(fn, ms === 10_000 ? 1 : ms, ...rest);   // the task's own clock, without the wait
+            try {
+                const res = await u.get('/api/v1/tasks', { as: person, headers: SAME, json: { task, agent: 'codes', level: 'full' } });
+                assert.strictEqual(res.status, 201, res.text);
+                return await u.waitFor(res.json().id);
+            } finally { global.setTimeout = real; }
+        };
+        await check('at the time limit, a Stop Codes never confirmed leaves the task not finished with its link, never "was stopped"', async () => {
+            const row = await timedOut('timeout-unknown', 'Fix the timeouts in https://github.com/octocat/Hello-World');
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
+            assert.notStrictEqual(row.error_code, 'actor.task.timeout');
+            assert.strictEqual(row.result.unfinished, true);
+            assert.deepStrictEqual([row.result.handoff.state, row.result.handoff.stop, row.result.handoff.url], ['unknown', true, 'https://openvibe.codes/run']);
+            assert.doesNotMatch(row.result.answer, /was stopped/);
+            assert.match(row.result.answer, /has not confirmed that it stopped, so it may still be running/);
+            const api = (await u.get(`/api/v1/tasks/${row.id}`, { as: person })).json();
+            assert.strictEqual(api.state, 'succeeded');
+            assert.strictEqual(api.result.handoff.url, 'https://openvibe.codes/run', 'the task API shows the link');
+            const page = await u.get(`/tasks/${row.id}`, { as: person });
+            assert.match(page.text, /Actor asked your machine to stop it, but OpenVibe\.Codes has not confirmed that it stopped\./);
+        });
+        await check('at the time limit, a Stop Codes confirmed is said as stopped, and a task with no Codes task as before', async () => {
+            const row = await timedOut('timeout-cancelled', 'Fix the limits in https://github.com/octocat/Hello-World');
+            assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.task.timeout']);
+            assert.match(row.error_detail, /was stopped\. Its OpenVibe\.Codes task was cancelled on your machine: /);
+        });
+
+        // A Stop Codes answered "queued" (a reserved task has no job to cancel yet, and the submission can still launch)
+        // is asked again by a repeat Stop, for the person the task is, and only while the link is open (point 2).
+        await check('a repeat Stop on a task whose first Stop was not confirmed asks Codes again, only for its owner', async () => {
+            mode = 'reserved';
+            const running = new Promise((resolve) => { ranCodes = resolve; });
+            const res = await u.get('/api/v1/tasks', { as: person, headers: SAME, json: { task: 'Fix the queue in https://github.com/octocat/Hello-World', agent: 'codes', level: 'full' } });
+            const id = res.json().id;
+            await running;
+            assert.strictEqual((await u.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME })).status, 202);
+            const row = await u.waitFor(id, ['cancelled']);
+            assert.deepStrictEqual([row.result.handoff.state, row.result.handoff.task_id, row.result.handoff.stop], ['unknown', CODES_TASK, true]);
+            repeatStops.length = 0;
+            repeatSays = ['queued', 'cancelled'];
+            const other = u.network.addUser('somebody-else');
+            const refused = await u.get(`/api/v1/tasks/${id}/cancel`, { as: other, method: 'POST', headers: SAME });
+            assert.ok([403, 404].includes(refused.status), `another person is refused (${refused.status})`);
+            assert.strictEqual(repeatStops.length, 0, 'nothing is passed on for somebody else');
+            const again = await u.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME });
+            assert.strictEqual(again.status, 200);
+            assert.deepStrictEqual(repeatStops.map((a) => [a.taskId, a.requester.startsWith('user:')]), [[CODES_TASK, true]], 'Codes was asked again');
+            assert.strictEqual(again.json().result.handoff.state, 'queued', 'still not confirmed: said as it is');
+            const last = await u.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME });
+            assert.strictEqual(last.json().result.handoff.state, 'cancelled');
+            assert.strictEqual(repeatStops.length, 2);
+            await u.get(`/api/v1/tasks/${id}/cancel`, { as: person, method: 'POST', headers: SAME });
+            assert.strictEqual(repeatStops.length, 2, 'once Codes confirmed, nothing more is asked');
+        });
     } finally {
         await u.close();
     }

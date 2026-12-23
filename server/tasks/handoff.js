@@ -16,6 +16,7 @@
  *                        last one: Actor's task ends cancelled with the link, never failed, never handed to another agent
  *   startedIn(events)  → { to: 'codes', state: 'unknown', task_id, url } | null   the last Codes task a run's own events
  *                        say Codes took (codes.task.start's answer): what a restarted Actor keeps instead of failing it
+ *   isOpen(handoff)    → boolean   the Codes task is not known to have ended
  *   isUnfinished(result) → boolean
  *   words(handoff)     → the one plain line for the person
  */
@@ -96,7 +97,11 @@ function startedIn(events) {
     return null;
 }
 
+/** A link whose Codes task is not known to have ended (queued, placed, running, unknown). */
+const isOpen = (h) => Boolean(h && OPEN.has(h.state));
 const isUnfinished = (result) => Boolean(result && result.unfinished === true && result.handoff && result.handoff.url);
-const words = (handoff) => WORDS[handoff && handoff.state] || WORDS.unknown;
+// A link a Stop was passed on to: the machine is not said to have stopped until Codes says so.
+const STOP_WORDS = 'Actor asked your machine to stop it, but OpenVibe.Codes has not confirmed that it stopped.';
+const words = (handoff) => (handoff && handoff.stop === true && handoff.state !== 'cancelled' && OPEN.has(handoff.state) ? STOP_WORDS : WORDS[handoff && handoff.state] || WORDS.unknown);
 
-module.exports = { unfinishedOf, openOf, stoppedOf, cancelledOf, startedIn, isUnfinished, words };
+module.exports = { unfinishedOf, openOf, stoppedOf, cancelledOf, startedIn, isOpen, isUnfinished, words };

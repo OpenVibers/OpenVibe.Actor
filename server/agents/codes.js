@@ -9,15 +9,18 @@
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
  *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff }
+ *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
  * out, the answer says so and links the task's live page; when Codes stopped answering, it says the state is not known.
  * A start whose reply was lost (no answer, a 5xx, an unreadable success) is asked once more with the same key; anything
- * but the task itself then leaves it not known, and an unkeyed start is never asked twice. When the person cancels the
- * task, even while the start is in flight, the Codes task is cancelled too, and the stop is said as confirmed (Codes
- * answers it cancelled, or nothing was ever sent or taken), already ended, or asked but not confirmed; an Actor restart
- * cancels nothing. Every answer, every stop, and every error about a task Codes took or may have taken carries `handoff`
+ * but the task itself then leaves it not known, and an unkeyed start is never asked twice. A Stop given while a progress
+ * step is being written stops the start (or the second ask) before it is sent: only a start already in flight is left
+ * to answer. When the person cancels the task, even while the start is in flight, the Codes task is cancelled too, and
+ * the stop is said as confirmed (Codes answers it cancelled, or nothing was ever sent or taken), already ended, or asked
+ * but not confirmed (Codes answers a task it has only reserved, with no job yet, as still queued: the stop is asked a
+ * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing. Every answer, every stop, and every error about a task Codes took or may have taken carries `handoff`
  * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
@@ -38,6 +41,8 @@ const LABEL = {
 const REPO = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/;
 // A harness id, as Codes' job input reads it (harness/job.js parseArgs).
 const HARNESS = /^[a-z0-9-]{1,40}$/;
+// How many times a Stop is asked of a Codes task that does not end at once (a reserved task has no job to cancel yet).
+const STOP_ASKS = 3;
 // What a machine answers when the named harness cannot run there (an old job runner, a missing CLI or sign-in).
 const NOT_AVAILABLE = /not available here|unknown agent|no agent|not installed|not signed in|sign in/i;
 
@@ -141,6 +146,30 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     const why = (r) => (r.data && (r.data.detail || r.data.title)) || `OpenVibe.Codes answered ${r.status}`;
 
     /**
+     * The Stop passed on to one Codes task. Codes skips the cancel of a task it has reserved but not yet given a job and
+     * answers it as it is (queued), so a state that is not an end is asked again, a few times a moment apart.
+     * → the state Codes last answered, or null when it never answered the task.
+     */
+    async function cancelTask(subject, codesTaskId) {
+        let after = null;
+        for (let ask = 0; ask < STOP_ASKS; ask++) {
+            if (ask) await sleep(Math.min(pollMs, 1000));
+            const r = await call('POST', `/tasks/${codesTaskId}/cancel`, subject).catch(() => null);
+            const said = r && r.ok && r.data && r.data.id === codesTaskId && typeof r.data.state === 'string' ? r.data.state : null;
+            if (said != null) after = said;
+            if (TERMINAL.has(after)) break;
+        }
+        return after;
+    }
+    /** A Stop passed on later (a repeat Stop, or a Stop that found no link in the run): → { state } | null. */
+    async function stop({ requester, taskId: codesTaskId }) {
+        const subject = personOf(requester);
+        if (!enabled || !subject || !USER_SUBJECT.test(subject) || !TASK_ID.test(String(codesTaskId))) return null;
+        const state = await cancelTask(subject, codesTaskId);
+        return state == null ? null : { state };
+    }
+
+    /**
      * A private repository on OpenVibe Git for work that names none: in the person's namespace, named from the words and
      * this task's id and begun with a README. → its https address,
      * or null when Git cannot (not connected, no username, refused).
@@ -187,6 +216,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // A Stop given while the repository was being made: still nothing reached Codes.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
+        // A Stop given while that step was being written: nothing has been sent, and nothing may be.
+        if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
@@ -203,8 +234,12 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // could only start a task that never existed, after the person said stop. Recovery must not create new work.
         if (unknown && taskId && !stopAsked(signal)) {
             await emit({ step: 'text', text: 'OpenVibe.Codes did not answer. Asking again for the same task (this never starts a second one).' });
-            started = await start();
-            unknown = !took(started);
+            // A Stop given while that step was written: the first ask may have landed (so the task stays not known), but a
+            // second ask could make the first machine job after the Stop, so it is not sent.
+            if (!stopAsked(signal)) {
+                started = await start();
+                unknown = !took(started);
+            }
         }
         if (unknown) {
             const handoff = { state: 'unknown', task_id: null, url: `${pages}/run` };
@@ -252,8 +287,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
                 let after = null, ended = TERMINAL.has(t.state);
                 if (ended) after = t.state;
                 else {
-                    const r = await call('POST', `/tasks/${t.id}/cancel`, subject).catch(() => null);
-                    after = r && r.ok && r.data && r.data.id === t.id && typeof r.data.state === 'string' ? r.data.state : null;
+                    after = await cancelTask(subject, t.id);
                     ended = TERMINAL.has(after) && after !== 'cancelled';
                 }
                 const said = ended ? `It had already ended before the stop reached it: ${LABEL[after] || after}. ${t.url}`
@@ -297,7 +331,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     }
 
     // call: the same service token for the person, for the other /api/v1 routes a tool reaches (spare_usage).
-    return { enabled, adapter, call };
+    return { enabled, adapter, call, stop };
 }
 
 module.exports = { createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };

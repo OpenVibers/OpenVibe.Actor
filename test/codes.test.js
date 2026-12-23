@@ -351,6 +351,65 @@ const run = (codes, extra = {}) => {
         assert.strictEqual(err.handoff.task_id, TASK);
     });
 
+    await check('a Stop given while the first progress step is written sends no start; during the second ask\'s step, no second start', async () => {
+        const adapterFor = (codes, ac, onEmit) => createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => onEmit(e) });
+        const startsOf = (codes) => codes.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').length;
+        // The Stop lands while "codes.task.start" is being written: the first POST must not be sent at all.
+        const first = fakeCodes();
+        const ac1 = new AbortController();
+        const err1 = await adapterFor(first, ac1, (e) => { if (e.step === 'tool_call') ac1.abort('cancelled'); }).catch((e) => e);
+        assert.strictEqual(err1.code, 'actor.task.cancelled');
+        assert.strictEqual(startsOf(first), 0, 'no machine job can be made after the Stop');
+        assert.deepStrictEqual(err1.handoff, { state: 'cancelled', task_id: null, url: 'https://openvibe.codes/run' });
+        // The first POST answers 503 (took no work); the Stop lands while "asking again" is written: no second POST.
+        const second = fakeCodes({ start: 503 });
+        const ac2 = new AbortController();
+        const err2 = await adapterFor(second, ac2, (e) => { if (/Asking again/.test(e.text || '')) ac2.abort('cancelled'); }).catch((e) => e);
+        assert.strictEqual(err2.code, 'actor.task.cancelled');
+        assert.strictEqual(startsOf(second), 1, 'the retry is not sent after the Stop');
+        assert.strictEqual(err2.handoff.state, 'unknown', 'the first ask may have landed: not known, never said stopped');
+        assert.ok(!second.calls.some((c) => c.path.endsWith('/cancel')), 'no task id to stop');
+    });
+
+    await check('a Stop answered "queued" by a task Codes has only reserved (no job yet) is asked again, and the end is said only when confirmed', async () => {
+        const ask = async (answers) => {
+            const codes = fakeCodes({ states: ['running'] });
+            const ac = new AbortController();
+            let cancels = 0;
+            const fetchImpl = async (url, init = {}) => {
+                if (new URL(url).pathname.endsWith('/cancel')) {
+                    const state = answers[Math.min(cancels++, answers.length - 1)];
+                    return Response.json({ id: TASK, state, url: `https://openvibe.codes/run/tasks/${TASK}` });
+                }
+                return codes.fetchImpl(url, init);
+            };
+            const events = [];
+            const err = await createCodes({ config, fetchImpl, tokens, sleep: async () => { ac.abort('cancelled'); }, pollMs: 0 })
+                .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) })
+                .catch((e) => e);
+            return { err, cancels, said: events.filter((e) => e.step === 'text').map((e) => e.text).join(' | ') };
+        };
+        // Codes answers queued (it skips a cancel while the task has no job), then, with its job, cancelled.
+        const settled = await ask(['queued', 'cancelled']);
+        assert.strictEqual(settled.cancels, 2);
+        assert.strictEqual(settled.err.handoff.state, 'cancelled');
+        assert.match(settled.said, /Stopped on your machine\./);
+        // Still queued after every ask: not confirmed, said so, kept open.
+        const stuck = await ask(['queued']);
+        assert.strictEqual(stuck.cancels, 3, 'asked a few times, then given up');
+        assert.strictEqual(stuck.err.handoff.state, 'unknown');
+        assert.doesNotMatch(stuck.said, /Stopped on your machine/);
+        // The same Stop passed on later (a repeat Stop): `stop` asks again and answers the state.
+        const codes = fakeCodes();
+        let n = 0;
+        const later = createCodes({ config, tokens, sleep: async () => {}, pollMs: 0, fetchImpl: async (url) => (new URL(url).pathname.endsWith('/cancel')
+            ? Response.json({ id: TASK, state: ++n < 2 ? 'queued' : 'cancelled' }) : codes.fetchImpl(url)) });
+        assert.deepStrictEqual(await later.stop({ requester: `user:${ME}`, taskId: TASK }), { state: 'cancelled' });
+        assert.strictEqual(await later.stop({ requester: 'service:x', taskId: TASK }), null, 'only a person');
+        assert.strictEqual(await later.stop({ requester: `user:${ME}`, taskId: 'nope' }), null, 'only a Codes task id');
+    });
+
     await check('static trace: every call the adapter makes is a route of the Codes contract, and the key and cancel are its own', async () => {
         const api = require('openvibe-contracts/generated/openapi/codes.json');
         const request = require('openvibe-contracts/contracts/codes/task-start-request.v1.json');

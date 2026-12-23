@@ -1561,14 +1561,15 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     /**
      * A Stop that lands between steps throws a fresh error, but a codes_task step may already have answered an open
-     * hand-off (running, or not known). The error carries that link, so the stopped task keeps it in the state it was
-     * last known in (the engine never reads it as stopped on the machine: nothing passed the Stop on).
+     * hand-off (running, or not known). The error carries that link (marked `unstopped`: nothing has passed the Stop on
+     * to the Codes task yet, so the engine does, and keeps the link in the state Codes answers, never as stopped before).
      */
     function keepLink(err, state) {
         if (!err || typeof err !== 'object' || err.handoff || !state || !state.ledger) return;
         const stopped = err.code === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
         const open = stopped ? handoffs.unfinishedOf({ state: { ledger: state.ledger } }) : null;
-        if (open) err.handoff = open;
+        // `unstopped`: the run's codes_task step ended earlier, so nothing passed this Stop on to the Codes task; the engine does.
+        if (open) err.handoff = { ...open, unstopped: true };
     }
 
     /** Stop the task's desks when the engine is finished with the run (however the check ended). */

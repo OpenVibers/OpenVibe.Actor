@@ -173,7 +173,7 @@ const runArgs = (m, extra = {}) => ({
         };
         const running = await stop({ state: 'running', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url });
         assert.strictEqual(running.code, 'actor.task.cancelled');
-        assert.deepStrictEqual(running.handoff, { to: 'codes', state: 'running', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url }, 'the stopped run keeps the link, still running: never said stopped');
+        assert.deepStrictEqual(running.handoff, { to: 'codes', state: 'running', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url, unstopped: true }, 'the stopped run keeps the link, still running and marked as not yet stopped: never said stopped');
         const unknown = await stop({ state: 'unknown', task_id: null, url: 'https://openvibe.codes/run' });
         assert.deepStrictEqual([unknown.handoff.state, unknown.handoff.url], ['unknown', 'https://openvibe.codes/run']);
         const ended = await stop({ state: 'succeeded', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url });
