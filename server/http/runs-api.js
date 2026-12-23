@@ -228,11 +228,11 @@ async function conversationSteps(s, turns, after, limit) {
             out.push({ run_id: root.id, seq: base + 1, kind: 'message', from: 'person', text: clip(String(turn.task || ''), 65536),
                 started_at: iso(turn.created_at), ended_at: iso(turn.created_at), cost: null, child_run: null });
         }
-        const rows = await s.db.many(`SELECT e.seq, e.body FROM task_events e
+        const rows = await s.db.many(`SELECT e.seq, e.body, e.ui_detail FROM task_events e
             WHERE e.task_id = $1 AND e.seq > $2 AND e.body->>'kind' = 'output'
             ORDER BY e.seq LIMIT $3`, [turn.id, Math.max(0, after - base - 1), limit + 1]);
         for (const entry of rows) {
-            const step = stepOf(root.id, entry.seq, parse(entry.body));
+            const step = stepOf(root.id, entry.seq, parse(entry.body), parse(entry.ui_detail));
             if (!step) continue;
             step.run_id = root.id;
             step.seq = base + 1 + Number(entry.seq);
@@ -360,8 +360,9 @@ function receiptStep(body) {
     return out;
 }
 
-function stepOf(runId, seq, body) {
+function stepOf(runId, seq, body, detail = null) {
     const b = body && typeof body === 'object' ? body : {};
+    const d = detail && typeof detail === 'object' ? detail : null;
     // 2026-11-16: the plan a person reads is the plan. Actor's own bookkeeping (the task's class, how the agent starts,
     // the run settings: BOOKKEEPING) and the task and progress ledgers inside a plan are the model's and Actor's own task
     // page's, never a session's Thought ("Task ledger: given … Progress: not done; not looping …"). A plan that was only
@@ -384,9 +385,17 @@ function stepOf(runId, seq, body) {
         cost: null,
         child_run: null,
     };
-    if (b.step === 'tool_call' && b.tool) step.tool_call = { name: String(b.tool).slice(0, 160), input: b.input == null ? null : b.input };
+    if (b.step === 'tool_call' && b.tool) {
+        step.tool_call = { name: String(b.tool).slice(0, 160), input: b.input == null ? null : b.input };
+        if (b.tool === 'delegate') { step.title = 'Sub-agent'; step.glyph = 'child'; }
+    }
     if (b.step === 'tool_result') {
-        step.result = b.text == null ? null : b.text;
+        // A sub-agent's own steps (plan 126) ride in the result object while agents.step@1 has no nested list field;
+        // this route is the owner's own (own()), and a shared reader never reaches it. The public task-event body
+        // still carries no sub_steps.
+        step.result = d && d.sub_steps && typeof d.sub_steps === 'object' ? { text: b.text == null ? null : b.text, sub_steps: d.sub_steps }
+            : b.text == null ? null : b.text;
+        if (b.tool === 'delegate') { step.title = 'Sub-agent'; step.glyph = 'child'; }
         step.ended_at = step.started_at;
     } else if (b.step !== 'tool_call') {
         // A point event: it happened at `at`, so the step is complete when it is written.
@@ -533,11 +542,11 @@ function createRunsRoutes(ctx) {
             const page = await conversationSteps(s, turns, after, limit);
             return res.json({ run_id: turns[0].id, ...page });
         }
-        const rows = await s.db.many(`SELECT e.seq, e.body FROM task_events e
+        const rows = await s.db.many(`SELECT e.seq, e.body, e.ui_detail FROM task_events e
             WHERE e.task_id = $1 AND e.seq > $2 AND e.body->>'kind' = 'output'
             ORDER BY e.seq LIMIT $3`, [row.id, after, limit + 1]);
         const page = rows.slice(0, limit);
-        const steps = page.map((entry) => stepOf(row.id, entry.seq, parse(entry.body))).filter(Boolean);
+        const steps = page.map((entry) => stepOf(row.id, entry.seq, parse(entry.body), parse(entry.ui_detail))).filter(Boolean);
         res.json({ run_id: row.id, steps, next: rows.length > limit ? Number(page[page.length - 1].seq) : null });
     });
 
