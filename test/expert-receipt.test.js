@@ -76,6 +76,46 @@ const panelOf = (text) => (/<section class="pa-panel" id="expert"[\s\S]*?<\/sect
             } finally { blueprints.installOf = real; }
         });
 
+        await check('its own author installed it and made it private: no link to a page that answers 404', async () => {
+            const mine = `user:${ada.subject}`;
+            const copy = { ...(await blueprints.get(s, 'service:actor', ID, { version: 1 })).doc, visibility: 'link' };
+            for (const k of ['id', 'version', 'state', 'author', 'published_at', 'created_at', 'updated_at', 'forked_from']) delete copy[k];
+            const row = await blueprints.create(s, mine, copy);
+            await blueprints.publish(s, mine, row.id);
+            const yes = await t.get(`/experts/${row.id}/install`, { as: ada, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'ada', agreed: 'all' } });
+            assert.strictEqual(yes.status, 303, yes.text.slice(0, 300));
+            const own = /\/me\/agents\/(agt_[A-Za-z0-9]+)/.exec(yes.headers.get('location'))[1];
+            const linked = panelOf((await t.get(`/me/agents/${own}?tab=trust`, { as: ada })).text);
+            assert.ok(linked.includes(`<a href="/experts/${row.id}?version=1">`), 'while shared, its page is a link');
+            assert.strictEqual((await t.get(`/experts/${row.id}?version=1`, { as: ada })).status, 200);
+            await blueprints.saveDraft(s, mine, row.id, { ...copy, visibility: 'private' });
+            assert.strictEqual((await t.get(`/experts/${row.id}?version=1`, { as: ada })).status, 404, 'its page is gone, for its author too');
+            const p = panelOf((await t.get(`/me/agents/${own}?tab=trust`, { as: ada })).text);
+            assert.ok(p.includes('Installed from <b>Stream producer</b>, version 1,') && !p.includes(`href="/experts/${row.id}`), p.slice(0, 400));
+            assert.ok(p.includes('You made it private, so it has no page to open.'), p.slice(0, 600));
+        });
+
+        await check('an install that takes "the same or less" moved to a narrower version: it lists what that version may do, in words', async () => {
+            const author = t.network.addUser('receipt-author');
+            const by = `user:${author.subject}`;
+            const copy = { ...(await blueprints.get(s, 'service:actor', ID, { version: 1 })).doc, visibility: 'link' };
+            for (const k of ['id', 'version', 'state', 'author', 'published_at', 'created_at', 'updated_at', 'forked_from']) delete copy[k];
+            const row = await blueprints.create(s, by, copy);
+            await blueprints.publish(s, by, row.id);
+            const mine = `user:${ada.subject}`;
+            const out = await blueprints.install(s, t.config, mine, row.id, { version: 1, inputs: { channel: 'ada' }, agreed: (await blueprints.asks(s, mine, row.id)).asks.map((a) => a.key), updates: 'same-or-less' });
+            const dropped = copy.hands.tools[0].tool;
+            assert.strictEqual(dropped, 'ov:live.chat.read');
+            await blueprints.saveDraft(s, by, row.id, { ...copy, hands: { ...copy.hands, tools: copy.hands.tools.slice(1) }, rules: { ...copy.rules, budget: { run_usd: 0.03, day_usd: 0.3 } } });
+            await blueprints.publish(s, by, row.id);
+            assert.strictEqual(Number((await blueprints.installOf(s, mine, out.agent.id)).version), 2, 'it moved on its own');
+            const p = panelOf((await t.get(`/me/agents/${out.agent.id}?tab=trust`, { as: ada })).text);
+            assert.ok(p.includes('version 2,'), p.slice(0, 400));
+            assert.ok(!p.includes(`hands:${dropped}`) && !p.includes('Reads your stream\'s chat'), 'what version 2 no longer does is not listed, and no key is shown as words');
+            assert.ok(p.includes('Reads what is said on your stream') && p.includes('Spends at most 3¢ a run and 30¢ a day'), p.slice(0, 900));
+            assert.ok(!p.includes('Spends at most 5¢'), 'the older budget is not what it runs with');
+        });
+
         await check('its author stops sharing it: the receipt stays, without a link', async () => {
             assert.strictEqual(await blueprints.remove(s, 'service:actor', ID), true);
             const p = panelOf((await t.get(`/me/agents/${agentId}?tab=trust`, { as: ada })).text);
