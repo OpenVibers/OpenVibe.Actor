@@ -34,9 +34,6 @@ function load(env = process.env) {
     return {
         service: 'actor',
         agentUi: bool(env.ACTOR_AGENT_UI),
-        // Attempt notes (plan 249): when an agent stops or its answer fails the check, the next agent gets a note of each
-        // earlier attempt (who, on which model, why it ended, the links it cited). Off unless ACTOR_ATTEMPT_NOTES=1.
-        attemptNotes: bool(env.ACTOR_ATTEMPT_NOTES),
         codesSessionBridge: env.ACTOR_CODES_SESSION_BRIDGE == null ? !selfHosted : bool(env.ACTOR_CODES_SESSION_BRIDGE),
         // Hosted direct coding tasks use the shared runtime; the self-hosted build has no Codes service.
         unifiedCodeRuns: env.ACTOR_UNIFIED_CODE_RUNS == null ? !selfHosted : bool(env.ACTOR_UNIFIED_CODE_RUNS),

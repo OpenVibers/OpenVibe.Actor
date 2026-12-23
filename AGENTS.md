@@ -65,8 +65,8 @@ its router is on).
    result, cost and explanation; an error or failed check hands to the next eligible agent (at most
    two), appending each placement to the explanation. Each attempt that ends early says why
    ([server/agents/attempt-end.js](server/agents/attempt-end.js): rate limit or outage, provider refusal,
-   no answer, failed check); with `ACTOR_ATTEMPT_NOTES=1` (off by default) the next agent also reads a
-   note of the earlier attempts after the task.
+   no answer, failed check). Nothing of an attempt passes to the next agent: in the shipped app the
+   loop takes ordinary tasks, and a pinned, private or code task has one eligible agent.
 
 ## Repository map
 
