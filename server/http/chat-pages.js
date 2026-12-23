@@ -242,8 +242,11 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
                 const res = results.get(l.id);
                 // An unanswered delegate row is live for its owner (plan 126) from the start, also before its sub-agent's
                 // first step: the sub-agent writes no event until it ends, so this mark is what keeps the card read again.
-                const subOpen = owner && !res && l.name === 'delegate';
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res, ...(subOpen ? { live: true } : {}) });
+                // Only while the loop holds it (`working`): a row with no result that the loop does not hold was left by a
+                // process that died while it worked, and is not drawn as at work (a resumed run goes on without it).
+                const subOpen = owner && !res && l.name === 'delegate' && Boolean(working && l.call_id && working.has(l.call_id));
+                const gone = owner && !res && l.name === 'delegate' && Boolean(working) && !subOpen;
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res && !gone, ...(subOpen ? { live: true } : {}) });
                 // A sub-agent's own steps (plan 126) follow its row, one each, in words, from the structured list its
                 // result carries (never read out of text). Each opens to its full description and how it ended; a step
                 // with no result recorded says so and has no mark, never a success.

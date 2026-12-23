@@ -520,6 +520,14 @@
                             list.innerHTML = fresh.innerHTML;
                             sending.forEach(function (r) { list.appendChild(r); });
                         } else if (fresh) turn.querySelector('.ovt-reply').innerHTML = next.querySelector('.ovt-reply').innerHTML;
+                        // The card's own "a sub-agent is at work" mark (plan 126) is the server's of the moment, like its
+                        // work list: kept from the first load, it would have the card read every two seconds after the
+                        // sub-agent ended.
+                        var cardNow = turn.querySelector('[data-ct-run]'), cardFresh = next.querySelector('[data-ct-run]');
+                        if (cardNow && cardFresh) {
+                            if (cardFresh.hasAttribute('data-ct-sub-live')) cardNow.setAttribute('data-ct-sub-live', '');
+                            else cardNow.removeAttribute('data-ct-sub-live');
+                        }
                         // The card's state (Starting → Working → Checking) updates in place too.
                         var stateNow = turn.querySelector('[data-ct-run-state]'), stateFresh = next.querySelector('[data-ct-run-state]');
                         if (stateNow && stateFresh && stateNow.outerHTML !== stateFresh.outerHTML) stateNow.replaceWith(stateFresh);

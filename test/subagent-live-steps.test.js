@@ -179,9 +179,10 @@ function delegateThenFailedAction() {
     const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
     const loop = createLoop({ config, models, registry, log: { warn() {}, log() {} } });
     const events = [];
+    let hook = () => {};
     const run = loop.run({ task: 'Compare A and B', requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', taskId: TASK, mode: 'best',
-        emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1 });
-    return { events, run };
+        emit: async (e) => { events.push(e); hook(e); }, meter: async () => {}, budgetLeft: () => 1 });
+    return { loop, events, run, onEmit: (fn) => { hook = fn; } };
 }
 
 (async () => {
@@ -225,6 +226,21 @@ function delegateThenFailedAction() {
         r.ac.abort('cancelled');
         await r.run.catch(() => null);
         assert.deepStrictEqual(r.loop.workingSubAgents(TASK), [], 'gone once it ends');
+    });
+
+    await check('the loop holds a sub-agent as at work from before its row goes up until its result is written', async () => {
+        const r = delegateThenFailedAction();
+        const seen = [];
+        r.onEmit((e) => { if (e.tool === 'delegate') seen.push([e.step, r.loop.workingSubAgents(TASK).map((w) => w.call_id)]); });
+        await r.run.then(() => null, () => null);
+        assert.strictEqual(seen.length, 2, JSON.stringify(seen));
+        const [[callStep, atCall], [resultStep, atResult]] = seen;
+        assert.strictEqual(callStep, 'tool_call');
+        assert.strictEqual(resultStep, 'tool_result');
+        const callId = r.events.find((e) => e.tool === 'delegate').call_id;
+        assert.deepStrictEqual(atCall, [callId], 'held when its row goes up, so the card is never told a live row is not at work');
+        assert.deepStrictEqual(atResult, [callId], 'still held while its result is written');
+        assert.deepStrictEqual(r.loop.workingSubAgents(TASK), [], 'and let go after');
     });
 
     await check('stopped in the middle of a sub-agent: its result says so and keeps the steps it took', async () => {
@@ -297,8 +313,16 @@ function delegateThenFailedAction() {
             assert.ok(row, card);
             assert.match(row, /^<li class="ovt-w-tool is-run" data-ct-sub-live>/, 'the unanswered delegate row itself is live');
             assert.match(card, /<article class="ovt-card ct-run" data-ct-run="[^"]+" data-ct-sub-live>/, 'and so is the card');
+        });
+
+        await check('a delegate row the loop does not hold (left by a process that died while it worked) is not drawn as at work', async () => {
+            // The task was resumed after a crash: its old delegate row has no result, and no sub-agent works for it now.
             t.ctx.loop.workingSubAgents = () => [];
-            assert.match((await t.get(`/chat/turn/${id}`, { as: kim })).text, /data-ct-sub-live/, 'also before the loop has opened its sub-agent at all');
+            const card = (await t.get(`/chat/turn/${id}`, { as: kim })).text;
+            const row = (card.match(ROW) || []).find((r) => /Price of B/.test(r));
+            assert.ok(row, card);
+            assert.ok(!card.includes('data-ct-sub-live'), `the page is not told to read the card every two seconds: ${card}`);
+            assert.ok(!/is-run|ovt-dot/.test(row), `no running mark: ${row}`);
         });
 
         await check('the owner\'s running card shows the sub-agent\'s newest steps under its row, as they happen', async () => {
