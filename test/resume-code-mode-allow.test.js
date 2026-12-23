@@ -7,15 +7,23 @@
  * the registry offers now (the person's memory, a paid web search), and never the tool the fork took off.
  *
  * The loop runs against a scripted model, a fake registry of read-only tools and an in-memory checkpoint store that
- * strips secrets the way the sealed one does.
+ * strips secrets the way the sealed one does. The fork's change comes from the fork form itself (a booted Actor, the
+ * owner's session, a same-origin POST): the form must offer the run's code-mode reads, or the owner could never ask
+ * for that fork.
  */
 const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { createLoop } = require('../server/runtime/loop');
 const { stripSecrets } = require('../server/runtime/checkpoints');
 const configLib = require('../server/config');
 
 const failures = [];
-const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { failures.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}`); } };
+// Written straight to stdout: the booted check below captures console.log.
+const say = (line) => process.stdout.write(`${line}\n`);
+const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch (e) { failures.push(e); say(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}`); } };
 
 const T = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const F = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPR';
@@ -78,9 +86,25 @@ const namesFrom = (state) => {
     return JSON.parse(body.result).result;
 };
 
+/** The same five reads as a real registry over a temporary folder, for the booted Actor's fork form. */
+function bootRegistry() {
+    const { createRegistry } = require('../server/runtime/tools');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-code-fork-'));
+    for (const [name, tool] of Object.entries(tools)) {
+        fs.writeFileSync(path.join(dir, `${name}.js`), `module.exports = {
+            name: ${JSON.stringify(name)}, description: 'The ${name.replace(/_/g, ' ')} tool.',
+            input: { type: 'object', properties: {} }, scope: ${JSON.stringify(tool.scope)},
+            async run() { return { text: ${JSON.stringify(`${name} answered`)} }; },
+        };`);
+    }
+    return createRegistry({ dir, strict: true, log: { log() {}, info() {}, warn() {}, error() {} } });
+}
+
 (async () => {
     // The checkpoint the first process leaves: one script step under the caller's two tools, then the stop.
     let saved = null;
+    // The change the owner asked for on the fork form.
+    let formChange = null;
 
     await ok('before the restart: code mode offers the script only the three tools the caller allowed', async () => {
         ran.length = 0;
@@ -123,8 +147,40 @@ const namesFrom = (state) => {
         assert.ok(!ran.includes('search_web'), 'a paid read outside the allow-list ran after the restart');
     });
 
+    await ok('the fork form offers the code-mode run\'s reads, and takes the one the owner picks off', async () => {
+        assert.ok(saved, 'the first check left a checkpoint');
+        const { boot } = require('./helpers/boot');
+        const store = require('../server/tasks/store');
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') }, registry: bootRegistry() });
+        try {
+            const zoe = t.network.addUser('code-fork-zoe');
+            const lee = t.network.addUser('code-fork-lee');
+            const s = t.ctx.s;
+            const parent = await store.insertTask(s, { id: s.newId('tsk'), requester: `user:${zoe.subject}`, task: 'Look up the address', mode: 'balanced', budget_task: 0.05, budget_day: 1, created_at: s.iso() });
+            await store.updateTask(s, parent.id, { state: 'succeeded', finished_at: s.iso(), result: { answer: 'The address.', sources: [] } });
+            await t.ctx.checkpoints.save({ taskId: parent.id, step: saved.step, state: saved.state });
+            const dialog = await t.get(`/tasks/${parent.id}/fork?step=${saved.step}`, { as: zoe });
+            assert.strictEqual(dialog.status, 200, dialog.text.slice(0, 300));
+            const offered = [...dialog.text.matchAll(/<option value="([a-z_]+)">/g)].map((m) => m[1]).filter((n) => n in tools).sort();
+            assert.deepStrictEqual(offered, ['calculate', 'convert', 'lookup'], 'the form offers the run\'s own reads, and none it never had');
+            assert.strictEqual((await t.get(`/tasks/${parent.id}/fork?step=${saved.step}`, { as: lee })).status, 404, 'a stranger cannot open it');
+            const SAME = { 'sec-fetch-site': 'same-origin' };
+            const outside = await t.get(`/tasks/${parent.id}/fork`, { as: zoe, form: { step: String(saved.step), change: 'tool', tool: 'memory_read' }, headers: SAME });
+            assert.match(String(outside.headers.get('location')), /error=tool/, 'a read the run never had cannot be named');
+            const posted = await t.get(`/tasks/${parent.id}/fork`, { as: zoe, form: { step: String(saved.step), change: 'tool', tool: 'lookup' }, headers: SAME });
+            assert.strictEqual(posted.status, 303);
+            const forkId = (String(posted.headers.get('location')).match(/^\/tasks\/(tsk_[0-9A-Z]{26})$/) || [])[1];
+            assert.ok(forkId, `the form started the fork (${posted.headers.get('location')})`);
+            const row = await t.waitFor(forkId);
+            formChange = typeof row.fork_change === 'string' ? JSON.parse(row.fork_change) : row.fork_change;
+            assert.deepStrictEqual(formChange, { kind: 'tool', tool: 'lookup' });
+            assert.strictEqual(Number(row.fork_of_step), saved.step);
+        } finally { await t.close(); }
+    });
+
     await ok('a fork that takes one tool off: the forked script cannot call it', async () => {
         assert.ok(saved, 'the first check left a checkpoint');
+        assert.ok(formChange, 'the fork form made the change');
         ran.length = 0;
         const cps = checkpointStore();
         const loop = loopWith([
@@ -132,7 +188,7 @@ const namesFrom = (state) => {
             script('return await tools.lookup({});', 'f2'),
             { text: 'Done without the lookup.' },
         ], cps);
-        await loop.run(args({ taskId: F, attempt: 0, fork: { step: saved.step, checkpoint: { state: saved.state }, change: { kind: 'tool', tool: 'lookup' } } }));
+        await loop.run(args({ taskId: F, attempt: 0, fork: { step: saved.step, checkpoint: { state: saved.state }, change: formChange } }));
         const after = cps.last(F);
         const tool = after.state.messages.filter((m) => m.role === 'tool');
         const seen = JSON.parse(JSON.parse(tool[tool.length - 2].content).result).result;
@@ -140,6 +196,6 @@ const namesFrom = (state) => {
         assert.ok(!ran.includes('lookup'), 'the tool the fork took off ran');
     });
 
-    console.log(failures.length ? `\n${failures.length} failed` : '\nall passed');
+    say(failures.length ? `\n${failures.length} failed` : '\nall passed');
     process.exit(failures.length ? 1 : 0);
 })();

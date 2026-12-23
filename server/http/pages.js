@@ -697,7 +697,10 @@ ${raw(foldBlock({
     const forkTools = (checkpoint) => {
         const names = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.allow) ? checkpoint.state.allow
             : (checkpoint && checkpoint.state && Array.isArray(checkpoint.state.tools) ? checkpoint.state.tools : []);
-        return [...new Set(names)].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
+        // A code-mode run (plan §AD.26) keeps its reads behind tools_code, off the allow-list: they are its tools too,
+        // so the person can take one of them off (the resume offers the script at most these, without that one).
+        const reads = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.codeReads) ? checkpoint.state.codeReads : [];
+        return [...new Set(names.concat(reads))].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
     };
     const forkProblem = (code) => ({
         'actor.allowance.exhausted': 'You have used today\'s free tasks. They come back at midnight UTC.',

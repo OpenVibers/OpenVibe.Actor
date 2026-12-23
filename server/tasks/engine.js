@@ -524,7 +524,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
             const decision = await levels.decide({ level: taskLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
-            const ask = await approvals.request(s, { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget, categories });
+            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget };
+            // The same step of this task already waits for the person (the model tried it again, or a resumed turn after
+            // a restart did): that card is the answer, so the person never gets a second one, nor a second notice.
+            const waiting = await approvals.pendingSame(s, asking);
+            if (waiting) return { asked: true, decision, ask: waiting, url: `${config.baseUrl}/me/approvals/${waiting.id}` };
+            const ask = await approvals.request(s, { ...asking, categories });
             const url = `${config.baseUrl}/me/approvals/${ask.id}`;
             const shown = money ? money.summary : summary;
             await emit(id, { kind: 'output', step: 'text', agent, ui_approval: { id: ask.id, question: String(shown), actions: [{ id: 'review', label: 'Review approval', url }] }, text: `Your agent wants to ${String(shown).toLowerCase()} Nothing runs until you approve it: ${url}` });

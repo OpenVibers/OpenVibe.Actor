@@ -16,6 +16,7 @@
  * password, a deletion, a new recipient) is never covered by such a permission: it asks every time.
  *
  *   request(s, { owner, agentId, taskId, kind, summary, payload, target, categories }) → the row (pending)
+ *   pendingSame(s, { owner, agentId, taskId, kind, summary, payload, target }) → that task's same pending row, or null
  *   list(s, owner) / get(s, owner, id)                             → rows, pending past their expiry marked expired
  *   decide(ctx, owner, id, 'approve' | 'approve_always' | 'decline') → { row, task? } | { error, status }
  *   KINDS, EXPIRES_DAYS
@@ -48,6 +49,20 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
         JSON.stringify(categoryList(categories)), now, expires, fabricReplyKey]);
     return row || s.db.one('SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND fabric_reply_key = $3',
         [owner, agentId, fabricReplyKey]);
+}
+
+/**
+ * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
+ * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
+ * Only an exact match is the same request (owner, agent, task, kind, target, words and input); anything else asks anew.
+ */
+async function pendingSame(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null }) {
+    if (!taskId || payload === undefined) return null;
+    await expire(s, owner);
+    return await s.db.maybe(`SELECT * FROM actor_approvals WHERE owner = $1 AND task_id = $2 AND kind = $3 AND state = 'pending'
+        AND agent_id IS NOT DISTINCT FROM $4 AND target IS NOT DISTINCT FROM $5 AND summary = $6 AND payload = $7::jsonb
+        ORDER BY created_at, id LIMIT 1`,
+    [owner, taskId, kind, agentId, allows.exact(target), String(summary).slice(0, 500), JSON.stringify(payload)]);
 }
 
 /** Pending requests past their expiry become expired as they are read. */
@@ -334,4 +349,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };

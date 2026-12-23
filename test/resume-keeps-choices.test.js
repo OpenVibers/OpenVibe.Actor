@@ -9,9 +9,13 @@
  *   - keep the one approval it was waiting on: still pending, not asked again, the action not run, and the model
  *     still told that the action waits for the person.
  *
+ * After the restart the model tries the same note again: the person still has one card for it, the original one.
+ *
  * The tools are a real registry (so the approval gate runs) over a temporary folder: `send_note` acts and asks first;
- * `read_probe` reads and hangs on its first call, which is where the process dies. The model layer is the boot's own,
- * wrapped to note which model and tier each call asked for; the call itself goes to the stand-in providers.
+ * `read_probe` reads and hangs on its first call, which is where the process dies. The model layer is Actor's own, with
+ * OpenVibe.AI's router on as in production: every call leaves the process as a run of ai.complete naming the model,
+ * which a stand-in OpenVibe.AI notes, prices at PRICE and answers through the stand-in providers. So the test sees the
+ * model each call really asked for, and what each call cost against the task's budget.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -23,10 +27,16 @@ const store = require('../server/tasks/store');
 const { createApp } = require('../server/app');
 const { createTask } = require('../server/tasks/create');
 const { createRegistry } = require('../server/runtime/tools');
+const { createModels } = require('../server/runtime/models');
+const { RATES } = require('../server/agents/catalog');
 
 const KEY = crypto.randomBytes(32).toString('hex');
 const CHOSEN = 'anthropic/claude-sonnet-5-5';
 const BUDGET = 0.03;
+// What the stand-in OpenVibe.AI charges for each call: small enough that the turn fits in the budget, large enough
+// that a lost or a doubled charge shows.
+const PRICE = 0.0007;
+const AI_URL = 'https://ai.test';
 const quiet = { log() {}, info() {}, warn() {}, error() {} };
 const LOOP_PROMPT = /You are OpenVibe Actor's agent/;
 
@@ -52,17 +62,41 @@ function toolRegistry() {
     return createRegistry({ dir, strict: true, log: quiet });
 }
 
-/** The boot's model layer, noting each call's chosen model and tier; the call itself runs on the stand-ins. */
-function notingModels(real, seen, phase) {
+/**
+ * Actor's model layer with the router on, over a stand-in OpenVibe.AI. Each run of ai.complete is noted (the model it
+ * names, the person it is for, its messages), priced at PRICE and answered by the stand-in providers' chat endpoint.
+ * The layer is wrapped only to note the tier and the choice each call was made under; nothing is changed on the way.
+ */
+function routerModels(config, standIn, seen, phase) {
+    const reply = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+    const fetchImpl = async (url, opts = {}) => {
+        const u = String(url);
+        if (u.endsWith('/oauth/token')) return reply(200, { access_token: 'tok_router', token_type: 'Bearer', expires_in: 300, scope: 'ai.run.create' });
+        if (!u.startsWith(`${AI_URL}/`)) return globalThis.fetch(url, opts);
+        if (!u.includes('/api/v1/runs')) return reply(404, {});
+        const body = JSON.parse(String(opts.body || '{}'));
+        const input = body.input || {};
+        const system = String((((input.messages || [])[0]) || {}).content || '');
+        const answer = await (await globalThis.fetch(`${standIn}/openai/chat/completions`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'stand-in', messages: input.messages, tools: input.tools, response_format: input.response_format, max_tokens: input.max_tokens }),
+        })).json();
+        seen.ai.push({ phase: phase.now, loop: LOOP_PROMPT.test(system), model: input.model || null, subject: (body.on_behalf_of && body.on_behalf_of.id) || null, messages: input.messages || [], cost: PRICE });
+        return reply(201, { run: { id: `run_${seen.ai.length}`, status: 'succeeded', output: { choices: answer.choices, model: input.model }, usage: { tokens_in: 1000, tokens_out: 100, cost_usd: PRICE }, provenance: { model: input.model } } });
+    };
+    const real = createModels({ config, rates: RATES, fetchImpl, log: quiet });
     const models = Object.create(real);
     models.chat = async (args = {}) => {
         const choice = real.currentChoice();
         const system = String((((args.messages || [])[0]) || {}).content || '');
-        seen.push({ phase: phase.now, loop: LOOP_PROMPT.test(system), model: (choice && choice.model) || null, tier: args.tier || null, messages: args.messages || [] });
-        return await real.withChoice(null, () => real.chat(args));
+        seen.calls.push({ phase: phase.now, loop: LOOP_PROMPT.test(system), chosen: (choice && choice.model) || null, tier: args.tier || null });
+        return await real.chat(args);
     };
     return models;
 }
+
+const sum = (list) => list.reduce((n, c) => n + c.cost, 0);
+const near = (a, b) => Math.abs(a - b) < 1e-9;
 
 const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const toolTurn = (text, c) => ({ content: text, tool_calls: [c] });
@@ -91,9 +125,11 @@ async function stopProcess(built) {
     const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY }, registry });
     const person = t.network.addUser('resume-choices');
     const owner = `user:${person.subject}`;
-    const seen = [];
+    const seen = { calls: [], ai: [] };
     const phase = { now: 'before' };
-    const models = notingModels(t.ctx.models, seen, phase);
+    // Production's shape: the model layer is OpenVibe.AI's router (runs API), and the engine reads the same config.
+    const config = { ...t.config, ai: { ...t.config.ai, router: true, exchangeRouter: false, url: AI_URL } };
+    const models = routerModels(config, t.providers.url, seen, phase);
     const db = t.ctx.s.db;
     const pendingFor = (id) => db.many("SELECT * FROM actor_approvals WHERE task_id = $1 AND state = 'pending'", [id]);
     try {
@@ -103,14 +139,14 @@ async function stopProcess(built) {
         let spentBefore = 0;
 
         await check('before the restart: the turn runs on the chosen model and way, and asks before acting', async () => {
-            const first = await createApp({ config: t.config, store: t.ctx.s, registry, models, log: quiet });
+            const first = await createApp({ config, store: t.ctx.s, registry, models, log: quiet });
             t.providers.reset();
             t.providers.state.script = [
                 toolTurn('Sending the note first.', call('n1', 'send_note', { to: 'Sam', text: 'See you at six.' })),
                 toolTurn('Reading the fixture while that waits.', call('p1', 'read_probe', { path: '/one.txt' })),
             ];
             const out = await createTask({
-                s: t.ctx.s, config: t.config, engine: first.ctx.engine, principal: { requester: owner, project: null },
+                s: t.ctx.s, config, engine: first.ctx.engine, principal: { requester: owner, project: null },
                 body: { task: 'Tell Sam I will see him at six, then read the fixture.', mode: 'best', model: CHOSEN, budget: { per_task_usd: BUDGET } },
             });
             assert.ok(!out.code, `${out.code}: ${out.detail}`);
@@ -131,19 +167,26 @@ async function stopProcess(built) {
             assert.strictEqual(row.state, 'running', 'a stopped process leaves the task open for its resume');
             spentBefore = Number(row.cost_usd) || 0;
             assert.ok(spentBefore > 0, 'the turn had spent something before the restart');
-            const loopCalls = seen.filter((c) => c.loop);
+            assert.ok(near(spentBefore, sum(seen.ai)), `the task counted every call OpenVibe.AI charged (${spentBefore} = ${sum(seen.ai)})`);
+            const loopCalls = seen.calls.filter((c) => c.loop);
             assert.ok(loopCalls.length >= 2, 'the loop called the model before the restart');
-            for (const c of loopCalls) assert.deepStrictEqual([c.model, c.tier], [CHOSEN, 'best']);
+            for (const c of loopCalls) assert.deepStrictEqual([c.chosen, c.tier], [CHOSEN, 'best']);
+            const sent = seen.ai.filter((c) => c.loop);
+            assert.strictEqual(sent.length, loopCalls.length, 'every loop call reached OpenVibe.AI');
+            for (const c of sent) assert.deepStrictEqual([c.model, c.subject], [CHOSEN, person.subject], 'each call names the chosen model, for the person');
         });
 
         await check('after the restart: the same model, tier and budget, and the same one approval still waiting', async () => {
             assert.ok(id, 'the first check started the task');
             phase.now = 'after';
+            // The model reads the fixture again, then tries the very same note once more (the loop allows a second
+            // identical call, and the stalled-step rule only holds a tool back for one turn).
             t.providers.state.script = [
                 toolTurn('Reading the fixture again after the restart.', call('p2', 'read_probe', { path: '/one.txt' })),
+                toolTurn('Sending the note to Sam.', call('n2', 'send_note', { to: 'Sam', text: 'See you at six.' })),
                 { content: 'The fixture was read. The note to Sam waits for your yes.' },
             ];
-            const second = await createApp({ config: t.config, store: t.ctx.s, registry, models, log: quiet });
+            const second = await createApp({ config, store: t.ctx.s, registry, models, log: quiet });
             try {
                 const bootOut = await second.ctx.engine.resumeInterrupted();
                 assert.deepStrictEqual(bootOut.resumed, [id]);
@@ -156,25 +199,36 @@ async function stopProcess(built) {
                 // The chosen model and way of running.
                 assert.strictEqual(ended.model, CHOSEN, 'the task still names the chosen model');
                 assert.strictEqual(ended.mode, 'best', 'the task still runs the way it was asked to');
-                const after = seen.filter((c) => c.phase === 'after' && c.loop);
-                assert.ok(after.length >= 1, 'the resumed turn called the model');
-                for (const c of after) assert.deepStrictEqual([c.model, c.tier], [CHOSEN, 'best'], 'every resumed call asks for the chosen model at the chosen tier');
+                const afterCalls = seen.calls.filter((c) => c.phase === 'after' && c.loop);
+                assert.ok(afterCalls.length >= 3, 'the resumed turn called the model for each step');
+                for (const c of afterCalls) assert.deepStrictEqual([c.chosen, c.tier], [CHOSEN, 'best'], 'every resumed call is made under the chosen model at the chosen tier');
+                const after = seen.ai.filter((c) => c.phase === 'after' && c.loop);
+                assert.strictEqual(after.length, afterCalls.length, 'every resumed loop call reached OpenVibe.AI');
+                for (const c of seen.ai.filter((x) => x.phase === 'after')) {
+                    assert.deepStrictEqual([c.model, c.subject], [CHOSEN, person.subject], 'every resumed call that left the process names the chosen model, for the person');
+                }
                 const checkpoint = await t.ctx.checkpoints.last(id);
                 assert.deepStrictEqual([checkpoint.state.mode, checkpoint.state.tier], ['best', 'best']);
 
                 // The budget, and what was spent before the restart.
                 assert.strictEqual(Number(ended.budget_task), BUDGET, 'the budget is the one the person set');
-                assert.ok(Number(ended.cost_usd) >= spentBefore, `the spend before the restart is kept (${ended.cost_usd} >= ${spentBefore})`);
-                assert.ok(Number(ended.cost_usd) <= BUDGET, 'the resumed turn stayed inside the budget');
+                const charged = sum(seen.ai.filter((c) => c.phase === 'after'));
+                assert.ok(charged >= after.length * PRICE && charged > 0, 'the resumed calls were charged');
+                assert.ok(near(Number(ended.cost_usd), spentBefore + charged), `the spend is what was spent before plus what the resumed calls cost (${ended.cost_usd} = ${spentBefore} + ${charged})`);
+                assert.ok(charged <= BUDGET - spentBefore + 1e-9, `the resumed calls stayed inside what the budget had left (${charged} <= ${BUDGET} - ${spentBefore})`);
 
                 // The approval it was waiting on.
                 const pending = await pendingFor(id);
                 assert.deepStrictEqual(pending.map((a) => a.id), [approvalId], 'the same one approval still waits; none was added');
                 const all = await db.many('SELECT id FROM actor_approvals WHERE task_id = $1', [id]);
-                assert.strictEqual(all.length, 1, 'the resume did not ask again');
+                assert.strictEqual(all.length, 1, 'the resume did not ask again, not even for the retried note');
                 assert.strictEqual(runs.send_note, 0, 'the action still has not run');
                 const told = after[0].messages.some((m) => m.role === 'tool' && String(m.content).includes(`/me/approvals/${approvalId}`));
                 assert.ok(told, 'the resumed turn still tells the model the action waits for the person');
+                // The note tried again after the restart is answered with the card that already waits.
+                const retried = after[after.length - 1].messages.find((m) => m.role === 'tool' && m.tool_call_id === 'n2');
+                assert.ok(retried, 'the retried note has its tool result');
+                assert.ok(String(retried.content).includes(`/me/approvals/${approvalId}`), `the retry names the original approval (${String(retried.content).slice(0, 200)})`);
                 const page = await t.get('/me/approvals', { as: person });
                 assert.strictEqual(page.status, 200);
                 assert.ok(page.text.includes(approvalId), 'the person still sees the approval');
