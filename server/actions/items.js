@@ -91,7 +91,7 @@ function waitLineOf(wait, now = () => Date.now()) {
     return `${line} · ${mins} min`;
 }
 
-function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () => Date.now() } = {}) {
+function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () => Date.now(), retryable = true } = {}) {
     const needs = needsYou(lastEvent);
     const state = needs ? 'needs_you' : row.state;
     const bucket = bucketFor(row.state, { needsYou: Boolean(needs) });
@@ -100,7 +100,7 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
     const waiting = waitLineOf(wait, now);
     // The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; the
     // words below are what Actor answers with until the Contracts release that carries the manifest is pinned here.
-    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: 'Open the task to review it, then retry.', action: 'open' } : null;
+    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: retryable ? 'Open the task to review it, then retry.' : 'Open the task to review it.', action: 'open' } : null;
     const summary = waiting || (needs ? needs.what : (failure ? failure.words : (answerOf(row.result) || last)));
     const duration = row.started_at && row.finished_at ? Math.max(0, Date.parse(row.finished_at) - Date.parse(row.started_at)) : null;
     return {
@@ -124,7 +124,7 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
         created_at: row.created_at,
         updated_at: updated,
         href: `${PUBLIC_ORIGIN}/tasks/${row.id}`,
-        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: row.state === 'failed' || row.state === 'cancelled' }),
+        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: retryable && (row.state === 'failed' || row.state === 'cancelled') }),
     };
 }
 

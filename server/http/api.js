@@ -158,9 +158,18 @@ function createApi(ctx) {
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
         const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
+        // Retry is offered only where it would start (the route above): a skill run whose skill is no longer offered,
+        // or has changed, keeps Open only. A catalogue that cannot be read offers no Retry rather than a false one.
+        const skillRuns = new Map();
+        for (const row of rows) {
+            if (!row.skill_slug || !['failed', 'cancelled'].includes(row.state)) continue;
+            let may = { ok: false };
+            try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
+            skillRuns.set(row.id, may.ok);
+        }
         const tasks = rows.map((row) => items.taskItem(row, {
             lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now,
+            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false,
         }));
         // A waiting approval reaches the Action Center as an item a person can read: the kind in plain words, the
         // agent's own name (never its id) and the thread it came from (plan HO1).
@@ -1287,6 +1296,10 @@ function createApi(ctx) {
         if (!['failed', 'cancelled', 'succeeded'].includes(row.state)) return problem(req, res, 409, 'actor.task.not_retryable', 'This task has not stopped.');
         const mode = req.body && req.body.mode || row.mode || 'balanced';
         if (!['cheapest', 'balanced', 'best', 'fastest', 'private'].includes(mode)) return problem(req, res, 422, 'actor.task.mode', 'Choose a task mode.');
+        // A skill run's words are the skill's instructions as they were: they run again only while the catalogue
+        // still offers that skill, at that version, to this person (the rule POST /runs keeps).
+        const may = await skills.rerunnable(s, row, row.requester);
+        if (!may.ok) return problem(req, res, 409, 'actor.skill.not_runnable', may.why);
         const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode }, personToken: watchToken(req) });
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         if (row.skill_slug) await s.db.query('UPDATE tasks SET skill_slug = $1, skill_name = $2, skill_subject_title = $3 WHERE id = $4', [row.skill_slug, row.skill_name, row.skill_subject_title, out.task.id]);

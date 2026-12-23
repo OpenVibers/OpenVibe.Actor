@@ -35,6 +35,7 @@ const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
 const taskEvents = require('../../public/js/task-events');
+const skills = require('../skills');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOOP_AGENT = 'openvibe-runtime';
@@ -1123,6 +1124,12 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         } : null;
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
+        // A stopped skill run is offered again only while its skill is offered as it was (skills.rerunnable, the rule
+        // the retry route keeps); a catalogue that cannot be read offers no Try again rather than a false one.
+        let rerun = { ok: true };
+        if (row.state === 'failed' || row.state === 'cancelled') {
+            try { rerun = await skills.rerunnable(s, row, row.requester); } catch (err) { rerun = { ok: false, why: 'The skills catalogue could not be read, so this run cannot start again right now.' }; }
+        }
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
         const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
@@ -1173,7 +1180,7 @@ ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
 ${forkProblem ? notice(forkProblem, 'warn') : ''}
 ${question ? questionCard(row, question) : ''}
-${outcome(t, row, { acting: actingCard })}
+${outcome(t, row, { acting: actingCard, rerun })}
 ${skillDraft ? require('./skill-draft-card').card(row.via.slice(6), skillDraft) : ''}
 ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
@@ -1282,13 +1289,13 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     }
 
     /** The outcome card: the first thing under the task. */
-    function outcome(t, row, { acting = false } = {}) {
+    function outcome(t, row, { acting = false, rerun = { ok: true } } = {}) {
         // Work handed to the person's machine that Actor did not see end: its state first, then what Actor answered.
         if (t.state === 'succeeded' && handoffs.isUnfinished(t.result)) {
             return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
         }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
-        const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
+        const again = !rerun.ok ? html`<p>${rerun.why}</p>` : html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
             return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${again}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }

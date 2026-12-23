@@ -35,6 +35,7 @@ const handoffs = require('../tasks/handoff');
 const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
+const skills = require('../skills');
 const replay = require('../tasks/replay');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
@@ -499,8 +500,11 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
 <ul class="ct-ways-list">${way('/chat/model', 'key', 'Your own AI key', 'Anthropic, OpenAI, OpenRouter, Gemini and more: billed by the provider to you')}${way(`https://openvibe.link/add-computer?return_to=${back}`, 'computer','Your computer', 'Add it with OpenVibe Link: Actor hands the task to it')}${way('https://openvibe.codes/setup', 'code', 'Coding agents', 'Claude Code, Codex, OpenCode: signed in on your computer')}</ul>${retry}</div>`;
     }
 
-    function failedBlock(row, t, readOnly = false) {
+    // `again` is skills.rerunnable's answer: a skill run whose skill is no longer offered as it was gets no Try again,
+    // since its hidden words are that skill's old instructions (the rule the retry route keeps).
+    function failedBlock(row, t, readOnly = false, again = { ok: true }) {
         const err = t.error || {};
+        if (!readOnly && !again.ok) return html`<div class="ovt-card is-bad"><p><b>Actor couldn't finish this.</b> ${again.why}</p><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></div>`;
         if (SPENT_RE.test(String(err.detail || '')) || err.code === 'ai.allowance_spent') return waysBlock(row, readOnly);
         const stopped = err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail));
         const why = stopped ? String(err.detail).slice(0, 400) : {
@@ -686,6 +690,8 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
 <template data-cc-canvas-doc>${canvasJson(doc)}</template></div></details>`;
     }
 
+    // A catalogue that cannot be read offers no Try again for a skill run, rather than a false one.
+    const rerunOf = async (row) => { try { return await skills.rerunnable(s, row, row.requester); } catch (err) { return { ok: false, why: 'The skills catalogue could not be read, so this run cannot start again right now.' }; } };
     async function turnHtml(row, { events = null, files = null, readOnly = false } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
@@ -694,7 +700,7 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
         let reply;
         if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
         else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false)}${questionBlock(row, evs, readOnly)}`;
-        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly)}`;
+        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly, readOnly ? { ok: true } : await rerunOf(row))}`;
         else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
         else {
             // A running turn is a card in the conversation (one-agent system, stage 1). A turn parked on a wait still

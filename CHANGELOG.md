@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased — Retry on a skill run checks the skill again (plan 127)
+
+- **Skill runs retry only as offered:** a skill run's words hold the skill's instructions as they were, so Retry
+  (`POST /api/v1/tasks/:id/retry`, the one the Dock calls through Network) now starts it again only while the catalogue
+  still offers that skill to its owner, as a prompt skill, at the version the run was pinned to. A skill withdrawn,
+  archived, gone stale, failed or flagged by a rescan, or changed since answers `409 actor.skill.not_runnable` with
+  plain words, and no task is made. The Dock's item (`GET /api/v1/actions`), the conversation's Try again and the task
+  page's Try again in Best mode make the same decision; a catalogue that cannot be read offers no Retry. Test:
+  `test/skill-retry.test.js` (also owner-only retry, and Network's retry recorded as `via service:network`).
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
