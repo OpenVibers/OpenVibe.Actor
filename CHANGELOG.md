@@ -8,8 +8,9 @@
   threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
   calls in order as `calls` (`calls_more` counts earlier ones). A call that threw counts in no total, as before.
   Receipts written before this change list nothing.
-- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up
-  and on the plain revision pass), and the step on the page now says so: "The check turned down the answer from
+- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
+  on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
+  words, never a later reflection that gave nothing; the step on the page names that call's model and says so: "The check turned down the answer from
   <model>. Tried a stronger model for this step (from smart to best)." The free allowance running out before the
   person's own key or computer answers shows as an `unavailable` allowance call. Nothing is switched on or off.
   Test: `test/call-ends-receipt.test.js`.

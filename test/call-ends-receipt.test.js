@@ -7,7 +7,10 @@
  *     stronger tier's call after it reads answered, and the step on the page says the check turned the answer down;
  *   - the free allowance spent, the person's own key answering: the allowance call reads unavailable and counts in
  *     no total;
- *   - a refusal, a cancel, an outage, a cut call; notes from before this change list nothing; the list is bounded.
+ *   - a refusal, a cancel, an outage, a cut call; notes from before this change list nothing; the list is bounded;
+ *   - the mark lands on the call that wrote the answer, not on a later reflection that gave nothing, and the step
+ *     names that call's model;
+ *   - a task whose last answer the check turns down (no pass left) fails with that call marked on its stored receipt.
  *   node test/call-ends-receipt.test.js
  */
 const assert = require('assert');
@@ -37,7 +40,9 @@ function stand(reply) {
 }
 
 const results = [];
-const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 8).join('\n      ')}`); } };
+// process.stdout, not console: test/helpers/boot (the engine check below) captures console for its own runs.
+const say = (line) => process.stdout.write(`${line}\n`);
+const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch (e) { results.push(e); say(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 8).join('\n      ')}`); } };
 
 (async () => {
     await ok('the step-up after a failed check: the turned-down call reads failed_check, the stronger call answered', async () => {
@@ -157,6 +162,66 @@ const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`);
         assert.strictEqual(r.cost.tokens, RECEIPT_CALLS + 5, 'the totals still count every call');
     });
 
-    if (results.length) { console.error(`${results.length} failed`); process.exit(1); }
-    console.log('ok');
+    await ok('the mark lands on the call that wrote the answer, not on a later reflection that gave nothing', async () => {
+        // The writer's own reflection pass comes back empty, so the draft stands as the answer: the check turns down
+        // the draft's words, and the draft's call says so; the empty reflection keeps its own reason.
+        const { models } = stand(({ body }) => {
+            const reflecting = /Reflect before this is delivered/.test(JSON.stringify(body || {}));
+            const model = String((body && (body.model || (body.input && body.input.model))) || 'openvibe');
+            return json(200, answer(reflecting ? 'reflector' : `writer-${model}`, reflecting ? '' : 'The price is $3 [E1].'));
+        });
+        const receipt = [];
+        const events = [];
+        const stats = {
+            tools: async () => [],
+            forModel: async (model) => (model === 'openvibe/balanced' ? { n: 20, successRate: 1, meanCostUsd: 0 } : { n: 20, successRate: 0, meanCostUsd: 0 }),
+        };
+        const loop = createLoop({ config: load({ ...env, ACTOR_LOOP_SELF_REFLECTIONS: '1', ACTOR_LOOP_CHECK_REFLECTIONS: '0' }), models, registry: { definitions: () => [], run: async () => ({ text: '{}' }) }, log: quiet, stats });
+        await models.withMetering({ taskId: 'tsk_01JZ0000000000000000000BBB', task: 'actor.task', startedAt: Date.now(), seq: 0, receipt }, async () => {
+            const out = await loop.run({
+                task: 'What does it cost?', requester: `user:${subject}`, taskId: 'tsk_01JZ0000000000000000000BBB', mode: 'best',
+                emit: async (e) => events.push(e), meter: async () => {}, budgetLeft: () => 1,
+            });
+            assert.strictEqual(out.text, 'The price is $3 [E1].', 'the draft stands as the answer');
+            const reflection = receipt[receipt.length - 1];
+            assert.deepStrictEqual([reflection.model, reflection.ended], ['reflector', 'no_answer'], 'the run ended on the empty reflection');
+            const writer = receipt.filter((c) => c.model === 'writer-openvibe/balanced').pop();
+            assert.ok(writer, JSON.stringify(receipt));
+            await loop.escalate(out, [{ claim: 'the price' }]);
+            assert.strictEqual(writer.ended, 'failed_check', 'the call whose words the check turned down');
+            assert.strictEqual(reflection.ended, 'no_answer', 'the empty reflection keeps why it ended');
+            const step = events.find((e) => e.step === 'escalation');
+            assert.ok(step && step.text.startsWith('The check turned down the answer from writer-openvibe/balanced.'), step && step.text);
+            await loop.close(out.state);
+        });
+    });
+
+    await ok('a task whose last answer the check turns down fails with that call marked on its stored receipt', async () => {
+        const { boot } = require('./helpers/boot');
+        const t = await boot();
+        try {
+            const kim = t.network.addUser('kim');
+            t.providers.reset();
+            t.config.loop.selfReflections = 0;
+            t.providers.state.checkOk = false;
+            t.providers.state.script = [{ content: 'The price of BTC is **$87,432** right now.' }];
+            for (const passes of [0, 2]) {
+                // No revision pass at all, and the default two: either way the answer the last check read is refused.
+                t.config.loop.checkReflections = passes;
+                const id = (await t.get('/api/v1/tasks', { as: kim, json: { task: 'What is the price of BTC right now?' }, headers: { 'sec-fetch-site': 'same-origin' } })).json().id;
+                const row = await t.waitFor(id);
+                assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.check.ungrounded']);
+                const calls = (typeof row.receipt === 'string' ? JSON.parse(row.receipt) : row.receipt).calls;
+                // Every check here turns its answer down: the call that wrote the answer each check read (the last
+                // call before it that was not a tool step) is marked, the last one too.
+                const read = calls.map((c, i) => (c.tier === 'check' ? calls.slice(0, i).filter((w) => w.tier !== 'check' && w.ended !== 'tool_calls').pop() : null)).filter(Boolean);
+                assert.ok(read.length >= 1 + Math.min(passes, 1), JSON.stringify(calls));
+                assert.deepStrictEqual(read.map((c) => c.ended), read.map(() => 'failed_check'), `${passes} passes: ${JSON.stringify(calls)}`);
+            }
+        } finally { await t.close(); }
+    });
+
+    if (results.length) { process.stderr.write(`${results.length} failed\n`); process.exit(1); }
+    say('ok');
+    process.exit(0);   // the boot's pools and timers would keep the process open
 })().catch((err) => { console.error(err); process.exit(1); });

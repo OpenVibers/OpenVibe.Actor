@@ -1023,6 +1023,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         await meter(verdict.cost_usd);
                         await showCheck(verdict);
                     }
+                    // The answer the last check turned down (no pass left, no budget, nothing changed) says so on the
+                    // receipt too (plan 249), not only the ones a step-up or a revision came after.
+                    if (!verdict.ok && !verdict.unavailable && typeof loop.turnedDown === 'function') loop.turnedDown(out);
                     // Contested claims (stage V2-7b), "best" mode only: where the evidence disagrees, one judgement per
                     // claim (two at most) lays out the sides and picks the better-supported one; the page shows both.
                     let contested = [];
