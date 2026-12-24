@@ -1,13 +1,21 @@
 # Changelog
 
 
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
   the first Ask on `/you` says which limit stopped it and offers one button to raise that limit for today (once more
   the saved amount, up to $1000 or 1440 minutes), or Not now. The saved limit never changes; a new UTC day or a change
   to the saved limits ends the raise. No Ask when the account allowance, a goal's budget or the schedule is what stops
-  it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0093_actor_limit_today.sql` (expand).
+  it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0094_actor_limit_today.sql` (expand).
   An answer names the UTC day of its Ask and the Actor it was shown for, and holds for that day and that Actor only; the raise is offered only when it alone would
   start a goal (not when the other limit, the day's task count or the operator's ceiling is used up), and it is kept
   only together with the run it starts. Test: `test/actor-day-limit-ask.test.js`.
