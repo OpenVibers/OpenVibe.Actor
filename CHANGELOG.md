@@ -1,6 +1,19 @@
 # Changelog
 
 
+## Unreleased — copy a file from one of your computers to another (plan 129, off by default)
+
+- **`computer_copy_file`:** an agent can copy one file of up to 256 KB, text or not, from one of the person's computers
+  to another. It reads the file through Bot in 64 KB pieces with the `fs` read, then writes it once on the other
+  computer with the `fs` write in create mode, so it never replaces a file. The model never sees the file's bytes: the
+  answer gives only where the file went and its size. Approval works as for `computer_write` (kind `computer.write`,
+  and one exact copy may be always allowed); at level "ask" the person approves the write on that computer.
+- **Nothing is written** when a read fails, comes back short or says no size, when the file changes size between
+  pieces, when it is larger than 256 KB, or when the task was stopped during the read. A short write says the copy is
+  not whole.
+- **Off by default:** `ACTOR_COMPUTER_FILE_COPY=1` offers it. With the switch off, the tool is not in the list, and a
+  call that names it anyway sends nothing. It is in no Day lane and not in the old runtime.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size

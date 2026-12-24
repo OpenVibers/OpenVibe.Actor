@@ -13,6 +13,7 @@
  *     read  → { path, size, text | bytes, truncated }                   (a file, as text when it is UTF-8)
  *     run   → { exit_code, stdout, stderr, truncated, timed_out }       (a program and its arguments, never a shell line)
  *     write → { path, written }                                          (create, overwrite or append)
+ *     copy  → { from, to, bytes }                                        (one file to another computer, never replacing)
  *     screen → { format, width, height, content_b64 }                    (the screen now, scaled to max_width)
  *     input → { done, action, x?, y? }                                  (mouse, scroll, typing or a key, as the person)
  *     desk  → { running, kind?, display?, width?, height? }             (a desk: start, stop, status; kind browser|desktop)
@@ -35,6 +36,8 @@ const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ACT_WINDOW_MS = 120_000;
 const READ_WINDOW_MS = 30_000;
 const MAX_READ = 64 * 1024;
+// computer_copy_file: one file, at most one write's worth (bot.command@1 fs write: 256 KB).
+const MAX_COPY = 256 * 1024;
 // Wide enough to read a window's text, small enough that one look stays a few cents.
 const SCREEN_WIDTH = 1280;
 const INPUT_ACTIONS = new Set(['move', 'click', 'double_click', 'right_click', 'scroll', 'type', 'key']);
@@ -314,6 +317,48 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { path: r.data.path, written: r.data.written };
     }
 
+    /**
+     * One file handed from one of the person's computers to another (plan 129: deliberately transfer a selected file
+     * between placements): read in 64 KB pieces with the machine's own `fs` read, then written once on the other machine
+     * in create mode, so an existing file is never replaced. The bytes go Bot → Actor → Bot and nowhere else: they are
+     * never in the answer, so the model never sees them. At most 256 KB (the contract's one write). Nothing is written
+     * when any read fails, comes back short, or the file changes size while it is read; a stop before the write sends
+     * nothing. → { from, to, bytes } or { error }
+     */
+    async function copy(subject, from, fromPath, to, toPath, { signal } = {}) {
+        for (const m of [from, to]) {
+            const bad = guard(subject, m);
+            if (bad) return bad;
+            if (SESSION_MACHINE.test(String(m))) return { error: 'a desk on a desk host has no files: copy between your own computers (dev_…)' };
+        }
+        if (typeof fromPath !== 'string' || !fromPath || typeof toPath !== 'string' || !toPath) return { error: 'from_path and to_path are the file\'s full paths' };
+        if (from === to && fromPath === toPath) return { error: 'the file is there already: pick another computer or path' };
+        const parts = [];
+        let size = null;
+        let got = 0;
+        do {
+            const r = await command(subject, from, 'fs', { op: 'read', path: fromPath, offset: got, length: MAX_READ }, { signal, windowMs: READ_WINDOW_MS });
+            if (r.error) return { error: `nothing was copied: ${r.error}` };
+            const n = Number(r.data.size);
+            if (!Number.isSafeInteger(n) || n < 0) return { error: 'nothing was copied: the machine did not say how big the file is' };
+            if (n > MAX_COPY) return { error: `nothing was copied: the file is ${n} bytes, and at most ${MAX_COPY} (256 KB) can be copied` };
+            if (size != null && n !== size) return { error: 'nothing was copied: the file changed while it was read' };
+            size = n;
+            const piece = Buffer.from(String(r.data.content_b64 || ''), 'base64');
+            if (!piece.length && got < size) return { error: 'nothing was copied: the machine sent less of the file than its size' };
+            parts.push(piece);
+            got += piece.length;
+        } while (got < size);
+        if (got !== size) return { error: 'nothing was copied: the machine sent more of the file than its size' };
+        // The person may have pressed Stop while the file was read: nothing is written after that.
+        if (signal && signal.aborted) return { error: 'nothing was copied: the task was stopped' };
+        const content = Buffer.concat(parts);
+        const w = await command(subject, to, 'fs', { op: 'write', path: toPath, content_b64: content.toString('base64'), mode: 'create' }, { signal, windowMs: ACT_WINDOW_MS });
+        if (w.error) return { error: `the copy was not written: ${w.error}` };
+        if (Number(w.data.written) !== content.length) return { error: `the copy is not whole: the other computer wrote ${Number(w.data.written) || 0} of ${content.length} bytes` };
+        return { from: { machine: from, path: fromPath }, to: { machine: to, path: w.data.path || toPath }, bytes: content.length };
+    }
+
     /** The machine's screen now, as an image (JPEG when the machine has Pillow, else PNG), at most `maxWidth` wide. */
     async function screen(subject, machine, { maxWidth = SCREEN_WIDTH, signal, desk = 'main' } = {}) {
         const bad = guard(subject, machine);
@@ -565,7 +610,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
 module.exports = { createComputers };
