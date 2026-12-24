@@ -196,5 +196,44 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         assert.equal((await api(zoe.user)).json().active_task, null, 'and starts no run');
         assert.equal((await api(zoe.user, '/limits/today', { limit: 'usd', decision: 'raise', to: 2, day: day() })).status, 422, 'an answer names its Actor');
         assert.equal((await answer(zoe.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 200, 'Zoe’s own answer raises hers');
+
+        // Main's daily limits (#899) meet the limit Ask. A day's count of assignments (caps.runs) that is used up stops it
+        // too: raising the money alone starts nothing, so there is no Ask and no raise.
+        const hal = await stopped('hal');
+        assert.equal((await api(hal.user, '', { caps: { runs: 0 } }, 'PATCH')).status, 200);
+        assert.equal((await api(hal.user)).json().now.limit_stop, null, 'no money Ask while the day’s assignments are used');
+        assert.equal((await answer(hal.user, { limit: 'usd', decision: 'raise', to: 2 })).status, 409);
+        assert.equal(await limitToday(hal.actor), null);
+        assert.equal((await api(hal.user, '', { caps: { runs: null } }, 'PATCH')).status, 200);
+        assert.equal((await api(hal.user)).json().now.limit_stop.limit, 'usd', 'with no count, the money Ask is back');
+
+        // After a raise, the Daily limits line reads today's limit, the form keeps the saved one, and a refused "Do it now"
+        // names the limit that holds today ($2.00), not the saved $1.00.
+        const ivy = await stopped('ivy');
+        const ivyRaised = await answer(ivy.user, { limit: 'usd', decision: 'raise', to: 2 });
+        assert.equal(ivyRaised.status, 200, ivyRaised.text);
+        await t.waitFor(ivyRaised.json().active_task);
+        await t.ctx.day.tick();
+        const ivyPage = (await t.get('/you', { as: ivy.user })).text;
+        assert.match(ivyPage, /<div id="ay-limits-status"><p class="ay-muted">Today: \$[0-9.]+ of \$2\.00 · /, 'the limits line reads today’s limit');
+        assert.match(ivyPage, /Raised for today only\./);
+        assert.match(ivyPage, /name="usd"[^>]*value="1"/, 'the form keeps the saved limit');
+        await use(ivy.actor, ivy.goal, 1, 0);
+        const ivyNow = await api(ivy.user, '/do-now', { goal: ivy.goal.id });
+        assert.equal(ivyNow.status, 409, ivyNow.text);
+        assert.equal(ivyNow.json().code, 'actor.day.limit_reached');
+        assert.match(ivyNow.json().detail, /Today’s money limit is reached \(\$2\.00\)/, 'Do it now names today’s raised limit');
+
+        // The task layer's own gates are read by the Ask only: "Do it now" still says task creation's reason (main's rule).
+        const jon = t.network.addUser('jon');
+        const jonActor = (await api(jon)).json();
+        await api(jon, '', { caps: { usd: 1, minutes: 60, balance_floor_usd: 0 } }, 'PATCH');
+        const jonGoal = (await api(jon, '/goals', { text: 'Brief me on the news', lane: 'brief_me', budget: { usd: 5, minutes: 300 } })).json();
+        await api(jon, '/resume', {});
+        await t.ctx.s.db.query(`INSERT INTO spend_daily (requester,day,usd,tasks) VALUES ($1,$2,0,$3)
+            ON CONFLICT (requester,day) DO UPDATE SET tasks=EXCLUDED.tasks`, [jonActor.owner, day(), t.config.allowance.tasksPerDay]);
+        const jonNow = await api(jon, '/do-now', { goal: jonGoal.id });
+        assert.equal(jonNow.status, 409, jonNow.text);
+        assert.match(jonNow.json().detail, /The free tier runs \d+ tasks a day/, 'Do it now says why task creation refused it');
     } finally { await t.close(); }
 })().then(() => done()).catch((err) => { process.stderr.write((err.stack || String(err)) + '\n'); process.exit(1); });
