@@ -57,6 +57,7 @@ const canvases = require('../canvases');
 // The connectors of a run (plan §Z.6): the owner's switches and the person's own.
 const connectors = require('../runtime/connectors');
 const { attemptOf } = require('../runtime/checkpoint-state');
+const { noteCall, callCount } = require('../runtime/receipt-calls');
 
 const { engineOf, label: engineLabel, createEngines } = require('../engines');
 
@@ -79,11 +80,14 @@ function parseTurnTools(value) {
 
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
- * (allowance, key, machine), and the model that wrote the answer (the last call that named one).
+ * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A long run's oldest
+ * calls arrive folded into one entry per model (runtime/receipt-calls.js); its numbers add up the same way.
  *
  * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
  * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
  * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * A folded entry counts its `calls`; folding keeps first-used order, because the oldest calls fold first. Calls folded
+ * into a total that names no model (past receipt-calls' MAX_FOLDED) count in the totals but for no model.
  * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
  * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
  * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
@@ -107,7 +111,7 @@ function receiptOf(calls) {
             used.set(last, m);
         }
         if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
-        m.calls += 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
+        m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
@@ -282,7 +286,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function setState(id, state, { agentForEvent, ...patch } = {}) {
         const ended = ['succeeded', 'failed', 'cancelled'].includes(state);
         const calls = ended ? turnReceipts.get(id) : null;
-        if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = calls.length; }
+        // `written` counts calls, not entries: past the cap a new call folds an old one and the length stays the same.
+        if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = callCount(calls); }
         // The row as it will be once this state is written: the trigger's card and the notification read it.
         const before = await store.getTask(s, id);
         const row = before ? { ...before, ...patch, state } : null;
@@ -587,7 +592,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
-            receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
+            noteCall(receiptCalls, { rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
             const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
@@ -1243,7 +1248,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             clearTimeout(timer);
             turnReceipts.delete(id);
             // A call after the state was written (a late check), or a turn that ended without one: written here.
-            if (receiptCalls.length && receiptCalls.written !== receiptCalls.length) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
+            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
 

@@ -118,6 +118,15 @@ async function listTasks(s, requester, { limit = 20, before = null, via = null, 
     return { rows: page, next: rows.length > limit ? page[page.length - 1].id : null };
 }
 
+/**
+ * Exact count of a requester's tasks in `states` (default OPEN). It counts what the Now strip lists: a running task
+ * stays in it even when its conversation was taken off the lists, because it still spends out of sight (listTasks
+ * caps its page at `limit` and skips hidden ones; a badge must not under-count either way).
+ */
+async function liveCount(s, requester, states = OPEN) {
+    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND state = ANY($2)', [requester, states]));
+}
+
 /** Patch a task's columns (only the ones named). */
 async function updateTask(s, id, patch) {
     const cols = Object.keys(patch);
@@ -133,9 +142,10 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
+        // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
-        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by };
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -232,12 +242,15 @@ async function eventsAfter(s, taskId, after = 0) {
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
  * the replay blanks typed text again. Only the task's own replay reads this.
  */
-async function eventsDetailed(s, taskId, after = 0) {
+async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}), ...(detail.seen_by ? { seen_by: detail.seen_by } : {}) };
+        // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
+        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+            ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
+            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
     });
 }
 
@@ -425,4 +438,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

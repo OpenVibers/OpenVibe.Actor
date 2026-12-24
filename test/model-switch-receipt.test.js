@@ -11,6 +11,7 @@ const { check, done } = require('./helpers/boot');
 const { receiptOf } = require('../server/tasks/engine');
 const { sumUsage } = require('../server/tasks/store');
 const { receiptStep } = require('../server/http/runs-api');
+const { noteCall } = require('../server/runtime/receipt-calls');
 
 (async () => {
     const switched = [
@@ -58,6 +59,20 @@ const { receiptStep } = require('../server/http/runs-api');
         assert.strictEqual(r.models_more, 1, 'one model was left off, though it made three calls');
         const u = sumUsage([{ created_at: '2026-12-22T10:00:00Z', receipt: r }], '2026-12-22');
         assert.deepStrictEqual(u.models[0], { id: 'claude-sonnet-5-5', provider: 'anthropic', usd: 0.3, tokens: 3000, tasks: 1 });
+    });
+
+    await check('a long run past the call cap: folded calls count as the calls they stand for, first used first', async () => {
+        // Main's receipt folding (runtime/receipt-calls.js): past 500 calls the oldest fold into one entry per model with
+        // `calls`. The model list must read the same as the full list would: 3 calls folded are 3 calls, not 1.
+        const full = [];
+        for (let i = 0; i < 3; i++) full.push({ rung: 'allowance', provider: 'deepseek', model: 'deepseek-chat', tokens: 10, usd: 0.001, ms: 1000 });
+        for (let i = 0; i < 600; i++) full.push({ rung: 'key', provider: 'anthropic', model: 'claude-sonnet-5-5', tokens: 2, usd: 0.0001, ms: 100 });
+        const folded = [];
+        for (const c of full) noteCall(folded, { ...c });
+        assert.strictEqual(folded.length, 500, 'the list was folded');
+        const r = receiptOf(folded);
+        assert.deepStrictEqual(r.models, receiptOf(full).models);
+        assert.deepStrictEqual(r.models.map((m) => [m.id, m.calls, m.tokens]), [['deepseek-chat', 3, 30], ['claude-sonnet-5-5', 600, 1200]]);
     });
 
     await check('usage by model: each model a task used gets its own share', async () => {
