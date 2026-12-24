@@ -72,8 +72,11 @@ const quiet = { log() {}, warn() {} };
         assert.ok(Math.abs(pinEst.estimate - expected) < 1e-12, `pinned route priced at its card (${pinEst.estimate} != ${expected})`);
 
         // A person's own OpenAI key runs through OpenVibe.AI, which bills its own fee: Actor's card for its own OpenAI
-        // key is not that route's price, so the route is unknown (review of 1ac6b436).
-        const choiceEst = await pinned.estimateCall({ tier: 'smart', choice: { provider: 'openai', model: 'gpt-5.1' } });
+        // key is not that route's price, so the route is unknown (review of 1ac6b436). These routes are priced on a
+        // server that can reach AI (without it they cannot be sent at all: unreachable-route-is-unavailable, below).
+        const viaAi = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat', OV_AI_URL: 'http://ai.test', OV_OAUTH_CLIENT_SECRET: 'stand-in' }), rates: RATES, fetchImpl, log: quiet });
+        await viaAi.warm();
+        const choiceEst = await viaAi.estimateCall({ tier: 'smart', choice: { provider: 'openai', model: 'gpt-5.1' } });
         assert.strictEqual(choiceEst.provider, 'openai', 'an explicit choice provider prices that route, not the tier label');
         assert.deepStrictEqual([choiceEst.estimate, choiceEst.free], [null, false], 'an own key is never priced on Actor\'s own card');
 
@@ -84,10 +87,10 @@ const quiet = { log() {}, warn() {} };
         assert.strictEqual(freeEst.estimate, 0, 'an explicitly free self-hosted route estimates zero, never a tier default');
         assert.strictEqual(freeEst.free, true, 'a zero-card local model is known to be free');
         // The person's computer (Link) is free; a paid route is not, and a route with no card here is unknown, not $0.
-        const linkEst = await pinned.estimateCall({ tier: 'best', choice: { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        const linkEst = await viaAi.estimateCall({ tier: 'best', choice: { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
         assert.deepStrictEqual([linkEst.provider, linkEst.estimate, linkEst.free], ['link', 0, true]);
         assert.strictEqual(pinEst.free, false);
-        const ownKey = await pinned.estimateCall({ tier: 'smart', choice: { provider: 'anthropic', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        const ownKey = await viaAi.estimateCall({ tier: 'smart', choice: { provider: 'anthropic', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
         assert.deepStrictEqual([ownKey.estimate, ownKey.free], [null, false], 'an own key we hold no card for is unknown, never free');
         const compat = createModels({ config: configLib.load({ ...baseEnv, ACTOR_COMPAT_URL: 'http://compat.test/v1', ACTOR_COMPAT_MODEL: 'any-1', ACTOR_MODEL_SMART: 'compatible:any-1' }), rates: RATES, fetchImpl, log: quiet });
         await compat.warm();
@@ -150,6 +153,31 @@ const quiet = { log() {}, warn() {} };
             (e) => e.code === 'actor.budget.exceeded' && e.unpriced === true && /not known/.test(e.message));
         assert.deepStrictEqual(shape(seenRoutes[0]), ['local', null, false]);
         assert.strictEqual(calls.length, before, 'nothing was sent');
+    });
+
+    // Review of 40120cd7 (task-turns): a route this server cannot send at all is unavailable, not unpriced. A capped run
+    // that names an OpenVibe.AI model with AI not configured fails as actor.model.unavailable in AI's own words; its
+    // admission is never asked, and nothing is sent. A reachable router route stays unknown (above) and is refused.
+    await ok('unreachable-route-is-unavailable: no AI here fails as unavailable under a cap, never as an unknown price', async () => {
+        const { fetchImpl, seen: calls } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const m = createModels({ config: configLib.load(baseEnv), rates: RATES, fetchImpl, log: quiet });
+        await m.warm();
+        for (const choice of [{ model: 'openvibe/auto' }, { provider: 'openai', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: null }]) {
+            const route = await m.estimateCall({ tier: 'smart', choice });
+            assert.deepStrictEqual([route.available, route.code, route.estimate, route.free], [false, 'actor.model.unavailable', null, false], `${JSON.stringify(choice)}: unavailable, not priced`);
+            const asked = [];
+            const before = calls.length;
+            await assert.rejects(m.withChoice(choice, () => m.withAdmission((r) => { asked.push(r); return true; }, () => m.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }] }))),
+                (e) => e.code === 'actor.model.unavailable' && /OpenVibe\.AI is not configured/.test(e.message) && e.unpriced === undefined);
+            assert.deepStrictEqual(asked, [], 'no price was asked for a route that cannot be sent');
+            assert.strictEqual(calls.length, before, 'nothing was sent');
+        }
+        // A direct tier with no model says so the same way.
+        const none = createModels({ config: configLib.load({ NODE_ENV: 'test' }), rates: RATES, fetchImpl, log: quiet });
+        await none.warm();
+        const bare = await none.estimateCall({ tier: 'smart', choice: null });
+        assert.deepStrictEqual([bare.available, bare.code], [false, 'actor.model.unavailable']);
+        await assert.rejects(none.withAdmission(() => true, () => none.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }] })), (e) => e.code === 'actor.model.unavailable');
     });
 
     await ok('an answer-room retry is a call of its own: not sent when its stated price no longer fits', async () => {

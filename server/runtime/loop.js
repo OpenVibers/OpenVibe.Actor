@@ -575,6 +575,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function affordable(state, ctx, tier, choice = UNREAD) {
         if (!ctx.budgetLeft) return true;
         const route = await routeFor(ctx, tier, choice);
+        // A route the model layer says it cannot send at all (OpenVibe.AI not configured, no model for the tier) is not
+        // a price question: the call goes to models.chat, which refuses it in its own words before anything is sent
+        // (and still admits any route it would send under this run's check), so the task fails as unavailable, never as
+        // "no known price".
+        if (route && route.available === false && models && typeof models.estimateCall === 'function') return true;
         if (await admits(ctx.budgetLeft, route)) return true;
         // Refused for want of a stated price (not of money): the run says so when it stops.
         if (state) state.unpriced = statedUsd(route) == null;

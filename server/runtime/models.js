@@ -240,6 +240,8 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
     const routerModels = ai.models && typeof ai.models === 'object' ? ai.models : {};
     const routerOn = () => Boolean(ai.router) && availability(AI_PROVIDER).available;
     const routerModel = (tier) => String(routerModels[tier] || 'openvibe');
+    // What a route on OpenVibe.AI says when this server has no way to reach it (the dispatch's own words).
+    const AI_UNREACHABLE = Object.freeze({ available: false, code: 'actor.model.unavailable', reason: 'OpenVibe.AI is not configured on this server (no Network client secret)' });
     let routerClients = null;
     function routerClient() {
         if (routerClients) return routerClients;
@@ -990,7 +992,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             // it twice. Only the calls Actor makes straight to a provider, below, are Actor's to report.
             const call = null;
             args.onDelta = watchFirstToken(call, onDelta);
-            await admitRoute(priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier)));
+            await admitRoute(priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier), { viaRouter: true }));
             let r;
             try {
                 r = routerOn() && ai.exchangeRouter && !args.target && !args.latency
@@ -1133,22 +1135,30 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
      * key on that provider, not a person's key through AI, so it is never used for one. Only the person's computer
      * (link) is stated: it costs nothing. Everything else on AI is unknown until AI states a bounded price for it.
      */
-    function priceOnAi(tier, provider, model) {
+    function priceOnAi(tier, provider, model, { viaRouter = false } = {}) {
         const at = { tier, provider: provider || null, model: model || null };
+        // A route this server cannot send at all (OpenVibe.AI not configured) is unavailable, not unpriced: it is
+        // refused in those words before any price is asked, and nothing is sent either way.
+        const reachable = viaRouter ? Boolean(routerOn()) : Boolean(aiTokenClient());
+        if (!reachable) return { ...at, estimate: null, free: false, ...AI_UNREACHABLE };
         if (provider === 'link') return { ...at, estimate: 0, free: true };
         return { ...at, estimate: null, free: false };
     }
     /** The route chat() takes for this tier and choice (the same branches, in the same order), priced. */
     function routeOf({ tier, choice = null, provider = null, model = null, avoidFamily = null } = {}) {
         if (choice && choice.provider) return priceOnAi(tier, choice.provider, choice.model || null);
-        if (routerOn() || (choice && choice.model && !choice.provider)) return priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier));
+        if (routerOn() || (choice && choice.model && !choice.provider)) return priceOnAi(tier, AI_PROVIDER, (choice && choice.model) || routerModel(tier), { viaRouter: true });
         let d = null;
         try { d = provider && model && PROVIDERS.includes(provider) ? descriptor(tier, provider, model) : resolve(tier, { avoidFamily }); } catch { d = null; }
         if (!d) return { tier, provider: null, model: null, estimate: null, free: false };
+        // chat() refuses a direct route with no model before it prices it: the route says so too.
+        if (!d.available) return { ...priceRoute(tier, d.provider, d.model), available: false, code: 'actor.model.unavailable', reason: d.reason || `no model is available for the ${tier} tier` };
         return priceRoute(tier, d.provider, d.model);
     }
     /** Ask the run's admission check about one route; refused → a budget error and nothing is sent. */
     async function admitRoute(route) {
+        // A route that cannot be sent is refused as unavailable, in the words its dispatch would use; no admission asked.
+        if (route && route.available === false) throw new ModelError(route.reason, { code: route.code || 'actor.model.unavailable' });
         const admit = admissionStore.getStore();
         if (!admit) return;
         let ok = false;

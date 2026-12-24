@@ -280,7 +280,8 @@ const runArgs = (m, extra = {}) => ({
     const { AsyncLocalStorage } = require('node:async_hooks');
     const LINK = { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: null };
     const PRICEY = { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: 'pricey' };
-    const priceOf = ({ paid = 0.08, unknown = false, local = false } = {}) => (tier, choice) => {
+    const priceOf = ({ paid = 0.08, unknown = false, local = false, unreachable = false } = {}) => (tier, choice) => {
+        if (unreachable) return { tier, provider: 'openvibe-ai', model: 'openvibe', estimate: null, free: false, available: false, code: 'actor.model.unavailable', reason: 'OpenVibe.AI is not configured on this server (no Network client secret)' };
         if (choice && choice.provider === 'link') return { tier, provider: 'link', model: null, estimate: 0, free: true };
         if (local) return { tier, provider: 'local', model: 'local-1', estimate: 0, free: true };
         if (choice && choice.model === 'pricey') return { tier, provider: 'openvibe-ai', model: 'pricey', estimate: paid, free: false };
@@ -303,6 +304,8 @@ const runArgs = (m, extra = {}) => ({
             async chat(req) {
                 const choice = current();
                 const route = price(req.tier, choice);
+                // As models.chat: a route that cannot be sent is refused as unavailable before any price is asked.
+                if (route.available === false) throw Object.assign(new Error(route.reason), { code: route.code });
                 const admit = admitStore.getStore();
                 if (admit && !(await admit(route))) {
                     refused.push({ tier: req.tier, choice, route });
@@ -401,6 +404,23 @@ const runArgs = (m, extra = {}) => ({
         const m4 = make({ models: open, config: NOREFLECT });
         const out4 = await m4.loop.run(runArgs(m4, { resume: { state: savedAt('smart', false) }, budgetLeft: () => Infinity }));
         assert.strictEqual(out4.text, 'uncapped answer');
+    });
+
+    // Review of 40120cd7 (task-turns): a route the model layer cannot send is unavailable, and a capped run fails in
+    // those words; the loop's own admission must not turn it into "no known price".
+    await ok('unreachable-route-is-unavailable: a capped run on a route that cannot be sent fails as unavailable', async () => {
+        for (const [name, extra] of [
+            ['fresh', {}],
+            ['resumed', { resume: { state: savedAt('smart', false) } }],
+            ['fixed', { resume: { state: savedAt('best', true) } }],
+        ]) {
+            const models = routedModels({ price: priceOf({ unreachable: true }) });
+            const m = make({ models, config: NOREFLECT });
+            await assert.rejects(m.loop.run(runArgs(m, { budgetLeft: () => 1, ...extra })),
+                (e) => e.code === 'actor.model.unavailable' && /OpenVibe\.AI is not configured/.test(e.message) && e.unpriced !== true, `${name}: unavailable, not unpriced`);
+            assert.deepStrictEqual(models.sent, [], `${name}: nothing was sent`);
+            assert.strictEqual(m.meters.filter((c) => c > 0).length, 0, `${name}: nothing was metered`);
+        }
     });
 
     await ok('a live mean of a shared model id never makes a paid route look cheaper than its card', async () => {
