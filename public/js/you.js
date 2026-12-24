@@ -11,7 +11,37 @@
     const api = '/api/v1/me/actor';
     let controlling = false, refreshing = false, oldFrame = null, cursor = null;
     function notice(text, error) { const n = $('#ay-notice'); if (n) { n.textContent = text; n.classList.toggle('ay-error', !!error); } }
+    // An error stands by what failed (plan 55): the form it came from (the docked composer's own note line), the row of
+    // the button, the switch or the screen. The notice at the top was far from the composer and the sheets. One error at
+    // a time; the next action clears it, and the page's refresh keeps a section that shows one.
+    const SPOT = '.ay-actions,.ay-run-model-row,.ay-goal header,.ay-goal footer,.ay-check,.ay-screen';
+    function clearErrors() {
+        document.querySelectorAll('.ay-msg').forEach(m => m.remove());
+        document.querySelectorAll('[data-ay-error]').forEach(m => { m.textContent = ''; delete m.dataset.tone; m.removeAttribute('data-ay-error'); });
+        const n = $('#ay-notice'); if (n && n.classList.contains('ay-error')) notice('');
+    }
+    function fail(err, at) {
+        clearErrors();
+        const text = (err && err.message) || 'That step could not be completed. Please try again.';
+        const el = at && at.closest ? at : null, page = document.querySelector('[data-actor-page]');
+        if (!el || !page || !page.contains(el)) return notice(text, true);
+        const form = el.closest('form'), note = form && form.querySelector('[data-ovt-note]');
+        if (note) {
+            const ctx = form.__ovc && form.__ovc.ctx;
+            if (ctx && typeof ctx.note === 'function') ctx.note(text, 'error');
+            else { note.textContent = text; note.dataset.tone = 'error'; note.setAttribute('data-ay-error', ''); }
+            return;
+        }
+        const msg = document.createElement('p');
+        msg.className = 'ovk-msg ay-msg'; msg.dataset.tone = 'error'; msg.setAttribute('role', 'alert'); msg.textContent = text;
+        const bar = !form && el.closest('.ay-bar');
+        if (form) form.append(msg);
+        else if (bar) { bar.classList.remove('is-tucked'); bar.append(msg); }
+        else (el.closest(SPOT) || el.closest('button,input,select') || el).after(msg);
+        if (!bar) msg.scrollIntoView({ block: 'nearest' });
+    }
     async function request(path, body, method) {
+        clearErrors();
         const r = await fetch(api + path, { method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
         const value = await r.json();
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
@@ -26,6 +56,7 @@
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
             for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
+                if (current && current.querySelector('.ay-msg')) continue;
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
                 if (current && next) current.replaceWith(next);
@@ -33,15 +64,16 @@
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }
     }
-    const handle = fn => async ev => { try { await fn(ev); } catch (err) { notice(err.message, true); } };
+    const handle = fn => async ev => { try { await fn(ev); } catch (err) { fail(err, ev.target); } };
     // An answer can say what became of the Actor's screen (AW-02: it had already closed, or the sign-in was saved but the
     // screen closed before it was taken back) or how much of a long answer the Actor reads. The Ask leaves the page, so
-    // its note is shown here, and a page that then fails to refresh does not lose it: both are said.
-    async function answer(path, body) {
+    // its note is shown here, and a page that then fails to refresh does not lose it: both are said, by the Ask that was
+    // answered (plan 55: an error stands by what failed).
+    async function answer(path, body, at) {
         const out = await request(path, body);
         const note = out && out.answered && out.answered.note;
         try { await refresh(); }
-        catch (err) { notice((note ? note + ' ' : '') + 'Your answer was sent, but this page could not be updated: ' + err.message, true); return; }
+        catch (err) { fail(new Error((note ? note + ' ' : '') + 'Your answer was sent, but this page could not be updated: ' + err.message), at); return; }
         if (note) notice(note);
     }
     async function take() {
@@ -83,7 +115,7 @@
         if (b.dataset.action) { await request('/' + b.dataset.action, {}); await refresh(); }
         else if (b.hasAttribute('data-rename')) { const name = window.prompt('Your Actor’s name', $('.ay-name-button').textContent); if (name) { await request('', { name }, 'PATCH'); await refresh(); } }
         else if (b.dataset.jump) document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior:'smooth' });
-        else if (b.dataset.answer || b.dataset.decline) { controlling = false; await answer('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }); }
+        else if (b.dataset.answer || b.dataset.decline) { controlling = false; await answer('/asks/' + (b.dataset.answer || b.dataset.decline) + (b.dataset.decline ? '/decline' : '/answer'), { text: b.dataset.text || '' }, b); }
         else if (b.hasAttribute('data-sign-in') || b.hasAttribute('data-take')) await take();
         else if (b.hasAttribute('data-back')) { await request('/computer/back', {}); controlling = false; notice('Your Actor has the screen again.'); await refresh(); }
         else if (b.hasAttribute('data-fullscreen')) await $('.ay-screen')?.requestFullscreen();
@@ -134,7 +166,7 @@
         else if (f.getAttribute('id') === 'ay-earn') { await request('/earnings',{text:fields.get('text'),usd:Number(fields.get('usd')),confirmed:fields.get('confirmed')==='on'}); f.reset(); notice('Earnings added.'); location.reload(); }
         else if (f.getAttribute('id') === 'ay-computer-form') { const kind=fields.get('kind'); await request('',{computer:{kind,...(kind==='link'?{machine_id:fields.get('machine_id')}:{})}},'PATCH'); notice('Computer saved.'); await refresh(); }
         else if (f.getAttribute('id') === 'ay-type' && controlling) { const text=fields.get('text'); f.reset(); await input({action:'type',text}); }
-        else if (f.dataset.answerForm) await answer('/asks/' + f.dataset.answerForm + '/answer',{text:fields.get('text')});
+        else if (f.dataset.answerForm) await answer('/asks/' + f.dataset.answerForm + '/answer',{text:fields.get('text')}, f);
     }));
     document.addEventListener('click', handle(async ev => {
         if (ev.target.id !== 'ay-screen' || !controlling) return;
@@ -147,7 +179,7 @@
     document.addEventListener('wheel', ev => {
         if(ev.target.id!=='ay-screen' || !controlling) return;
         ev.preventDefault();
-        input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>notice(err.message,true));
+        input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>fail(err,ev.target));
     },{passive:false});
     const poll=setInterval(() => { if (!document.querySelector('[data-actor-page]')) return clearInterval(poll); if (!document.hidden) refresh().catch(()=>{}); },15000);
     const frames=setInterval(async () => {

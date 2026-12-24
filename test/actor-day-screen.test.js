@@ -27,10 +27,15 @@ async function until(fn) {
 // public/js/you.js in a small stand-in page: one click on an Ask's button, with fetch answering as the server would.
 async function clickAnswer(answerBody, { refreshFails = false } = {}) {
     const listeners = {};
-    const page = {};
-    const notice = { textContent: '', classList: { toggle() {} } };
+    const page = { contains: () => true };
+    const notice = { textContent: '', classList: { toggle() {}, contains: () => false } };
+    // An error stands by what failed (plan 55): it is placed after the Ask's row of buttons.
+    const shown = [];
+    const actions = { after: (el) => shown.push(el) };
     const document = {
         querySelector: (sel) => (sel === '[data-actor-page]' ? page : sel === '#ay-notice' ? notice : null),
+        querySelectorAll: () => [],
+        createElement: () => ({ dataset: {}, textContent: '', setAttribute() {}, scrollIntoView() {} }),
         addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
         getElementById: () => null, hidden: false, head: { append() {} },
     };
@@ -46,21 +51,23 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         requestAnimationFrame() {}, DOMParser: class {}, URL, FormData: class {}, console,
     });
     const button = { dataset: { answer: 'ask_1', text: 'Done' }, hasAttribute: () => false };
-    button.closest = (sel) => (sel === 'button' ? button : sel === '[data-actor-page]' ? page : null);
+    button.closest = (sel) => (sel === 'button' ? button : sel === '[data-actor-page]' ? page : sel.split(',').includes('.ay-actions') ? actions : null);
     for (const fn of listeners.click) await fn({ target: button });
     assert.ok(fetched.includes('/api/v1/me/actor/asks/ask_1/answer'), 'the answer was sent');
-    return notice.textContent;
+    return { notice: notice.textContent, error: shown.map((el) => el.dataset.tone + ': ' + el.textContent).join('\n') };
 }
 
 (async () => {
     // The page says what became of the screen: the Ask itself leaves the page once answered.
     const note = 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.';
-    assert.equal(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'closed', note } }), note, 'the closed-screen notice is shown');
-    assert.equal(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'returned' } }), '', 'a returned screen needs no notice');
-    // A page that cannot refresh after the answer still says what became of the screen, and that the answer was sent.
+    assert.deepEqual(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'closed', note } }), { notice: note, error: '' }, 'the closed-screen notice is shown');
+    assert.deepEqual(await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'returned' } }), { notice: '', error: '' }, 'a returned screen needs no notice');
+    // A page that cannot refresh after the answer still says what became of the screen, and that the answer was sent,
+    // by the Ask that was answered rather than in the top notice (plan 55).
     const kept = await clickAnswer({ id: 'ask_1', answered: { decision: 'answer', text: 'Done', screen: 'closed', note } }, { refreshFails: true });
-    assert.ok(kept.startsWith(note), 'a refresh error does not lose the notice: ' + kept);
-    assert.match(kept, /answer was sent, but this page could not be updated: Failed to fetch/);
+    assert.equal(kept.notice, '', 'the top notice stays empty');
+    assert.ok(kept.error.startsWith('error: ' + note), 'a refresh error does not lose the notice: ' + kept.error);
+    assert.match(kept.error, /answer was sent, but this page could not be updated: Failed to fetch/);
 
     const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
     try {

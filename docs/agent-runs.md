@@ -29,7 +29,9 @@ maps Actor's `tasks`/`task_events` field by field):
 - `GET /api/v1/runs` — the person's own runs, newest first (`limit`, `before`, `status`, `agent`), `{ runs, next }`.
   A run is `agents.run@1`: `id`, `owner`, `agent { id, name?, product: "actor" }`, `parent_run`, `budget` (USD and
   the timeout in seconds), `status` (`planning|running|waiting|done|failed|stopped`), `created_at`, `updated_at`,
-  `result_summary` and `cost`.
+  `result_summary`, `cost`, and `model` (`{ id, source?, name? }`: the chip's chosen model id, who pays for it —
+  `openvibe` credits, `keys` the person's own key, `machines` their computer, `plans` a signed-in plan — and the name
+  it showed, kept from the turn through follow-ups).
 - `GET /api/v1/runs/:id` — the older `agent.run@1` snapshot stays the default. A reader asks for the new shape with
   `Accept: application/vnd.openvibe.agents.run+json` (what `openvibe-sdk/agents` `runs.get` sends) or
   `?shape=agents.run@1`.
@@ -40,8 +42,9 @@ maps Actor's `tasks`/`task_events` field by field):
 
 All three are read-only and use the task routes' `actor.task.read`/`actor.task.list`; only the person's own Network
 token (or this site's session) is accepted, and anyone else — including an app's own token — gets the same 404 as a
-run that does not exist. Actor's tables are unchanged. The event log splits a tool call and its result into two
-entries; both become `kind: tool`, the call's entry has `tool_call`, the result's has `result`.
+run that does not exist. Actor's task row keeps the chip's model source and name alongside its id (migration 0092).
+The event log splits a tool call and its result into two entries; both become `kind: tool`, the call's entry has
+`tool_call`, the result's has `result`.
 
 ### Conversations (talking to your Actor from any site)
 
