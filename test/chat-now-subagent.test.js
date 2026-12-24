@@ -81,6 +81,8 @@ const stepIn = (item) => ((item || '').match(/<span class="ct-now-step">([\s\S]*
             const [li] = await strip();
             assert.strictEqual(stepIn(li), `Sub-agent: ${title}`);
             assert.ok(!li.includes('42 dollars'), 'never a tool\'s output');
+            // Main's cost (plan 247) stays on the same row, after the sub-agent's step.
+            assert.match(li, /<span class="ct-now-step">Sub-agent: [^<]*<\/span>\s*<span class="ct-now-cost">\$[\d.]+<span class="ct-now-of"> of \$[\d.]+<\/span><\/span>/, li);
             const page = (await t.get('/chat', { as: kim })).text;
             assert.ok(page.includes(`<span class="ct-now-step">Sub-agent: ${title}</span>`), 'the page\'s first paint says the same');
         });

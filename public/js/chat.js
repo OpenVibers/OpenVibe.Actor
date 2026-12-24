@@ -559,16 +559,34 @@
         }
         // The "Now" strip (the Console's Now card, in the chat): refreshed from GET /chat/now while something runs.
         var nowTimer = 0;
+        // Two reads can be in flight (the timer and a step): an answer that comes back after a newer one was painted is
+        // older, and is dropped, so the strip's cost and step never step back.
+        var nowAsked = 0, nowShown = 0;
+        // The strip's height, for the scroll margin that keeps a turn or a run card's step brought into view below it.
+        var nowSize = null;
+        function measureNow() {
+            if (!chat.isConnected) { if (nowSize) nowSize.disconnect(); return; }
+            var box = chat.querySelector('[data-ct-now]');
+            chat.style.setProperty('--ct-now-h', (box && !box.hidden ? box.offsetHeight : 0) + 'px');
+        }
+        measureNow();
+        // A turn or a rotated phone can wrap the strip's rows: the column it sits in is watched, not the strip, which a
+        // refresh replaces.
+        if (window.ResizeObserver) { nowSize = new ResizeObserver(measureNow); nowSize.observe(chat.querySelector('.ovt-main') || chat); }
         function paintNow() {
+            var asked = ++nowAsked;
             return fetch('/chat/now', { credentials: 'same-origin' })
                 .then(function (r) { return r.ok ? r.text() : null; })
                 .then(function (h) {
-                    if (h == null) return;
+                    if (h == null || asked < nowShown) return;
                     var box = chat.querySelector('[data-ct-now]');
                     if (!box) return;
                     var tmp = document.createElement('div'); tmp.innerHTML = h;
                     var fresh = tmp.firstElementChild;
-                    if (fresh) box.replaceWith(fresh);
+                    if (!fresh) return;
+                    nowShown = asked;
+                    box.replaceWith(fresh);
+                    measureNow();
                 })
                 .catch(function () {});
         }
