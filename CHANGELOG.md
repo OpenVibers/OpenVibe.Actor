@@ -1,6 +1,20 @@
 # Changelog
 
 
+## Unreleased — what you told your Actor, in the order it reads it (plan 55)
+
+- **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
+  numbered in the order its next step reads it, each with a Remove button (`DELETE /api/v1/me/actor/messages/:id`).
+  Only an unread message can be removed: one a run has read answers 409 `actor.day.message_read`, a second press or
+  someone else's id 404. A message removed while a run is starting never reaches it (the start locks and re-checks
+  the messages it read, and tries again on the next tick). Test: `test/actor-you-queue.test.js`.
+- **Read stays read:** a message now records when a run read it (`read_at`, migration 0094). "Read" was only its task,
+  and pruning a task after 30 days cleared that, so a message read a month ago came back as waiting, removable and fed
+  to the next run again. More than 50 waiting: the count is all of them and the rest are named, none of them is shown
+  as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
+  it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
+  `test/actor-you-queue-chrome.test.js`.
+
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
 - **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has
@@ -20,7 +34,8 @@
   commit id alone still moves it between 18.0 and 18.1, so the HTML brotli budget is 18.5 (was 18).
 - **First page load:** a fresh test server minifies each shared file on its first request, so the first `/you` takes
   5 to 13 s. `test/actor-you-errors-chrome.test.js` and `test/actor-page-chrome.test.js` give a page load 30 s; each
-  step still has 10 s.
+  step still has 10 s. `test/chat-canvas-scroll-chrome.test.js` met the same cold start on its first `/chat` (its events
+  request came 15 to 17 s in, against 8.5 s): page loads and that first events response have 30 s, each step 8.5 s.
 
 ## Unreleased — reopen a closed desk view (plan 129, undo close)
 
@@ -37,10 +52,6 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
-- **Test, cold first page:** `test/chat-canvas-scroll-chrome.test.js` waited 8.5 s for the first chat page's events
-  answer, but a fresh server minifies each shared file on its first request (16 to 18 s on one CPU, about 1.5 s
-  after), so its first pass failed in CI on this and other branches. The page load and that answer now get 30 s, as in
-  #981; each step still has 8.5 s.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 

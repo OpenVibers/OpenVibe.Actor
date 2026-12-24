@@ -23,7 +23,6 @@ const DESKTOP = 'aside.cc-canvas-wide';
 const PHONE = '.cc-canvas-phone .cc-canvas-body';
 const REPLAY = '.ct-replay-steps';
 const DESK = '.ct-viewer-side';
-const LOAD_MS = 30000;   // a page load, as Playwright's default (see #981)
 const fixtureBlocks = ({ label, items }) => [
     { type: 'heading', text: label },
     { type: 'text', text: 'A local fixture for the ordinary Canvas renderer.' },
@@ -203,9 +202,10 @@ async function scroll(page, selector, phone) {
                 await context.addCookies([{ name, value, url: t.base }, { name: 'ov_theme_id', value: preset.id, url: t.base }]);
                 const page = await context.newPage();
                 page.setDefaultTimeout(8500);
-                // The first page on a fresh server minifies each shared file on its first request (16 to 18 s on one
-                // CPU here, about 1.5 s after): the page load and its first events answer get 30 s, each step 8.5 s.
-                page.setDefaultNavigationTimeout(LOAD_MS);
+                // A fresh server minifies each shared file on its first request (openvibe-shared/serve, once per release),
+                // so the first /chat here took 15 to 17 s before its events request (the same cold start as #981's /you).
+                // Page loads, and the first page's events, have 30 s; every step after them keeps 8.5 s.
+                page.setDefaultNavigationTimeout(30000);
                 const errors = [];
                 const themeAsset = [];
                 const themeLoader = url => new URL(url).pathname === '/shared/theme-loader.js';
@@ -220,7 +220,7 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Mounted ' + width + ' ' + theme + ' ...\n');
                 const [initial] = await Promise.all([
                     page.goto(t.base + '/chat/' + root, { waitUntil: 'domcontentloaded' }),
-                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: LOAD_MS }),
+                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: 30000 }),
                 ]);
                 assert.equal(initial.status(), 200);
                 await painted('Canvas');
