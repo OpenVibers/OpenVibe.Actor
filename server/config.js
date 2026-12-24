@@ -112,6 +112,9 @@ function load(env = process.env) {
             baseUrl: trim(env.EXPERT_BASE_URL || 'https://openvibe.expert'),
             clientId: env.EXPERT_OAUTH_CLIENT_ID || 'expert',
             clientSecret: env.EXPERT_OAUTH_CLIENT_SECRET || '',
+            // An Expert's page shows `openvibe-agent run bp_…@N` for the version on it (plan 254). Off until the SDK
+            // that runs a version by its address is released and pinned here: until then the command would fail.
+            runCommand: env.ACTOR_EXPERT_RUN_COMMAND === '1',
         },
 
         // OpenVibe.AI (plan L55 C3): the model gateway a person's own keys live in, and — with the router on — the
