@@ -27,6 +27,8 @@ const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null 
 // A price is a number of dollars from 0 up; anything else (a negative, a word) is no price, never a cheaper one.
 const priceNum = (v) => { const n = num(v); return n != null && n >= 0 ? n : null; };
 const usable = (o) => o && o.status !== 'down' && o.status !== 'retired';
+// What one turn of TOKENS costs at PRICE (dollars a million): the weight every offer is ranked by.
+const turnCost = (price) => priceNum(price.in) * TOKENS.tokensIn + priceNum(price.out) * TOKENS.tokensOut;
 
 /** Exchange's catalog as the Dispatcher's choices: each chat model's cheapest priced offer on credits, and the allowance where a free offer serves it. */
 function choicesOf(catalog) {
@@ -40,8 +42,10 @@ function choicesOf(catalog) {
         const caps = Object.entries(m.capabilities || {}).filter(([, on]) => on === true).map(([k]) => k);
         const base = { id, name: String(m.name || id), family: String(m.family || id.split('/')[0]), tier: 'medium', caps, context: num(m.context) || 0, available: true };
         const offers = (Array.isArray(m.offers) ? m.offers : []).filter(usable);
+        // Cheapest for the run it prices: weighted by the tokens in and out of a turn (TOKENS), as runUsd counts them, so
+        // an offer dear on output is not picked over one that costs less for the run because its two prices sum lower.
         const priced = offers.filter((o) => o.price && priceNum(o.price.in) != null && priceNum(o.price.out) != null)
-            .sort((a, b) => (priceNum(a.price.in) + priceNum(a.price.out)) - (priceNum(b.price.in) + priceNum(b.price.out)));
+            .sort((a, b) => turnCost(a.price) - turnCost(b.price));
         if (priced[0]) out.push({ ...base, rung: 'credits', price: { in: priceNum(priced[0].price.in), out: priceNum(priced[0].price.out) } });
         if (offers.some((o) => o.free_tier === true)) out.push({ ...base, rung: 'allowance', price: { in: 0, out: 0 } });
     }
