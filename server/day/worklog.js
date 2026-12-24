@@ -13,6 +13,7 @@
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const TEAM = /^[A-Za-z0-9._-]{1,80}$/;
 const ID = /^wl_[0-9A-HJKMNP-TV-Z]{26}$/;
+const KEY = /^[A-Za-z0-9._:-]{8,128}$/; // the same shape runs-api accepts
 
 function createWorklog(ctx) {
     const s = ctx.s;
@@ -27,12 +28,18 @@ function createWorklog(ctx) {
         return text.trim();
     }
 
-    // seq is the internal ordering column: it never leaves the module (responses and cursors carry ids).
-    const pub = (row) => { if (!row) return row; const { seq, ...rest } = row; return rest; };
+    // seq is the internal ordering column: it never leaves the module (responses and cursors carry ids),
+    // and neither does the caller's idempotency key.
+    const pub = (row) => { if (!row) return row; const { seq, idem_key, ...rest } = row; return rest; };
 
-    async function append(owner, { team_id, agent_id = null, text } = {}) {
+    // An idempotency key makes a retry safe: the log is append-only, so a second line from a double click or
+    // a resent request could never be removed. The same key from the same owner answers with the line it
+    // already wrote; the same key naming a different line is a 409, never a silent replay of the wrong one.
+    async function append(owner, { team_id, agent_id = null, text, idempotency_key = null } = {}) {
         const teamId = teamOf(team_id);
         const body = textOf(text);
+        const key = idempotency_key == null || idempotency_key === '' ? null : idempotency_key;
+        if (key != null && (typeof key !== 'string' || !KEY.test(key))) fail('An idempotency key is 8-128 letters, numbers, dots, colons, dashes or underscores.');
         let kind = 'person';
         if (agent_id != null) {
             const agent = await s.db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2', [agent_id, owner]);
@@ -43,10 +50,15 @@ function createWorklog(ctx) {
             id: s.newId('wl'), owner, team_id: teamId, agent_id: agent_id || null, author_kind: kind,
             text: body, state: 'open', resolution: null, created_at: s.iso(), settled_at: null,
         };
-        await s.db.query(
-            'INSERT INTO actor_work_log (id, owner, team_id, agent_id, author_kind, text, state, resolution, created_at, settled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
-            [row.id, row.owner, row.team_id, row.agent_id, row.author_kind, row.text, row.state, row.resolution, row.created_at, row.settled_at]);
-        return pub(row);
+        const [made] = await s.db.many(
+            'INSERT INTO actor_work_log (id, owner, team_id, agent_id, author_kind, text, state, resolution, created_at, settled_at, idem_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (owner, idem_key) WHERE idem_key IS NOT NULL DO NOTHING RETURNING id',
+            [row.id, row.owner, row.team_id, row.agent_id, row.author_kind, row.text, row.state, row.resolution, row.created_at, row.settled_at, key]);
+        if (made) return pub(row);
+        const had = await s.db.maybe('SELECT * FROM actor_work_log WHERE owner = $1 AND idem_key = $2', [owner, key]);
+        if (!had || had.team_id !== row.team_id || had.text !== row.text || (had.agent_id || null) !== row.agent_id) {
+            fail('That idempotency key was already used for another line.', 409);
+        }
+        return pub(had);
     }
 
     // Newest first, paged by an entry-id cursor (resolved to its seq inside this owner+team scope —

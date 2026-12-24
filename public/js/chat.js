@@ -550,9 +550,30 @@
                 })
                 .catch(function () {});
         }
+        // The "Now" strip (the Console's Now card, in the chat) and the Waiting queue: refreshed from GET /chat/now and
+        // GET /chat/waiting by js/chat-panels.js, which keeps focus and scroll, and drops an answer that comes back after a
+        // newer one was painted (two reads can be in flight: the timer and a step), so the cost and step never step back.
         var nowTimer = 0, waitingTimer = 0;
-        function paintNow() { if (window.ActorChatPanels) return window.ActorChatPanels.refresh(chat, 'now'); }
-        function paintWaiting() { if (window.ActorChatPanels) return window.ActorChatPanels.refresh(chat, 'queue'); }
+        // The height of the slot the strip sits in, for the scroll margin that keeps a turn or a run card's step brought
+        // into view below it.
+        var nowSize = null;
+        function measureNow() {
+            if (!chat.isConnected) { if (nowSize) nowSize.disconnect(); return; }
+            var box = chat.querySelector('[data-ct-panels]') || chat.querySelector('[data-ct-now]');
+            chat.style.setProperty('--ct-now-h', (box && !box.hidden ? box.offsetHeight : 0) + 'px');
+        }
+        measureNow();
+        // A turn or a rotated phone can wrap the strip's rows: the column it sits in and the slot are watched, not the
+        // strips, which a refresh replaces.
+        if (window.ResizeObserver) {
+            nowSize = new ResizeObserver(measureNow);
+            nowSize.observe(chat.querySelector('.ovt-main') || chat);
+            var slot = chat.querySelector('[data-ct-panels]');
+            if (slot) nowSize.observe(slot);
+        }
+        function painted(p) { return p ? p.then(measureNow) : p; }
+        function paintNow() { if (window.ActorChatPanels) return painted(window.ActorChatPanels.refresh(chat, 'now')); }
+        function paintWaiting() { if (window.ActorChatPanels) return painted(window.ActorChatPanels.refresh(chat, 'queue')); }
         function refreshNow() { if (nowTimer) return; nowTimer = setTimeout(function () { nowTimer = 0; paintNow(); }, 350); }
         function refreshWaiting() { if (waitingTimer) return; waitingTimer = setTimeout(function () { waitingTimer = 0; paintWaiting(); }, 350); }
         setInterval(function () {

@@ -1,6 +1,35 @@
 # Changelog
 
 
+## Unreleased — the chat's Now strip says what a run has cost (plan 247)
+
+- **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has
+  cost of its own budget ("$0.0042 of $0.50"), between its title and its state, beside Stop; a phone keeps the spent
+  part on the one line. A run not metered yet reads $0. Its refresh drops an answer that comes back after a newer one
+  was shown, so the cost and step never step back.
+- **Steps below the strip:** a turn, the run card or one of its steps brought into view lands below the head and the
+  strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
+  headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
+
+## Unreleased — main is green again: the home's size budget and the /you browser tests
+
+- **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
+  followed production (17.5 KB brotli when it did not answer in a second, 18.0 when it did) and failed main with no
+  change here. It now serves a recorded copy of the catalog (`test/fixtures/tools/openvibe-tools-catalog.json`, the
+  34 tools of 2026-12-24) and measures the page as `https://openvibe.actor` names itself, not a random port. The page's
+  commit id alone still moves it between 18.0 and 18.1, so the HTML brotli budget is 18.5 (was 18).
+- **First page load:** a fresh test server minifies each shared file on its first request, so the first `/you` takes
+  5 to 13 s. `test/actor-you-errors-chrome.test.js` and `test/actor-page-chrome.test.js` give a page load 30 s; each
+  step still has 10 s.
+
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
