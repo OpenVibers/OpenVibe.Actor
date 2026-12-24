@@ -135,9 +135,13 @@ function createPageData(ctx, day) {
             : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');
         const busy = a.active_task;
         // Its next_due_at is the time of the ask, after every goal asked for before it (a millisecond on when they share
-        // one), so pick's order is the order they were asked in, never the order of their ids.
-        const last = (await day.goals(owner)).filter((g) => g.do_now && g.id !== goal.id).reduce((n, g) => Math.max(n, Date.parse(g.next_due_at) + 1), 0);
-        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, new Date(Math.max(s.now(), last)).toISOString()]);
+        // one), so pick's order is the order they were asked in, never the order of their ids. A goal already asked for
+        // keeps its place: pressing "Do it now" on the Next goal never puts it behind the ones asked for after it. Only
+        // the enabled queue counts, so a goal switched off never lends a later ask its own due time.
+        if (!goal.do_now) {
+            const last = (await day.goals(owner)).filter((g) => g.enabled && g.do_now && g.id !== goal.id).reduce((n, g) => Math.max(n, Date.parse(g.next_due_at) + 1), 0);
+            await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, new Date(Math.max(s.now(), last)).toISOString()]);
+        }
         // This person's Actor starts here and now; the answer is what happened, never a guess about the next check.
         const out = await day.startNow(owner);
         const after = await day.now(owner);
@@ -151,12 +155,13 @@ function createPageData(ctx, day) {
             const ahead = asked.slice(0, Math.max(0, asked.findIndex((g) => g.id === goal.id)));
             return { ...after, do_now: { goal: goal.id, started: false, ahead: ahead.map((g) => g.id), notice: queuedNotice(ahead) } };
         }
-        // Idle and it did not start: nothing is left queued, and the reason is said.
-        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [goal.id, goal.next_due_at]);
+        // Idle and it did not start: this press leaves nothing queued (a goal asked for before keeps the place it had),
+        // and the reason is said.
+        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=$3 WHERE id=$1', [goal.id, goal.next_due_at, Boolean(goal.do_now)]);
         const fresh = await day.get(owner);
         const limit = fresh.enabled && limitReason(fresh.caps, await day.room(fresh));
         if (limit) fail(limit, 409, 'actor.day.limit_reached');
-        fail('It could not start this goal now' + (out.detail ? ': ' + String(out.detail).replace(/\.?$/, '.') : '.') + ' Nothing is queued; try again in a moment.', 409, 'actor.day.not_started');
+        fail('It could not start this goal now' + (out.detail ? ': ' + String(out.detail).replace(/\.?$/, '.') : '.') + (goal.do_now ? ' It keeps its place in the queue; try again in a moment.' : ' Nothing is queued; try again in a moment.'), 409, 'actor.day.not_started');
     }
     async function earn(owner, body) {
         const a = await day.ensure(owner);

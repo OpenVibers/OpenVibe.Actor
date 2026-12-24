@@ -123,15 +123,19 @@ function createDay(ctx) {
             if (!choices.some(m => m.id === v.brain_override && m.availability !== 'unavailable' && (a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))))) fail('Choose an available model.');
         }
 
+        // A goal asked for with "Do it now" stays queued through an edit of its words or budget, but leaves the queue when
+        // it is switched off or on, or given a new due time: its next_due_at is then a schedule, not its place in the
+        // queue, and a later ask must never be put behind it.
+        const doNow = Boolean(old && old.do_now && old.enabled && v.enabled && !Object.prototype.hasOwnProperty.call(body, 'next_due_at'));
         return s.tx(async () => {
             const current = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [a.id]);
             const active = current.active_task ? await run(current.active_task) : null;
             if (active && active.goal_id === id && Object.keys(body).some(k => k !== 'brain_override')) fail('Pause your Actor before changing its active goal.', 409);
-            const saved = await s.db.maybe(`INSERT INTO actor_day_goals (id,actor_id,owner,text,lane,budget,asks_before,enabled,every_minutes,next_due_at,created_at,updated_at)
-            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$11)
+            const saved = await s.db.maybe(`INSERT INTO actor_day_goals (id,actor_id,owner,text,lane,budget,asks_before,enabled,every_minutes,next_due_at,created_at,updated_at,do_now)
+            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$11,$12)
             ON CONFLICT (id) DO UPDATE SET text=EXCLUDED.text,lane=EXCLUDED.lane,budget=EXCLUDED.budget,asks_before=EXCLUDED.asks_before,
-                enabled=EXCLUDED.enabled,every_minutes=EXCLUDED.every_minutes,next_due_at=EXCLUDED.next_due_at,updated_at=EXCLUDED.updated_at RETURNING *`,
-        [id || s.newId('agl'), a.id, owner, v.text.trim(), v.lane, JSON.stringify(v.budget), JSON.stringify(v.asks_before), v.enabled, v.every_minutes, date(Date.parse(v.next_due_at)), old ? old.created_at : s.iso()]);
+                enabled=EXCLUDED.enabled,every_minutes=EXCLUDED.every_minutes,next_due_at=EXCLUDED.next_due_at,updated_at=EXCLUDED.updated_at,do_now=EXCLUDED.do_now RETURNING *`,
+        [id || s.newId('agl'), a.id, owner, v.text.trim(), v.lane, JSON.stringify(v.budget), JSON.stringify(v.asks_before), v.enabled, v.every_minutes, date(Date.parse(v.next_due_at)), old ? old.created_at : s.iso(), doNow]);
             return s.db.maybe('UPDATE actor_day_goals SET schedule=$2::jsonb,brain_override=$3 WHERE id=$1 RETURNING *', [saved.id, JSON.stringify(v.schedule || null), v.brain_override || null]);
         });
     }

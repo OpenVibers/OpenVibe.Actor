@@ -520,6 +520,66 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
                 await api(u, '/pause', {});
             }
         });
+        // Review of ea3050f0, point 3: B then C queued while A runs; A finishes before the next tick. /you names B as
+        // Next, and the page's bare "Do it now" starts B, keeping its place ahead of C (it was moved behind C before).
+        await check('do-now-keeps-place', async () => {
+            const lea = t.network.addUser('lea');
+            const owner = 'user:' + lea.subject;
+            assert.equal((await api(lea, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+            const goal = async (text) => (await api(lea, '/goals', { text, lane: 'brief_me', every_minutes: 1440 })).json();
+            const a = await goal('Brief me on kites'), b = await goal('Brief me on wind'), c = await goal('Brief me on string');
+            assert.equal((await api(lea, '/resume', {})).status, 200);
+            assert.equal((await api(lea, '/do-now', { goal: a.id })).json().do_now.started, true);
+            assert.deepEqual((await api(lea, '/do-now', { goal: b.id })).json().do_now.ahead, []);
+            clock += 1000;
+            assert.deepEqual((await api(lea, '/do-now', { goal: c.id })).json().do_now.ahead, [b.id]);
+            const id = (await t.ctx.day.get(owner)).active_task;
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            assert.equal((await api(lea)).json().now.next.goal, b.id, '/you shows B as Next');
+            const bare = await api(lea, '/do-now', {});
+            assert.deepEqual([bare.status, bare.json().do_now.goal, bare.json().do_now.started], [200, b.id, true], bare.text);
+            assert.equal((await t.ctx.day.run(bare.json().active_task)).goal_id, b.id, 'B starts, not C');
+            assert.equal((await api(lea)).json().now.next.goal, c.id, 'and C is still queued next');
+            await tasks.updateTask(t.ctx.s, bare.json().active_task, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, bare.json().active_task));
+            await api(lea, '/pause', {});
+        });
+        // Point 4: B queued while A runs, then switched off and moved to tomorrow. B leaves the queue, so C asked for now
+        // is told it comes next and starts when A finishes, not tomorrow after B's due time.
+        await check('do-now-disabled-ahead', async () => {
+            const max = t.network.addUser('max');
+            const owner = 'user:' + max.subject;
+            assert.equal((await api(max, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+            const goal = async (text) => (await api(max, '/goals', { text, lane: 'brief_me', every_minutes: 1440 })).json();
+            const a = await goal('Brief me on bees'), b = await goal('Brief me on honey'), c = await goal('Brief me on hives');
+            assert.equal((await api(max, '/resume', {})).status, 200);
+            assert.equal((await api(max, '/do-now', { goal: a.id })).json().do_now.started, true);
+            assert.deepEqual((await api(max, '/do-now', { goal: b.id })).json().do_now.ahead, []);
+            const tomorrow = new Date(clock + 86400000).toISOString();
+            const off = await api(max, '/goals/' + b.id, { enabled: false, next_due_at: tomorrow }, 'PATCH');
+            assert.equal(off.status, 200, off.text);
+            assert.equal(off.json().do_now, false, 'a goal switched off leaves the Do it now queue');
+            // Switched back on with no new due time: it stays out of the queue too, its schedule says when it runs.
+            assert.equal((await api(max, '/goals/' + b.id, { enabled: true }, 'PATCH')).json().do_now, false);
+            assert.equal((await api(max, '/goals/' + b.id, { enabled: false }, 'PATCH')).status, 200);
+            clock += 1000;
+            const qc = (await api(max, '/do-now', { goal: c.id })).json().do_now;
+            assert.deepEqual([qc.started, qc.ahead], [false, []]);
+            assert.match(qc.notice, /^Queued: it starts this goal when the assignment it is on now finishes/);
+            const queued = (await t.ctx.day.goals(owner)).find((g) => g.id === c.id);
+            assert.ok(Date.parse(queued.next_due_at) <= clock, 'C is due now, not after B’s tomorrow: ' + new Date(queued.next_due_at).toISOString());
+            const id = (await t.ctx.day.get(owner)).active_task;
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            clock += 2 * 60000;
+            const [next] = await t.ctx.day.tick();
+            assert.ok(next, 'the scheduler starts C today, limits permitting');
+            assert.equal((await t.ctx.day.run(next)).goal_id, c.id);
+            await tasks.updateTask(t.ctx.s, next, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, next));
+            await api(max, '/pause', {});
+        });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
