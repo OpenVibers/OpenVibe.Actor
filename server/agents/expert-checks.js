@@ -148,4 +148,18 @@ async function scoreOf(s, id, version) {
     };
 }
 
-module.exports = { run, scoreOf, gradesOf, galleryGrades, checkOne, LEVELS };
+/** How long a gallery answer whose grades could not be read may be kept, by Actor and by any cache after it. */
+const UNREAD_KEEP_MS = 15_000;
+
+/**
+ * The Cache-Control of a public gallery answer (the list, one Expert, the /experts page) given its grades' state: a
+ * minute when they were read or are off; when they are 'unread', at most 15 s, and only what is left of Actor's own
+ * 15 s (`leftMs`, when the answer is a kept copy), so the grades come back soon and no cache holds the miss longer.
+ */
+function galleryCache(state, leftMs = UNREAD_KEEP_MS) {
+    if (state !== 'unread') return 'public, max-age=60';
+    const left = Math.min(UNREAD_KEEP_MS, Number.isFinite(leftMs) ? leftMs : 0);
+    return `public, max-age=${Math.max(0, Math.floor(left / 1000))}`;
+}
+
+module.exports = { run, scoreOf, gradesOf, galleryGrades, galleryCache, UNREAD_KEEP_MS, checkOne, LEVELS };

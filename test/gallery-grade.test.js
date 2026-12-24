@@ -3,7 +3,8 @@
  * Each gallery card carries the measured grade of the version it names (plan 254; ACTOR_EXPERT_GRADES=1): the /experts
  * cards and GET /api/v1/gallery (the list Design's gallery reads). Off by default: no grade and nothing read. A newer
  * version without a check shows no grade, never the older one's. A grade read that fails says 'unread', the list keeps
- * serving, and that list is kept 15 s, not a minute. A version's check is written all at once or not at all.
+ * serving, and that list is kept 15 s, not a minute, by Actor and (Cache-Control) by any cache after it. A version's
+ * check is written all at once or not at all.
  *   node test/gallery-grade.test.js
  */
 const assert = require('assert');
@@ -116,6 +117,41 @@ Date.now = () => realNow() + shift;
             const again = await apiCard(DEBT);
             assert.strictEqual(again.body.grades, 'ok');
             assert.strictEqual(again.card.grade.mean, 5, 'read again after 15 s, not a minute');
+        });
+
+        await check('unread-cache-header: an answer whose grades could not be read is cached 15 s at most, never a minute', async () => {
+            const maxAge = (r) => {
+                const cc = String(r.headers.get('cache-control') || '');
+                const m = /max-age=(\d+)/.exec(cc);
+                assert.ok(m, `a max-age in "${cc}"`);
+                return Number(m[1]);
+            };
+            shift += 61_000;
+            gradeFails = true;
+            try {
+                const list = await t.get('/api/v1/gallery');
+                assert.strictEqual(list.json().grades, 'unread');
+                assert.strictEqual(list.headers.get('cache-control'), 'public, max-age=15', 'the fresh unread list: 15 s');
+                shift += 10_000;
+                const kept = await t.get('/api/v1/gallery');
+                assert.strictEqual(kept.json().grades, 'unread', 'the kept copy');
+                assert.ok(maxAge(kept) <= 5, `the kept copy is cached only what is left of its 15 s, not ${maxAge(kept)} s`);
+                const one = await t.get(`/api/v1/gallery/${DEBT}`);
+                assert.strictEqual(one.json().grades, 'unread');
+                assert.strictEqual(one.headers.get('cache-control'), 'public, max-age=15', 'one Expert, unread: 15 s');
+                const page = await t.get('/experts');
+                assert.strictEqual(page.status, 200);
+                assert.ok(maxAge(page) <= 15, `the /experts page, unread, is cached ${maxAge(page)} s`);
+            } finally {
+                gradeFails = false;
+            }
+            shift += 6_000;
+            const back = await t.get('/api/v1/gallery');
+            assert.strictEqual(back.json().grades, 'ok');
+            assert.strictEqual(back.headers.get('cache-control'), 'public, max-age=60', 'read grades keep their minute');
+            const oneBack = await t.get(`/api/v1/gallery/${DEBT}`);
+            assert.strictEqual(oneBack.headers.get('cache-control'), 'public, max-age=60');
+            assert.strictEqual(maxAge(await t.get('/experts')), 60);
         });
 
         await check('a check for version 2 shows on its card once written', async () => {
