@@ -61,6 +61,19 @@
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
 
+## Unreleased — raise a stopped daily limit for today (plan 250)
+
+- **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
+  the first Ask on `/you` says which limit stopped it and offers one button to raise that limit for today (once more
+  the saved amount, up to $1000 or 1440 minutes), or Not now. The saved limit never changes; a new UTC day or a change
+  to the saved limits ends the raise. No Ask when the account allowance, a goal's budget or the schedule is what stops
+  it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0096_actor_limit_today.sql` (expand).
+  An answer names the UTC day of its Ask and the Actor it was shown for, and holds for that day and that Actor only; the raise is offered only when it alone would
+  start a goal (not when the other limit, the day's task count or the operator's ceiling is used up), and it is kept
+  only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
+  (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
+  one. Test: `test/actor-day-limit-ask.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
