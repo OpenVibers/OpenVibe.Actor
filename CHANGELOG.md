@@ -8,12 +8,20 @@
   Only an unread message can be removed: one a run has read answers 409 `actor.day.message_read`, a second press or
   someone else's id 404. A message removed while a run is starting never reaches it (the start locks and re-checks
   the messages it read, and tries again on the next tick). Test: `test/actor-you-queue.test.js`.
-- **Read stays read:** a message now records when a run read it (`read_at`, migration 0092). "Read" was only its task,
+- **Read stays read:** a message now records when a run read it (`read_at`, migration 0094). "Read" was only its task,
   and pruning a task after 30 days cleared that, so a message read a month ago came back as waiting, removable and fed
   to the next run again. More than 50 waiting: the count is all of them and the rest are named, none of them is shown
   as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
+
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
