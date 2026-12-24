@@ -194,20 +194,25 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-now { position: sticky; top: calc(var(--ovt-top, 56px) + 52px); z-index: 18; margin: 0; padding: 6px 16px; background: var(--bg-primary, #0a0f1c); }
 .ct-now[hidden] { display: none; }
 .ct-now-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.ct-now-item { display: grid; grid-template-columns: auto minmax(0, .9fr) minmax(0, 1.1fr) auto auto; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--accent, #f97316) 4%, var(--bg-card, #131c2e)); }
+.ct-now-item { display: grid; grid-template-columns: auto minmax(0, .9fr) minmax(0, 1.1fr) auto auto auto; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--accent, #f97316) 4%, var(--bg-card, #131c2e)); }
 .ct-now-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, #f97316); animation: ct-breathe 1.4s ease-in-out infinite; }
 .ct-now-task { display: flex; align-items: center; min-width: 0; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; }
 .ct-now-task b { font-weight: 650; }
 .ct-now-step { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
+.ct-now-cost { white-space: nowrap; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .ct-now-state { flex: none; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #f97316) 14%, transparent); color: var(--accent, #f97316); font-size: 12px; font-weight: 700; white-space: nowrap; }
 .ct-now-stop { margin: 0; }
 .ct-now-stop button { min-width: 60px; min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 650; cursor: pointer; }
 .ct-now-stop button:hover, .ct-now-stop button:focus-visible { border-color: var(--accent, #f97316); }
 @media (max-width: 720px) {
   .ct-now { padding: 6px 10px; }
-  .ct-now-item { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px; }
-  .ct-now-step { display: none; }
+  .ct-now-item { grid-template-columns: auto minmax(0, 1fr) auto auto auto; gap: 6px; }
+  .ct-now-step, .ct-now-of { display: none; }
 }
+/* What the strip covers (plan 247): a turn, or a step of the run card, brought into view (a jump, a focus, the thread
+   following the work) lands below the head and the strip, not under them. js/chat.js keeps --ct-now-h at the strip's
+   height (0 while nothing runs); one row of it until the script has measured. */
+.chat .ovt-turn, .chat .ct-run, .chat .ct-run-steps > li { scroll-margin-top: calc(var(--ovt-top, 56px) + 52px + var(--ct-now-h, 56px) + 8px); }
 
 /* ── A running task in the conversation is a card, not a separate panel: title, state, the last steps and Stop. The
    shared thread's card and button look; js/chat.js refreshes it in place. */
