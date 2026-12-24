@@ -45,6 +45,7 @@ const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
+const { stepRecorder, reportText } = require('./subagent');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
 const MAX_ANSWER_TOKENS = 5000;
@@ -681,7 +682,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const skippedArgs = eventArgs(p.name, p.args);
                 await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: skippedArgs, input: summarize(skippedArgs) });
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ error: p.skipped, tool: p.name }) });
-                await ctx.emit({ step: 'tool_result', tool: p.name, text: p.skipped, is_error: true });
+                await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, text: p.skipped, is_error: true });
                 errorResults += 1;
                 continue;
             }
@@ -697,7 +698,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const report = out.error ? { error: out.error } : { sub_agent: true, goal: out.goal, answer: out.answer, evidence: out.evidence };
                 state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify(report) });
                 noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: 'read', outcome: out.error ? 'error' : 'done' });
-                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, text: out.error || clip(`Sub-agent: ${out.calls} step${out.calls === 1 ? '' : 's'}, ${out.evidence.length} finding${out.evidence.length === 1 ? '' : 's'}. ${out.answer}`, 600), is_error: out.error ? true : undefined });
+                // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
+                // The result names its call (call_id, private detail like the call's own): two sub-agents given the same
+                // goal each settle their own row, whatever order they finish in.
+                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -722,8 +726,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         state.acting = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize({}) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: s.why, is_error: true });
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: s.skipped.id, input: summarize({}) });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: s.skipped.id, text: s.why, is_error: true });
             state.messages.push({ role: 'tool', tool_call_id: s.skipped.id, content: JSON.stringify({ error: s.why }) });
             errorResults += 1;
         }
@@ -994,13 +998,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
         const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
         let spent = 0;
+        const did = stepRecorder({ clean: redactText });
         const cctx = {
             ...ctx,
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
             meter: async (usd) => { spent += Number(usd) || 0; await ctx.meter(usd); },
             budgetLeft: () => Math.min(ctx.budgetLeft ? ctx.budgetLeft() : Infinity, slice - spent),
-            // A child's steps are its parent's one `delegate` step on the page; the report says what it did.
-            emit: async () => {},
+            // A child's steps are its parent's one `delegate` step on the page; its result lists each one in words (sub_steps).
+            emit: did.emit,
         };
         const child = {
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
@@ -1028,7 +1033,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
-        return { delegate: true, goal, answer, evidence: [...ids.values()], calls: child.calls, spent, stopped: child.stopped || 'answer' };
+        return { delegate: true, goal, answer, evidence: [...ids.values()], steps: did.steps(), calls: child.calls, spent, stopped: child.stopped || 'answer' };
     }
 
     /**

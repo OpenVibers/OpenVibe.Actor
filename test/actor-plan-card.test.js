@@ -164,9 +164,9 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
         await refreshed('ay-now');
         assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-now'), 'task A back: never its model menu from B\u2019s');
         // Asks: the same Ask -> its own field; Ask 2 in place of Ask 1 -> Asks holds the keyboard (field, Answer, Sign in).
-        let shownAsks = [], shownSession = null;
+        let shownAsks = [], shownSession = null, shownStop = null;
         const actualPage = t.ctx.day.pageData;
-        t.ctx.day.pageData = async owner => { const d = await actualPage(owner); d.actor.asks = shownAsks; if (shownSession) d.session_id = shownSession; return d; };
+        t.ctx.day.pageData = async owner => { const d = await actualPage(owner); d.actor.asks = shownAsks; if (shownStop) d.actor.now = { ...d.actor.now, limit_stop: shownStop }; if (shownSession) d.session_id = shownSession; return d; };
         try {
             const ask = (id, kind) => ({ id, kind, text: 'Ask ' + id, options: kind === 'sign_in' ? ['Sign in', 'Done'] : ['Paris', 'Berlin'] });
             shownAsks = [ask('one', 'answer_question')];
@@ -190,6 +190,25 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
             await page.keyboard.press('Enter');
             assert.equal(await page.locator('.ay-ask').count(), 1, 'the held section does nothing when pressed');
             assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-asks');
+
+            // The limit Ask (plan 250, #931) follows the same rule: its Raise keeps the keyboard while the offer is the same,
+            // and a new offer (another amount) never takes it; beside a stored Ask, Not now stays on the limit Ask.
+            const stopAt = to => ({ limit: 'usd', used: 1, cap: 1, to, day: '2026-12-24' });
+            shownAsks = []; shownStop = stopAt(2);
+            await refreshed('ay-asks');
+            await page.locator('[data-limit-ask] [data-limit-to]').focus();
+            await refreshed('ay-asks');
+            assert.deepEqual(await page.evaluate(() => ({ to: document.activeElement.dataset.limitTo || null, text: document.activeElement.textContent })), { to: '2', text: 'Raise to $2.00 for today' }, 'the same offer: its own Raise');
+            shownStop = stopAt(3);
+            await refreshed('ay-asks');
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-asks', 'another amount: never the new Raise');
+            shownAsks = [ask('beside', 'confirm')];
+            await refreshed('ay-asks');
+            await page.locator('[data-limit-not-now]').focus();
+            await refreshed('ay-asks');
+            assert.ok(await page.evaluate(() => document.activeElement.hasAttribute('data-limit-not-now') && Boolean(document.activeElement.closest('[data-limit-ask]'))), 'Not now of the limit Ask keeps the keyboard');
+            assert.equal(await page.locator('#ay-asks .ovk-badge').textContent(), '2', 'the limit Ask counts with the stored one');
+            shownStop = null;
 
             // refresh-focus-lands (#890 review, W6): the keyboard never falls back to the page itself. The last Ask
             // declined: its section is drawn hidden, so Now holds the keyboard.
