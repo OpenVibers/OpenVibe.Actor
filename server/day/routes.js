@@ -67,6 +67,7 @@ function router(ctx) {
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };
     }));
     r.post('/tell', route((owner, req) => day.tell(owner, req.body && req.body.text, req.body && req.body.attachments), 201));
+    r.delete('/messages/:id', route((owner, req) => day.unqueue(owner, req.params.id)));
     return r;
 }
 module.exports = { router };
