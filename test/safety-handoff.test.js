@@ -178,6 +178,8 @@ async function until(fn) {
                 await block.entered;
                 assert.deepStrictEqual((await api(r.who, '/asks')).json(), []);
                 assert.deepStrictEqual((await api(r.who, '/asks?all=true')).json(), []);
+                assert.deepStrictEqual((await api(r.who, '/review')).json().decisions, { waiting: [], decided: [], lapsed: [] },
+                    'the review of the day does not show an unarmed Ask either');
                 assert.equal(notices.length, before);
                 assert.equal((await choose(r, req, { text: 'Paris' }, decline)).status, 409);
                 assert.equal((await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [req.id])).answered, null);
@@ -187,6 +189,13 @@ async function until(fn) {
                 const end = terminal(r);
                 assert.equal((await choose(r, q, { text: 'Paris' }, decline)).status, 200);
                 await end;
+                // A journal row written before this release kept its text raw; the review cleans it where it reads it,
+                // like the journal does.
+                const a = await t.ctx.day.get(r.owner), run = await t.ctx.day.run(r.id);
+                await t.ctx.s.db.query(`INSERT INTO actor_day_journal (id,actor_id,goal_id,owner,task_id,text,cost_usd,created_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,0,$7)`, [t.ctx.s.newId('ajr'), a.id, run.goal_id, r.owner, r.id, 'Signed in with password=' + SECRET, new Date().toISOString()]);
+                const outcome = (await api(r.who, '/review')).json().runs.find((x) => x.task_id === r.id).outcome;
+                assert.ok(outcome && outcome.startsWith('Signed in with') && !outcome.includes(SECRET), 'the review shows no older raw secret');
             } finally { block.release(); }
         });
 
