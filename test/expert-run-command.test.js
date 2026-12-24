@@ -88,6 +88,14 @@ const commandsIn = (text) => [...text.matchAll(/openvibe-agent run (bp_[A-Za-z0-
             const newest = (await t.get(`/api/v1/gallery/${ID}?version=2`)).json().blueprint;
             assert.strictEqual(newest.state, 'published');
         });
+
+        await check('the signed-in API says the same of that version: retired, never the frozen "published"', async () => {
+            const ana = t.network.addUser('run-cmd-ana');
+            const r = await t.get(`/api/v1/blueprints/${ID}?version=1`, { as: ana });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            assert.deepStrictEqual([r.json().blueprint.version, r.json().blueprint.state], [1, 'retired']);
+            assert.strictEqual((await t.get(`/api/v1/blueprints/${ID}?version=2`, { as: ana })).json().blueprint.state, 'published');
+        });
     } catch (e) {
         console.error(e);
         process.exitCode = 1;
