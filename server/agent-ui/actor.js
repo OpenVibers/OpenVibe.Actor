@@ -7,7 +7,8 @@ function line(e) {
     if (e.kind === 'end') return { t: 'end', ok: e.state === 'succeeded', text: e.state };
     if (e.kind === 'state') return { t: 'state', state: e.state };
     if (e.step === 'tool_call') return { t: 'tool', id: e.call_id || e.tool, name: e.tool, input: e.args || e.input };
-    if (e.step === 'tool_result') return { t: 'tool_result', id: e.call_id || e.tool, name: e.tool, output: e.full_output == null ? e.text : e.full_output, sources: e.ui_sources, ok: !e.is_error, attachments: e.artifacts };
+    if (e.step === 'tool_result') return { t: 'tool_result', id: e.call_id || e.tool, name: e.tool, output: e.full_output == null ? e.text : e.full_output, sources: e.ui_sources, ok: !e.is_error, attachments: e.artifacts,
+        ...(e.sub_steps && typeof e.sub_steps === 'object' ? { sub_steps: e.sub_steps } : {}) };
     if (e.step === 'plan') return { t: 'plan', text: e.text, plan: e.plan };
     if (e.step === 'handoff') return { t: 'handoff', reason: e.text };
     if (e.step === 'question' || e.step === 'approval') return { t: 'approval', id: e.approval_id, text: e.text, actions: e.options };
