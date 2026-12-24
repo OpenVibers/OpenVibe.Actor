@@ -333,6 +333,13 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-viewer-note { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .ct-viewer-note input { flex: 1 1 180px; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: #0b1220; color: inherit; font: inherit; }
 .ct-viewer[data-control="0"] .ct-viewer-note { display: none; }
+/* Reopen (undo close): a closed desk view comes back, in the same hands, from this bar above the app bar. */
+.ct-reopen { position: fixed; z-index: 59; left: 12px; right: 12px; bottom: calc(var(--ovnav-appbar-h, 0px) + 12px + env(safe-area-inset-bottom, 0px)); display: flex; align-items: center; gap: 8px; max-width: 480px; margin: 0 auto; padding: 6px 6px 6px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-card); color: var(--text-primary); }
+.ct-reopen[hidden] { display: none; }
+.ct-reopen p { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+.ct-reopen button { flex: none; min-height: 44px; min-width: 44px; padding: 0 16px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 700; cursor: pointer; }
+.ct-reopen button[hidden] { display: none; }
+.ct-reopen .ct-reopen-x { padding: 0; background: transparent; color: var(--text-secondary); font-size: 20px; font-weight: 400; }
 @media (min-width: 900px) {
   .ct-viewer { grid-template-columns: minmax(0, 1.6fr) minmax(280px, .8fr); grid-template-rows: minmax(0, 1fr) auto; }
   .ct-viewer-stage { grid-column: 1; grid-row: 1 / span 2; }
