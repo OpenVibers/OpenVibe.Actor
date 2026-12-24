@@ -236,6 +236,17 @@ function createDay(ctx) {
         // Kept until a run claims it, including while the Actor is off or waiting on an answer.
         return message;
     }
+    /**
+     * Take a message back before your Actor reads it (plan 55, the queue on /you). Only an unread one: the delete and a
+     * run's claim (stepMessages, startOne) lock the same row, so whichever comes first wins and the other sees it.
+     */
+    async function unqueue(owner, id) {
+        const gone = await s.db.maybe('DELETE FROM actor_day_messages WHERE id=$1 AND owner=$2 AND task_id IS NULL AND read_at IS NULL RETURNING id', [String(id || ''), owner]);
+        if (gone) return { removed: gone.id };
+        const read = await s.db.maybe('SELECT id FROM actor_day_messages WHERE id=$1 AND owner=$2', [String(id || ''), owner]);
+        if (read) throw Object.assign(new Error('Your Actor has already read this, so it cannot be removed.'), { status: 409, code: 'actor.day.message_read' });
+        throw Object.assign(new Error('That message is no longer waiting.'), { status: 404, code: 'actor.day.message_not_found' });
+    }
     async function pick(a, caps = limits.capsToday(a, dayOf(s.now()))) {
         const used = await usage(a.id);
         const balance = await tasks.spendToday(s, a.owner);
@@ -310,7 +321,7 @@ function createDay(ctx) {
         const chosen = await pick(a);
         if (!chosen) return null;
         const g = chosen.goal;
-        const messages = await s.db.many('SELECT id,text,attachments FROM actor_day_messages WHERE actor_id=$1 AND task_id IS NULL ORDER BY created_at LIMIT 20', [a.id]);
+        const messages = await s.db.many('SELECT id,text,attachments FROM actor_day_messages WHERE actor_id=$1 AND task_id IS NULL AND read_at IS NULL ORDER BY created_at, id LIMIT 20', [a.id]);
         const recent = await journalPage(a.owner, '', 5);
         const prompt = `Work on this standing goal: ${g.text}\nLane: ${g.lane}. Ask before: ${g.asks_before.join(', ') || 'read-only work'}.
 Use ask_person when the person must answer or do something. Actions require exact approval; never work around an Ask.
@@ -322,13 +333,17 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 const locked = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [a.id]);
                 const fresh = locked.enabled && !locked.active_task ? await pick(locked) : null;
                 if (!fresh || fresh.goal.id !== g.id || fresh.usd < chosen.usd || fresh.ms < chosen.ms) return { status: 409, detail: 'The goal or its limits changed.' };
+                // A message removed from the queue after it was read above must not reach the run: lock what is still
+                // unread, and start again on the next tick when any is gone.
+                const still = messages.length ? await s.db.many('SELECT id FROM actor_day_messages WHERE id=ANY($1) AND task_id IS NULL AND read_at IS NULL FOR UPDATE', [messages.map((m) => m.id)]) : [];
+                if (still.length !== messages.length) return { status: 409, detail: 'The messages changed.' };
             }, afterInsert: async (task) => {
                 await s.db.query('UPDATE tasks SET timeout_ms=$2 WHERE id=$1', [task.id, chosen.ms]);
                 await s.db.query(`INSERT INTO actor_day_runs (task_id,actor_id,goal_id,owner,day,reserved_usd,reserved_ms,created_at)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso()]);
                 await s.db.query("UPDATE actors SET active_task=$2,status='working',updated_at=$3 WHERE id=$1", [a.id, task.id, s.iso()]);
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
-                if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id]);
+                if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true,read_at=$3 WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id, s.iso()]);
             } });
         // Inside a raise's transaction (answerLimit) the engine starts the task only once both have committed.
         if (out.status === 201) { const go = () => engine.submit(out.task.id); if (s.db.inTransaction && s.db.inTransaction()) s.db.afterCommit(go); else go(); return out.task; }
@@ -491,7 +506,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
-    return { ...page, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, journalPage, asks, ask, answer, switchRunModel,
+    return { ...page, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };
