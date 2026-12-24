@@ -433,7 +433,7 @@ function toWire(row, { baseUrl }) {
 /** Ended tasks whose session report is due: the mark is on the task row, written with its terminal state. */
 async function pendingReports(s, limit = 50, due = s.iso()) {
     return s.db.many(
-        'SELECT id AS task_id, report_attempts AS attempts FROM tasks WHERE report_due_at IS NOT NULL AND report_due_at <= $1 ORDER BY report_due_at, id LIMIT $2',
+        'SELECT id AS task_id, COALESCE(report_attempts, 0) AS attempts FROM tasks WHERE report_due_at IS NOT NULL AND report_due_at <= $1 ORDER BY report_due_at, id LIMIT $2',
         [due, limit]);
 }
 
@@ -444,7 +444,7 @@ async function ackReport(s, taskId) {
 const backoff = (attempts) => Math.min(300_000, 1000 * 2 ** Math.min(10, Number(attempts) || 0));
 
 async function bumpReportAttempt(s, { task_id, attempts }) {
-    await s.db.query('UPDATE tasks SET report_attempts = report_attempts + 1, report_due_at = $2 WHERE id = $1 AND report_due_at IS NOT NULL',
+    await s.db.query('UPDATE tasks SET report_attempts = COALESCE(report_attempts, 0) + 1, report_due_at = $2 WHERE id = $1 AND report_due_at IS NOT NULL',
         [String(task_id), new Date(s.now() + backoff(attempts)).toISOString()]);
 }
 

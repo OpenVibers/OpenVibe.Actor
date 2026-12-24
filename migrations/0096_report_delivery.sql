@@ -3,7 +3,9 @@
 -- UPDATE that ends the task: it can never fail on its own after the task's events and notices went out, and
 -- erasing the task erases it. Nothing here is task content or a cached sharing decision.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_due_at timestamptz;
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_attempts integer NOT NULL DEFAULT 0;
+-- Nullable: a row written from a whole-record copy (jsonb_populate_record), as the conversation tests do, names no
+-- attempts, and a null counts as none (server/tasks/store.js reads and bumps it with COALESCE).
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_attempts integer DEFAULT 0;
 CREATE INDEX IF NOT EXISTS tasks_report_due ON tasks (report_due_at, id) WHERE report_due_at IS NOT NULL;
 
 -- A copy OpenVibe.Report may hold: written before every POST, kept until Report confirms that the copy matches

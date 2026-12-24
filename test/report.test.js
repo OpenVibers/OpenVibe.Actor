@@ -660,5 +660,43 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         } finally { await t.close(); }
     });
 
+    await check('a task row copied in whole, naming no report attempts, is still written, retried and delivered', async () => {
+        const { boot } = require('./helpers/boot');
+        let time = Date.now();
+        let up = false;
+        const posted = [];
+        const t = await boot({ now: () => time, reportClient: {
+            async send(payload, { authorize } = {}) {
+                const current = authorize ? await authorize() : payload;
+                if (!current) return REPORT_SKIPPED;
+                posted.push(current);
+                if (!up) throw Error('stand-in down');
+                return { id: REPORT };
+            },
+            withdraw: async () => true,
+        } });
+        const { s, engine, sharing } = t.ctx;
+        try {
+            const owner = 'user:' + t.network.addUser('whole-row').subject;
+            const id = s.newId('tsk');
+            const at = s.iso();
+            // The shape the conversation tests use: every column the record does not name is null, report_attempts too.
+            await s.db.exec('INSERT INTO tasks SELECT * FROM jsonb_populate_record(NULL::tasks, $1::jsonb)', [JSON.stringify({
+                id, requester: owner, task: 'copied whole', mode: 'balanced', state: 'succeeded', budget_task: 0.05, budget_day: 0.5,
+                last_seq: 0, webhooks: [], level: 'ask', created_at: at, finished_at: at, result: { answer: 'done' }, report_due_at: at,
+            })]);
+            await sharing.register(owner, id, 'public');
+            await engine.flushReports();
+            assert.equal(posted.length, 1);
+            const after = await s.db.maybe('SELECT report_attempts, report_due_at FROM tasks WHERE id = $1', [id]);
+            assert.equal(after.report_attempts, 1, 'a failed send counts from none, not from null');
+            assert.ok(Date.parse(after.report_due_at) > time, 'and backs off');
+            up = true; time += 2000;
+            await engine.flushReports();
+            assert.equal(posted.length, 2);
+            assert.equal(await s.db.value('SELECT count(*)::int FROM tasks WHERE id = $1 AND report_due_at IS NOT NULL', [id]), 0, 'delivered and settled');
+        } finally { await t.close(); }
+    });
+
     await done();
 })().catch((err) => { console.error(err); process.exit(1); });
