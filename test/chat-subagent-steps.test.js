@@ -119,6 +119,21 @@ const LONG = `Searched the web for ${'the price of B in every shop that sells it
             assert.ok(!JSON.stringify(await store.eventsDetailed(s, id, 0)).includes('Read example.com'), 'off unless the owner\'s page asks');
             assert.strictEqual(subRows((await t.get(`/chat/${id}`, { as: kim })).text).length, 3, 'the owner still sees them');
         });
+
+        await check('a delegate result keeps who ran it (seen_by) and its steps beside the event, neither on the public body', async () => {
+            const seenBy = { task_id: id, attempt: 0, attribution: 'known' };
+            const steps = { list: [{ title: 'Read example.com', ok: true }], more: 0 };
+            const saved = await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'delegate', call_id: 'd9', text: 'Sub-agent: 1 step, 0 findings. Done.', seen_by: seenBy, sub_steps: steps });
+            assert.strictEqual(saved.seen_by, undefined);
+            assert.strictEqual(saved.sub_steps, undefined);
+            const pick = (evs) => evs.find((e) => e.seq === saved.seq);
+            const owner = pick(await store.eventsDetailed(s, id, 0, { childSteps: true }));
+            assert.deepStrictEqual(owner.seen_by, seenBy);
+            assert.deepStrictEqual(owner.sub_steps, steps);
+            const plain = pick(await store.eventsDetailed(s, id, 0));
+            assert.deepStrictEqual(plain.seen_by, seenBy);
+            assert.strictEqual(plain.sub_steps, undefined);
+        });
     } finally {
         await t.close();
     }
