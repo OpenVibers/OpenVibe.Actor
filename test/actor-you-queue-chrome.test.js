@@ -34,9 +34,11 @@ if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') {
         const [name, ...rest] = t.signIn(user).split('=');
         await context.addCookies([{ name, value: rest.join('='), url: t.base }]);
         const page = await context.newPage(), errors = [];
-        page.setDefaultTimeout(30000);
+        page.setDefaultTimeout(10000);
+        // A fresh server minifies each shared file on its first request, so the first /you loads in 5 to 13 s.
+        page.setDefaultNavigationTimeout(30000);
         page.on('pageerror', e => errors.push(e.message));
-        assert.equal((await page.goto(t.base + '/you', { waitUntil: 'load', timeout: 120000 })).status(), 200);
+        assert.equal((await page.goto(t.base + '/you', { waitUntil: 'load' })).status(), 200);
         const queued = () => page.evaluate(() => [...document.querySelectorAll('#ay-queue li')].map(li => li.dataset.message));
         assert.deepEqual(await queued(), told.map(m => m.id));
         assert.equal(await page.locator('#ay-tell').isHidden(), true, 'nothing read yet: "You told it" is hidden');
