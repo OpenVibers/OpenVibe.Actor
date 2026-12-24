@@ -50,6 +50,33 @@ function clientPage(user) {
         },
     };
 }
+// public/js/you.js on a real DOM of the /you `user` sees (linkedom, as openvibe-shared's tests use): a press goes to the
+// real API, and `poll()` is the page's own 15-second refresh, run once and awaited to its end.
+async function livePage(user) {
+    const { parseHTML } = require('linkedom');
+    const html = (await clientPage.t.get('/you?fragment=1', { as: user })).text;
+    const { window, document } = parseHTML('<!doctype html><html><head></head><body>' + html + '</body></html>');
+    window.HTMLElement.prototype.scrollIntoView = function () {};
+    const clicks = [], timers = [], pending = [];
+    const listen = document.addEventListener.bind(document);
+    document.addEventListener = (type, fn, opts) => { if (type === 'click') clicks.push(fn); return listen(type, fn, opts); };
+    const fetch = (url, opts = {}) => {
+        const p = clientPage.t.get(url, { as: user, method: opts.method, json: opts.body ? JSON.parse(opts.body) : undefined, headers: SAME })
+            .then((r) => ({ ok: r.status < 400, status: r.status, json: async () => r.json(), text: async () => r.text }));
+        pending.push(p);
+        return p;
+    };
+    const sandbox = { document, fetch, DOMParser: window.DOMParser, console, scrollY: 0, addEventListener() {}, location: { reload() {} },
+        setInterval: (fn) => timers.push(fn), clearInterval() {} };
+    sandbox.window = sandbox;
+    vm.runInNewContext(YOU_JS, sandbox);
+    const settle = async () => { while (pending.length) await pending.shift(); await new Promise(setImmediate); };
+    return {
+        document,
+        async click(sel) { const target = document.querySelector(sel); assert.ok(target, sel + ' is on the page'); await Promise.all(clicks.map((h) => h({ target }))); await settle(); },
+        async poll() { timers[0](); await settle(); },
+    };
+}
 const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/div>/) || [])[1] || '';
 (async () => {
     let clock = Date.parse(new Date().toISOString().slice(0, 10)) + 12 * 3600000;
@@ -369,6 +396,129 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             assert.equal((await t.ctx.s.db.maybe('SELECT do_now FROM actor_day_goals WHERE id=$1', [b.id])).do_now, false, 'nothing queued');
             await finish(working, 0);
             await api(gus, '/pause', {});
+        });
+
+        // Review of 8eccc315, point 1: a stretch of work begun before UTC midnight counts only its part since midnight,
+        // for "Do it now" as on the page. Five-minute day: four minutes worked before midnight, 55 seconds after.
+        await check('midnight-do-now', async () => {
+            const ida = t.network.addUser('ida');
+            const owner = 'user:' + ida.subject;
+            const midnight = Date.parse(new Date(clock).toISOString().slice(0, 10)) + 86400000;
+            clock = midnight - 4 * 60000;
+            assert.equal((await api(ida, '', { caps: { usd: 1, minutes: 5, runs: null } }, 'PATCH')).status, 200);
+            const a = (await api(ida, '/goals', { text: 'Brief me on trains', lane: 'brief_me', every_minutes: 1440 })).json();
+            const b = (await api(ida, '/goals', { text: 'Watch a train fare', lane: 'watch_deals', every_minutes: 1440 })).json();
+            assert.equal((await api(ida, '/resume', {})).status, 200);
+            const first = await api(ida, '/do-now', { goal: a.id });
+            assert.equal(first.json().do_now.started, true, first.text);
+            const id = first.json().active_task;
+            assert.equal((await t.ctx.day.run(id)).reserved_ms, 5 * 60000, 'it reserved the whole five minutes');
+            await tasks.updateTask(t.ctx.s, id, { state: 'running' });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            clock = midnight + 55000;
+            assert.match(statusOf((await t.get('/you?fragment=1', { as: ida })).text), /· 0\.9 of 5 minutes ·/, 'the page: 55 seconds of today used');
+            const queued = await api(ida, '/do-now', { goal: b.id });
+            assert.equal(queued.status, 200, 'over four minutes are left today: ' + queued.text);
+            assert.deepEqual([queued.json().do_now.started, queued.json().active_task], [false, id]);
+            await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            clock += 2 * 60000;
+            const [next] = await t.ctx.day.tick();
+            assert.ok(next, 'and what it promised happens');
+            assert.equal((await t.ctx.day.run(next)).goal_id, b.id);
+            await tasks.updateTask(t.ctx.s, next, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, next));
+            await api(ida, '/pause', {});
+        });
+
+        // Point 2: a refusal by "Do it now" stays while nothing changed, and goes once the goal started elsewhere (another
+        // tab raised the limit, the scheduler started it): the Now card says Working, with no red refusal or button.
+        await check('stale-refusal', async () => {
+            const jo = t.network.addUser('jo');
+            await api(jo, '/goals', { text: 'Brief me on ferries', lane: 'brief_me', every_minutes: 1440 });
+            assert.equal((await api(jo, '', { caps: { usd: 1, minutes: 30, runs: 0 } }, 'PATCH')).status, 200);
+            assert.equal((await api(jo, '/resume', {})).status, 200);
+            const page = await livePage(jo);
+            const now = () => page.document.getElementById('ay-now');
+            await page.click('#ay-now [data-action="do-now"]');
+            assert.match(now().querySelector('.ay-msg').textContent, /0 assignments a day/);
+            await page.poll();
+            assert.match(now().querySelector('.ay-msg')?.textContent || '', /0 assignments a day/, 'nothing changed: the refusal stays to be read');
+            assert.equal((await api(jo, '', { caps: { runs: 1 } }, 'PATCH')).status, 200, 'another tab raises the limit');
+            const [started] = await t.ctx.day.tick();
+            assert.ok(started, 'the scheduler starts the goal');
+            await page.poll();
+            assert.equal(page.document.querySelector('#ay-header .ay-state').getAttribute('data-state'), 'Working');
+            assert.equal(now().querySelector('.ay-msg'), null, 'the stale refusal is gone');
+            assert.equal(now().querySelector('[data-action="do-now"]'), null, 'and so is Do it now, as for any run at work');
+            await tasks.updateTask(t.ctx.s, started, { state: 'succeeded', cost_usd: 0 });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, started));
+            await api(jo, '/pause', {});
+        });
+
+        // Point 3: B then C queued while A runs: B is told it comes next, C that it comes after B, and so it happens.
+        // The page's Next line and a bare "Do it now" name the same goal pick takes, ahead of an older overdue one.
+        await check('queue-order', async () => {
+            const kim = t.network.addUser('kim');
+            const owner = 'user:' + kim.subject;
+            assert.equal((await api(kim, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+            const goal = async (text) => (await api(kim, '/goals', { text, lane: 'brief_me', every_minutes: 1440 })).json();
+            const a = await goal('Brief me on boats'), b = await goal('Brief me on sails'), c = await goal('Brief me on knots');
+            assert.equal((await api(kim, '/resume', {})).status, 200);
+            const first = await api(kim, '/do-now', { goal: a.id });
+            assert.equal(first.json().do_now.started, true, first.text);
+            const finish = async () => {
+                const id = (await t.ctx.day.get(owner)).active_task;
+                await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+                await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+                clock += 2 * 60000;
+                const [next] = await t.ctx.day.tick();
+                return next && (await t.ctx.day.run(next)).goal_id;
+            };
+            const qb = (await api(kim, '/do-now', { goal: b.id })).json().do_now;
+            clock += 1000;
+            const qc = (await api(kim, '/do-now', { goal: c.id })).json().do_now;
+            assert.deepEqual([qb.started, qb.ahead], [false, []]);
+            assert.match(qb.notice, /^Queued: it starts this goal when the assignment it is on now finishes/);
+            assert.deepEqual([qc.started, qc.ahead], [false, [b.id]]);
+            assert.equal(qc.notice, 'Queued: after the assignment it is on now, it takes “Brief me on sails”, which you asked for first, then this goal, if today’s limits still leave room.');
+            const overdue = (await api(kim, '/goals', { text: 'Brief me on oars', lane: 'brief_me', every_minutes: 1440, next_due_at: new Date(clock - 3600000).toISOString() })).json();
+            assert.equal((await api(kim)).json().now.next.goal, b.id, 'the Next line names the goal it takes next');
+            assert.equal(await finish(), b.id, 'B is next');
+            assert.equal(await finish(), c.id, 'then C');
+            // Idle with an older overdue goal and a queued one: a bare "Do it now" (the page's button) takes the queued one.
+            await api(kim, '/pause', {});
+            await t.ctx.s.db.query('UPDATE actor_day_goals SET do_now=true,next_due_at=$2 WHERE id=$1', [a.id, new Date(clock).toISOString()]);
+            await api(kim, '/resume', {});
+            assert.equal((await api(kim)).json().now.next.goal, a.id);
+            const bare = await api(kim, '/do-now', {});
+            assert.deepEqual([bare.json().do_now.started, bare.json().do_now.goal], [true, a.id], bare.text);
+            assert.notEqual(bare.json().do_now.goal, overdue.id);
+            await finish();
+            await api(kim, '/pause', {});
+        });
+        // Point 3, two at once: B and C asked in the same moment (two tabs): one reply says it is next, the other that it
+        // waits for that one, and the one told it is next is the one it takes (the same moment is not ordered by id).
+        await check('queue-race', async () => {
+            for (let i = 0; i < 4; i++) {
+                const u = t.network.addUser('race' + i), owner = 'user:' + u.subject;
+                assert.equal((await api(u, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+                const goal = async (text) => (await api(u, '/goals', { text, lane: 'brief_me', every_minutes: 1440 })).json();
+                const a = await goal('Brief me on maps'), b = await goal('Brief me on roads'), c = await goal('Brief me on bridges');
+                assert.equal((await api(u, '/resume', {})).status, 200);
+                assert.equal((await api(u, '/do-now', { goal: a.id })).json().do_now.started, true);
+                const replies = (await Promise.all([api(u, '/do-now', { goal: b.id }), api(u, '/do-now', { goal: c.id })])).map((r) => r.json().do_now);
+                const first = replies.filter((q) => q.ahead.length === 0), second = replies.filter((q) => q.ahead.length === 1);
+                assert.equal(first.length, 1, 'exactly one is told it is next: ' + JSON.stringify(replies));
+                assert.deepEqual(second.map((q) => q.ahead), [[first[0].goal]], 'the other waits for that one');
+                const id = (await t.ctx.day.get(owner)).active_task;
+                await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+                await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+                clock += 2 * 60000;
+                const [next] = await t.ctx.day.tick();
+                assert.equal((await t.ctx.day.run(next)).goal_id, first[0].goal, 'and it is the one it takes');
+                await api(u, '/pause', {});
+            }
         });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();

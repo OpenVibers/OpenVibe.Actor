@@ -97,6 +97,10 @@ function createDay(ctx) {
         });
     }
     const goals = (owner) => s.db.many('SELECT * FROM actor_day_goals WHERE owner=$1 AND deleted_at IS NULL ORDER BY next_due_at,id', [owner]);
+    // The order the Actor takes its goals in: those asked for with "Do it now" first, in the order they were asked (their
+    // next_due_at is the time of the ask), then the rest by when they are due. pick starts the first that may start; the
+    // page's "Next" line, the goal "Do it now" means when it names none, and the queued notice read the same order.
+    const queue = (list) => [...list.filter((x) => x.do_now), ...list.filter((x) => !x.do_now)];
     async function saveGoal(owner, body, id = null) {
         const a = await ensure(owner);
         const old = id ? await s.db.maybe('SELECT * FROM actor_day_goals WHERE id=$1 AND owner=$2 AND deleted_at IS NULL', [id, owner]) : null;
@@ -168,8 +172,17 @@ function createDay(ctx) {
         }
         return { deleted: true };
     }
+    // The part of an open run's working stretch that falls in today (UTC), up to what it reserved: what segmentEnd will
+    // book to today when the stretch ends. The page (minutesToday) and "Do it now" (usage `besides`) both count this, so
+    // a stretch begun before midnight never counts its yesterday part against today's limit.
+    function openToday(r) {
+        if (!r.segment_at) return 0;
+        const at = s.now(), begin = new Date(r.segment_at).getTime(), midnight = Date.parse(dayOf(at));
+        const end = begin + Math.max(0, Math.min(at - begin, Number(r.reserved_ms) - Number(r.active_ms)));
+        return Math.max(0, end - Math.max(begin, midnight));
+    }
     // `besides` names an open run counted by what it has used (its spend is booked as it happens; its minutes are the
-    // open stretch), not by what it may still use: a reservation is not a used-up limit.
+    // open stretch since midnight, openToday), not by what it may still use: a reservation is not a used-up limit.
     async function usage(actorId, goalId = null, besides = null) {
         const actual = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd,COALESCE(sum(active_ms),0) AS ms
             FROM actor_day_usage WHERE actor_id=$1 AND day=$2 AND ($3::text IS NULL OR goal_id=$3)`, [actorId, dayOf(s.now()), goalId]);
@@ -177,7 +190,7 @@ function createDay(ctx) {
             WHERE r.actor_id=$1 AND r.finished_at IS NULL AND ($2::text IS NULL OR r.goal_id=$2)`, [actorId, goalId]);
         return rows.reduce((v, r) => {
             const left = Math.max(0, Number(r.reserved_ms) - Number(r.active_ms));
-            const used = r.task_id !== besides ? null : r.segment_at ? Math.max(0, Math.min(s.now() - new Date(r.segment_at).getTime(), left)) : 0;
+            const used = r.task_id !== besides ? null : openToday(r);
             return { usd: v.usd + (used == null ? Math.max(0, Number(r.reserved_usd) - Number(r.cost_usd)) : 0),
                 minutes: v.minutes + (used == null ? left : used) / 60000, cost_usd: v.cost_usd };
         }, { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
@@ -188,15 +201,9 @@ function createDay(ctx) {
     // Active minutes today (UTC), as the page shows them: what is booked, plus the open stretch of a run that is working
     // now (its part since midnight, up to what it reserved), so an open /you is current during a run and after midnight.
     async function minutesToday(actorId) {
-        const today = dayOf(s.now()), midnight = Date.parse(today);
-        const booked = await s.db.maybe('SELECT COALESCE(sum(active_ms),0) AS ms FROM actor_day_usage WHERE actor_id=$1 AND day=$2', [actorId, today]);
+        const booked = await s.db.maybe('SELECT COALESCE(sum(active_ms),0) AS ms FROM actor_day_usage WHERE actor_id=$1 AND day=$2', [actorId, dayOf(s.now())]);
         const open = await s.db.many('SELECT segment_at,reserved_ms,active_ms FROM actor_day_runs WHERE actor_id=$1 AND finished_at IS NULL AND segment_at IS NOT NULL', [actorId]);
-        const live = open.reduce((n, r) => {
-            const begin = new Date(r.segment_at).getTime();
-            const end = begin + Math.max(0, Math.min(s.now() - begin, Number(r.reserved_ms) - Number(r.active_ms)));
-            return n + Math.max(0, end - Math.max(begin, midnight));
-        }, 0);
-        return (Number(booked.ms) + live) / 60000;
+        return (Number(booked.ms) + open.reduce((n, r) => n + openToday(r), 0)) / 60000;
     }
     async function addUsage(r, day, usd, ms) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
@@ -229,7 +236,7 @@ function createDay(ctx) {
         const recent = await journalPage(owner, '', 3);
         const pending = await asks(owner);
         const looking = a.active_task ? await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [a.active_task]) : null;
-        const next = (await goals(owner)).find((g) => g.enabled);
+        const next = queue(await goals(owner)).find((g) => g.enabled);
         // The picture by its full address (11-16): the menu shows your Actor on every site, so a face kept here
         // (PUT /api/v1/agents/actor/face) is named with this host.
         const face = wornFace(a.avatar);
@@ -289,8 +296,7 @@ function createDay(ctx) {
         const { usd, minutes, stop } = await room(a);
         if (stop) return null;
         // A goal asked for with "Do it now" comes first, so it is the next assignment, as the page says.
-        const list = await goals(a.owner);
-        for (const g of [...list.filter((x) => x.do_now), ...list.filter((x) => !x.do_now)]) {
+        for (const g of queue(await goals(a.owner))) {
             if (!g.enabled || g.next_due_at > s.iso() || (!g.do_now && !require('./schedule').open(g.schedule, s.now()))) continue;
             const spent = await usage(a.id, g.id);
             const money = Math.min(usd, g.budget.usd - spent.usd);
@@ -501,7 +507,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (config.drill || config.nodeEnv === 'test') return [];
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, startNow, journalPage, room, usage });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage });
     return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }

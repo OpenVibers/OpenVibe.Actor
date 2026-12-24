@@ -15,6 +15,17 @@ function limitReason(caps, left) {
     if (left.stop === 'balance') return 'Your account’s spending for today is used, down to the balance it keeps. It can start again after midnight UTC.';
     return null;
 }
+// What a goal queued with "Do it now" while the Actor works waits for: the assignment in hand, then each goal asked for
+// before it, in the order it takes them.
+function queuedNotice(ahead) {
+    const tail = ', if today’s limits still leave room.';
+    if (!ahead.length) return 'Queued: it starts this goal when the assignment it is on now finishes' + tail;
+    if (ahead.length === 1) {
+        const text = String(ahead[0].text || ''), name = text.length > 60 ? text.slice(0, 59).trimEnd() + '…' : text;
+        return 'Queued: after the assignment it is on now, it takes “' + name + '”, which you asked for first, then this goal' + tail;
+    }
+    return 'Queued: after the assignment it is on now, it takes the ' + ahead.length + ' goals you asked for first, then this goal' + tail;
+}
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
     async function session(owner) {
@@ -82,10 +93,21 @@ function createPageData(ctx, day) {
             model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
-    async function doNow(owner, id) {
+    // One person's "Do it now" presses are taken one at a time (two tabs, a double click), so each reply's place in the
+    // queue is read after the asks before it were written.
+    const asking = new Map();
+    function doNow(owner, id) {
+        const turn = (asking.get(owner) || Promise.resolve()).then(() => askNow(owner, id));
+        const tail = turn.then(() => {}, () => {});
+        asking.set(owner, tail);
+        tail.then(() => { if (asking.get(owner) === tail) asking.delete(owner); });
+        return turn;
+    }
+    async function askNow(owner, id) {
         const a = await day.ensure(owner);
         if (!a.enabled) fail('Resume your Actor first.', 409);
-        const goal = id ? (await day.goals(owner)).find(g => g.id === id) : (await day.goals(owner)).find(g => g.enabled);
+        // No goal named: the one the page shows as Next (the order pick takes them in).
+        const goal = id ? (await day.goals(owner)).find(g => g.id === id) : day.queue(await day.goals(owner)).find(g => g.enabled);
         if (!goal || !goal.enabled) fail('Choose an enabled goal.');
         // A limit that is used up, or set to zero, is said plainly and nothing is queued: "Do it now" never waits silently
         // for midnight UTC to spend again.
@@ -98,16 +120,23 @@ function createPageData(ctx, day) {
             ? 'This goal’s daily budget is zero, so it cannot start. Raise its budget first.'
             : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');
         const busy = a.active_task;
-        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, s.iso()]);
+        // Its next_due_at is the time of the ask, after every goal asked for before it (a millisecond on when they share
+        // one), so pick's order is the order they were asked in, never the order of their ids.
+        const last = (await day.goals(owner)).filter((g) => g.do_now && g.id !== goal.id).reduce((n, g) => Math.max(n, Date.parse(g.next_due_at) + 1), 0);
+        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, new Date(Math.max(s.now(), last)).toISOString()]);
         // This person's Actor starts here and now; the answer is what happened, never a guess about the next check.
         const out = await day.startNow(owner);
         const after = await day.now(owner);
         const current = after.active_task ? await day.run(after.active_task) : null;
         const started = Boolean(current && after.active_task !== busy && current.goal_id === goal.id);
         if (started) return { ...after, do_now: { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' } };
-        // Busy with another assignment: this goal is the next one it takes (it comes first in pick), limits permitting.
-        if (after.active_task) return { ...after, do_now: { goal: goal.id, started: false,
-            notice: 'Queued: it starts this goal when the assignment it is on now finishes, if today’s limits still leave room.' } };
+        // Busy with another assignment: it is queued behind the goals asked for before it (pick's order), limits permitting.
+        // Only the first in that queue is told it starts when the current assignment finishes.
+        if (after.active_task) {
+            const asked = day.queue(await day.goals(owner)).filter((g) => g.enabled && g.do_now);
+            const ahead = asked.slice(0, Math.max(0, asked.findIndex((g) => g.id === goal.id)));
+            return { ...after, do_now: { goal: goal.id, started: false, ahead: ahead.map((g) => g.id), notice: queuedNotice(ahead) } };
+        }
         // Idle and it did not start: nothing is left queued, and the reason is said.
         await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [goal.id, goal.next_due_at]);
         const fresh = await day.get(owner);

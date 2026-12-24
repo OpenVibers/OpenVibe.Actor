@@ -44,7 +44,7 @@
     function notice(text, error) { const n = $('#ay-notice'); if (n) { n.textContent = text; n.classList.toggle('ay-error', !!error); } }
     // An error stands by what failed (plan 55): the form it came from (the docked composer's own note line), the row of
     // the button, the switch or the screen. The notice at the top was far from the composer and the sheets. One error at
-    // a time; the next action clears it, and the page's refresh keeps a section that shows one.
+    // a time; the next action clears it, and the page's refresh keeps a section that shows one while what it shows holds.
     const SPOT = '.ay-actions,.ay-run-model-row,.ay-goal header,.ay-goal footer,.ay-check,.ay-screen';
     function clearErrors() {
         document.querySelectorAll('.ay-msg').forEach(m => m.remove());
@@ -133,7 +133,9 @@
                 for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain','ay-limits-status','ay-money-total']) {
                     // Read on each section: a section swapped before this one may have handed the keyboard to this one.
                     const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
-                    if (current && current.querySelector('.ay-msg')) continue;
+                    // A section showing an error is kept while it is still about what the section shows; once its
+                    // data-ay-state moved on (Now: another assignment started, or it stopped), the error is stale.
+                    if (current && current.querySelector('.ay-msg') && (!next || current.dataset.ayState === next.dataset.ayState)) continue;
                     // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                     if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
                     if (!current || !next) continue;
