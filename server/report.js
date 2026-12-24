@@ -1,6 +1,7 @@
 'use strict';
 
 const { serviceAuth } = require('openvibe-contracts');
+const handoffs = require('./tasks/handoff');
 const REPORT_ID = /^rps_[0-9A-HJKMNP-TV-Z]{26}$/;
 const PERSON_REQUESTER = /^user:(usr_[0-9A-HJKMNP-TV-Z]{26})$/;
 const REPORT_SKIPPED = Symbol('report sharing no longer allows delivery');
@@ -179,7 +180,12 @@ function buildActorReport(row, nowIso, audience) {
     if (!visibility) return null;
     const result = parseJson(row.result) || {};
     const receipt = parseJson(row.receipt) || {};
-    const outcome = row.state === 'failed' ? 'failed' : row.state === 'cancelled' ? 'stopped' : 'done';
+    // A succeeded run whose Codes hand-off Actor did not see end (tasks/handoff.js) is not finished, so it is never
+    // "done": Report has no "not finished", so it is stopped, with the hand-off's own line, and its step still started.
+    const unfinished = row.state === 'succeeded' && handoffs.isUnfinished(result);
+    const outcome = row.state === 'failed' ? 'failed' : row.state === 'cancelled' || unfinished ? 'stopped' : 'done';
+    const stoppedBecause = outcome === 'failed' ? clip(row.error_detail, 300)
+        : unfinished ? clip(`Not finished. ${handoffs.words(result.handoff)} Actor has stopped following it.`, 300) : '';
     const summary = clip(
         (typeof (row && row.result) === 'string' ? row.result : '') || result.summary || result.answer || result.text
         || (row && row.error_detail) || 'Task finished.', 600);
@@ -200,13 +206,13 @@ function buildActorReport(row, nowIso, audience) {
         ended_at: ended,
         worked_seconds: Number.isFinite(worked) ? worked : 0,
         outcome,
-        // Optional in report.session-write-request@1 and a string when present: left out unless the task failed.
-        ...(outcome === 'failed' && clip(row && row.error_detail, 300) ? { stopped_because: clip(row.error_detail, 300) } : {}),
+        // Optional in report.session-write-request@1 and a string when present: a failure's reason, or why it is not finished.
+        ...(stoppedBecause ? { stopped_because: stoppedBecause } : {}),
         summary,
         timeline: [{
             at: ended,
             title: clip(row && row.task, 120) || 'Actor task',
-            status: outcome === 'done' ? 'passed' : outcome === 'failed' ? 'failed' : 'skipped',
+            status: outcome === 'done' ? 'passed' : outcome === 'failed' ? 'failed' : unfinished ? 'started' : 'skipped',
             detail: clip(row && row.error_detail, 500) || null,
             tests: result.tests || null,
             cost_usd: cost,

@@ -20,13 +20,16 @@ const APP = {
     },
 };
 
+/** The app's own origin: the write half sends it, or the crawl refuses to run. */
+const ORIGIN = 'https://openvibe.actor';
+
 (async () => {
     await check('a write request that never reached the app is not coverage', async () => {
         const asked = [];
         const t = {
             get: async (path) => { asked.push(path); throw new Error('the socket died before the answer'); },
         };
-        const r = await crawlWrites(t, APP, () => ['x'], { anonymous: null, dev: 'D' }, { SENTINEL: 'sentinel-not-a-secret' });
+        const r = await crawlWrites(t, APP, () => ['x'], { anonymous: null, dev: 'D' }, { SENTINEL: 'sentinel-not-a-secret' }, { origin: ORIGIN });
         assert.equal(r.expected, 2, 'the write route and path of the app, as two people');
         assert.equal(r.asked, 2, 'both requests were asked');
         assert.equal(r.answered, 0, 'neither one got an answer');
@@ -37,7 +40,7 @@ const APP = {
         const t = {
             get: async () => ({ status: 200, text: 'ok', headers: {} }),
         };
-        const r = await crawlWrites(t, APP, () => ['x'], { anonymous: null, dev: 'D' }, { SENTINEL: 'sentinel-not-a-secret' });
+        const r = await crawlWrites(t, APP, () => ['x'], { anonymous: null, dev: 'D' }, { SENTINEL: 'sentinel-not-a-secret' }, { origin: ORIGIN });
         assert.equal(r.answered, r.expected, 'every request got an answer');
         assert.deepStrictEqual(r.missed, [], 'none of them is missed');
     });

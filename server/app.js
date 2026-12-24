@@ -223,6 +223,17 @@ async function createApp(opts = {}) {
     ctx.accountSend = accountSend;
 
     const app = express();
+    // The client's address is the trusted one (the proxy in front of us says who the client is), so a visitor is
+    // the visitor and not the proxy. Set before anything reads it.
+    app.set('trust proxy', config.trustProxy);
+    // Server request analytics to Network's P1 ingest (server/analytics.js, plan-analytics-1219 P1): created once at
+    // boot from ANALYTICS_INGEST_URL. Unset (tests, drills, not yet turned on) -> null, nothing mounted, nothing sent.
+    // It is mounted before the routes on purpose: every request this service answers is counted, /openapi.json
+    // included. openvibe.expert is served from this process too, and its pages are not Actor's traffic: they are
+    // not counted.
+    const analytics = opts.analytics !== undefined ? opts.analytics : require('./analytics').createAnalyticsCollector({ config, fetchImpl, log, env: opts.env || process.env });
+    if (analytics) app.use((req, res, next) => (onExpert(req) ? next() : analytics(req, res, next)));
+    ctx.analytics = analytics;
     aiCatalogConfig.mount(app);
     // GET /openapi.json (SEO-3): this service's public API as OpenAPI 3.1, generated from the contracts
     // (openvibe-contracts); the operations they mark internal-only are left out.
@@ -244,7 +255,6 @@ async function createApp(opts = {}) {
         res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths });
     });
     app.disable('x-powered-by');
-    app.set('trust proxy', config.trustProxy);
     const release = require('openvibe-shared/release').createRelease({ service: 'actor', root: path.join(__dirname, '..') });
     require('./render/layout').setRelease(release.release);
     const metrics = require('openvibe-shared/metrics').instrument(app, { service: 'actor', release: release.release });

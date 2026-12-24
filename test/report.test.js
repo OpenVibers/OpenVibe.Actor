@@ -45,6 +45,23 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
             assert.equal(stopped.summary, 'Task finished.');
         });
 
+        await check('buildActorReport: a succeeded run whose Codes hand-off is not finished is never reported as done', async () => {
+            const base = {
+                id: 'tsk_03', requester: 'user:' + OWNER, task: 'Fix the build on my machine', state: 'succeeded',
+                created_at: '2026-12-20T00:00:00.000Z', started_at: '2026-12-20T00:00:00.000Z', finished_at: '2026-12-20T00:05:00.000Z', model: 'muse-x',
+            };
+            const handoff = { to: 'codes', state: 'running', task_id: null, url: 'https://openvibe.codes/tasks/x' };
+            const body = buildActorReport({ ...base, result: { answer: 'Your machine took it.', unfinished: true, handoff } }, '2026-12-20T00:06:00.000Z', 'public');
+            assert.equal(body.outcome, 'stopped', 'a deadline is not success (tasks/handoff.js)');
+            assert.equal(body.timeline[0].status, 'started', 'the step is still under way on the machine');
+            assert.match(body.stopped_because, /^Not finished\. Your machine is still working on it\./);
+            assert.equal(body.summary, 'Your machine took it.');
+            const finished = buildActorReport({ ...base, result: { answer: 'Done on your machine.' } }, '2026-12-20T00:06:00.000Z', 'public');
+            assert.equal(finished.outcome, 'done', 'a finished hand-off stays done');
+            assert.equal(finished.timeline[0].status, 'passed');
+            assert.equal('stopped_because' in finished, false);
+        });
+
         await check('buildActorReport: a Private task or a non-user requester produces NO report (privacy gate)', async () => {
             const base = {
                 id: 'tsk_priv', requester: 'user:' + OWNER, task: 'Secret errand', state: 'succeeded',
