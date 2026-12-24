@@ -112,6 +112,9 @@ function load(env = process.env) {
             baseUrl: trim(env.EXPERT_BASE_URL || 'https://openvibe.expert'),
             clientId: env.EXPERT_OAUTH_CLIENT_ID || 'expert',
             clientSecret: env.EXPERT_OAUTH_CLIENT_SECRET || '',
+            // Plan 254: each gallery card (the /experts page and GET /api/v1/gallery) carries the measured grade of the
+            // version it names. Off unless ACTOR_EXPERT_GRADES=1: then no card has a grade and no grade is read.
+            grades: env.ACTOR_EXPERT_GRADES === '1',
         },
 
         // OpenVibe.AI (plan L55 C3): the model gateway a person's own keys live in, and — with the router on — the
