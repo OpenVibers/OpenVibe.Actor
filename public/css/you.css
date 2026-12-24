@@ -112,3 +112,26 @@ html[data-ov-motion=off] .ay-bar{transition:none}
 .ay-queue-n{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--bg-secondary);color:var(--text-secondary);font-size:.85rem;font-weight:700;font-variant-numeric:tabular-nums}
 .ay-queue-list p{margin:0;line-height:1.45;min-width:0;white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;line-clamp:4;overflow:hidden}
 .ay-queue-list .ovk-btn{flex:none}
+
+/* Now: the plan of the task in hand (2026-12-22, plan 55). A quiet inset like the model row: steps down the card, the one
+   in hand marked in the accent, each with its word (Done, Now, Next) so the state never rests on colour alone. */
+.ay-plan{margin:0 0 14px;padding:12px;border:1px solid var(--border-light);border-radius:12px;background:color-mix(in srgb,var(--text-primary) 3%,transparent)}
+.ay-plan-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ay-page .ay-plan h3{margin:0;font-size:.82rem;font-weight:700;color:var(--text-secondary)}
+.ay-plan-count{font-size:.82rem;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.ay-plan-steps{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:2px}
+.ay-plan-step{display:grid;grid-template-columns:auto 22px minmax(0,1fr) auto;align-items:start;gap:10px;padding:6px 0;line-height:1.45}
+.ay-plan-num{min-width:2ch;text-align:right;font-size:.82rem;font-weight:650;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.ay-plan-mark{display:grid;place-items:center;width:20px;height:20px;margin-top:1px;border-radius:50%;border:2px solid var(--border-light);color:var(--text-secondary)}
+.ay-plan-mark .ovk-i{width:12px;height:12px;stroke-width:3}
+.ay-plan-step.is-done .ay-plan-goal{color:var(--text-secondary)}
+.ay-plan-step.is-done .ay-plan-mark{border-color:var(--success-text,var(--success));color:var(--success-text,var(--success))}
+.ay-plan-step.is-active .ay-plan-mark{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 18%,transparent)}
+.ay-plan-step.is-active .ay-plan-goal{font-weight:700}
+.ay-plan-word{font-size:.75rem;font-weight:700;color:var(--text-secondary);white-space:nowrap}
+.ay-plan-step.is-active .ay-plan-word{color:var(--accent-light,var(--accent))}
+.ay-plan-assume{margin:6px 0 0;font-size:.82rem;line-height:1.45;color:var(--text-secondary)}
+.ay-plan-link{display:inline-flex;align-items:center;gap:6px;min-height:44px;font-size:.86rem;font-weight:650}
+.ay-plan-link .ovk-i{width:14px;height:14px}
+/* A refreshed section holding the keyboard because the control it was on is gone (you.js hold): no ring round the card. */
+.ay-page .ay-focus-held:focus{outline:none}

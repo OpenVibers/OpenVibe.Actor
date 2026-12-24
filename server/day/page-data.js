@@ -1,5 +1,6 @@
 'use strict';
 const tasks = require('../tasks/store');
+const taskEvents = require('../../public/js/task-events');
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status }); };
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
@@ -35,6 +36,16 @@ function createPageData(ctx, day) {
         if (a.computer.kind !== 'openvibe') return { sites: [] };
         return computers.profileSites(owner.slice(5), a.id, site);
     }
+    // The plan of the task your Actor works on now: the loop's newest plan event (server/runtime/loop.js planText), read
+    // back as the task page reads it. Only the owner's own task; a plan with no steps is no plan.
+    async function activePlan(owner, taskId) {
+        if (!taskId) return null;
+        const row = await s.db.maybe(`SELECT e.body FROM task_events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.task_id=$1 AND t.requester=$2 AND e.body->>'step'='plan' ORDER BY e.seq DESC LIMIT 1`, [taskId, owner]);
+        const body = row && (typeof row.body === 'string' ? JSON.parse(row.body) : row.body);
+        const plan = body && taskEvents.plan(body.text);
+        return plan && plan.steps.length ? { task_id: taskId, steps: plan.steps, assumptions: plan.assumptions } : null;
+    }
     async function pageData(owner) {
         const a = await day.now(owner);
         const items = await s.db.many(`SELECT g.*, (SELECT count(*)::int FROM actor_day_runs r JOIN tasks t ON t.id=r.task_id WHERE r.goal_id=g.id AND t.state='succeeded') AS successes,
@@ -56,7 +67,7 @@ function createPageData(ctx, day) {
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
         return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
             review: await day.review(owner),
-            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun,
+            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
     async function doNow(owner, id) {

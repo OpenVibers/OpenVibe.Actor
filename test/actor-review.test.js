@@ -17,11 +17,18 @@ class El {
         if (/^(INPUT|TEXTAREA|SELECT)$/.test(this.tagName)) this.value = attrs.value || '';
         for (const c of children) this.append(c);
         const self = this;
-        this.classList = { contains: (c) => (self.attrs.class || '').split(/\s+/).includes(c), add: (c) => { if (!self.classList.contains(c)) self.attrs.class = ((self.attrs.class || '') + ' ' + c).trim(); }, toggle() {} };
+        this.classList = { contains: (c) => (self.attrs.class || '').split(/\s+/).includes(c), add: (c) => { if (!self.classList.contains(c)) self.attrs.class = ((self.attrs.class || '') + ' ' + c).trim(); },
+            remove: (c) => { self.attrs.class = (self.attrs.class || '').split(/\s+/).filter((x) => x && x !== c).join(' '); }, toggle() {} };
         this.dataset = new Proxy({}, { get: (_, k) => self.getAttribute('data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())) ?? undefined });
     }
     get id() { return this.attrs.id || ''; }
     get type() { return this.attrs.type || ''; }
+    get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
+    get hidden() { return this.hasAttribute('hidden'); }
+    get textContent() { return this.children.map((c) => c.textContent).join(''); }
+    set tabIndex(v) { this.attrs.tabindex = String(v); }
+    removeAttribute(a) { delete this.attrs[a]; }
+    addEventListener() {}
     append(c) { c.parentElement = this; this.children.push(c); }
     hasAttribute(a) { return a in this.attrs; }
     getAttribute(a) { return a in this.attrs ? this.attrs[a] : null; }
@@ -40,6 +47,7 @@ class El {
         }
         return null;
     }
+    querySelectorAll(tag) { return [...this.descendants()].filter((n) => n.tagName === tag.toUpperCase()); }
     replaceWith(next) { const p = this.parentElement; p.children[p.children.indexOf(this)] = next; next.parentElement = p; this.parentElement = null; }
     focus() { let r = this; while (r.parentElement) r = r.parentElement; if (r.owner) r.owner.activeElement = this; }
 }
@@ -74,7 +82,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 function youPage(cards) {
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'you.js'), 'utf8');
     const root = new El('div', { 'data-actor-page': '' }, cards('before'));
-    const document = { hidden: false, activeElement: null, head: { append() {} }, listeners: [],
+    const document = { hidden: false, activeElement: null, body: root, head: { append() {} }, listeners: [],
         addEventListener(type, fn) { if (type === 'click') this.listeners.push(fn); },
         querySelector: (sel) => root.matches(sel) ? root : root.querySelector(sel), querySelectorAll: () => [],
         getElementById: (id) => root.querySelector('[id="' + id + '"]') };
@@ -101,12 +109,13 @@ function youPage(cards) {
     };
     return page;
 }
-// The cards of /you in a version: an Ask that waits ('before', or 'stale': drawn before you answered) or none ('after'),
-// the review and a goal's switch.
+// The cards of /you in a version: an Ask that waits ('before', or 'stale': drawn before you answered) or none ('after',
+// drawn hidden as server/day/page.js draws it), Now, the review and a goal's switch.
 const youCards = (v) => [
-    new El('section', { id: 'ay-asks', 'data-v': v }, v === 'before' || v === 'stale' ? [new El('article', { class: 'ay-ask' }, [
+    new El('section', { id: 'ay-now', 'data-v': v }),
+    v === 'before' || v === 'stale' ? new El('section', { id: 'ay-asks', 'data-v': v }, [new El('article', { class: 'ay-ask', 'data-ask': 'q1' }, [
         new El('button', { 'data-answer': 'q1', 'data-text': 'Remote' }), new El('button', { 'data-decline': 'q1' }),
-        new El('form', { 'data-answer-form': 'q1' }, [new El('input', { name: 'text' })])])] : []),
+        new El('form', { 'data-answer-form': 'q1' }, [new El('input', { name: 'text' })])])]) : new El('div', { id: 'ay-asks', hidden: '', 'data-v': v }),
     new El('section', { id: 'ay-review', 'data-v': v }, [new El('a', { 'data-jump': 'ay-asks' })]),
     new El('section', { id: 'ay-goals', 'data-v': v }, [new El('input', { type: 'checkbox', 'data-goal-toggle': 'g1' })]),
 ];
@@ -232,7 +241,8 @@ async function until(fn) {
             await page.resolveRead(1, 'after');
             assert.deepEqual(['ay-asks', 'ay-review', 'ay-goals'].map((cid) => page.card(cid).getAttribute('data-v')), ['after', 'after', 'after'],
                 'the older reply never puts the Waiting Ask back');
-            assert.equal(page.document.activeElement, page.card('ay-asks'), 'the answered Ask’s card keeps the keyboard');
+            // Main's rule (#890): the answered Ask is drawn hidden and cannot hold the keyboard, so Now, always shown, does.
+            assert.equal(page.document.activeElement, page.card('ay-now'), 'the keyboard stays on the page, in Now');
             assert.equal(page.reads.length, 2, 'and nothing more is read');
         }
         // A poll while you are on a goal's switch, or typing an answer, leaves you there with what you typed.
@@ -251,6 +261,12 @@ async function until(fn) {
         await typing.resolveRead(1, 'after');
         assert.equal(typing.document.activeElement, typing.card('ay-goals').querySelector('[data-goal-toggle="g1"]'));
         assert.equal(typing.card('ay-goals').getAttribute('data-v'), 'after');
+        // The review's own link (its decisions waiting) is the same control in the new review, so it keeps the keyboard.
+        typing.document.activeElement = typing.card('ay-review').querySelector('[data-jump="ay-asks"]');
+        typing.poll();
+        await typing.resolveRead(2, 'later');
+        assert.equal(typing.card('ay-review').getAttribute('data-v'), 'later');
+        assert.equal(typing.document.activeElement, typing.card('ay-review').querySelector('[data-jump="ay-asks"]'), 'the review link keeps the keyboard');
 
         // Editing the goal afterwards does not rewrite what ran: the run keeps its lane and goal text.
         assert.equal((await api(ana, '/goals/' + goal.id, { text: 'Brief me on design news', lane: 'brief_me' }, 'PATCH')).status, 200);
