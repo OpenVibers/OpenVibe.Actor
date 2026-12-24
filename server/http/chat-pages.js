@@ -39,6 +39,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
 const replay = require('../tasks/replay');
+const { subSteps, stepStatus } = require('../runtime/subagent');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
 // Run settings and permission rules (plan 11c): the presets, the files and network defaults, the rule list.
@@ -249,8 +250,9 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
     }
 
     /** The work fold's rows (thread.work), in order: a plan step, a note the agent wrote, what the person said while it
-     *  worked, or a tool call with what it returned. */
-    function workRows(lines) {
+     *  worked, or a tool call with what it returned. A sub-agent's own steps are the task owner's only (owner: true);
+     *  `working` (call id → its newest steps) adds those of a sub-agent still at work under its running row. */
+    function workRows(lines, { owner = false, working = null } = {}) {
         const { toolLabel } = pageKit();
         const results = new Map(lines.filter((l) => l.t === 'tool_result').map((l) => [l.id, l]));
         const rows = [];
@@ -262,18 +264,40 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             else if (l.t === 'handoff') rows.push({ kind: 'step', text: `Handed to ${l.to || 'another agent'}${l.reason ? `: ${clip(l.reason, 160)}` : ''}` });
             else if (l.t === 'tool') {
                 const res = results.get(l.id);
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                // An unanswered delegate row is live for its owner (plan 126) from the start, also before its sub-agent's
+                // first step: the sub-agent writes no event until it ends, so this mark is what keeps the card read again.
+                // Only while the loop holds it (`working`): a row with no result that the loop does not hold was left by a
+                // process that died while it worked, and is not drawn as at work (a resumed run goes on without it).
+                const subOpen = owner && !res && l.name === 'delegate' && Boolean(working && l.call_id && working.has(l.call_id));
+                const gone = owner && !res && l.name === 'delegate' && Boolean(working) && !subOpen;
+                // A call the ended task never answered (ok: null) has no mark: neither a success nor a failure.
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res && res.ok != null ? Boolean(res.ok) : null, running: !res && !gone, ...(subOpen ? { live: true } : {}) });
+                // A sub-agent's own steps (plan 126) follow its row, one each, in words, from the structured list its
+                // result carries (never read out of text). Each opens to its full description and how it ended; a step
+                // with no result recorded says so and has no mark, never a success.
+                const sub = owner && l.name === 'delegate' && res ? subSteps(res.sub_steps) : null;
+                for (const st of (sub ? sub.list : [])) {
+                    rows.push({ kind: 'tool', icon: 'sub', name: 'Sub-agent', input: st.title, full: st.full, status: stepStatus(st.ok), output: `${stepStatus(st.ok)} ${st.full}`, ok: st.ok, running: false });
+                }
+                if (sub && sub.more) rows.push({ kind: 'step', icon: 'sub', text: `And ${sub.more} more step${sub.more === 1 ? '' : 's'} by the sub-agent` });
+                // Still at work (plan 126, live): its newest steps as they happen; the newest one without a result is running.
+                const atWork = owner && !res && working && l.name === 'delegate' && l.call_id ? working.get(l.call_id) : null;
+                if (atWork && atWork.before) rows.push({ kind: 'step', icon: 'sub', live: true, text: `${atWork.before} earlier step${atWork.before === 1 ? '' : 's'} by the sub-agent` });
+                for (const st of (atWork ? atWork.list : [])) {
+                    const status = st.ok === null ? 'Working on it.' : stepStatus(st.ok);
+                    rows.push({ kind: 'tool', icon: 'sub', live: true, name: 'Sub-agent', input: st.title, full: st.full, status, output: `${status} ${st.full}`, ok: st.ok, running: st.ok === null });
+                }
             }
         }
         return rows;
     }
 
-    function workBlock(row, events, open) {
+    function workBlock(row, events, open, owner = false) {
         const lines = taskEvents.lines(events.slice(-EVENTS_MAX), { final: !open, state: row.state });
         // UI note #278 (12-08): a failed task's fold said "Worked" right above "no answer was generated". The fold says how the
         // task ended (Shared 4.376.0 thread.work ended): Didn't finish, or Stopped.
         const ended = row.state === 'failed' ? 'failed' : row.state === 'cancelled' ? 'stopped' : null;
-        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines), ended }));
+        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines, { owner }), ended }));
     }
 
     /**
@@ -411,21 +435,33 @@ ${ask && !ask.teach ? html`<div class="ct-desk-ask" data-ct-desk-ask><p><b>Actor
      * the ordinary work fold and answer.
      */
     function runCard(row, events, readOnly = false) {
-        const rows = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state })).slice(-5);
+        // A sub-agent writes no event until it ends: what it does meanwhile is read from the loop (the owner's card only).
+        const busy = !readOnly && ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 3) : [];
+        const working = new Map(busy.map((w) => [w.call_id, w.steps]));
+        const all = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state }), { owner: !readOnly, working });
+        const rows = all.slice(-5);
+        // The card itself says a sub-agent is at work (js/chat.js reads it again), also when its row is out of the last five.
+        const subLive = all.some((r) => r.live);
         const last = [...rows].reverse().find((r) => r.kind === 'tool' || r.kind === 'step' || r.kind === 'note');
         const live = !last ? `${LIVE_TEXT[row.state] || 'Working'}…`
             : last.kind === 'tool' ? `Using ${last.name}${last.input ? `: ${clip(last.input, 90)}` : ''}…`
                 : clip(last.text, 120);
         const item = (r) => {
             if (r.kind === 'tool') {
-                const st = r.running ? 'is-run' : r.ok === false ? 'is-bad' : 'is-ok';
-                return `<li class="ovt-w-tool ${st}"><div class="ovt-w-row"><b>${esc(r.name)}</b>${r.input ? `<span class="ovt-w-in">${esc(clip(r.input, 90))}</span>` : ''}<span class="ovt-w-st">${r.running ? '<span class="ovt-dot" aria-hidden="true"></span>' : ''}</span></div></li>`;
+                // A step that ended with no result recorded is not a success: no mark, and its state in words.
+                const st = r.running ? 'is-run' : r.ok == null ? 'is-done' : r.ok === false ? 'is-bad' : 'is-ok';
+                // A sub-agent step shows its title cut short; a screen reader gets the whole description and how it ended.
+                const said = r.full
+                    ? `<span class="ovt-w-in" aria-hidden="true">${esc(clip(r.input, 90))}</span><span class="ovt-sr">${esc(r.status || '')} ${esc(r.full)}</span>`
+                    : r.input ? `<span class="ovt-w-in">${esc(clip(r.input, 90))}</span>` : '';
+                // data-ct-sub-live: js/chat.js reads the card again while a sub-agent's rows show (it writes no event).
+                return `<li class="ovt-w-tool ${st}"${r.live ? ' data-ct-sub-live' : ''}><div class="ovt-w-row"><b>${esc(r.name)}</b>${said}<span class="ovt-w-st">${r.running ? '<span class="ovt-dot" aria-hidden="true"></span>' : ''}</span></div></li>`;
             }
             if (r.kind === 'you') return `<li class="ovt-w-you"><p>${esc(clip(r.text, 300))}</p></li>`;
             if (r.kind === 'note') return `<li class="ovt-w-note"><p>${esc(clip(r.text, 300))}</p></li>`;
-            return `<li class="ovt-w-step"><span>${esc(clip(r.text, 200))}</span></li>`;
+            return `<li class="ovt-w-step"${r.live ? ' data-ct-sub-live' : ''}><span>${esc(clip(r.text, 200))}</span></li>`;
         };
-        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}">
+        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}"${raw(subLive ? ' data-ct-sub-live' : '')}>
 ${deskTile(row, events, readOnly)}
 <p class="ovt-card-h"><span class="ct-run-title">${clip(row.task, 160)}</span><span class="ct-run-state" data-ct-run-state>${LIVE_TEXT[row.state] || 'Working'}…</span></p>
 <p class="ct-run-live" data-ovt-live>${live}</p>
@@ -452,11 +488,26 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             if (!r) return '';
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
+        // A sub-agent writes no event until it ends (plan 126): while one works, the strip names the step it is on, read
+        // from the loop like the owner's run card, not the parent's last step ("Using Sub-agent: …"). The strip is its
+        // owner's only (liveFor), and only a task still running has a row, so an entry the loop has not let go of yet
+        // never brings back a stopped task. If the loop cannot say, the parent's own last step shows, as before.
+        const subOf = (row) => {
+            let busy = [];
+            try { busy = ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 1) || [] : []; } catch { busy = []; }
+            if (!Array.isArray(busy) || !busy.length) return '';
+            const stepIn = (w) => { const l = w && w.steps && Array.isArray(w.steps.list) ? w.steps.list : []; return l.length ? l[l.length - 1].title : ''; };
+            // The newest to start that has taken a step; else the newest to start, by its goal.
+            const on = [...busy].reverse().find((w) => stepIn(w)) || busy[busy.length - 1];
+            const who = busy.length === 1 ? 'Sub-agent' : `${busy.length} sub-agents`;
+            const step = stepIn(on);
+            return step ? `${who}: ${clip(step, 100)}` : `${who} starting: ${clip(on && on.goal, 100)}`;
+        };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
 <ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
-<span class="ct-now-step">${stepOf(row, event)}</span>
+<span class="ct-now-step">${subOf(row) || stepOf(row, event)}</span>
 ${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
@@ -795,13 +846,15 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
     async function turnHtml(row, { events = null, files = null, readOnly = false } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
-        const evs = events || await store.eventsDetailed(s, row.id, 0);
+        // A sub-agent's own steps are private detail: loaded for the task's owner only, never for a shared reader.
+        const evs = events || await store.eventsDetailed(s, row.id, 0, { childSteps: !readOnly });
+        const owner = !readOnly;
         const open = OPEN.includes(row.state);
         let reply;
-        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
-        else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false)}${questionBlock(row, evs, readOnly)}`;
-        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly)}`;
-        else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
+        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
+        else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false, owner)}${questionBlock(row, evs, readOnly)}`;
+        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false, owner)}${failedBlock(row, t, readOnly)}`;
+        else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false, owner)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
         else {
             // A running turn is a card in the conversation (one-agent system, stage 1). A turn parked on a wait still
             // says what it waits for (plan A2).
