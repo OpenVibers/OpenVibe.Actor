@@ -10,6 +10,7 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
 // a destination that never takes a reply must not be retried on the doubling schedule forever.
 const MAX_DELIVERY_ATTEMPTS = 8;
+const REPLY_RETRY_MAX_MS = 3600_000;
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
@@ -600,7 +601,11 @@ class Engine {
                     const k = this.s.tickets[w.payload.ticket_id];
                     if (k?.state === 'open' && this.assignmentInput(k.id, w) && this.inCurrentRound(this.s.meta[k.id], w)) k.stage = 'person/delivery';
                 }
-                w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
+                // A reply waits 5 s, then four times longer each try, up to an hour: the capped tries
+                // span about 2.5 h (vibe-deliver's span), so an outage of Chat or Mail does not drop it.
+                w.due = this.now + (w.kind === 'reply'
+                    ? Math.min(REPLY_RETRY_MAX_MS, 5000 * 4 ** Math.min(w.attempts - 1, 10))
+                    : Math.min(60000, 2000 * 2 ** Math.min(w.attempts - 1, 20)));
             }
         }
         return w;
