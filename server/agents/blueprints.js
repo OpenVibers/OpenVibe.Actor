@@ -124,7 +124,11 @@ async function get(s, viewer, id, { version = null, draft = false } = {}) {
     const n = version != null ? Number(version) : r.row.latest;
     if (!Number.isInteger(n) || n < 1) return null;
     const v = await versionOf(s, id, n);
-    return v ? { row: r.row, doc: v.doc, own: r.own, state: v.state } : null;
+    if (!v) return null;
+    // The version's own state (its row), not the one frozen in its document when it was published: a retired version
+    // says so to every reader (the gallery, the signed-in API, the pages), and `openvibe-agent run bp_…@N` refuses it.
+    const doc = v.state && v.doc && v.state !== v.doc.state ? { ...v.doc, state: v.state } : v.doc;
+    return { row: r.row, doc, own: r.own, state: v.state };
 }
 
 async function saveDraft(s, owner, id, input) {
