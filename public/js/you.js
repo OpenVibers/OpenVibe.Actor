@@ -73,8 +73,10 @@
     }
     // No twin (the task, the Ask or the action is another now): the keyboard stays in the section, on the section itself,
     // which does nothing when pressed, rather than on a control that would act on something you never chose.
+    // A section drawn hidden (the last Ask answered or declined) cannot hold it: Now, which is always shown, does.
     function hold(section) {
-        if (section.hidden) return;
+        if (section.hidden) section = document.getElementById('ay-now');
+        if (!section || section.hidden) return;
         section.tabIndex = -1;
         section.classList.add('ay-focus-held');
         section.addEventListener('blur', () => { section.removeAttribute('tabindex'); section.classList.remove('ay-focus-held'); }, { once: true });
@@ -87,9 +89,9 @@
             const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
             if (!r.ok) return;
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-            const focused = document.activeElement;
             for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
-                const current = document.getElementById(id), next = doc.getElementById(id);
+                // Read on each section: a section swapped before this one may have handed the keyboard to this one.
+                const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
                 if (current && current.querySelector('.ay-msg')) continue;
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
@@ -100,8 +102,14 @@
                 // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
                 // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes
                 // it; when there is none, the new section holds it (never a control for another task or Ask).
-                if (twin) twin.focus({ preventScroll: true });
-                else if (inside) hold(next);
+                if (twin) {
+                    // A menu or fold the control sits in (More, Earlier days) is drawn closed: it stays open as you had it,
+                    // or the control could not take the keyboard.
+                    for (let o = focused.parentElement, d = twin.parentElement; o && o !== current && d; o = o.parentElement, d = d.parentElement) if (o.tagName === 'DETAILS' && o.open) d.open = true;
+                    twin.focus({ preventScroll: true });
+                }
+                // The twin may still refuse it (drawn hidden, as Hand back is once the screen is handed back).
+                if (inside && document.activeElement !== twin) hold(next);
             }
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }

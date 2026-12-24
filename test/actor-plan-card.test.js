@@ -164,9 +164,9 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
         await refreshed('ay-now');
         assert.deepEqual({ ...(await focusNow()), text: '' }, held('ay-now'), 'task A back: never its model menu from B\u2019s');
         // Asks: the same Ask -> its own field; Ask 2 in place of Ask 1 -> Asks holds the keyboard (field, Answer, Sign in).
-        let shownAsks = [];
+        let shownAsks = [], shownSession = null;
         const actualPage = t.ctx.day.pageData;
-        t.ctx.day.pageData = async owner => { const d = await actualPage(owner); d.actor.asks = shownAsks; return d; };
+        t.ctx.day.pageData = async owner => { const d = await actualPage(owner); d.actor.asks = shownAsks; if (shownSession) d.session_id = shownSession; return d; };
         try {
             const ask = (id, kind) => ({ id, kind, text: 'Ask ' + id, options: kind === 'sign_in' ? ['Sign in', 'Done'] : ['Paris', 'Berlin'] });
             shownAsks = [ask('one', 'answer_question')];
@@ -190,6 +190,29 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
             await page.keyboard.press('Enter');
             assert.equal(await page.locator('.ay-ask').count(), 1, 'the held section does nothing when pressed');
             assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-asks');
+
+            // refresh-focus-lands (#890 review, W6): the keyboard never falls back to the page itself. The last Ask
+            // declined: its section is drawn hidden, so Now holds the keyboard.
+            shownAsks = [ask('last', 'confirm')];
+            await refreshed('ay-asks');
+            await page.locator('[data-decline="last"]').focus();
+            shownAsks = [];
+            await refreshed('ay-asks');
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-now', 'the last Ask gone: Now holds the keyboard');
+            // The More menu: the same item in a menu the refresh draws closed keeps the keyboard, and the menu stays open.
+            await page.locator('.ay-more > summary').click();
+            await page.locator('.ay-more-item[data-jump="ay-computer"]').focus();
+            await refreshed('ay-header');
+            assert.deepEqual(await page.evaluate(() => ({ jump: document.activeElement.dataset.jump || null, open: document.querySelector('.ay-more').open })), { jump: 'ay-computer', open: true }, 'More stays open with the keyboard on its item');
+            await page.keyboard.press('Escape');
+            await page.evaluate(() => { document.querySelector('.ay-more').open = false; });
+            // A twin drawn hidden (Hand back, once the screen is handed back) cannot take it: Now holds it.
+            shownSession = 'sess-890';
+            await refreshed('ay-now');
+            await page.evaluate(() => { document.querySelector('[data-back]').hidden = false; });
+            await page.locator('[data-back]').focus();
+            await refreshed('ay-now');
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-now', 'a hidden twin: Now holds the keyboard');
         } finally { t.ctx.day.pageData = actualPage; }
         assert.deepEqual(errors, []);
         await context.close();
