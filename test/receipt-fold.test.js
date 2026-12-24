@@ -13,7 +13,8 @@ const { receiptOf } = require('../server/tasks/engine');
 const { noteCall, callCount } = require('../server/runtime/receipt-calls');
 
 const results = [];
-const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}`); } };
+// process.stdout, not console: test/helpers/boot captures console once it is loaded.
+const ok = async (name, fn) => { try { await fn(); process.stdout.write(`  ✓ ${name}\n`); } catch (e) { results.push(e); process.stdout.write(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}\n`); } };
 const quiet = { log() {}, warn() {}, error() {} };
 const json = (status, obj) => ({ ok: true, status, headers: { get: () => 'application/json' }, json: async () => obj, text: async () => JSON.stringify(obj) });
 
@@ -77,6 +78,51 @@ function provider() {
         assert.deepStrictEqual([r.cost.tokens, r.cost.usd, r.model.id], [2000, 2, 'm-1999']);
     });
 
-    if (results.length) { console.error(`${results.length} failed`); process.exit(1); }
-    console.log('receipt-fold: all passed');
+    await ok('the engine writes a call that came after the state, past the cap (setState and the turn\'s end)', async () => {
+        // A run of 600 model calls, then one more while the end state is being written (the "done" notice here, a late
+        // check in production). The receipt stored on the task must count that call too. The mark was the list's
+        // length, which stops moving at the cap, so the late call was never written.
+        const { boot } = require('./helpers/boot');
+        const store = require('../server/tasks/store');
+        let t = null;
+        let calls = null;
+        const ask = () => t.ctx.models.chat({ tier: 'smart', messages: [{ role: 'user', content: 'x' }] });
+        const loop = {
+            async run() {
+                calls = t.ctx.models.currentMetering().receipt;
+                for (let i = 0; i < 600; i++) await ask();
+                return { text: 'Done.', evidence: [], sources: [], family: 'deepseek', state: {} };
+            },
+            async close() {}, planText: () => '', escalate: async () => null, revise: async () => null,
+        };
+        const notifier = {
+            needsYou: async () => {},
+            taskEnded: async () => { await t.ctx.models.withMetering({ task: 'actor.task', receipt: calls }, ask); },
+        };
+        t = await boot({ loop, notifier });
+        try {
+            t.providers.state.runtime = 'answer';
+            const person = t.network.addUser('long-run');
+            const made = await t.get('/api/v1/tasks', { as: person, headers: { 'sec-fetch-site': 'same-origin' }, json: { task: 'What is two plus two?' } });
+            assert.strictEqual(made.status, 201, made.text);
+            const row = await t.waitFor(made.json().id);
+            assert.strictEqual(row.state, 'succeeded', JSON.stringify([row.error_code, row.error_detail]));
+            // The turn's end (execute's finally) runs once the engine holds no task.
+            const until = Date.now() + 15_000;
+            while (t.ctx.engine.status().running) {
+                if (Date.now() > until) throw new Error('the turn never ended');
+                await new Promise((r) => setImmediate(r));
+            }
+            assert.strictEqual(calls.length, 500, 'the list stayed bounded');
+            assert.ok(callCount(calls) > 601, `the late call was noted: ${callCount(calls)}`);
+            const stored = store.parseJson((await store.getTask(t.ctx.s, row.id)).receipt);
+            assert.deepStrictEqual(stored, receiptOf(calls), 'the stored receipt counts every call, the late one too');
+        } finally {
+            await t.close();
+        }
+    });
+
+    if (results.length) { process.stdout.write(`${results.length} failed\n`); process.exit(1); }
+    process.stdout.write('receipt-fold: all passed\n');
+    process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
