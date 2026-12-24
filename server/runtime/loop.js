@@ -631,6 +631,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // The owner is written as known (null where it is not), so a resume never fills it in with its own.
             const by = state.seenBy || ownerOf(state.taskId, null);
             state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt }));
+            // What this turn refused goes into the same checkpoint: a resume that finishes the turn answers those calls
+            // with the same refusal and never runs them (a tool not offered, withheld, down, a repeat, over the caps).
+            state.actingRefused = planned.filter((p) => p.skipped).map((p) => ({ call_id: p.call.id, tool: p.name, why: p.skipped }))
+                .concat(callsOut.map((s) => ({ call_id: s.skipped.id, tool: (s.skipped.function && s.skipped.function.name) || 'tool', why: s.why })));
             await saveCheckpoint(state, ctx);
         }
         const runOne = async (p) => {
@@ -725,6 +729,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (state.brain) state.brain.withheld = null;   // the refusal is for one turn; the tool is never removed
         // Every result (or refusal) of this turn is recorded now; a later checkpoint supersedes the pre-act one.
         state.acting = [];
+        state.actingRefused = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
             await ctx.emit({ step: 'tool_call', tool: name, input: summarize({}) });
@@ -1168,6 +1173,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             note(name, false);
         };
 
+        // A call the turn refused is answered with that refusal, as act() answers it, and is never run: the resume only
+        // finishes the turn the loop started. A checkpoint written before the refusals were kept has none of them, so
+        // every call is checked against the tool list offered now as well (also a tool taken off since the stop).
+        const refusedBy = new Map((Array.isArray(state.actingRefused) ? state.actingRefused : []).filter((x) => x && x.call_id).map((x) => [String(x.call_id), String(x.why || 'that tool is not offered for this task')]));
+        const recordRefused = async (name, args, id, why) => {
+            const shownArgs = eventArgs(name, args);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: shownArgs, input: summarize(shownArgs) });
+            state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: why, tool: name }) });
+            await ctx.emit({ step: 'tool_result', tool: name, text: why, is_error: true });
+            errorResults += 1;
+        };
+
         for (const call of calls) {
             const id = String(call && call.id);
             if (!id) continue;
@@ -1177,8 +1194,16 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
             const key = `${name}|${args ? JSON.stringify(args) : String(call.function && call.function.arguments)}`;
             if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
+            if (refusedBy.has(id)) {
+                await recordRefused(name, args || {}, id, refusedBy.get(id));
+                continue;
+            }
             if (!args) {
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
+                continue;
+            }
+            if (state.allow && !state.allow.has(name) && choices.get(id) !== 'happened') {
+                await recordRefused(name, args, id, 'that tool is not offered for this task');
                 continue;
             }
             await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
@@ -1218,6 +1243,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // of the loop that makes no progress is past three stalls too, and stops there.
         if (state.depth === 0 && state.brain && state.brain.progressLedger) await turnProgress(state, ctx, { okResults, errorResults, looping });
         state.acting = [];
+        state.actingRefused = [];
         await saveCheckpoint(state, ctx);
     }
 
@@ -1431,7 +1457,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const state = {
             task: String(task), requester, taskId, mode, tier, signal, messages: [], lastText: '', model: null, family: null, provider: null,
             calls: 0, ledger: createLedger({ now }), plan: { assumptions: [], steps: [] }, counts: new Map(), stopped: null, selfReflections: 0,
-            readOutside: false, agentId, baseTier: tier, answered: false, acting: [],
+            readOutside: false, agentId, baseTier: tier, answered: false, acting: [], actingRefused: [],
             seen: [], seenBy: ownerOf(taskId, attempt),
             ctx: null, context: Array.isArray(context) ? context.filter((c) => c && c.task && c.answer).slice(-6) : [],
             attachments: Array.isArray(attachments) ? attachments : [],

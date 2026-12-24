@@ -152,17 +152,17 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
     // A run stopped inside an acting call (a deploy, a crash) resumes from the checkpoint written before the call, with
     // the plan as it was before that turn. The resume finishes that turn (resolveActing), so the turn moves the step in
     // hand like any other; before, it moved nothing and the plan stayed one step behind the work for the rest of the run.
-    const stoppedMidAction = async (turn = [call('book', { q: 'prices' }, 'c1')]) => {
+    const stoppedMidAction = async (turn = [call('book', { q: 'prices' }, 'c1')], { before = [], runArgs = {}, plan = ['active', 'pending', 'pending', 'pending'] } = {}) => {
         const saved = [];
         const checkpoints = { enabled: true, save: async ({ state }) => { saved.push(JSON.parse(JSON.stringify(state))); return {}; } };
-        const first = make([{ tools: turn }, { text: 'unused' }], async (name) => {
+        const first = make([...before, { tools: turn }, { text: 'unused' }], async (name, input) => {
             if (name === 'book') throw new Error('the process stopped');
-            return { text: 'unused', sources: [] };
+            return { text: JSON.stringify({ name, input }), sources: [{ url: `https://example.org/${input && input.q}`, title: name }] };
         }, { checkpoints });
-        await assert.rejects(first.loop.run(first.args), /the process stopped/);
+        await assert.rejects(first.loop.run({ ...first.args, ...runArgs }), /the process stopped/);
         const cp = saved.filter((st) => Array.isArray(st.acting) && st.acting.length).pop();
         assert.ok(cp, 'the intent was checkpointed before the action');
-        assert.deepStrictEqual(cp.plan.steps.map((st) => st.state), ['active', 'pending', 'pending', 'pending'], 'the checkpoint holds the plan before the turn');
+        assert.deepStrictEqual(cp.plan.steps.map((st) => st.state), plan, 'the checkpoint holds the plan before the turn');
         return cp;
     };
 
@@ -212,6 +212,64 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         assert.ok(again, `the second stall replans: ${JSON.stringify(m.events.map((e) => e.step))}`);
         assert.match(again.text, /step 1\./);
         assert.ok(out.state.brain.progressLedger.state.replans >= 1, 'the ledger counted the replan');
+        await m.loop.close(out.state);
+    });
+
+    // A task restricted to some tools (a product turn's allowedTools) is not offered work_list. One turn asks for an
+    // allowed action and the unoffered list; the live loop refuses the list. Stopped inside the action, the resume must
+    // refuse it the same way: before, it ran every saved call, so the list was replaced and the turn moved a step even
+    // though the action run again failed.
+    const RESTRICTED = { allowedTools: ['book', 'lookup'] };
+    const mixedTurn = [call('book', { q: 'prices' }, 'c1'), call('work_list', { items: [{ text: 'Book the train', state: 'done' }] }, 'c2')];
+    const resumeRefusesList = async (cp) => {
+        const ran = [];
+        const m = make([{ text: 'The booking failed.' }], async (name) => { ran.push(name); return { isError: true, text: 'upstream 503' }; });
+        const out = await m.loop.run({ ...m.args, ...RESTRICTED, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        assert.deepStrictEqual(ran, ['book'], `only the action was run again: ${JSON.stringify(ran)}`);
+        const list = m.events.find((e) => e.step === 'tool_result' && e.tool === 'work_list');
+        assert.ok(list, 'the work_list call was answered');
+        assert.strictEqual(list.is_error, true, `the resumed work_list ran: ${list.text}`);
+        assert.match(list.text, /not offered for this task/);
+        assert.deepStrictEqual(out.state.work || [], [], `the list was replaced: ${JSON.stringify(out.state.work)}`);
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['Now', '·', '·', '·'], `a refused list and a failed action moved a step: ${JSON.stringify(plans)}`);
+        const answered = out.state.messages.filter((x) => x.role === 'tool' && x.tool_call_id === 'c2');
+        assert.strictEqual(answered.length, 1, 'the refused call is answered once');
+        assert.match(answered[0].content, /not offered for this task/);
+        await m.loop.close(out.state);
+    };
+
+    await ok('a resume keeps the turn\'s refusal of an unoffered work_list beside a failed action', async () => {
+        const cp = await stoppedMidAction(mixedTurn, { runArgs: RESTRICTED });
+        assert.ok(!cp.allow.includes('work_list'), `the restricted task is not offered work_list: ${JSON.stringify(cp.allow)}`);
+        assert.deepStrictEqual((cp.actingRefused || []).map((x) => [x.call_id, x.why]), [['c2', 'that tool is not offered for this task']], 'the checkpoint keeps the refusal');
+        await resumeRefusesList(cp);
+    });
+
+    await ok('a checkpoint from before the refusals were kept still refuses the unoffered work_list on resume', async () => {
+        // The release that runs now writes no refusals: the resume checks each call against the tools offered now.
+        const cp = await stoppedMidAction(mixedTurn, { runArgs: RESTRICTED });
+        delete cp.actingRefused;
+        await resumeRefusesList(cp);
+    });
+
+    await ok('a resume keeps the turn\'s refusal of a repeated call, and does not run it', async () => {
+        // The same lookup twice before, then a third time beside an action: the live turn refuses the repeat (the loop
+        // detector). The tool is offered, so only the kept refusal stops the resume from running it.
+        const repeat = call('lookup', { q: 'prices' }, 'r3');
+        const cp = await stoppedMidAction([call('book', { q: 'prices' }, 'c1'), repeat], {
+            before: [{ tools: [call('lookup', { q: 'prices' }, 'r1')] }, { tools: [call('lookup', { q: 'prices' }, 'r2')] }],
+            plan: ['done', 'done', 'active', 'pending'],
+        });
+        const ran = [];
+        const m = make([{ text: 'The booking failed.' }], async (name) => { ran.push(name); return name === 'book' ? { isError: true, text: 'upstream 503' } : { text: 'prices', sources: [] }; });
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        assert.deepStrictEqual(ran, ['book'], `the refused repeat ran on resume: ${JSON.stringify(ran)}`);
+        const res = m.events.find((e) => e.step === 'tool_result' && e.tool === 'lookup');
+        assert.ok(res && res.is_error, `the repeat is answered as refused: ${JSON.stringify(res)}`);
+        assert.match(res.text, /already called twice/);
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['✓', '✓', 'Now', '·'], `a refused repeat and a failed action moved a step: ${JSON.stringify(plans)}`);
         await m.loop.close(out.state);
     });
 
