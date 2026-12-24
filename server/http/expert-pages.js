@@ -14,7 +14,8 @@
  * answers to its address and is not listed.
  *
  * One version, start to end (plan 254): ?version=N shows that published version with its own grade, and Try it, Install
- * and Remix carry N, so a person tries, agrees to and copies the version they read, never one published since.
+ * and Remix carry N, so a person tries, agrees to and copies the version they read, never one published since. With
+ * ACTOR_EXPERT_RUN_COMMAND=1 it also shows `openvibe-agent run bp_x@N`, the same version on the person's own computer.
  */
 const express = require('express');
 const { asyncRouter } = require('./router');
@@ -114,6 +115,19 @@ function ownLine(doc, p) {
     return html`<p class="ex-check ex-price"><b>${head}</b><small>${calls}${credits}${p.free ? ' Free while your free allowance lasts.' : ''}</small></p>`;
 }
 
+/**
+ * Run it on your computer: the copyable `openvibe-agent run bp_x@N` for the version on the page (the SDK reads exactly
+ * that version from GET /api/v1/gallery/:id?version=N). Only a published version takes a new run, so a retired one
+ * shows none.
+ */
+function runCommand(doc, state) {
+    if ((state || doc.state) !== 'published') return '';
+    const code = `openvibe-agent run ${bp.ref(doc)}`;
+    return html`<section class="ex-sec"><h2>${raw(glyphs.svg('terminal', { size: 18 }))}<span>Run it on your computer</span></h2>
+<p class="ex-note">Version ${String(doc.version)}, exactly, with the OpenVibe SDK and your developer key. Nothing is installed here. It asks you before each tool, file change or command, and spends at most 5¢ a run unless you allow more.</p>
+${raw(kit.snippet({ code, id: 'ex-run-cmd', label: 'Copy the command' }))}</section>`;
+}
+
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
     // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
@@ -203,6 +217,7 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Signed in, also on the person's own keys and computers (their own session token, to OpenVibe.AI only).
         const person = signedIn ? { subject: req.viewer.subject, token: req.token || req.viewer.token || null } : null;
         const price = ctx.expertPrices ? await ctx.expertPrices.perRun(doc, person).catch(() => null) : null;
+        const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}
 <div class="ex-head-t"><h1>${doc.name}</h1>
@@ -228,6 +243,7 @@ ${(soul.believes || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.s
 <p class="ex-note">Like every agent on OpenVibe, it always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may use</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul></section>
+${run}
 ${(doc.knows.examples || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('spark', { size: 18 }))}<span>Try it with</span></h2>
 ${check ? html`<p class="ex-check"><b>Checked on these: ${check.mean.toFixed(1)} of 5</b><small>Its answers from its instructions alone, graded against what a good answer does by the Decisions API, ${new Date(check.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}.</small></p>` : ''}
 <ul class="ex-tries">${doc.knows.examples.map((e, i) => html`<li><p class="ex-ask">“${e.ask}”</p><p class="ex-good">${e.good}</p>${graded.has(i) ? html`<details class="ex-graded"><summary>${graded.get(i).level}, ${graded.get(i).score.toFixed(1)} of 5: read its answer</summary><p>${graded.get(i).answer.slice(0, 1500)}</p></details>` : ''}</li>`)}</ul></section>` : ''}
@@ -238,6 +254,8 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
             title: `${doc.name}, an Expert`, index: row.visibility === 'public' && !older, cache: PUBLIC_CACHE,
             description: String(`${doc.name}: ${doc.summary}`).slice(0, 160),
             crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name }], body,
+            // The kit's copy button for the command (hidden where the clipboard does not work).
+            ...(run ? { sharedScripts: ['kit-web.js'] } : {}),
         });
     });
 
@@ -332,4 +350,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, runCommand };
