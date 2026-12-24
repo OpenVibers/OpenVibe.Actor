@@ -31,6 +31,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
+const { createExpertPrices } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -85,8 +86,24 @@ function authorLine(row, doc) {
     return `By ${who} · version ${doc.version}${doc.licence ? ` · ${doc.licence}, remix it` : ''}`;
 }
 
+/** A price in dollars, rounded up at the shown precision so it never reads lower than the estimate. */
+function dollars(n) {
+    const d = n >= 1 ? 2 : n >= 0.01 ? 3 : 4;
+    const v = Math.ceil(n * 10 ** d - 1e-9) / 10 ** d;
+    return v > 0 ? `$${v.toFixed(d)}` : '$0';
+}
+
+/** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
+function priceLine(doc, p) {
+    if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
+    const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
+    return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
+    // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
+    if (ctx.expertPrices === undefined) ctx.expertPrices = config.ai && config.ai.expertPrices && !config.drill ? createExpertPrices({ config }) : null;
     const r = asyncRouter();
     r.use('/experts', express.urlencoded({ extended: false, limit: '32kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
@@ -169,12 +186,14 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
+        const price = ctx.expertPrices ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
         const body = html`<header class="ex-head">
 ${face(doc, 72)}
 <div class="ex-head-t"><h1>${doc.name}</h1>
 ${soul.who ? html`<p class="ex-who">${soul.who}</p>` : ''}
 <p class="ex-sum">${doc.summary}</p>
 <p class="ex-meta">${authorLine(row, doc)}</p>
+${price ? priceLine(doc, price) : ''}
 ${older ? html`<p class="ex-note">An older version. Try it, Install and Remix use this one. <a href="${here(req, `/experts/${row.id}`)}">See version ${String(row.latest)}, the newest</a></p>` : ''}</div>
 <div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0">${pinField(doc)}<button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
 <a class="ex-btn" href="/experts/${row.id}/install?version=${String(doc.version)}">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
@@ -297,4 +316,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf, pinned };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars };

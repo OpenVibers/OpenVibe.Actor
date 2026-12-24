@@ -157,6 +157,9 @@ function load(env = process.env) {
             // its aliases and exact ids where a person picks the model their tasks run on. Off, the model field is
             // the plain one it was before.
             catalog: env.ACTOR_AI_CATALOG === '1' || env.ACTOR_AI_CATALOG === 'true',
+            // An Expert's price a run (plan 254, server/agents/expert-price.js), off by default: Exchange's catalog read at
+            // exchangeUrl with this service's token, priced by openvibe-sdk/agents/blueprint's estimate(). Off: no price shown.
+            expertPrices: bool(env.ACTOR_EXPERT_PRICES),
         },
         // The model providers behind the agent systems (server/agents/catalog.js). A provider without its key is
         // listed as unavailable, with the reason; nothing is invented. Keys are the operator's.
