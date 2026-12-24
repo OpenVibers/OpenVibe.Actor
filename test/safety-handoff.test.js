@@ -157,7 +157,7 @@ async function until(fn) {
             'the page script still routes data-decline to /decline and data-answer to /answer');
         const press = async (r, q, label) => {
             const html = (await t.get('/you', { as: r.who })).text;
-            const article = html.split('<article class="ay-ask">').slice(1).find((a) => a.includes('"' + q.id + '"'));
+            const article = html.split('<article class="ay-ask"').slice(1).find((a) => a.includes('"' + q.id + '"'));
             assert.ok(article, 'the Ask is on the page');
             const tag = [...article.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].find((m) => m[1] === label);
             assert.ok(tag, 'the page shows ' + label);

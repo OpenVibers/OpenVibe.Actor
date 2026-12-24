@@ -70,8 +70,8 @@ const runMock = http.createServer(async (req, res) => {
         // An approval's refusal controls both decline (public/js/you.js sends data-decline to /decline); only Approve answers.
         const approveHtml=render({...base,actor:{...a,asks:[{id:'ask_x',kind:'approve_action',text:'Run a command on your computer',options:['Approve','Decline'],evidence:{label:'Run a command on your computer'}}]}});
         assert.match(approveHtml,/<button[^>]*data-answer="ask_x" data-text="Approve">Approve<\/button>/);
-        assert.match(approveHtml,/<button[^>]*data-decline="ask_x">Decline<\/button>/);
-        assert.match(approveHtml,/<button[^>]*data-decline="ask_x">Not now<\/button>/);
+        assert.match(approveHtml,/<button[^>]*data-decline="ask_x" data-option="Decline">Decline<\/button>/);
+        assert.match(approveHtml,/<button[^>]*data-decline="ask_x" data-option="Not now">Not now<\/button>/);
         assert.doesNotMatch(approveHtml,/data-text="Decline"/,'Decline never posts an answer');
         const page=await t.get('/you',{as:user});assert.equal(page.status,200,page.text);assert.match(page.text,/ovt-composer/);
         // 11-15 (the owner's shot: "No computer" twice, a plain select, two Adds): where it works is three cards, the computers
