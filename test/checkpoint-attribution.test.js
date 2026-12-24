@@ -167,6 +167,8 @@ const waitFor = async (fn, ms = 5000) => {
         assert.deepStrictEqual(seen.map((e) => [e.call_id, e.kind, e.outcome, e.attempt]), [['a2', 'action', 'confirmed', 0]]);
         assert.deepStrictEqual(seenAccount(seen, { task_id: T, attempt: 1 }), { reads: 0, actions: 0 });
         assert.deepStrictEqual(events.find((e) => e.step === 'tool_result').seen_by, { task_id: T, attempt: 0, attribution: 'known' });
+        // The confirmed result keeps its stored call id beside its owner, so the ATIF export pairs it with its call.
+        assert.deepStrictEqual(events.filter((e) => e.call_id === 'a2').map((e) => e.step), ['tool_call', 'tool_result']);
         world.release(new Error('stopped'));
         await running;
     });
@@ -239,6 +241,18 @@ const waitFor = async (fn, ms = 5000) => {
         assert.strictEqual(saved.seen_by, undefined);
         assert.strictEqual((await store.eventsAfter(s, id, 0))[0].seen_by, undefined);
         assert.deepStrictEqual((await store.eventsDetailed(s, id, 0))[0].seen_by, { task_id: id, attempt: 2 });
+    });
+    await ok('seen_by and the ATIF detail are kept side by side: seen_by always, the observation only when asked', async () => {
+        const s = createStore(d.db, { now: () => Date.now() });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', task: 'x', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const owner = { task_id: id, attempt: 1, attribution: 'known' };
+        const saved = await store.appendEvent(s, id, { at: s.iso(), kind: 'output', step: 'tool_result', tool: 'lookup', text: 'ok', call_id: 'c1', full_output: 'the whole output', seen_by: owner, trajectory: { role: 'draft' } });
+        assert.deepStrictEqual([saved.seen_by, saved.full_output, saved.trajectory], [undefined, undefined, undefined], 'none of it is on the public event');
+        const plain = (await store.eventsDetailed(s, id, 0))[0];
+        assert.deepStrictEqual([plain.call_id, plain.seen_by, plain.full_output, plain.trajectory], ['c1', owner, undefined, undefined]);
+        const full = (await store.eventsDetailed(s, id, 0, { observations: true }))[0];
+        assert.deepStrictEqual([full.call_id, full.seen_by, full.full_output, full.trajectory], ['c1', owner, 'the whole output', { role: 'draft' }]);
     });
     await d.close();
 
