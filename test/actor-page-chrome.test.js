@@ -30,6 +30,7 @@ if (!playwright || !fs.existsSync('/usr/bin/google-chrome') || process.env.OV_SK
             await context.addCookies([{name,value:rest.join('='),url:t.base}]);
             const page=await context.newPage(), errors=[];
             page.setDefaultTimeout(10000);
+            page.setDefaultNavigationTimeout(30000); // the first /you on a fresh server minifies the shared files (5 to 13 s)
             page.on('response',async r=>{if(r.url().includes('/api/v1/me/actor') && r.status()>=400) process.stderr.write('Actor API '+r.status()+' '+await r.text()+'\n');});
             page.on('pageerror',e=>errors.push(e.message));
             page.on('console',m=>{if(m.type()==='error'&&/Content Security Policy|Refused to|Uncaught/i.test(m.text()))errors.push(m.text());});
