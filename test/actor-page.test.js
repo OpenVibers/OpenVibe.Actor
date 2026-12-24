@@ -60,6 +60,13 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         assert.deepEqual(titles,['Work on this standing goal: Find a job','Work on this standing goal: Find a job']);
         const noRun=render({...base,actor:{...a,active_task:null}});
         assert.doesNotMatch(noRun,/data-ov-share-sheet/);
+        // Main's waiting queue (plan 55) and this Share row sit together on the Now card: the Share row under the step, the
+        // queue after it, and neither drops the other.
+        const both=render({...base,actor:{...a,status:'working',active_task:'tsk_share_1'},run_share:{audience:'link',title:'Q'},queue:[{id:'msg_1',text:'Use the second list',attachments:[]}],queue_total:1});
+        // Inside the one Now card: from its head to its steps list there is no other card.
+        const nowCard=/<section id="ay-now"[\s\S]*?<ol class="ay-steps">/.exec(both)?.[0]||'';
+        assert.doesNotMatch(nowCard.slice(1),/<section id="ay-(?!queue)/,'one card');
+        assert.match(nowCard,/data-ov-share-sheet[^>]*data-id="tsk_share_1"[\s\S]*Who can open it: <strong>Anyone with the link<\/strong>[\s\S]*<section id="ay-queue"[\s\S]*data-unqueue="msg_1"/);
 
         const page=await t.get('/you',{as:user});assert.equal(page.status,200,page.text);assert.match(page.text,/ovt-composer/);assert.match(page.text,/ov-share\.js/);assert.match(page.text,/ov-share\.css/);
         // 11-15 (the owner's shot: "No computer" twice, a plain select, two Adds): where it works is three cards, the computers
