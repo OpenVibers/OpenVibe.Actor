@@ -22,13 +22,14 @@ function subjectRef(requester) {
 
 async function insertTask(s, t) {
     await s.db.query(
-        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, tier, run_settings, engine, comparison_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26::jsonb, $27::jsonb, $28)`,
+        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, model_source, model_name, tier, run_settings, engine, comparison_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26, $27, $28::jsonb, $29::jsonb, $30)`,
         [t.id, t.requester, t.project_id || null, t.task, t.mode, t.agent || null, t.budget_task, t.budget_day, t.idem_key || null, t.idem_hash || null, t.created_at, t.via || null,
             t.webhooks && t.webhooks.length ? JSON.stringify(t.webhooks) : null, t.webhook_secret || null, t.timeout_ms || null, t.parent_id || null,
             t.fork_of_step == null ? null : Number(t.fork_of_step), t.fork_change ? JSON.stringify(t.fork_change) : null,
             t.agent_id || null, t.level || 'ask', t.assignment_id || null,
-            t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null, t.tier || null,
+            t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null,
+            t.model_source || null, t.model_name || null, t.tier || null,
             t.run_settings ? JSON.stringify(t.run_settings) : null, t.engine ? JSON.stringify(t.engine) : null, t.comparison_id || null]);
     await addSpend(s, t.requester, 0, { tasks: 1 });
     // Carrying on a chat you removed puts it back on your lists.
@@ -115,6 +116,15 @@ async function listTasks(s, requester, { limit = 20, before = null, via = null, 
     const rows = await s.db.many(`SELECT * FROM tasks WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT $${args.length}`, args);
     const page = rows.slice(0, limit);
     return { rows: page, next: rows.length > limit ? page[page.length - 1].id : null };
+}
+
+/**
+ * Exact count of a requester's tasks in `states` (default OPEN). It counts what the Now strip lists: a running task
+ * stays in it even when its conversation was taken off the lists, because it still spends out of sight (listTasks
+ * caps its page at `limit` and skips hidden ones; a badge must not under-count either way).
+ */
+async function liveCount(s, requester, states = OPEN) {
+    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND state = ANY($2)', [requester, states]));
 }
 
 /** Patch a task's columns (only the ones named). */
@@ -417,4 +427,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

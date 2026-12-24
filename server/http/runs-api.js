@@ -24,7 +24,7 @@
  *
  * A person's Network token (or this site's session) only: an app's token gets the same 404 as another person's run,
  * so nothing confirms that a run exists. Read-only: creating, stopping and answering an approval are the engine's
- * later routes and are not here. No table changes.
+ * later routes and are not here. The task keeps the chip's model source and name with its id (migration 0092).
  */
 const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
@@ -32,21 +32,55 @@ const store = require('../tasks/store');
 const catalog = require('../agents/catalog');
 const canvases = require('../canvases');
 const { createTask } = require('../tasks/create');
+const { autoModel } = require('../runtime/allowance');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT_ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const IDEMPOTENCY = /^[A-Za-z0-9._:-]{8,128}$/;
+const MODEL_SOURCES = new Set(['openvibe', 'keys', 'machines', 'plans']);
+const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
 /**
  * The model a run was asked for: the context chip's { id, source, name } (the Frame forwards it) or a bare exact id.
  * It rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js). 'openvibe/auto'
  * and an empty choice leave it to the person's own model preference (11-15: the chip's model was dropped on the floor).
+ * The chip's source (who pays) and display name ride beside the id, so the run says both.
  */
 function modelOf(b) {
     const m = b && b.model;
     const id = typeof m === 'string' ? m : m && typeof m === 'object' && typeof m.id === 'string' ? m.id : '';
     const clean = id.trim();
     if (!clean || clean === 'openvibe/auto' || clean.length > 256) return null;
-    return clean;
+    const out = { id: clean };
+    if (m && typeof m === 'object' && !Array.isArray(m)) {
+        if (MODEL_SOURCES.has(m.source)) out.source = m.source;
+        if (typeof m.name === 'string') {
+            const name = m.name.replace(/\s+/g, ' ').trim().slice(0, 200);
+            if (name) out.name = name;
+        }
+    }
+    return out;
+}
+/** The task-create body field for a model choice: the exact id. */
+function modelFields(m) {
+    return m ? { model: m.id } : {};
+}
+/** The model a conversation's newest turn kept, with its source and name. */
+function latestModel(row) {
+    const id = typeof (row && row.model) === 'string' ? row.model.trim() : '';
+    if (!id || autoModel(id)) return null;
+    const out = { id };
+    if (MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
+    if (typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
+    return out;
+}
+/** agents.run@1 model: the id and, when the task kept them, who pays for it and its display name. */
+function runModelOf(row) {
+    const id = typeof (row && row.model) === 'string' ? row.model.trim() : '';
+    if (!id || autoModel(id) || !RUN_MODEL_ID.test(id)) return null;
+    const out = { id };
+    if (MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
+    if (typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
+    return out;
 }
 /**
  * The way a run is worked (server/engines; 11-16, "swap between … the different ways"): the session's choice
@@ -150,6 +184,8 @@ function runOf(row, names, now) {
         cost: Object.keys(cost).length ? cost : null,
         where: { kind: kind === 'harness' || row.agent === 'codes' ? 'machine' : 'openvibe' },
     };
+    const model = runModelOf(row);
+    if (model) out.model = model;
     return out;
 }
 
@@ -457,11 +493,12 @@ function createRunsRoutes(ctx) {
             const model = modelOf(b);
             const chosen = engineIn(b);
             const body = { task: text, mode: 'balanced',
-                ...(model ? { model } : {}),
+                ...modelFields(model),
                 ...(chosen !== undefined ? { engine: chosen } : {}),
                 ...(typeof b.agent === 'string' && AGENT_ID.test(b.agent) ? { agent_id: b.agent } : {}),
                 ...(IDEMPOTENCY.test(key) ? { idempotency_key: key } : {}) };
-            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, personToken: bearerOf(req), timezone: tzOf(req) });
+            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body,
+                modelSource: model && model.source, modelName: model && model.name, personToken: bearerOf(req), timezone: tzOf(req) });
             if (out.code) return failed(req, res, out);
             // A group conversation's turn (Network's groups, 11-21): the group shows the answer, so the done and failed
             // alerts are claimed now and never sent ("Your task is done — You are Design in a group conversation…").
@@ -553,12 +590,14 @@ function createRunsRoutes(ctx) {
         if (store.OPEN.includes(latest.state) || latest.state === 'needs_you') {
             return problem(req, res, 409, 'agents.run.busy', 'Your Actor is still working on the last message. Wait for it, or stop it.');
         }
-        // The next turn keeps the model the conversation runs on, unless this message names another (a swap mid-session).
-        const model = modelOf(req.body) || (typeof latest.model === 'string' && latest.model.trim() ? latest.model.trim() : null);
+        // The next turn keeps the model the conversation runs on, with who pays for it and its name, unless this message
+        // names another (a swap mid-session).
+        const model = modelOf(req.body) || latestModel(latest);
         // And the way it is worked: kept from the newest turn, unless this message names another (the session's chip).
         const named = engineIn(req.body);
         const way = named !== undefined ? named : engineStored(latest);
-        const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...(model ? { model } : {}), ...(way !== undefined ? { engine: way } : {}) },
+        const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...modelFields(model), ...(way !== undefined ? { engine: way } : {}) },
+            modelSource: model && model.source, modelName: model && model.name,
             parentId: latest.id, personToken: bearerOf(req), timezone: tzOf(req) });
         if (out.code) return failed(req, res, out);
         await started(req, out.task, text, rootId);
