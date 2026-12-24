@@ -230,6 +230,7 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         assert.ok(list, 'the work_list call was answered');
         assert.strictEqual(list.is_error, true, `the resumed work_list ran: ${list.text}`);
         assert.match(list.text, /not offered for this task/);
+        assert.strictEqual(list.call_id, 'c2', 'the refusal names its call, as the live turn\'s does');
         assert.deepStrictEqual(out.state.work || [], [], `the list was replaced: ${JSON.stringify(out.state.work)}`);
         const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
         assert.deepStrictEqual(plans[0], ['Now', '·', '·', '·'], `a refused list and a failed action moved a step: ${JSON.stringify(plans)}`);

@@ -1259,7 +1259,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const shownArgs = eventArgs(name, args);
             await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: shownArgs, input: summarize(shownArgs) });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: why, tool: name }) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: why, is_error: true });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: why, is_error: true });
             errorResults += 1;
         };
 
