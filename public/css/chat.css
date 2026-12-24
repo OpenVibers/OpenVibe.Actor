@@ -421,3 +421,7 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 
 /* Task 168 (12-17): a failed turn's Try again and Details must not sit under the sticky composer at 360x844 (#1919/#732). */
 .ovt-main:has(.ovt-turn:last-child .ovt-card.is-bad) > .ovt-dock, .ovt-main:has(.ovt-turn:last-child .ct-ways) > .ovt-dock { position: static; }
+
+/* A chat shared with you: the note and its one Ask your agent chip (plan item 122), wrapping on a phone. */
+.ct-shared-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 16px; color: var(--text-muted, #7386a3); font-size: 14px; }
+.ct-shared-note > p { margin: 0; min-width: 0; }

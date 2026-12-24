@@ -54,6 +54,7 @@ const modelLabel = (m) => (m && m.provider === 'link' ? 'Your computer' : m && m
 const glyphs = require('openvibe-shared/glyphs');
 // One conversation UI for the network (plan L55 C4): the sidebar, the turns, the work, the answer and the composer.
 const thread = require('openvibe-shared/thread');
+const kit = require('openvibe-shared/kit');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TRIGGER_ID = /^trg_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -78,6 +79,19 @@ const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
+
+/**
+ * Ask your agent about a chat shared with you (plan item 122): the one chip on this object's page (openvibe-shared's
+ * kit.askAgent). A tap puts the words in the reader's own Vibe box in the Dock, unsent, and leaves the agent they chose
+ * there as it is: the words name the chat and its address, never an agent. Only what the reader already sees on the
+ * page's head goes in: the title and the link, not an answer, a step or an attached file. The title is the page's own
+ * clipped heading; the link is the turn being read, the one whose share let this reader in (each turn is shared on its
+ * own, so the chat's first turn may be Only me and would be a dead link that names a private run). js/ask-keep-draft.js
+ * keeps an unsent draft already in that box: the context goes after it, never over it.
+ */
+const askAboutShared = (title, viewedId, baseUrl) => kit.askAgent({
+    text: `About this chat shared with me, "${title}" (${baseUrl || 'https://openvibe.actor'}/chat/${viewedId}): `,
+});
 
 /** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, unfinished }], newest
  *  first. unfinished: the newest turn handed work to the person's machine that Actor did not see end (tasks/handoff.js). */
@@ -945,7 +959,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // v2 draws the box (ov-composer.js, 4.215.0).
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
-            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', ...(!shared ? ['js/chat-panels.js'] : []), 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
+            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', ...(!shared ? ['js/chat-panels.js'] : []), 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : []), ...(shared && first && row ? ['js/ask-keep-draft.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
@@ -957,7 +971,7 @@ ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to pro
                 composer: shared ? '' : String(html`${canvasDoc ? canvasPhone(canvasDoc) : ''}${composer({ parent: lastTurn ? lastTurn.id : null, mode: lastTurn ? lastTurn.mode : 'balanced', busy, working: lastTurn && OPEN.includes(lastTurn.state) ? lastTurn.id : null, problem, text, allowance: leftLine(config.allowance, today) })}`),
                 panel: canvasDoc ? String(canvasWide(canvasDoc)) : '',
                 label: first ? 'Conversation' : 'New chat',
-            }))}${shared ? html`<p class="ct-shared-note">This run was shared with you. Only its owner can carry it on.</p>` : ''}</div>`,
+            }))}${shared ? html`<div class="ct-shared-note"><p>This run was shared with you. Only its owner can carry it on.</p>${first && row ? raw(askAboutShared(title, row.id, config.baseUrl)) : ''}</div>` : ''}</div>`,
         });
     }
 
