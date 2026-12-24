@@ -1,6 +1,7 @@
 'use strict';
 const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
+const taskEvents = require('../../public/js/task-events');
 const { send, raw } = require('../render/layout');
 const e = kit.esc;
 const money = n => '$' + Number(n || 0).toFixed(2);
@@ -10,9 +11,25 @@ const labels = { find_work: 'Find work', earn_gig: 'Earn from a gig', grow_chann
 const button = (text, attrs = '', primary = false) => '<button type="button" class="ovk-btn ' + (primary ? 'ovk-btn--primary' : 'ovk-btn--quiet') + '" ' + attrs + '>' + e(text) + '</button>';
 const time = v => v ? '<time datetime="' + e(v) + '">' + e(new Date(v).toISOString().slice(11, 16)) + '</time>' : '';
 const card = (id, title, body) => '<section id="' + id + '" class="ay-card ovk-answer"><header class="ay-section-head"><h2>' + title + '</h2></header>' + body + '</section>';
+// The plan of the task in hand (page-data.js activePlan): each step a word for where it is, the one in hand first to the eye,
+// at most PLAN_SHOWN steps (the task's own page has the rest). A checklist down the card, not a wizard bar: goals are sentences.
+// Each step shows its own number in the plan, so a window into a long plan (7 to 14 of 14) never reads as steps 1 to 8.
+const PLAN_SHOWN = 8, PLAN_WORD = { done: 'Done', active: 'Now', todo: 'Next' };
+function planCard(plan) {
+    if (!plan || !Array.isArray(plan.steps) || !plan.steps.length) return '';
+    const steps = plan.steps, done = steps.filter(st => st.state === 'done').length;
+    const now = steps.findIndex(st => st.state === 'active'), at = now >= 0 ? now : Math.min(done, steps.length - 1);
+    const from = Math.max(0, Math.min(at - 2, steps.length - PLAN_SHOWN)), shown = steps.slice(from, from + PLAN_SHOWN);
+    const more = steps.length - shown.length;
+    const assuming = taskEvents.assumingLine(plan.assumptions);
+    return '<section class="ay-plan" aria-labelledby="ay-plan-h"><header class="ay-plan-head"><h3 id="ay-plan-h">The plan</h3><span class="ay-plan-count">' + done + ' of ' + steps.length + ' done</span></header>'
+        + '<ol class="ay-plan-steps" start="' + (from + 1) + '">' + shown.map((st, i) => { const k = PLAN_WORD[st.state] ? st.state : 'todo'; return '<li class="ay-plan-step is-' + k + '"' + (k === 'active' ? ' aria-current="step"' : '') + '><span class="ay-plan-num">' + (from + i + 1) + '.</span><span class="ay-plan-mark" aria-hidden="true">' + (k === 'done' ? kit.icon('check') : '') + '</span><span class="ay-plan-goal">' + e(st.goal) + '</span><span class="ay-plan-word">' + PLAN_WORD[k] + '</span></li>'; }).join('') + '</ol>'
+        + (assuming ? '<p class="ay-plan-assume">' + e(assuming) + '</p>' : '')
+        + '<a class="ay-plan-link" href="/tasks/' + e(plan.task_id) + '">' + (more ? 'All ' + steps.length + ' steps' : 'Open the task') + ' ' + kit.icon('open') + '</a></section>';
+}
 const input = (name, label, attrs = '') => '<label>' + e(label) + '<input name="' + name + '" ' + attrs + '></label>';
 function render(data, viewer = {}) {
-    const { actor: a, goals = [], journal = [], messages = [], queue = [], queue_total: queueTotal = queue.length, earnings = [], weekly = [], models = [], session_id: session, model_switch_enabled: modelSwitch = false, active_run: activeRun = null } = data;
+    const { actor: a, goals = [], journal = [], messages = [], queue = [], queue_total: queueTotal = queue.length, earnings = [], weekly = [], models = [], session_id: session, model_switch_enabled: modelSwitch = false, active_run: activeRun = null, plan = null } = data;
     const asks = a.asks || [], now = a.now || {};
     const state = asks.length ? 'Waiting for you' : !a.enabled ? 'Paused' : a.status === 'working' ? 'Working' : 'Resting';
     const today = data.today || new Date().toISOString().slice(0, 10);
@@ -65,8 +82,9 @@ function render(data, viewer = {}) {
             + ((m.attachments || []).length ? ' <small>· ' + m.attachments.length + (m.attachments.length === 1 ? ' file' : ' files') + '</small>' : '') + '</p>'
             + '<button type="button" class="ovk-btn ovk-btn--quiet" data-unqueue="' + e(m.id) + '" aria-label="Remove message ' + (i + 1) + '">Remove</button></li>').join('')
         + '</ol>' + (queueTotal > queue.length ? '<p class="ay-muted">' + (queueTotal - queue.length) + ' more after these. They show here as it reads or you remove the ones above.</p>' : '') + '</section>' : '';
-    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + queued + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
-    const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
+    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + queued + runModel + (a.active_task && plan && plan.task_id === a.active_task ? planCard(plan) : '') + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
+    // Each Ask carries its id (data-ask), so the page's refresh puts focus back only on the same Ask's control (you.js keyOf).
+    const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask" data-ask="' + e(q.id) + '"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
     // The composer is docked at the bottom of the screen, above the app's bar: it was a card half way down the page, and
     // its note was drawn over the page under it. What the person said, and what came back, is a section of its own.
     const tellWord = state === 'Waiting for you' ? 'Answer, or tell it something…' : state === 'Working' ? 'Steer it: say what to change…' : 'Tell your Actor something…';

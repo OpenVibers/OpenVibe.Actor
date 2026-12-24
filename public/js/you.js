@@ -80,6 +80,41 @@
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
         return value;
     }
+    // The control in a freshly rendered section that is the one in focus in the old (#890 review: the plan's task link lost
+    // focus on each refresh). A control's identity is its own id, link, name and data- attributes (its words when it has none)
+    // and those of every element around it in the section: the form of the task it acts on (data-task), the Ask it answers
+    // (data-ask, data-answer-form), the screen it shows (data-session). The new control is drawn by the server and the old one
+    // has been worked on by the page's scripts since (they add marks such as data-ov-field or …-wired), so the new one is the
+    // twin when it sits at the same depth under the same tags and every such attribute it carries, at every level, the old
+    // one carries with the same value; and it is the only one each way. So a Switch for task A or an answer to Ask 1 never
+    // hands the keyboard to task B's Switch or Ask 2's field when the refresh swaps them in.
+    const marks = el => [...el.attributes].filter(x => x.name === 'id' || x.name === 'href' || x.name === 'name' || x.name.startsWith('data-'));
+    function covers(old, from, drawn, into) {
+        if (old.tagName !== drawn.tagName) return false;
+        const own = marks(drawn);
+        if (!own.length && old.textContent.trim() !== drawn.textContent.trim()) return false;
+        let o = old, d = drawn;
+        for (; o && o !== from && d && d !== into; o = o.parentElement, d = d.parentElement) {
+            if (o.tagName !== d.tagName || !marks(d).every(x => o.getAttribute(x.name) === x.value)) return false;
+        }
+        return o === from && d === into;
+    }
+    function twinOf(el, from, into) {
+        const sel = el.tagName.toLowerCase(), found = [...into.querySelectorAll(sel)].filter(d => covers(el, from, d, into));
+        if (found.length !== 1) return null;
+        return [...from.querySelectorAll(sel)].filter(o => covers(o, from, found[0], into)).length === 1 ? found[0] : null;
+    }
+    // No twin (the task, the Ask or the action is another now): the keyboard stays in the section, on the section itself,
+    // which does nothing when pressed, rather than on a control that would act on something you never chose.
+    // A section drawn hidden (the last Ask answered or declined) cannot hold it: Now, which is always shown, does.
+    function hold(section) {
+        if (section.hidden) section = document.getElementById('ay-now');
+        if (!section || section.hidden) return;
+        section.tabIndex = -1;
+        section.classList.add('ay-focus-held');
+        section.addEventListener('blur', () => { section.removeAttribute('tabindex'); section.classList.remove('ay-focus-held'); }, { once: true });
+        section.focus({ preventScroll: true });
+    }
     // A refresh asked for while one is on its way runs again after it, and a page drawn by the server before a change
     // that has answered since is dropped and fetched again (plan 55): a removed message is never drawn back.
     let again = false, changes = 0;
@@ -96,11 +131,26 @@
                 const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
                 if (seen !== changes) { again = true; continue; }
                 for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain','ay-limits-status','ay-money-total']) {
-                    const current = document.getElementById(id), next = doc.getElementById(id);
+                    // Read on each section: a section swapped before this one may have handed the keyboard to this one.
+                    const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
                     if (current && current.querySelector('.ay-msg')) continue;
                     // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                     if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
-                    if (current && next) current.replaceWith(next);
+                    if (!current || !next) continue;
+                    const inside = Boolean(focused && focused !== document.body && current.contains(focused));
+                    const twin = inside && focused !== current ? twinOf(focused, current, next) : null;
+                    current.replaceWith(next);
+                    // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
+                    // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes
+                    // it; when there is none, the new section holds it (never a control for another task or Ask).
+                    if (twin) {
+                        // A menu or fold the control sits in (More, Earlier days) is drawn closed: it stays open as you had it,
+                        // or the control could not take the keyboard.
+                        for (let o = focused.parentElement, d = twin.parentElement; o && o !== current && d; o = o.parentElement, d = d.parentElement) if (o.tagName === 'DETAILS' && o.open) d.open = true;
+                        twin.focus({ preventScroll: true });
+                    }
+                    // The twin may still refuse it (drawn hidden, as Hand back is once the screen is handed back).
+                    if (inside && document.activeElement !== twin) hold(next);
                 }
                 // "You told it" is hidden while nothing in it has been read; it shows once a run reads a message.
                 const said = document.getElementById('ay-tell'), saidNext = doc.getElementById('ay-tell');
