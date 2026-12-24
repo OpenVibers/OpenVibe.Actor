@@ -254,6 +254,23 @@ const waitFor = async (fn, ms = 5000) => {
         const full = (await store.eventsDetailed(s, id, 0, { observations: true }))[0];
         assert.deepStrictEqual([full.call_id, full.seen_by, full.full_output, full.trajectory], ['c1', owner, 'the whole output', { role: 'draft' }]);
     });
+
+    await ok('a sub-agent\'s steps and the ATIF detail are both kept, each returned only to the reader that asks for it', async () => {
+        const s = createStore(d.db, { now: () => Date.now() });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', task: 'x', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const steps = { list: [{ title: 'Searched the web for B', full: 'Searched the web for B', ok: true }], more: 0 };
+        const saved = await store.appendEvent(s, id, { at: s.iso(), kind: 'output', step: 'tool_result', tool: 'delegate', text: 'Sub-agent: 1 step, 0 findings. B', call_id: 'd1', full_output: 'the whole report', sub_steps: steps, trajectory: { role: 'draft' } });
+        assert.deepStrictEqual([saved.sub_steps, saved.full_output, saved.trajectory], [undefined, undefined, undefined], 'none of it is on the public event');
+        const plain = (await store.eventsDetailed(s, id, 0))[0];
+        assert.deepStrictEqual([plain.sub_steps, plain.full_output, plain.trajectory], [undefined, undefined, undefined], 'a plain reader gets neither');
+        const owner = (await store.eventsDetailed(s, id, 0, { childSteps: true }))[0];
+        assert.deepStrictEqual([owner.sub_steps, owner.full_output, owner.trajectory], [steps, undefined, undefined], 'the owner\'s chat page gets the steps only');
+        const atif = (await store.eventsDetailed(s, id, 0, { observations: true }))[0];
+        assert.deepStrictEqual([atif.sub_steps, atif.full_output, atif.trajectory], [undefined, 'the whole report', { role: 'draft' }], 'the ATIF export gets the observation only');
+        const both = (await store.eventsDetailed(s, id, 0, { childSteps: true, observations: true }))[0];
+        assert.deepStrictEqual([both.call_id, both.sub_steps, both.full_output, both.trajectory], ['d1', steps, 'the whole report', { role: 'draft' }]);
+    });
     await d.close();
 
     process.stdout.write(failures.length ? `\n${failures.length} failed\n` : '\nall passed\n');
