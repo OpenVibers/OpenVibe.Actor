@@ -1,0 +1,209 @@
+'use strict';
+/**
+ * computer_batch (plan 255, off by default): a few computer steps in one turn, one combined answer, and nothing skipped
+ * on the way. The tools are the real registry (runtime/tools/index.js createRegistry) over fixture computer tools, so
+ * each step meets the real run rules and approval gate (agents/actions.js stepFor); the gate's answers are a stub.
+ *   • off by default: not offered, and a call to it does not run;
+ *   • on: offered once, beside computer tools only, and not on a turn that named its tools;
+ *   • each step goes through the gate and an acting step is checkpointed with its own mark before it starts; a step
+ *     that waits for the person ends the batch and the rest do not run;
+ *   • a run rule that denies one step stops the batch there; a step outside the computer tools runs nothing at all;
+ *   • a Stop between steps: the next step never starts;
+ *   • typed text never reaches an event inside a batch;
+ *   • a restart inside a batch asks about that one step; "Run it again" runs only it, through the gate again;
+ *   • a fork that takes the batch off, or the switch turned off since, keeps it off on a resume.
+ *   node test/computer-batch.test.js
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createRegistry } = require('../server/runtime/tools');
+const { createLoop } = require('../server/runtime/loop');
+const configLib = require('../server/config');
+
+const results = [];
+const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(name); console.log(`  ✗ ${name}\n      ${(e.stack || e).toString().split('\n').slice(0, 8).join('\n      ')}`); } };
+
+const USER = 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT';
+const TASK = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const MACHINE = 'dev_01JAB2C3D4E5F6G7H8J9K0MNPR';
+
+// Fixture tools with the real names, so the registry and stepFor treat them as the real ones.
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-batch-'));
+const fixture = (name, acts) => `module.exports = {
+    name: '${name}', description: 'fixture ${name}', scope: 'person', ${acts ? 'acts: true,' : ''}
+    input: { type: 'object', properties: { machine: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' }, text: { type: 'string' }, path: { type: 'string' } } },
+    async run(input) { return globalThis.__batch.run('${name}', input); },
+};\n`;
+fs.writeFileSync(path.join(dir, 'computer_browser.js'), fixture('computer_browser', true));
+fs.writeFileSync(path.join(dir, 'computer_list.js'), fixture('computer_list', false));
+fs.writeFileSync(path.join(dir, 'weather_now.js'), fixture('weather_now', false).replace("scope: 'person'", "scope: 'public'"));
+const registry = createRegistry({ dir, strict: true, log: { warn() {} } });
+const onlyWeather = { ...registry, definitions: (ctx) => registry.definitions(ctx).filter((d) => d.function.name === 'weather_now') };
+
+const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+const reply = (x) => ({ message: { role: 'assistant', content: x.text || null, ...(x.tools ? { tool_calls: x.tools } : {}) }, text: x.text || '', toolCalls: x.tools || [], cost_usd: 0.0001, model: 'fake-1', provider: 'fake', usage: { input: 10, output: 10 } });
+
+/** A model that plans, makes the given calls on its first work turn, then answers. Every work request is kept. */
+function fakeModels(firstTurn) {
+    const work = [];
+    return {
+        work,
+        resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+        async chat(req) {
+            if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Do it' }, { goal: 'Answer' }] }) });
+            work.push({ tools: (req.tools || []).map((t) => t.function.name), messages: req.messages.map((m) => ({ ...m })) });
+            if (work.length === 1 && firstTurn) return reply({ tools: firstTurn });
+            return reply({ text: 'Done [E1].' });
+        },
+    };
+}
+
+function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = null, gate = () => ({}), reg = registry, onRun = null } = {}) {
+    const ran = [];
+    const asked = [];
+    const saves = [];
+    const events = [];
+    globalThis.__batch = {
+        run: async (name, input) => {
+            ran.push({ name, input, lastSave: saves.length ? saves[saves.length - 1] : null });
+            if (onRun) { const v = await onRun(name, input, ran.length); if (v) return v; }
+            return { text: `${name} ${input.action || input.path || ''} ok` };
+        },
+    };
+    const models = fakeModels(tools || (steps ? [call('c1', 'computer_batch', { steps })] : null));
+    const checkpoints = { enabled: true, save: async ({ state }) => { saves.push(JSON.parse(JSON.stringify(state))); return { ok: true }; } };
+    const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ...env }), models, registry: reg, checkpoints, log: { warn() {}, log() {} } });
+    const requestApproval = async (step) => { asked.push(step); return gate(step); };
+    const base = { requester: USER, taskId: TASK, mode: 'balanced', emit: async (e) => events.push(e), meter: async () => {}, budgetLeft: () => 1, requestApproval };
+    return { loop, models, ran, asked, saves, events, base };
+}
+
+const toolMessage = (models, id) => {
+    for (const w of models.work) {
+        const m = w.messages.find((x) => x.role === 'tool' && x.tool_call_id === id);
+        if (m) return JSON.parse(m.content);
+    }
+    return null;
+};
+const read = { tool: 'computer_browser', input: { machine: MACHINE, action: 'read' } };
+const open = { tool: 'computer_browser', input: { machine: MACHINE, action: 'open', url: 'https://example.com/' } };
+const click = { tool: 'computer_browser', input: { machine: MACHINE, action: 'click', text: 'Next' } };
+const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } };
+
+(async () => {
+    console.log('computer-batch: computer steps in one turn, each through the gate and its checkpoint');
+
+    await ok('off by default: not offered, and a call to it runs nothing', async () => {
+        assert.strictEqual(configLib.load({ NODE_ENV: 'test' }).loop.computerBatch, false);
+        const h = harness({ env: {}, steps: [read] });
+        await h.loop.run({ ...h.base, task: 'Read the page on my computer.' });
+        assert.ok(!h.models.work[0].tools.includes('computer_batch'), 'not offered');
+        assert.ok(h.models.work[0].tools.includes('computer_browser'));
+        assert.deepStrictEqual(h.ran, [], 'nothing ran');
+        assert.match(toolMessage(h.models, 'c1').error, /not offered/);
+    });
+
+    await ok('on: offered once beside computer tools, never without them, never on a turn that named its tools', async () => {
+        const h = harness();
+        await h.loop.run({ ...h.base, task: 'Read the page on my computer.' });
+        assert.strictEqual(h.models.work[0].tools.filter((n) => n === 'computer_batch').length, 1);
+        const none = harness({ reg: onlyWeather });
+        await none.loop.run({ ...none.base, task: 'Weather?' });
+        assert.ok(!none.models.work[0].tools.includes('computer_batch'), 'no computer tool, no batch');
+        const named = harness();
+        await named.loop.run({ ...named.base, task: 'Read the page.', allowedTools: ['computer_browser'] });
+        assert.deepStrictEqual(named.models.work[0].tools, ['computer_browser'], 'a turn that named its tools is never widened');
+    });
+
+    await ok('each step through the gate, an acting step checkpointed with its own mark first; a step that waits ends the batch', async () => {
+        const h = harness({
+            steps: [read, open, click, list],
+            gate: (step) => (/^Click/.test(step.summary) ? { pending: true, id: 'apr_1', url: 'https://openvibe.actor/approvals/apr_1' } : {}),
+        });
+        await h.loop.run({ ...h.base, task: 'Open the page and click Next on my computer.' });
+        assert.deepStrictEqual(h.ran.map((r) => r.input.action), ['read', 'open'], 'click waits for the person; the list after it never runs');
+        assert.deepStrictEqual(h.asked.map((s) => s.kind), ['computer.browser', 'computer.browser'], 'read never asks; open and click each ask');
+        const mark = h.ran[1].lastSave.acting.find((a) => a.call_id === 'c1');
+        assert.strictEqual(mark.batch_step, 2, 'the open step was marked and checkpointed before it ran');
+        assert.deepStrictEqual([mark.tool, mark.input.action, mark.batch_done], ['computer_browser', 'open', [1]]);
+        const said = JSON.parse(toolMessage(h.models, 'c1').result);
+        assert.deepStrictEqual([said.ran, said.of, said.stopped], [2, 4, 'stopped at step 3: steps 4 to 4 did not run']);
+        assert.deepStrictEqual(said.steps.map((s) => [s.step, s.ok]), [[1, true], [2, true], [3, false]]);
+        assert.match(said.steps[2].result, /approve it first at https:\/\/openvibe\.actor\/approvals\/apr_1/);
+        assert.ok(said.steps[0].evidence && said.steps[1].evidence, 'each step is evidence of its own');
+        assert.deepStrictEqual(h.events.filter((e) => e.step === 'tool_call').map((e) => [e.tool, e.call_id]),
+            [['computer_browser', 'c1.1'], ['computer_browser', 'c1.2'], ['computer_browser', 'c1.3'], ['computer_batch', 'c1']]);
+    });
+
+    await ok('a run rule that denies a step stops the batch there; a step outside the computer tools runs nothing', async () => {
+        // A rule on the step's input: the tool stays offered, and this one call is denied at the gate.
+        const runPolicy = { settings: {}, site: [], person: [{ match: { tool: 'computer_list', args: { path: '/home' } }, decision: 'deny', why: 'no listing /home' }] };
+        const ruled = harness({ steps: [read, list, open] });
+        await ruled.loop.run({ ...ruled.base, task: 'Look on my computer.', runPolicy });
+        assert.deepStrictEqual(ruled.ran.map((r) => r.input.action), ['read'], 'denied at step 2; step 3 never ran');
+        const ruledSaid = JSON.parse(toolMessage(ruled.models, 'c1').result);
+        assert.match(ruledSaid.stopped, /stopped at step 2: steps 3 to 3 did not run/);
+        assert.match(ruledSaid.steps[1].result, /not run: no listing \/home/);
+        const outside = harness({ steps: [read, { tool: 'weather_now', input: { place: 'Oslo' } }] });
+        await outside.loop.run({ ...outside.base, task: 'Look on my computer.' });
+        assert.deepStrictEqual(outside.ran, [], 'one bad step: no step runs');
+        assert.match(toolMessage(outside.models, 'c1').result, /weather_now is not one of your computer tools/);
+    });
+
+    await ok('a Stop between steps: the next step never starts', async () => {
+        const stop = new AbortController();
+        const h = harness({ steps: [read, open], onRun: async () => { stop.abort(); } });
+        await h.loop.run({ ...h.base, task: 'Open the page on my computer.', signal: stop.signal }).catch(() => null);
+        assert.deepStrictEqual(h.ran.map((r) => r.input.action), ['read']);
+        assert.strictEqual(h.asked.length, 0, 'the open step was never even asked about');
+    });
+
+    await ok('typed text never reaches an event inside a batch', async () => {
+        const fill = { tool: 'computer_browser', input: { machine: MACHINE, action: 'fill', selector: '#name', text: 'Ada Lovelace 1815' } };
+        const h = harness({ steps: [fill] });
+        await h.loop.run({ ...h.base, task: 'Fill in my name on my computer.' });
+        assert.strictEqual(h.ran.length, 1);
+        assert.ok(!JSON.stringify(h.events).includes('Ada Lovelace'), 'neither the step nor the batch event carries what was typed');
+    });
+
+    await ok('a restart inside a batch asks about that step; "Run it again" runs only it, through the gate again', async () => {
+        const first = harness({ steps: [read, open, list] });
+        await first.loop.run({ ...first.base, task: 'Open the page on my computer.' });
+        const saved = first.ran[1].lastSave;   // the checkpoint written just before step 2 started
+        for (const [answer, reruns] of [['Run it again', 1], ['It happened, go on', 0]]) {
+            const h = harness();
+            const cards = [];
+            const askPerson = async (card) => { cards.push(card); return answer; };
+            await h.loop.run({ ...h.base, task: 'Open the page on my computer.', resume: { state: saved }, askPerson });
+            assert.strictEqual(cards.length, 1, 'one card, for the one step that had started');
+            assert.match(cards[0].text, /computer browser .*step 2 of a batch; the steps after it did not run/);
+            assert.deepStrictEqual(h.ran.map((r) => r.input.action), reruns ? ['open'] : [], `${answer}: only step 2, never the batch`);
+            assert.strictEqual(h.asked.length, reruns, `${answer}: the gate asked again for the step that ran`);
+            const said = toolMessage(h.models, 'c1');
+            assert.match(said.result, reruns ? /Step 2 of the batch \(computer_browser\) was run again/ : /said it happened/);
+        }
+    });
+
+    await ok('a fork that takes computer_batch off does not get it back; a resume keeps it only while the switch is on', async () => {
+        const first = harness({ steps: [read] });
+        await first.loop.run({ ...first.base, task: 'Read the page on my computer.' });
+        // The checkpoint after the batch's turn and before the answer: a resume from it calls the model again.
+        const saved = first.saves.find((x) => x.acting.length === 0 && x.messages.some((m) => m.role === 'tool'));
+        assert.ok(saved, 'a checkpoint between the batch and the answer');
+        const offeredOn = async (env, fork) => {
+            const h = harness({ env });
+            await h.loop.run({ ...h.base, task: 'Read the page on my computer.', ...(fork ? { fork: { checkpoint: { state: saved }, step: saved.step, change: fork } } : { resume: { state: saved } }) });
+            return h.models.work[0].tools;
+        };
+        assert.ok((await offeredOn(undefined, { kind: 'instruction', instruction: 'Be brief.' })).includes('computer_batch'), 'a fork that changes words keeps it');
+        const taken = await offeredOn(undefined, { kind: 'tool', tool: 'computer_batch' });
+        assert.ok(!taken.includes('computer_batch') && taken.includes('computer_browser'), 'a fork that took it off: gone, the computer tools stay');
+        assert.ok(!(await offeredOn({}, null)).includes('computer_batch'), 'switched off since: a resume does not offer it');
+    });
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    console.log(results.length ? `\n${results.length} failed` : '\nall passed');
+    process.exit(results.length ? 1 : 0);
+})();

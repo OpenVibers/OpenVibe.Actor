@@ -1,6 +1,21 @@
 # Changelog
 
 
+## Unreleased — computer_batch: a few computer steps in one turn, off by default (plan 255)
+
+- **One turn, one answer:** with `ACTOR_COMPUTER_BATCH=1` (off by default; nothing is on in production) the agent loop
+  offers `computer_batch` beside the computer tools. It runs up to 6 steps with the task's own `computer_*` tools in
+  order and answers once with every step's result and evidence id, so a short known run (open, read, click, read) costs
+  one model turn instead of four. Each step is the same registry call a direct call makes: the run's rules, the chat
+  card, the approval gate and the connector's daily count. Each acting step gets its own started mark and checkpoint
+  before it starts. The first step that fails, is refused or waits for the person ends the batch, and the steps after
+  it do not run. A Stop between steps ends it there. The loop detector and a tool marked down hold inside a batch.
+  Typed text is redacted from a step's event as it is for a direct call.
+- **Restarts:** a restart inside a batch asks the person about the one step that had started. "Run it again" runs only
+  that step, through the gate again; the batch itself is never run again. It is not offered to sub-agents, in a day
+  lane, on a turn that named its tools, after a fork that took it off, or on a resume once the switch is off.
+  Test: `test/computer-batch.test.js`.
+
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
 - **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
