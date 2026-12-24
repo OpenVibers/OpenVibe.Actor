@@ -112,6 +112,9 @@ function load(env = process.env) {
             baseUrl: trim(env.EXPERT_BASE_URL || 'https://openvibe.expert'),
             clientId: env.EXPERT_OAUTH_CLIENT_ID || 'expert',
             clientSecret: env.EXPERT_OAUTH_CLIENT_SECRET || '',
+            // Plan 254: each gallery card (the /experts page and GET /api/v1/gallery) carries the measured grade of the
+            // version it names. Off unless ACTOR_EXPERT_GRADES=1: then no card has a grade and no grade is read.
+            grades: env.ACTOR_EXPERT_GRADES === '1',
             // An Expert's page shows `openvibe-agent run bp_…@N` for the version on it (plan 254). Off until the SDK
             // that runs a version by its address is released and pinned here: until then the command would fail.
             runCommand: env.ACTOR_EXPERT_RUN_COMMAND === '1',

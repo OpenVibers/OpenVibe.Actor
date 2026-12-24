@@ -178,6 +178,16 @@ const bo = { subject: 'usr_01HZY0000000000000000000BB', token: 'bo-token' };
             assert.strictEqual(r.status, 200);
             assert.match(r.text, /<b>On your computer &lt;b&gt;Bo(&#39;|&#x27;)s&lt;\/b&gt; rig, version \d+ runs free<\/b><small>4 model calls on llama3\.1:8b\. On OpenVibe\.Exchange credits it is about \$0\.\d+ a run\.<\/small>/);
         });
+
+        await check('a retired version has no price on their own key either: it takes no new run (main #982)', async () => {
+            t.ctx.expertPrices = createExpertPrices({ config: { ...t.config, ai: { ...t.config.ai, exchangeUrl: EXCHANGE, url: AI, expertOwnPrices: true } }, getKey: async () => 'svc', fetchImpl });
+            const before = await get(`/experts/${ID}?version=1`, person);
+            assert.match(before.text, /<b>With your own key, version 1 costs you no Vibes<\/b>/);
+            await t.ctx.s.db.query("UPDATE agent_blueprint_versions SET state = 'retired' WHERE blueprint_id = $1 AND version = 1", [ID]);
+            const page = await get(`/experts/${ID}?version=1`, person);
+            assert.strictEqual(page.status, 200);
+            assert.ok(!page.text.includes('ex-price') && !page.text.includes('your own key'), 'no price line, Exchange\'s or theirs');
+        });
     } finally {
         await t.close();
     }
