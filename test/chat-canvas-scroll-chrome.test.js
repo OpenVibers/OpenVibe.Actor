@@ -202,7 +202,10 @@ async function scroll(page, selector, phone) {
                 await context.addCookies([{ name, value, url: t.base }, { name: 'ov_theme_id', value: preset.id, url: t.base }]);
                 const page = await context.newPage();
                 page.setDefaultTimeout(8500);
-                page.setDefaultNavigationTimeout(20000);
+                // A fresh server minifies each shared file on its first request (openvibe-shared/serve, once per release),
+                // so the first /chat here took 15 to 17 s before its events request (the same cold start as #981's /you).
+                // Page loads, and the first page's events, have 30 s; every step after them keeps 8.5 s.
+                page.setDefaultNavigationTimeout(30000);
                 const errors = [];
                 const themeAsset = [];
                 const themeLoader = url => new URL(url).pathname === '/shared/theme-loader.js';
@@ -217,9 +220,7 @@ async function scroll(page, selector, phone) {
                 process.stdout.write('Mounted ' + width + ' ' + theme + ' ...\n');
                 const [initial] = await Promise.all([
                     page.goto(t.base + '/chat/' + root, { waitUntil: 'domcontentloaded' }),
-                    // chat.js opens the stream at DOMContentLoaded, so it gets the navigation's time, not the 8.5 s for a
-                    // step: a cold first load (every Shared script through the route above) can take longer than 8.5 s.
-                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: 20000 }),
+                    page.waitForResponse((res) => res.url().includes('/api/v1/tasks/' + root + '/events?') && res.ok(), { timeout: 30000 }),
                 ]);
                 assert.equal(initial.status(), 200);
                 await painted('Canvas');

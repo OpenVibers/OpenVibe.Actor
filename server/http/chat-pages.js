@@ -426,11 +426,15 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
 
     /**
      * The "Now" strip at the top of the chat (the Console's "Now" card, folded in): one row for each task running for
-     * this person, with the last thing it did and Stop. Hidden when nothing runs; js/chat.js refreshes it from
+     * this person, with the last thing it did, what it has cost and Stop. Hidden when nothing runs; js/chat.js refreshes it from
      * GET /chat/now while a turn is open.
      */
     function nowStrip(live) {
         if (!live.length) return html`<section class="ct-now" data-ct-now hidden></section>`;
+        // What the run has cost so far of its own budget (plan 247), as the task page's head says it. A row from before
+        // the run was first metered has no cost yet: it has spent nothing.
+        const { usd } = pageKit();
+        const costOf = (row) => html`<span class="ct-now-cost">${usd(row.cost_usd == null ? 0 : Number(row.cost_usd))}<span class="ct-now-of"> of ${usd(Number(row.budget_task))}</span></span>`;
         const stepOf = (row, event) => {
             if (!event) return '';
             const rows = workRows(taskEvents.lines([event], { final: false, state: row.state }));
@@ -443,6 +447,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
 <span class="ct-now-step">${stepOf(row, event)}</span>
+${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
 </li>`)}</ul></section>`;
