@@ -149,6 +149,23 @@ const carried = (text) => (/name="price" value="([^"]*)"/.exec(text) || [])[1];
             assert.strictEqual(again.status, 303);
             assert.deepStrictEqual(await installed(u), [1]);
         });
+
+        await check('a retired version takes no new run: its install screen shows no price, as its page; the yes is shown the newest at its price', async () => {
+            t.ctx.expertPrices = priceOn(CATALOG);
+            await s.db.query("UPDATE agent_blueprint_versions SET state = 'retired' WHERE blueprint_id = $1 AND version = 1", [ID]);
+            const u = t.network.addUser('price-retired');
+            const page = await t.get(`/experts/${ID}?version=1`);
+            assert.strictEqual(priceBlock(page.text), null, 'main: the page of a retired version shows no price');
+            const screen = await t.get(`/experts/${ID}/install?version=1`, { as: u });
+            assert.strictEqual(screen.status, 200);
+            assert.strictEqual(priceBlock(screen.text), null, 'the install screen says the same as the page');
+            assert.strictEqual(carried(screen.text), 'none');
+            const r = await yes(u, { price: carried(screen.text) });
+            assert.strictEqual(r.status, 409);
+            assert.ok(r.text.includes('name="version" value="2"') && priceBlock(r.text).includes('Version 2 costs about $0.044 a run'));
+            assert.strictEqual(carried(r.text), '0.044');
+            assert.deepStrictEqual(await installed(u), []);
+        });
     } finally {
         await t.close();
     }

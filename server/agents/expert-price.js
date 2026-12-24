@@ -14,7 +14,7 @@
  *
  * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one for up to an
  * hour, after which there is no price until a read succeeds. The switch is ACTOR_EXPERT_PRICES (off by default): off, the
- * Expert page shows no price.
+ * Expert page shows no price, and the gallery's cards (GET /api/v1/gallery, /experts) say price null or none.
  */
 
 const bp = require('openvibe-sdk/agents/blueprint');
@@ -30,6 +30,8 @@ const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null 
 // A price is a number of dollars from 0 up; anything else (a negative, a word) is no price, never a cheaper one.
 const priceNum = (v) => { const n = num(v); return n != null && n >= 0 ? n : null; };
 const usable = (o) => o && o.status !== 'down' && o.status !== 'retired';
+// What one turn of TOKENS costs at PRICE (dollars a million): the weight every offer is ranked by.
+const turnCost = (price) => priceNum(price.in) * TOKENS.tokensIn + priceNum(price.out) * TOKENS.tokensOut;
 
 /** Exchange's catalog as the Dispatcher's choices: each chat model's cheapest priced offer on credits, and the allowance where a free offer serves it. */
 function choicesOf(catalog) {
@@ -43,8 +45,10 @@ function choicesOf(catalog) {
         const caps = Object.entries(m.capabilities || {}).filter(([, on]) => on === true).map(([k]) => k);
         const base = { id, name: String(m.name || id), family: String(m.family || id.split('/')[0]), tier: 'medium', caps, context: num(m.context) || 0, available: true };
         const offers = (Array.isArray(m.offers) ? m.offers : []).filter(usable);
+        // Cheapest for the run it prices: weighted by the tokens in and out of a turn (TOKENS), as runUsd counts them, so
+        // an offer dear on output is not picked over one that costs less for the run because its two prices sum lower.
         const priced = offers.filter((o) => o.price && priceNum(o.price.in) != null && priceNum(o.price.out) != null)
-            .sort((a, b) => (priceNum(a.price.in) + priceNum(a.price.out)) - (priceNum(b.price.in) + priceNum(b.price.out)));
+            .sort((a, b) => turnCost(a.price) - turnCost(b.price));
         if (priced[0]) out.push({ ...base, rung: 'credits', price: { in: priceNum(priced[0].price.in), out: priceNum(priced[0].price.out) } });
         if (offers.some((o) => o.free_tier === true)) out.push({ ...base, rung: 'allowance', price: { in: 0, out: 0 } });
     }
@@ -129,4 +133,34 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
     return { perRun };
 }
 
-module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, TURNS, MAX_AGE_MS };
+/** A price in dollars, rounded up at the shown precision so it never reads lower than the estimate. */
+function dollars(n) {
+    const d = n >= 1 ? 2 : n >= 0.01 ? 3 : 4;
+    const v = Math.ceil(n * 10 ** d - 1e-9) / 10 ** d;
+    return v > 0 ? `$${v.toFixed(d)}` : '$0';
+}
+
+/** The process's one price reader, so the pages and the API share one catalog; off unless ACTOR_EXPERT_PRICES. A test may put its own in ctx. */
+function pricesOf(ctx) {
+    const config = ctx.config || {};
+    if (ctx.expertPrices === undefined) ctx.expertPrices = config.ai && config.ai.expertPrices && !config.drill ? createExpertPrices({ config }) : null;
+    return ctx.expertPrices;
+}
+
+/**
+ * One run of DOC as a gallery card carries it (Design's gallery reads Actor's list, plan 254): bound to the version it
+ * prices, with `shown` rounded up the way Actor's own pages show it. null means no price is known (off, Exchange unread or
+ * failed, nothing it may use is priced, or the version is retired and takes no new run). null is never free and never $0.
+ */
+async function priceWire(ctx, doc) {
+    const prices = pricesOf(ctx);
+    if (!prices || !doc || !(Number(doc.version) >= 1)) return null;
+    // Only a published version takes a new run (blueprints.get gives a version its own state): a retired one has no price.
+    if (doc.state && doc.state !== 'published') return null;
+    const p = await prices.perRun(doc).catch(() => null);
+    if (!p || (p.usd == null && p.free !== true)) return null;
+    return { version: Number(doc.version), usd: p.usd, shown: p.usd == null ? null : dollars(p.usd), currency: 'USD',
+        free: p.free === true, turns: p.turns, model: p.model || null };
+}
+
+module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, dollars, pricesOf, priceWire, TURNS, MAX_AGE_MS };
