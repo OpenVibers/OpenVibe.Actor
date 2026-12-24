@@ -67,6 +67,12 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         const nowCard=/<section id="ay-now"[\s\S]*?<ol class="ay-steps">/.exec(both)?.[0]||'';
         assert.doesNotMatch(nowCard.slice(1),/<section id="ay-(?!queue)/,'one card');
         assert.match(nowCard,/data-ov-share-sheet[^>]*data-id="tsk_share_1"[\s\S]*Who can open it: <strong>Anyone with the link<\/strong>[\s\S]*<section id="ay-queue"[\s\S]*data-unqueue="msg_1"/);
+        // Main's plan of the task in hand (#890) joins them on the same card: Share row, queue, then the plan, none dropped.
+        const plan={task_id:'tsk_share_1',steps:[{goal:'Read the listings',state:'done'},{goal:'Write the summary',state:'active'}],assumptions:[]};
+        const all=render({...base,actor:{...a,status:'working',active_task:'tsk_share_1'},run_share:{audience:'people',title:'Q'},queue:[{id:'msg_1',text:'Use the second list',attachments:[]}],queue_total:1,plan});
+        const allNow=/<section id="ay-now"[\s\S]*?<ol class="ay-steps">/.exec(all)?.[0]||'';
+        assert.doesNotMatch(allNow.slice(1),/<section id="ay-(?!queue)/,'one card with the plan');
+        assert.match(allNow,/data-ov-share-sheet[^>]*data-id="tsk_share_1"[\s\S]*Who can open it: <strong>Specific people<\/strong>[\s\S]*<section id="ay-queue"[\s\S]*data-unqueue="msg_1"[\s\S]*<section class="ay-plan"[\s\S]*1 of 2 done[\s\S]*href="\/tasks\/tsk_share_1"/);
 
         const page=await t.get('/you',{as:user});assert.equal(page.status,200,page.text);assert.match(page.text,/ovt-composer/);assert.match(page.text,/ov-share\.js/);assert.match(page.text,/ov-share\.css/);
         // 11-15 (the owner's shot: "No computer" twice, a plain select, two Adds): where it works is three cards, the computers
