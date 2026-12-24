@@ -82,8 +82,16 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         const stepped = (await api('/tell', { text: 'Echo, read at a step' })).json();
         assert.deepEqual((await t.ctx.day.stepMessages(task.id)).map(m => m.id), [stepped.id]);
         await api('/pause', {});
+        // Pausing cancels the run, which then writes its end (state, events, the day's bookkeeping) in the background.
+        // A task 30 days old is long over: let that end finish before the prune, or the two lock the task's rows in
+        // opposite orders and PostgreSQL may call a deadlock.
+        for (const by = Date.now() + 15000; t.ctx.engine.status().running || t.ctx.engine.status().waiting;) {
+            assert.ok(Date.now() < by, 'the cancelled run ends');
+            await new Promise(setImmediate);
+        }
         await t.ctx.s.db.query('UPDATE actors SET active_task=NULL WHERE owner=$1', [owner]);
         await t.ctx.s.db.query('UPDATE tasks SET created_at=$2 WHERE id=$1', [task.id, new Date(Date.now() - 40 * 86400000).toISOString()]);
+        assert.deepEqual(t.ctx.engine.status(), { running: 0, waiting: 0 }, 'nothing still runs the task being pruned');
         assert.ok(await require('../server/tasks/store').prune(t.ctx.s) >= 1, 'the old task is pruned');
         assert.equal((await t.ctx.s.db.one('SELECT count(*)::int AS n FROM actor_day_messages WHERE owner=$1 AND task_id IS NULL', [owner])).n, 2, 'both messages lost their task');
         assert.deepEqual((await api('/page')).json().queue, [], 'a message read before its task was pruned is not waiting again');
