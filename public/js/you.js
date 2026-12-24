@@ -73,29 +73,43 @@
     }
     async function request(path, body, method) {
         clearErrors();
-        const r = await fetch(api + path, { method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+        const verb = method || (body === undefined ? 'GET' : 'POST');
+        const r = await fetch(api + path, { method: verb, credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+        if (verb !== 'GET') changes++;
         const value = await r.json();
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
         return value;
     }
+    // A refresh asked for while one is on its way runs again after it, and a page drawn by the server before a change
+    // that has answered since is dropped and fetched again (plan 55): a removed message is never drawn back.
+    let again = false, changes = 0;
     async function refresh() {
-        if (refreshing || document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
+        if (document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
+        if (refreshing) { again = true; return; }
         refreshing = true;
         try {
-            const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
-            if (!r.ok) return;
-            const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain','ay-limits-status','ay-money-total']) {
-                const current = document.getElementById(id), next = doc.getElementById(id);
-                if (current && current.querySelector('.ay-msg')) continue;
-                // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
-                if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
-                if (current && next) current.replaceWith(next);
-            }
-            // Today's use is current after a run or past midnight UTC; a limit being typed is not overwritten.
-            const form = document.getElementById('ay-limits'), fresh = doc.getElementById('ay-limits');
-            if (form && fresh) limits.syncLimits(form.querySelectorAll('input[name]'), fresh.querySelectorAll('input[name]'));
-            window.OpenVibeKitWeb?.enhance(document);
+            do {
+                again = false;
+                const seen = changes;
+                const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
+                if (!r.ok) return;
+                const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+                if (seen !== changes) { again = true; continue; }
+                for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain','ay-limits-status','ay-money-total']) {
+                    const current = document.getElementById(id), next = doc.getElementById(id);
+                    if (current && current.querySelector('.ay-msg')) continue;
+                    // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
+                    if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
+                    if (current && next) current.replaceWith(next);
+                }
+                // "You told it" is hidden while nothing in it has been read; it shows once a run reads a message.
+                const said = document.getElementById('ay-tell'), saidNext = doc.getElementById('ay-tell');
+                if (said && saidNext) said.hidden = saidNext.hidden;
+                // Today's use is current after a run or past midnight UTC; a limit being typed is not overwritten.
+                const form = document.getElementById('ay-limits'), fresh = doc.getElementById('ay-limits');
+                if (form && fresh) limits.syncLimits(form.querySelectorAll('input[name]'), fresh.querySelectorAll('input[name]'));
+                window.OpenVibeKitWeb?.enhance(document);
+            } while (again);
         } finally { refreshing = false; }
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { fail(err, ev.target); } };
@@ -149,6 +163,16 @@
         else if (b.dataset.editGoal) await edit(JSON.parse(b.dataset.goal));
         else if (b.hasAttribute('data-delete-goal')) { if (window.confirm('Delete this goal?')) { await request('/goals/' + $('#ay-goal-form').elements.id.value, undefined, 'DELETE'); $('#ay-goal-editor').close(); await refresh(); } }
         else if (b.dataset.brain) { const id = $('#ay-brain-goal').value; await request(id ? '/goals/' + id : '', id ? { brain_override:b.dataset.brain } : { brain:b.dataset.brain }, 'PATCH'); $('#ay-brain').close(); notice('From the next step.'); await refresh(); }
+        else if (b.dataset.unqueue) {
+            // Remove a message it has not read (plan 55). One press, one request; a message it read in the meantime stays,
+            // and the list is drawn again from the server so it never shows a removal that did not happen.
+            if (b.disabled) return;
+            b.disabled = true;
+            try { await request('/messages/' + encodeURIComponent(b.dataset.unqueue), undefined, 'DELETE'); b.closest('li')?.remove(); notice('Removed. Your Actor will not read it.'); }
+            catch (err) { await refresh().catch(() => {}); fail(err, $('#ay-queue') || null); return; }
+            finally { b.disabled = false; }
+            await refresh();
+        }
         else if (b.hasAttribute('data-sites')) await showSites();
         else if (b.dataset.signOut) { await request('/sites/' + encodeURIComponent(b.dataset.signOut),undefined,'DELETE'); await showSites(); }
         else if (b.hasAttribute('data-computer-time')) { const h=await request('/computer-log'); const list=document.createElement('ul'); for(const row of h.sessions) { const li=document.createElement('li'); li.textContent=new Date(row.timings.created_at).toLocaleDateString()+' · '+Math.ceil(row.usage.desk_seconds/60)+' minutes'; list.append(li); } $('#ay-computer-time').replaceChildren(list); if(!h.sessions.length) $('#ay-computer-time').textContent='No computer time yet.'; }
