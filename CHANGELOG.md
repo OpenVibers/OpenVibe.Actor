@@ -10,6 +10,14 @@
   step (agents.step@1) is unchanged. `GET /api/v1/me/usage` now gives each model its own share of a task instead of
   putting the whole task on the last model; older receipts count as before. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
+
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
 - **Errors in place:** on Actor home (`/you`) an error now shows next to the control that failed instead of in the one
