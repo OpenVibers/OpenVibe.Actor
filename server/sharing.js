@@ -19,6 +19,8 @@ const SERVICE = 'actor';
 const KIND = 'run';
 const AUDIENCES = ['public', 'link', 'people', 'private'];
 const DEFAULT_AUDIENCE = 'private';
+/** Each audience in the Share sheet's own words. */
+const AUDIENCE_TEXT = { private: 'Only me', people: 'Specific people', link: 'Anyone with the link', public: 'Everyone' };
 /** A task's requester as sharing says it: only a person's own run can be shared. */
 const PERSON = /^(?:user:)?(usr_[0-9A-HJKMNP-TV-Z]{26})$/;
 
@@ -186,4 +188,4 @@ function createSharing({ db, config, fetchImpl = globalThis.fetch, log = console
     };
 }
 
-module.exports = { createSharing, shareViewer, refOf, personOf, AUDIENCES, SERVICE, KIND, DEFAULT_AUDIENCE };
+module.exports = { createSharing, shareViewer, refOf, personOf, AUDIENCES, AUDIENCE_TEXT, SERVICE, KIND, DEFAULT_AUDIENCE };
