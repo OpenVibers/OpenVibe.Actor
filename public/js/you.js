@@ -9,7 +9,7 @@
         document.head.append(picker);
     }
     const api = '/api/v1/me/actor';
-    let controlling = false, refreshing = false, oldFrame = null, cursor = null;
+    let controlling = false, oldFrame = null, cursor = null;
     function notice(text, error) { const n = $('#ay-notice'); if (n) { n.textContent = text; n.classList.toggle('ay-error', !!error); } }
     // An error stands by what failed (plan 55): the form it came from (the docked composer's own note line), the row of
     // the button, the switch or the screen. The notice at the top was far from the composer and the sheets. One error at
@@ -85,52 +85,56 @@
         section.focus({ preventScroll: true });
     }
     // A refresh asked for while one is on its way runs again after it, and a page drawn by the server before a change
-    // that has answered since is dropped and fetched again (plan 55): a removed message is never drawn back.
-    let again = false, changes = 0;
-    async function refresh() {
-        if (document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return;
-        if (refreshing) { again = true; return; }
-        refreshing = true;
-        try {
-            do {
-                again = false;
-                const seen = changes;
-                const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
-                if (!r.ok) return;
-                const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-                if (seen !== changes) { again = true; continue; }
-                // A sheet opened, or the screen taken, while the page was read: nothing under it is replaced.
-                if (controlling || document.querySelector('dialog[open]')) return;
-                for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-review','ay-goals','ay-replies','ay-brain']) {
-                    // Read on each section: a section swapped before this one may have handed the keyboard to this one.
-                    const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
-                    if (current && current.querySelector('.ay-msg')) continue;
-                    // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
-                    if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
-                    if (!current || !next) continue;
-                    const inside = Boolean(focused && focused !== document.body && current.contains(focused));
-                    const twin = inside && focused !== current ? twinOf(focused, current, next) : null;
-                    current.replaceWith(next);
-                    // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
-                    // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes
-                    // it; when there is none, the new section holds it (never a control for another task or Ask).
-                    if (twin) {
-                        // A menu or fold the control sits in (More, Earlier days) is drawn closed: it stays open as you had it,
-                        // or the control could not take the keyboard.
-                        for (let o = focused.parentElement, d = twin.parentElement; o && o !== current && d; o = o.parentElement, d = d.parentElement) if (o.tagName === 'DETAILS' && o.open) d.open = true;
-                        // What you were typing in it (an Ask's answer) stays typed: the server draws the field empty.
-                        if ('value' in focused && !/^(checkbox|radio|button|submit|reset)$/i.test(focused.type || '') && 'value' in twin && !twin.value) twin.value = focused.value;
-                        twin.focus({ preventScroll: true });
-                    }
-                    // The twin may still refuse it (drawn hidden, as Hand back is once the screen is handed back).
-                    if (inside && document.activeElement !== twin) hold(next);
+    // that has answered since is dropped and fetched again (plan 55): a removed message is never drawn back. The one asked
+    // for meanwhile is answered by that run, so its caller hears when the page could not be updated (an answered Ask says
+    // so by itself) instead of being told at once that all is well (AW-02 review).
+    let again = false, changes = 0, refreshing = null;
+    function refresh() {
+        if (document.querySelector('dialog[open]') || controlling || !document.querySelector('[data-actor-page]')) return Promise.resolve();
+        if (refreshing) { again = true; return refreshing; }
+        const run = redraw().finally(() => { if (refreshing === run) refreshing = null; });
+        refreshing = run;
+        return run;
+    }
+    async function redraw() {
+        do {
+            again = false;
+            const seen = changes;
+            const r = await fetch('/you?fragment=1', { credentials: 'same-origin' });
+            if (!r.ok) return;
+            const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+            if (seen !== changes) { again = true; continue; }
+            // A sheet opened, or the screen taken, while the page was read: nothing under it is replaced.
+            if (controlling || document.querySelector('dialog[open]')) return;
+            for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-review','ay-goals','ay-replies','ay-brain']) {
+                // Read on each section: a section swapped before this one may have handed the keyboard to this one.
+                const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
+                if (current && current.querySelector('.ay-msg')) continue;
+                // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
+                if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
+                if (!current || !next) continue;
+                const inside = Boolean(focused && focused !== document.body && current.contains(focused));
+                const twin = inside && focused !== current ? twinOf(focused, current, next) : null;
+                current.replaceWith(next);
+                // Focus keeps its place: the section is swapped whole, and the link or button you were on went with it,
+                // so the keyboard fell back to the top of the page every 15 s. The same control in the new section takes
+                // it; when there is none, the new section holds it (never a control for another task or Ask).
+                if (twin) {
+                    // A menu or fold the control sits in (More, Earlier days) is drawn closed: it stays open as you had it,
+                    // or the control could not take the keyboard.
+                    for (let o = focused.parentElement, d = twin.parentElement; o && o !== current && d; o = o.parentElement, d = d.parentElement) if (o.tagName === 'DETAILS' && o.open) d.open = true;
+                    // What you were typing in it (an Ask's answer) stays typed: the server draws the field empty.
+                    if ('value' in focused && !/^(checkbox|radio|button|submit|reset)$/i.test(focused.type || '') && 'value' in twin && !twin.value) twin.value = focused.value;
+                    twin.focus({ preventScroll: true });
                 }
-                // "You told it" is hidden while nothing in it has been read; it shows once a run reads a message.
-                const said = document.getElementById('ay-tell'), saidNext = doc.getElementById('ay-tell');
-                if (said && saidNext) said.hidden = saidNext.hidden;
-                window.OpenVibeKitWeb?.enhance(document);
-            } while (again);
-        } finally { refreshing = false; }
+                // The twin may still refuse it (drawn hidden, as Hand back is once the screen is handed back).
+                if (inside && document.activeElement !== twin) hold(next);
+            }
+            // "You told it" is hidden while nothing in it has been read; it shows once a run reads a message.
+            const said = document.getElementById('ay-tell'), saidNext = doc.getElementById('ay-tell');
+            if (said && saidNext) said.hidden = saidNext.hidden;
+            window.OpenVibeKitWeb?.enhance(document);
+        } while (again);
     }
     const handle = fn => async ev => { try { await fn(ev); } catch (err) { fail(err, ev.target); } };
     // An answer can say what became of the Actor's screen (AW-02: it had already closed, or the sign-in was saved but the
