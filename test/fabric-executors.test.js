@@ -7,6 +7,7 @@
 const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
 const contacts = require('../server/agents/contacts');
+const { createFabricAdapters } = require('../server/fabric/adapters');
 
 const A = 'usr_01JZ0000000000000000000AAA';
 
@@ -67,6 +68,45 @@ const A = 'usr_01JZ0000000000000000000AAA';
             assert.equal(posts.length, 1);
             assert.deepEqual(posts[0].room, { type: 'global' });
             assert.match(posts[0].text, /Tool said|Stand-in answer/);
+        });
+
+        await check('executor: a refused recovery settles its own claim and leaves the real follow-up runnable', async () => {
+            const before = (await fabric.snapshot(owner, agent)).state;
+            const ticket = Object.values(before.tickets)[0];
+            assert.equal(ticket.state, 'ended');
+            const initialSpend = before.meta[ticket.id].spent_usd;
+            await fabric.onEvent({ event_id: 'ev2', event_type: 'chat.message.created', payload: {
+                message_id: 2, reply_to_id: 1, user_subject: A, text: '@actor include one more fixture', room: { type: 'global' },
+            } });
+            const inputs = [];
+            const taskId = 'tsk_fixture_followup';
+            const mocked = createFabricAdapters({ s: t.ctx.s, config: t.config, fabric,
+                agentFor: async () => ({ id: agent, owner }), runAgent: async (_ctx, _agent, input) => {
+                    inputs.push(input);
+                    return inputs.length === 1 ? { status: 422, code: 'fixture.refused', detail: 'Recovery refused' }
+                        : { status: 201, task: { id: taskId } };
+                },
+            });
+            const handlers = mocked.handlers(owner, agent);
+            assert.equal(await fabric.drain(owner, agent, handlers), true, 'settles recovery refusal');
+            let state = (await fabric.snapshot(owner, agent)).state;
+            assert.equal(state.tickets[ticket.id].state, 'open');
+            assert.equal(state.meta[ticket.id].reports.at(-1).state, 'failed');
+            assert.equal(await fabric.drain(owner, agent, handlers), true, 'the follow-up is still claimed');
+            state = (await fabric.snapshot(owner, agent)).state;
+            assert.equal(inputs.length, 2);
+            assert.match(inputs[0], /fix the failing test/);
+            assert.match(inputs[1], /include one more fixture/);
+            const work = state.work.find(w => w.kind === 'input' && w.task_id === taskId);
+            assert.ok(work, 'the real adapter bound the specific claim');
+            await fabric.completeTask(owner, agent, { ticket_id: ticket.id, task_id: taskId, spent_usd: 0.02,
+                report: { ticket_id: ticket.id, assignment_id: taskId, state: 'ready', summary: 'Fixture complete',
+                    pr: null, tests_run: [], risks: [] }, work_id: work.id, trigger_ids: [work.payload.trigger.id] });
+            state = (await fabric.snapshot(owner, agent)).state;
+            assert.equal(state.tickets[ticket.id].state, 'ended');
+            assert.ok(Math.abs(state.meta[ticket.id].spent_usd - initialSpend - 0.02) < 1e-8);
+            assert.deepEqual(state.meta[ticket.id].reports.map(r => r.state), ['ready', 'failed', 'ready']);
+            assert.ok(state.reads.some(r => r.trigger_ids.includes(work.payload.trigger.id)));
         });
     } finally { await t.close(); }
     done();

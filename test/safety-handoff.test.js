@@ -247,6 +247,15 @@ async function until(fn) {
                 const stored = await t.ctx.s.db.maybe('SELECT text,evidence,answered FROM actor_day_asks WHERE id=$1', [q.id]);
                 const journal = await t.ctx.s.db.many('SELECT text,looking_at FROM actor_day_journal WHERE task_id=$1', [r.id]);
                 const events = await t.ctx.s.db.many('SELECT body,ui_detail FROM task_events WHERE task_id=$1', [r.id]);
+                if (!decline) {
+                    // The approved call that ran in its own place says which task and attempt ran it (AW-06), like every
+                    // tool step: the parked step is the first attempt's, the run that acted is the resumed one's.
+                    const detail = (e) => (typeof e.ui_detail === 'string' ? JSON.parse(e.ui_detail) : e.ui_detail) || {};
+                    const steps = events.filter((e) => e.body.step === 'tool_result' && e.body.tool === name).sort((a, b) => a.body.seq - b.body.seq).map(detail);
+                    const parked = steps[0] && steps[0].seen_by, acted = steps.length > 1 && steps[steps.length - 1].seen_by;
+                    assert.ok(parked && acted, 'both the parked step and the approved run name who ran them');
+                    assert.ok(acted.task_id === r.id && acted.attribution === 'known' && acted.attempt > parked.attempt, 'the approved run is the resumed attempt\'s own action');
+                }
                 const wake = await t.ctx.day.wakePayload(r.id);
                 const page = await api(r.who, '/page');
                 for (const v of [q, stored, journal, events, wake, page.json(), notices]) {
