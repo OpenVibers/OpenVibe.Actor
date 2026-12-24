@@ -56,3 +56,10 @@
 .cn-conn-row .ovk-switch::after { background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
 .cn-conn-row .ovk-switch:checked { box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .35), inset 0 -1px 0 rgba(255, 255, 255, .12); animation: none; }
 .cn-conn-row .ovk-switch:checked::after { box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
+/* Plan 380: a limit the owner typed that cannot be saved (0, or not a whole number) is said beside it. */
+.cn-conn-bad { display: block; padding: 8px 12px; border-radius: 10px; font-size: 13.5px; color: var(--text-primary, inherit);
+  background: color-mix(in srgb, var(--danger, #ef4444) 14%, transparent); overflow-wrap: anywhere; }
+.cn-conn-text .cn-conn-bad { color: var(--text-primary, inherit); }
+.cn-conn-bad p { margin: 0; }
+.cn-conn-bad ul { margin: 6px 0 0; padding-left: 18px; }
+.cn-conn-bad a { color: inherit; text-decoration: underline; }

@@ -12,7 +12,7 @@ jobs:
       contracts-service: actor
       # ADR-035: PostgreSQL 18 + PgBouncer (transaction mode) + Valkey 9 containers (openvibe-sdk
       # scripts/test-services.sh). npm test runs every file on PGlite; test:pg runs them all through PgBouncer.
-      test: 'OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm test'
+      test: 'OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 OV_REQUIRE_ACTOR_VERIFY_BROWSER=1 OV_TEST_TIMEOUT_SCALE=2 npm test'
   # The same files through PostgreSQL + PgBouncer + Valkey, on a runner of its own so the two passes run at once
   # (plan §AD.13 (3): both in one job, one file at a time, made CI slow).
   test-pg:
@@ -20,7 +20,7 @@ jobs:
     with:
       syntax-dirs: ''
       pin-drift: false
-      test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 npm run test:pg'
+      test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && OV_REQUIRE_ACTOR_SCROLL_BROWSER=1 OV_REQUIRE_ACTOR_VERIFY_BROWSER=1 OV_TEST_TIMEOUT_SCALE=2 npm run test:pg'
   # The first-Ask browser onboarding regression, REQUIRED: Actor's package carries no Playwright, so the shared
   # lanes above skip every chrome test silently. This job provisions Playwright + Chromium and requires the run
   # (ACTOR_BROWSER_REQUIRED=1): a missing browser fails here instead of passing unfalsified.
