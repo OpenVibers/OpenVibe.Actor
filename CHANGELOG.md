@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
+
 ## Unreleased — a deleted memory takes the tidy's words with it (plan 19)
 
 - **Forget means forgotten:** deleting a note (on `/memory`, on an agent's page, by the token API, or with "Forget
@@ -8,7 +16,7 @@
   `actor_memory_changes.detail`, which is in the account export), in one place (`memory.forget`) for every path. A
   change whose note was deleted says so and offers no Undo, and `tidy.undo` refuses it: before, it dropped the merged
   note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
-  note. `migrations/0092_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
+  note. `migrations/0094_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
   `test/memory-forget.test.js`.
 - **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
   as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
