@@ -3,6 +3,7 @@ const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
 const taskEvents = require('../../public/js/task-events');
 const { send, raw } = require('../render/layout');
+const { AUDIENCE_TEXT } = require('../sharing');
 const e = kit.esc;
 const money = n => '$' + Number(n || 0).toFixed(2);
 const labels = { find_work: 'Find work', earn_gig: 'Earn from a gig', grow_channel: 'Grow a channel', brief_me: 'Brief me', watch_deals: 'Watch for deals', build_it: 'Build something', inbox_zero: 'Clear my inbox', custom: 'Something else' };
@@ -71,6 +72,12 @@ function render(data, viewer = {}) {
         + '<optgroup label="Your own machines">' + runOption('own:link','Your computer') + '</optgroup>'
         + '</select><button class="ovk-btn ovk-btn--quiet">Switch</button></div>'
         + '<p class="ay-run-model-note">Steps already run keep the model and cost they used. A tool the new model cannot use stays off.</p></form>' : '';
+    // Who can open the run is what the sharing system says now (data.run_share, read on every render): a run starts as
+    // the person's default for new runs, which may be Everyone. Unknown (a failed lookup, a run not registered yet) makes
+    // no claim. The sheet's title is the run's question, as the sheet's own API describes it, not the moving step text.
+    const shareOf = data.run_share || {};
+    const audienceNote = AUDIENCE_TEXT[shareOf.audience] ? ' Who can open it: <strong>' + e(AUDIENCE_TEXT[shareOf.audience]) + '</strong>.' : ' Open the Share sheet to see who can open it.';
+    const runShare = a.active_task ? '<p class="ay-share-run"><button type="button" class="ovk-btn ovk-btn--quiet ay-share" data-ov-share-sheet data-kind="run" data-id="' + e(a.active_task) + '" data-title="' + e(String(shareOf.title || a.name || 'Agent run').slice(0, 90)) + '">Share this run</button><span class="ay-muted" data-run-audience="' + e(shareOf.audience || 'unknown') + '">' + audienceNote + '</span></p>' : '';
     // What you told it that it has not read yet (plan 55): numbered in the order its next step reads them, each with Remove.
     // Once a run reads one it leaves this list for "You told it" below; one that was read cannot be taken back.
     const clipped = v => { const x = String(v || ''); return x.length > 280 ? x.slice(0, 279) + '…' : x; };
@@ -80,7 +87,7 @@ function render(data, viewer = {}) {
             + ((m.attachments || []).length ? ' <small>· ' + m.attachments.length + (m.attachments.length === 1 ? ' file' : ' files') + '</small>' : '') + '</p>'
             + '<button type="button" class="ovk-btn ovk-btn--quiet" data-unqueue="' + e(m.id) + '" aria-label="Remove message ' + (i + 1) + '">Remove</button></li>').join('')
         + '</ol>' + (queueTotal > queue.length ? '<p class="ay-muted">' + (queueTotal - queue.length) + ' more after these. They show here as it reads or you remove the ones above.</p>' : '') + '</section>' : '';
-    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + queued + runModel + (a.active_task && plan && plan.task_id === a.active_task ? planCard(plan) : '') + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
+    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + runShare + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + queued + runModel + (a.active_task && plan && plan.task_id === a.active_task ? planCard(plan) : '') + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
     // Plan item 250: today's own limit stopped it. The Ask names that limit and raises only it, only for today.
     const limitWord = { usd: ['money', money], minutes: ['minutes', n => Number(n) + ' min'] };
     const stopHtml = stop && limitWord[stop.limit] ? '<article class="ay-ask" data-limit-ask="' + e(stop.limit) + '"><h3>Today’s ' + limitWord[stop.limit][0] + ' limit stopped your Actor.</h3>'
@@ -156,7 +163,7 @@ function router(ctx) {
         res.set('Cache-Control','private, no-store');
         const body = render(data,{ ...req.viewer, machine: req.query.machine });
         if(req.query.fragment==='1') return res.type('html').send(body);
-        send(res,200,{title:'Your Actor',viewer:req.viewer,config:ctx.config,path:'/you',body:raw(body),styles:['kit.css','thread.css'],css:['css/you.css'],sharedScripts:['kit-web.js','ov-thread.js'],scripts:['js/you.js']});
+        send(res,200,{title:'Your Actor',viewer:req.viewer,config:ctx.config,path:'/you',body:raw(body),styles:['kit.css','thread.css','ov-share.css'],css:['css/you.css'],sharedScripts:['kit-web.js','ov-thread.js','ov-share.js'],scripts:['js/you.js']});
     });
     return r;
 }
