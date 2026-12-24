@@ -14,6 +14,7 @@ const path = require('path');
 const vm = require('vm');
 const { boot, done } = require('./helpers/boot');
 const tasks = require('../server/tasks/store');
+const { createComputers } = require('../server/agents/computers');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const SCREEN = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
 const REPLACEMENT = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
@@ -124,6 +125,20 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         assert.equal((await t.ctx.day.asks(owner))[0].id, ask.id, 'the Ask is still waiting');
         assert.equal((await api('/computer/take', {})).status, 502, 'a control is refused while Run cannot confirm the screen');
         assert.equal((await t.get('/api/v1/me/actor/computer/still', { as: user })).status, 502);
+        // Run answers 200 with something that is not this session (no state, another session's id): the real Run read
+        // throws rather than reading it as a closed screen, so the Ask is kept to try again and the person is not told
+        // their screen had closed.
+        for (const body of [{}, { id: REPLACEMENT, state: 'ended', task_id: id }]) {
+            const real = createComputers({ config: { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 'x' }, services: { runUrl: 'http://run.test' } },
+                tokens: { authHeaders: async () => ({}) }, fetchImpl: async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }) });
+            seen = (subject, sid) => real.sessionOf(subject, sid);
+            r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+            assert.equal(r.status, 502, 'a reply that is not the session is not a closed screen: ' + JSON.stringify(body) + ' ' + r.text);
+            assert.match(r.json().detail, /not saved\. Try again/);
+            assert.deepEqual(calls, [], 'nothing saved or taken back');
+            assert.equal((await row(ask.id)).answered, null, 'the answer is not kept as closed');
+            assert.equal((await t.ctx.day.asks(owner))[0].id, ask.id, 'the Ask is still waiting');
+        }
 
         // Ended: the answer is kept and says the screen closed; the screen is neither saved nor taken back. A long answer
         // does not push that outcome out of what the woken task reads.
