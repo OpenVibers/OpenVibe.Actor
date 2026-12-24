@@ -11,7 +11,37 @@
     const api = '/api/v1/me/actor';
     let controlling = false, refreshing = false, oldFrame = null, cursor = null;
     function notice(text, error) { const n = $('#ay-notice'); if (n) { n.textContent = text; n.classList.toggle('ay-error', !!error); } }
+    // An error stands by what failed (plan 55): the form it came from (the docked composer's own note line), the row of
+    // the button, the switch or the screen. The notice at the top was far from the composer and the sheets. One error at
+    // a time; the next action clears it, and the page's refresh keeps a section that shows one.
+    const SPOT = '.ay-actions,.ay-run-model-row,.ay-goal header,.ay-goal footer,.ay-check,.ay-screen';
+    function clearErrors() {
+        document.querySelectorAll('.ay-msg').forEach(m => m.remove());
+        document.querySelectorAll('[data-ay-error]').forEach(m => { m.textContent = ''; delete m.dataset.tone; m.removeAttribute('data-ay-error'); });
+        const n = $('#ay-notice'); if (n && n.classList.contains('ay-error')) notice('');
+    }
+    function fail(err, at) {
+        clearErrors();
+        const text = (err && err.message) || 'That step could not be completed. Please try again.';
+        const el = at && at.closest ? at : null, page = document.querySelector('[data-actor-page]');
+        if (!el || !page || !page.contains(el)) return notice(text, true);
+        const form = el.closest('form'), note = form && form.querySelector('[data-ovt-note]');
+        if (note) {
+            const ctx = form.__ovc && form.__ovc.ctx;
+            if (ctx && typeof ctx.note === 'function') ctx.note(text, 'error');
+            else { note.textContent = text; note.dataset.tone = 'error'; note.setAttribute('data-ay-error', ''); }
+            return;
+        }
+        const msg = document.createElement('p');
+        msg.className = 'ovk-msg ay-msg'; msg.dataset.tone = 'error'; msg.setAttribute('role', 'alert'); msg.textContent = text;
+        const bar = !form && el.closest('.ay-bar');
+        if (form) form.append(msg);
+        else if (bar) { bar.classList.remove('is-tucked'); bar.append(msg); }
+        else (el.closest(SPOT) || el.closest('button,input,select') || el).after(msg);
+        if (!bar) msg.scrollIntoView({ block: 'nearest' });
+    }
     async function request(path, body, method) {
+        clearErrors();
         const r = await fetch(api + path, { method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
         const value = await r.json();
         if (!r.ok) throw new Error(value.detail || 'That step could not be completed. Please try again.');
@@ -26,6 +56,7 @@
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
             for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
                 const current = document.getElementById(id), next = doc.getElementById(id);
+                if (current && current.querySelector('.ay-msg')) continue;
                 // The bar keeps its place: tucked away stays tucked away while you read (2026-11-15).
                 if (current && next && current.classList.contains('is-tucked')) next.classList.add('is-tucked');
                 if (current && next) current.replaceWith(next);
@@ -33,7 +64,7 @@
             window.OpenVibeKitWeb?.enhance(document);
         } finally { refreshing = false; }
     }
-    const handle = fn => async ev => { try { await fn(ev); } catch (err) { notice(err.message, true); } };
+    const handle = fn => async ev => { try { await fn(ev); } catch (err) { fail(err, ev.target); } };
     async function take() {
         await request('/computer/take', {});
         controlling = true;
@@ -162,7 +193,7 @@
     document.addEventListener('wheel', ev => {
         if(ev.target.id!=='ay-screen' || !controlling) return;
         ev.preventDefault();
-        input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>notice(err.message,true));
+        input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>fail(err,ev.target));
     },{passive:false});
     const poll=setInterval(() => { if (!document.querySelector('[data-actor-page]')) return clearInterval(poll); if (!document.hidden) refresh().catch(()=>{}); },15000);
     const frames=setInterval(async () => {
