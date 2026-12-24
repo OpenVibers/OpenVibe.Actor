@@ -30,7 +30,9 @@
 - **Every call says why it ended:** each model call on a task's receipt (`tasks.receipt`) now has its tier, its model,
   the rung that paid and why it ended: `answered`, `tool_calls`, `refused`, `cut`, `no_answer`, or for a call that
   threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
-  calls in order as `calls` (`calls_more` counts earlier ones). A call that threw counts in no total, as before.
+  calls in order as `calls` (`calls_more` counts earlier ones, the folded ones too). A call that threw counts in no
+  total, as before; at the 500-call cap it goes through the same fold as any call (`runtime/receipt-calls.js`), so a
+  failure never pushes a counted call off the receipt, and it folds only with other failed calls.
   Receipts written before this change list nothing.
 - **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
   on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
@@ -87,6 +89,15 @@
   only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a long run's first model stays on its receipt (plan 249)
+
+- **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a
+  long run lost the model it started on and its receipt undercounted tokens, dollars and seconds. Now the oldest call is
+  folded into a running total for its rung, provider and model (`server/runtime/receipt-calls.js`), kept first in the
+  order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
+  The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
+  Nothing is switched on. Test: `test/receipt-fold.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

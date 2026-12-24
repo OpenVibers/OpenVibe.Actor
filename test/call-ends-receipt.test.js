@@ -8,6 +8,7 @@
  *   - the free allowance spent, the person's own key answering: the allowance call reads unavailable and counts in
  *     no total;
  *   - a refusal, a cancel, an outage, a cut call; notes from before this change list nothing; the list is bounded;
+ *   - a failed call at the 500-call cap folds the oldest call like any other, never drops a counted one;
  *   - the mark lands on the call that wrote the answer, not on a later reflection that gave nothing, and the step
  *     names that call's model;
  *   - a task whose last answer the check turns down (no pass left) fails with that call marked on its stored receipt.
@@ -160,6 +161,49 @@ const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch
         assert.strictEqual(r.calls_more, 5);
         assert.strictEqual(r.calls[r.calls.length - 1].model, `m-${RECEIPT_CALLS + 4}`, 'the last call, where a step-up lands, is kept');
         assert.strictEqual(r.cost.tokens, RECEIPT_CALLS + 5, 'the totals still count every call');
+    });
+
+    await ok('failed-note-at-cap: a failed call after 500 counted ones keeps every counted token on the receipt', async () => {
+        // The review's case: 500 calls of one token each, then one that throws. The failed note used to push the
+        // oldest counted call off the list (its total read 499); now it goes through the same fold as any call.
+        const { MAX_RECEIPT_CALLS, callCount } = require('../server/runtime/receipt-calls');
+        let n = 0;
+        const { models } = stand(() => {
+            n += 1;
+            if (n > MAX_RECEIPT_CALLS) return json(503, { error: { message: 'upstream broke' } });
+            return json(200, { model: 'm-one', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 0 } });
+        });
+        const receipt = [];
+        await models.withMetering({ taskId: 'tsk_cap', task: 'actor.task', startedAt: Date.now(), seq: 0, receipt }, async () => {
+            for (let i = 0; i < MAX_RECEIPT_CALLS; i++) await models.chat({ tier: 'smart', subject, messages: [{ role: 'user', content: 'x' }] });
+            await assert.rejects(models.chat({ tier: 'smart', subject, messages: [{ role: 'user', content: 'x' }] }));
+        });
+        const out = receiptOf(receipt);
+        assert.strictEqual(out.cost.tokens, MAX_RECEIPT_CALLS, 'every counted token stays in the total');
+        assert.ok(receipt.length <= MAX_RECEIPT_CALLS, `the list stays bounded (${receipt.length})`);
+        assert.strictEqual(callCount(receipt), MAX_RECEIPT_CALLS + 1, 'it stands for every call, the failed one too');
+        assert.strictEqual(out.cost.by.allowance.tokens, MAX_RECEIPT_CALLS);
+        assert.deepStrictEqual(out.calls[out.calls.length - 1], { tier: 'smart', model: out.calls[out.calls.length - 1].model, rung: 'allowance', ended: 'unavailable' }, 'and the failure still says why');
+        assert.strictEqual(out.calls.length + out.calls_more, MAX_RECEIPT_CALLS + 1, 'calls_more counts the folded calls too');
+    });
+
+    await ok('a failed call folds only with failed calls: folded or not, the totals are the same', async () => {
+        const { noteCall } = require('../server/runtime/receipt-calls');
+        const make = (i) => (i % 2
+            ? { rung: 'allowance', provider: null, model: 'm', tokens: 0, usd: 0, ms: 4000, tier: 'smart', ended: 'unavailable', failed: true }
+            : { rung: 'allowance', provider: null, model: 'm', tokens: 3, usd: 0.5, ms: 1000, tier: 'smart', ended: 'answered' });
+        const plain = Array.from({ length: 20 }, (_, i) => make(i));
+        const folded = [];
+        for (let i = 0; i < 20; i++) noteCall(folded, make(i), { max: 6 });
+        const a = receiptOf(plain), b = receiptOf(folded);
+        assert.deepStrictEqual(b.cost, a.cost, 'a failed call\'s seconds never enter the totals by being folded');
+        assert.ok(folded.some((c) => c.folded && c.failed) && folded.some((c) => c.folded && !c.failed), JSON.stringify(folded));
+        assert.deepStrictEqual(b.cost, { usd: 5, tokens: 30, seconds: 10, by: { allowance: { tokens: 30, usd: 5, seconds: 10 } } });
+        assert.deepStrictEqual(b.model, a.model);
+        // With the many-models bucket too (past MAX_FOLDED names), a failed call stays apart.
+        const wide = [];
+        for (let i = 0; i < 20; i++) noteCall(wide, { ...make(i), model: `m-${i}` }, { max: 6, maxFolded: 2 });
+        assert.deepStrictEqual(receiptOf(wide).cost, a.cost, JSON.stringify(wide));
     });
 
     await ok('the mark lands on the call that wrote the answer, not on a later reflection that gave nothing', async () => {

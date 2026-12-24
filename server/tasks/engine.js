@@ -57,6 +57,7 @@ const canvases = require('../canvases');
 // The connectors of a run (plan §Z.6): the owner's switches and the person's own.
 const connectors = require('../runtime/connectors');
 const { attemptOf } = require('../runtime/checkpoint-state');
+const { noteCall, callCount } = require('../runtime/receipt-calls');
 
 const { engineOf, label: engineLabel, createEngines } = require('../engines');
 
@@ -80,18 +81,21 @@ function parseTurnTools(value) {
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
- * counts in none of them. `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model, rung
- * and why it ended (runtime/models.js endOfCall), so every switch of model or rung says why the call before it
- * stopped; `calls_more` counts the earlier ones. Notes from before a call said why it ended list nothing.
+ * counts in none of them. A long run's oldest calls arrive folded into one entry per model (runtime/receipt-calls.js);
+ * its numbers add up the same way. `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model,
+ * rung and why it ended (runtime/models.js endOfCall), so every switch of model or rung says why the call before it
+ * stopped; `calls_more` counts the earlier ones, folded ones too. Notes from before a call said why it ended list nothing.
  */
 const RECEIPT_CALLS = 40;
 function receiptOf(calls) {
     const by = {};
     let tokens = 0, usd = 0, ms = 0, model = null;
     const ends = [];
+    let foldedCalls = 0;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
-        if (typeof c.ended === 'string' && c.ended) ends.push({ ...(c.tier ? { tier: c.tier } : {}), model: c.model || null, rung: c.rung, ended: c.ended });
+        if (c.folded) foldedCalls += Math.max(0, Number(c.calls) || 0);
+        else if (typeof c.ended === 'string' && c.ended) ends.push({ ...(c.tier ? { tier: c.tier } : {}), model: c.model || null, rung: c.rung, ended: c.ended });
         if (c.failed) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
@@ -103,7 +107,8 @@ function receiptOf(calls) {
     const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
     if (ends.length) {
         out.calls = ends.slice(-RECEIPT_CALLS);
-        if (ends.length > RECEIPT_CALLS) out.calls_more = ends.length - RECEIPT_CALLS;
+        const more = Math.max(0, ends.length - RECEIPT_CALLS) + foldedCalls;
+        if (more) out.calls_more = more;
     }
     return out;
 }
@@ -267,7 +272,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function setState(id, state, { agentForEvent, ...patch } = {}) {
         const ended = ['succeeded', 'failed', 'cancelled'].includes(state);
         const calls = ended ? turnReceipts.get(id) : null;
-        if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = calls.length; }
+        // `written` counts calls, not entries: past the cap a new call folds an old one and the length stays the same.
+        if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = callCount(calls); }
         // The row as it will be once this state is written: the trigger's card and the notification read it.
         const before = await store.getTask(s, id);
         const row = before ? { ...before, ...patch, state } : null;
@@ -572,7 +578,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
-            receiptCalls.push({ rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt), ended: 'answered' });
+            noteCall(receiptCalls, { rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt), ended: 'answered' });
             const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
@@ -1231,7 +1237,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             clearTimeout(timer);
             turnReceipts.delete(id);
             // A call after the state was written (a late check), or a turn that ended without one: written here.
-            if (receiptCalls.length && receiptCalls.written !== receiptCalls.length) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
+            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
 

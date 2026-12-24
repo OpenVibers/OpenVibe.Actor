@@ -43,6 +43,7 @@ let meterLib = null;
 const meterLibOf = () => (meterLib || (meterLib = require('openvibe-sdk/ai-meter')));
 const aiCatalogLib = require('./ai-catalog');
 const { allowanceSpent, autoRoute } = require('./allowance');
+const { noteCall } = require('./receipt-calls');
 
 class ModelError extends Error {
     constructor(message, { code = 'actor.model.unavailable' } = {}) { super(message); this.code = code; }
@@ -427,9 +428,9 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
                 tokens, usd: Math.max(0, Number(r.cost_usd) || 0), ms: Math.max(0, now() - at),
                 tier: TIER_RE.test(String(tier || '')) ? tier : null, ended: endOfCall(r),
             };
-            m.receipt.push(entry);
+            // Past 500 calls the oldest is folded into its model's running total, not dropped (receipt-calls.js).
+            noteCall(m.receipt, entry);
             r[RECEIPT_CALL] = entry;
-            if (m.receipt.length > 500) m.receipt.shift();
         } catch { /* a receipt never fails a call */ }
     }
 
@@ -439,11 +440,12 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         if (!m || !Array.isArray(m.receipt)) return;
         try {
             const p = String(provider || '').toLowerCase();
-            m.receipt.push({
+            // Through the same bound as an answered call (receipt-calls.js): at the cap it folds the oldest call into its
+            // total, so a failure never pushes a counted call off the receipt; a failed call folds only with failed ones.
+            noteCall(m.receipt, {
                 rung, provider: PROVIDER_RE.test(p) ? p : null, model: String(model || '').slice(0, 200), tokens: 0, usd: 0,
                 ms: Math.max(0, now() - at), tier: TIER_RE.test(String(tier || '')) ? tier : null, ended: endOfFailure(err, signal), failed: true,
             });
-            if (m.receipt.length > 500) m.receipt.shift();
         } catch { /* a receipt never fails a call */ }
     }
 
