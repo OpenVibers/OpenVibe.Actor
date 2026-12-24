@@ -341,6 +341,8 @@ function createApi(ctx) {
         }
         if (!got || got.doc.state === 'draft') return problem(req, res, 404, 'actor.blueprint.not_found', 'No such published Expert.');
         res.set('Cache-Control', 'public, max-age=60');
+        // got.doc carries the version's own state (blueprints.get): a retired version says so, and
+        // `openvibe-agent run bp_…@N` (openvibe-sdk/agents/local) refuses it a new run.
         res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc) });
     });
 
