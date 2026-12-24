@@ -45,7 +45,7 @@ const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
-const { stepRecorder, reportText } = require('./subagent');
+const { stepRecorder, liveBoard, reportText } = require('./subagent');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
 const MAX_ANSWER_TOKENS = 5000;
@@ -304,6 +304,8 @@ function noteFailure(state, tool, text) {
 }
 
 function createLoop({ config, models, registry, log = console, now = () => Date.now(), store = null, stats = null, checkpoints = null, connectors = null, skillRun = null, media = null, specialists = null }) {
+    // The sub-agents working now (plan 126): the owner's run card shows their steps while they work.
+    const working = liveBoard();
     /** A specialist's tools (plan §AD.25): empty without one, in private mode, or when the service is not there. */
     async function specialistTools(name, mode) {
         const empty = { definitions: [], byAlias: new Map() };
@@ -570,6 +572,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return r;
     }
 
+    /** A delegate's result written on the way out of a stopped or failed sub-agent (plan 126); a write that fails is logged. */
+    async function keepRecord(state, ctx, p, body) {
+        try {
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, ...body });
+        } catch (e2) { if (log && log.warn) log.warn('[Actor] sub-agent record not written:', (e2 && e2.message) || e2); }
+    }
+
     /**
      * Parallelize reads between acting calls, and record each result as evidence in call order. A call already made twice
      * with the same input is refused (the loop detector) and the turn is marked as looping.
@@ -620,21 +629,67 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt }));
             await saveCheckpoint(state, ctx);
         }
+        const stoppedBy = (err) => codeOf(err, '') === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
         const runOne = async (p) => {
             if (state.signal && state.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            if (state.depth === 0) return runCall(p);
+            // A sub-agent's call is told as it starts (plan 126, live): its emit only records its steps, so the owner's
+            // card shows the step in hand, and a stop keeps it as cut off.
+            const startArgs = eventArgs(p.name, p.args);
+            await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: startArgs, input: summarize(startArgs) });
+            p.shown = true;
+            // ...and how it ended is told as it settles, not after its whole batch: a read that came back keeps its mark
+            // when another read beside it is stopped or throws. A call cut off by a stop stays not known (ok: null).
+            let out;
+            try {
+                out = await runCall(p);
+            } catch (err) {
+                if (!stoppedBy(err)) await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: true });
+                throw err;
+            }
+            await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: Boolean(out && out.isError) || undefined });
+            return out;
+        };
+        const runCall = async (p) => {
             if (p.name === DELEGATE.function.name) {
                 // The delegate span is the parent of everything the sub-agent does; it is written when the child ends,
                 // with the id the child's own spans already point at.
                 const id = ctx.trace ? ctx.trace.newId() : null;
                 const childTrace = ctx.trace ? ctx.trace.scoped(id) : null;
                 const startedAt = now();
+                // Its row goes up as it starts (plan 126, live), so the page can show its steps under it while it works.
+                // The loop holds it as at work from just before its row goes up until its result is written: a row the
+                // loop does not hold (left by a process that died while it worked) is never drawn as at work.
+                working.open(state.taskId, p.call.id, p.args && p.args.goal, null);
                 try {
-                    const out = await runChild(state, ctx, p.args, childTrace);
-                    await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: !(out && out.error), errorCode: out && out.error ? 'actor.delegate.failed' : null, step: state.calls, id });
+                    const startArgs = eventArgs(p.name, p.args);
+                    await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: startArgs, input: summarize(startArgs) });
+                    p.shown = true;
+                    // What the child did, kept here whatever it throws: a stop during a fetch throws the signal's reason, a
+                    // plain string that can carry nothing.
+                    const kept = { steps: null };
+                    let out;
+                    try {
+                        out = await runChild(state, ctx, p.args, childTrace, p.call.id, kept);
+                        await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: !(out && out.error), errorCode: out && out.error ? 'actor.delegate.failed' : null, step: state.calls, id });
+                    } catch (err) {
+                        await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.delegate.failed'), step: state.calls, id });
+                        // Stopped (or failed) half way (plan 126): its row is up, so its result and what it did so far are
+                        // written before the run ends, and the conversation keeps them. Never its error's own words.
+                        await keepRecord(state, ctx, p, { is_error: true, ...(kept.steps ? { sub_steps: kept.steps } : {}),
+                            text: stoppedBy(err) ? 'Sub-agent: stopped before it finished.' : 'Sub-agent: it did not finish.' });
+                        throw err;
+                    }
+                    // Its result is written as it ends (plan 126), not after the turn's last batch: a later call that throws
+                    // (an action that rejects, a stop during a read) can no longer drop the report of a sub-agent that finished.
+                    // Its row is up, so the result is on its own call; the turn's record below does not write it again.
+                    if (out && out.delegate) {
+                        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                        p.recorded = true;
+                    }
                     return out;
-                } catch (err) {
-                    await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.delegate.failed'), step: state.calls, id });
-                    throw err;
+                } finally {
+                    working.close(state.taskId, p.call.id);
                 }
             }
             // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
@@ -670,7 +725,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (!isActing(runnable[start].name, ctx)) {
                 while (end < runnable.length && !isActing(runnable[end].name, ctx)) end += 1;
             }
-            results.push(...await Promise.all(runnable.slice(start, end).map(runOne)));
+            const batch = runnable.slice(start, end);
+            if (state.depth === 0 && !batch.some((p) => p.name === DELEGATE.function.name)) results.push(...await Promise.all(batch.map(runOne)));
+            else {
+                // A sub-agent writes what it did when it is stopped, and a sub-agent's own calls write how each ended as
+                // it settles: wait for every call of the batch, so those records are in before the run (or the
+                // sub-agent's own record) ends, then fail with the first error as before.
+                const settled = await Promise.allSettled(batch.map(runOne));
+                const failed = settled.find((r) => r.status === 'rejected');
+                if (failed) throw failed.reason;
+                results.push(...settled.map((r) => r.value));
+            }
             start = end;
         }
         let i = 0;
@@ -688,7 +753,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
             if (out && out.park) state.parked = out.park;
             const calledArgs = eventArgs(p.name, p.args);
-            await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
+            if (!p.shown) await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
             if (out && out.delegate) {
                 // A sub-agent's report: its answer and the evidence ids it brought into this run's ledger. The report
                 // itself is not evidence (it is a model's words), so the parent cites the ids, never the report.
@@ -698,7 +763,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
                 // The result names its call (call_id, private detail like the call's own): two sub-agents given the same
                 // goal each settle their own row, whatever order they finish in.
-                await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                if (!p.recorded) await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -977,7 +1042,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * A sub-agent for one sub-goal (stage V2-7): its own messages and ledger, the parent's tools at most, a share of
      * what is left of the budget, no plan of its own and no reflection. Its evidence joins the parent's ledger.
      */
-    async function runChild(parent, ctx, args, childTrace = null) {
+    async function runChild(parent, ctx, args, childTrace = null, callId = null, kept = null) {
         const goal = clip(String((args && args.goal) || '').replace(/\s+/g, ' ').trim(), 600);
         if (!goal) return { delegate: true, error: 'a sub-agent needs a goal' };
         // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
@@ -1016,10 +1081,16 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             { role: 'user', content: `${goal}\n\n(One part of a bigger task: ${clip(parent.task, 300)})` },
         );
         const maxModelCalls = config.loop && config.loop.subAgentCalls != null ? config.loop.subAgentCalls : 8;
+        // Its steps as they happen, on the entry its delegate call holds (opened and closed there).
+        working.attach(parent.taskId, callId, did);
         try {
             await drive(child, cctx, { reflections: 0, maxModelCalls });
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
         } catch (err) {
+            // What it did before it stopped, for the delegate's own record (plan 126). Kept beside the error, never on
+            // it: a stop during a fetch throws the signal's reason, a plain string, and one error object can reach two
+            // sub-agents.
+            if (kept) kept.steps = did.steps();
             if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
             throw err;
         }
@@ -1632,7 +1703,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return await revise(prev, claims);
     }
 
-    return { run, revise, escalate, close, planText, SYSTEM };
+    return { run, revise, escalate, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
 }
 
 module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
