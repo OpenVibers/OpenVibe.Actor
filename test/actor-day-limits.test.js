@@ -17,14 +17,20 @@ const fieldsOf = (page) => [...page.slice(page.indexOf('<form id="ay-limits"'), 
     return { name, attrs, value, defaultValue: value };
 });
 // public/js/you.js as the browser runs it, on a stand-in page: a press on a data-action button goes to the real API as
-// `user`, and #ay-notice keeps its text and whether it is shown as an error.
+// `user`; #ay-notice keeps its text and whether it is shown as an error, and an error placed by its control (plan 55)
+// is kept with the control it stands by.
 function clientPage(user) {
-    const notice = { textContent: '', red: false, classList: { toggle(name, on) { if (name === 'ay-error') notice.red = Boolean(on); } } };
-    const handlers = [];
+    const notice = { textContent: '', red: false, classList: { toggle(name, on) { if (name === 'ay-error') notice.red = Boolean(on); }, contains: (name) => name === 'ay-error' && notice.red } };
+    const handlers = [], errors = [];
+    const page = { contains: () => true };
     const document = {
-        querySelector: (sel) => sel === '[data-actor-page]' ? {} : sel === '#ay-notice' ? notice : sel === 'dialog[open]' ? {} : null,
-        querySelectorAll: () => [], getElementById: () => null, head: { append() {} },
+        querySelector: (sel) => sel === '[data-actor-page]' ? page : sel === '#ay-notice' ? notice : sel === 'dialog[open]' ? {} : null,
+        querySelectorAll: (sel) => sel === '.ay-msg' ? errors.slice() : [], getElementById: () => null, head: { append() {} },
         addEventListener: (type, fn) => { if (type === 'click') handlers.push(fn); },
+        createElement: () => {
+            const el = { dataset: {}, attrs: {}, textContent: '', className: '', setAttribute(k, v) { el.attrs[k] = v; }, scrollIntoView() {}, remove() { errors.splice(errors.indexOf(el), 1); } };
+            return el;
+        },
     };
     const fetch = async (url, opts = {}) => {
         const r = await clientPage.t.get(url, { as: user, method: opts.method, json: opts.body ? JSON.parse(opts.body) : undefined, headers: SAME });
@@ -35,9 +41,12 @@ function clientPage(user) {
     vm.runInNewContext(YOU_JS, sandbox);
     return {
         notice,
+        // The errors on the page: what each says, the button it stands after, and that it is an alert in the error tone.
+        errors: () => errors.map((m) => ({ text: m.textContent, by: m.by, alert: m.attrs.role === 'alert' && m.dataset.tone === 'error' })),
         async click(action) {
-            const button = { dataset: { action }, hasAttribute: () => false, closest: () => ({}) };
-            await Promise.all(handlers.map((h) => h({ target: { id: '', closest: (sel) => sel === 'button' ? button : null } })));
+            const button = { dataset: { action }, hasAttribute: () => false, after: (msg) => { msg.by = action; errors.push(msg); } };
+            button.closest = (sel) => sel === 'button' || sel === 'button,input,select' ? button : sel === '[data-actor-page]' ? page : null;
+            await Promise.all(handlers.map((h) => h({ target: button })));
         },
     };
 }
@@ -283,20 +292,25 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             const page = clientPage(fay);
             assert.equal((await api(fay, '', { caps: { runs: 0 } }, 'PATCH')).status, 200);
             await page.click('do-now');
-            assert.match(page.notice.textContent, /0 assignments a day/);
-            assert.equal(page.notice.red, true, 'the refusal is shown as an error');
+            const [zero, ...more] = page.errors();
+            assert.equal(more.length, 0, 'one error at a time');
+            assert.match(zero.text, /0 assignments a day/);
+            assert.deepEqual([zero.by, zero.alert], ['do-now', true], 'the refusal stands by Do it now, as an error');
+            assert.deepEqual([page.notice.textContent, page.notice.red], ['', false], 'the top notice does not carry the refusal');
             assert.equal((await api(fay, '', { caps: { runs: 1 } }, 'PATCH')).status, 200);
             await page.click('do-now');
             assert.equal(page.notice.textContent, 'Started: it is working on this goal now.');
-            assert.equal(page.notice.red, false, 'the earlier refusal no longer shows');
+            assert.equal(page.notice.red, false);
+            assert.deepEqual(page.errors(), [], 'the earlier refusal no longer shows');
             const ran = (await t.ctx.day.get('user:' + fay.subject)).active_task;
             await tasks.updateTask(t.ctx.s, ran, { state: 'succeeded', cost_usd: 0 });
             await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, ran));
             await page.click('do-now');
-            assert.match(page.notice.textContent, /assignments are used \(1 of 1\)/);
-            assert.equal(page.notice.red, true);
+            assert.deepEqual(page.errors().map((m) => m.by), ['do-now']);
+            assert.match(page.errors()[0].text, /assignments are used \(1 of 1\)/);
+            assert.equal(page.notice.textContent, '', 'the top line no longer says it started, over a refusal');
             await page.click('pause');
-            assert.deepEqual([page.notice.textContent, page.notice.red], ['', false], 'any later action clears a stale refusal');
+            assert.deepEqual([page.notice.textContent, page.notice.red, page.errors()], ['', false, []], 'any later action clears a stale refusal');
         });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();
