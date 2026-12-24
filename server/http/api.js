@@ -335,22 +335,25 @@ function createApi(ctx) {
     // kept from before the switch or a stale catalog never holds an old price.
     let galleryKept = null;
     r.get('/gallery', limits.reads('actor.gallery.read'), async (req, res) => {
+        // The moment the list served was taken: a fresh read's own time, else this request's. The list's age (and so its
+        // Cache-Control) is measured then, not after the prices below are awaited, which would cut a fresh 15 s to 14.
+        let takenAt = Date.now();
         try {
-            if (!galleryKept || Date.now() - galleryKept.at > galleryKept.keep) {
+            if (!galleryKept || takenAt - galleryKept.at > galleryKept.keep) {
                 const list = await blueprints.gallery(s);
                 const grades = await expertChecks.galleryGrades(s, config, list);
-                galleryKept = {
-                    at: Date.now(), keep: grades.state === 'unread' ? expertChecks.UNREAD_KEEP_MS : 60_000, grades: grades.state,
-                    items: list.map((x) => ({ card: { ...blueprints.card(x.row, x.doc), grade: grades.of(x.row) }, doc: x.doc })),
-                };
+                const items = list.map((x) => ({ card: { ...blueprints.card(x.row, x.doc), grade: grades.of(x.row) }, doc: x.doc }));
+                takenAt = Date.now();
+                galleryKept = { at: takenAt, keep: grades.state === 'unread' ? expertChecks.UNREAD_KEEP_MS : 60_000, grades: grades.state, items };
             }
         } catch (err) {
             if (!galleryKept) return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
         const kept = galleryKept;
-        const prices = await Promise.all(kept.items.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
         // An 'unread' list is cached downstream no longer than Actor keeps it itself (at most 15 s), never a minute.
-        res.set('Cache-Control', expertChecks.galleryCache(kept.grades, kept.keep - (Date.now() - kept.at)));
+        const cacheControl = expertChecks.galleryCache(kept.grades, kept.keep - (takenAt - kept.at));
+        const prices = await Promise.all(kept.items.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
+        res.set('Cache-Control', cacheControl);
         res.json({ experts: kept.items.map((x, i) => ({ ...x.card, price: prices[i] })), grades: kept.grades });
     });
     r.get('/gallery/:id', limits.reads('actor.gallery.read'), async (req, res) => {
