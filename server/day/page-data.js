@@ -74,10 +74,11 @@ function createPageData(ctx, day) {
         if (!goal || !goal.enabled) fail('Choose an enabled goal.');
         // A limit that is used up, or set to zero, is said plainly and nothing is queued: "Do it now" never waits silently
         // for midnight UTC to spend again.
-        const left = await day.room(a);
+        // The run it is on now counts by what it used: its unused reservation comes back when it ends.
+        const left = await day.room(a, a.active_task);
         const reason = left.stop && limitReason(a.caps, left);
         if (reason) fail(reason, 409, 'actor.day.limit_reached');
-        const spent = await day.usage(a.id, goal.id);
+        const spent = await day.usage(a.id, goal.id, a.active_task);
         if (goal.budget.usd - spent.usd <= 0.000001 || goal.budget.minutes - spent.minutes < 1 / 6) fail(goal.budget.usd <= 0 || goal.budget.minutes <= 0
             ? 'This goal’s daily budget is zero, so it cannot start. Raise its budget first.'
             : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');

@@ -168,14 +168,19 @@ function createDay(ctx) {
         }
         return { deleted: true };
     }
-    async function usage(actorId, goalId = null) {
+    // `besides` names an open run counted by what it has used (its spend is booked as it happens; its minutes are the
+    // open stretch), not by what it may still use: a reservation is not a used-up limit.
+    async function usage(actorId, goalId = null, besides = null) {
         const actual = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd,COALESCE(sum(active_ms),0) AS ms
             FROM actor_day_usage WHERE actor_id=$1 AND day=$2 AND ($3::text IS NULL OR goal_id=$3)`, [actorId, dayOf(s.now()), goalId]);
         const rows = await s.db.many(`SELECT r.*,t.cost_usd FROM actor_day_runs r JOIN tasks t ON t.id=r.task_id
             WHERE r.actor_id=$1 AND r.finished_at IS NULL AND ($2::text IS NULL OR r.goal_id=$2)`, [actorId, goalId]);
-        return rows.reduce((v, r) => ({ usd: v.usd + Math.max(0, Number(r.reserved_usd) - Number(r.cost_usd)),
-            minutes: v.minutes + Math.max(0, Number(r.reserved_ms) - Number(r.active_ms)) / 60000,
-            cost_usd: v.cost_usd }), { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
+        return rows.reduce((v, r) => {
+            const left = Math.max(0, Number(r.reserved_ms) - Number(r.active_ms));
+            const used = r.task_id !== besides ? null : r.segment_at ? Math.max(0, Math.min(s.now() - new Date(r.segment_at).getTime(), left)) : 0;
+            return { usd: v.usd + (used == null ? Math.max(0, Number(r.reserved_usd) - Number(r.cost_usd)) : 0),
+                minutes: v.minutes + (used == null ? left : used) / 60000, cost_usd: v.cost_usd };
+        }, { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
     }
     // Assignments started today (UTC), finished or not: the count a `caps.runs` limit is checked against.
     const runsToday = async (actorId) => Number((await s.db.maybe('SELECT count(*)::int AS n FROM actor_day_runs WHERE actor_id=$1 AND day=$2',
@@ -253,10 +258,14 @@ function createDay(ctx) {
     }
     // What today's limits leave the Actor, and the first one that stops it (`stop`: usd, minutes, runs or balance), so
     // "Do it now" can say why it cannot start instead of quietly doing nothing.
-    async function room(a) {
-        const used = await usage(a.id);
+    // `besides` (the run it is on) is counted by what it used, for "Do it now" asked while it works: what that run does
+    // not use comes back when it ends, so only what is really used up refuses the next assignment.
+    async function room(a, besides = null) {
+        const used = await usage(a.id, null, besides);
         const balance = await tasks.spendToday(s, a.owner);
-        const available = Math.max(0, config.allowance.perDayUsd - balance.usd - balance.reserved - a.caps.balance_floor_usd);
+        const held = besides ? await s.db.maybe('SELECT budget_task FROM tasks WHERE id=$1 AND state = ANY($2)', [besides, tasks.OPEN]) : null;
+        const reserved = Math.max(0, balance.reserved - (held ? Number(held.budget_task) : 0));
+        const available = Math.max(0, config.allowance.perDayUsd - balance.usd - reserved - a.caps.balance_floor_usd);
         const usd = Math.min(a.caps.usd - used.usd, available, config.allowance.perTaskUsd);
         const minutes = a.caps.minutes - used.minutes;
         const runs = a.caps.runs != null ? await runsToday(a.id) : null;

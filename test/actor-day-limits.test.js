@@ -312,6 +312,64 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             await page.click('pause');
             assert.deepEqual([page.notice.textContent, page.notice.red, page.errors()], ['', false, []], 'any later action clears a stale refusal');
         });
+        // Recheck of c9d1eef2: while it works, "Do it now" weighed the running assignment's whole reservation (what it may
+        // still spend and work) as used, so a run that had used $0 of a $0.05 day was refused with "Today's money limit is
+        // reached" and nothing was queued. A limit is used up by what was used; the running one only makes it wait.
+        await check('busy-reservation', async () => {
+            const gus = t.network.addUser('gus');
+            const owner = 'user:' + gus.subject;
+            const day = new Date(clock).toISOString().slice(0, 10);
+            const finish = async (id, cost) => {
+                await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: cost });
+                if (cost) await t.ctx.day.recordSpend(id, cost);
+                await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            };
+            const a = (await api(gus, '/goals', { text: 'Brief me on bikes', lane: 'brief_me', every_minutes: 1440 })).json();
+            const b = (await api(gus, '/goals', { text: 'Watch a bike price', lane: 'watch_deals', every_minutes: 1440 })).json();
+            assert.equal((await api(gus, '/resume', {})).status, 200);
+            const queuedWhileBusy = async (caps, label) => {
+                assert.equal((await api(gus, '', { caps }, 'PATCH')).status, 200, label);
+                const first = await api(gus, '/do-now', { goal: a.id });
+                assert.equal(first.status, 200, label + ': ' + first.text);
+                assert.equal(first.json().do_now.started, true, label);
+                const id = first.json().active_task;
+                const second = await api(gus, '/do-now', { goal: b.id });
+                assert.equal(second.status, 200, label + ': a reservation is not a used-up limit: ' + second.text);
+                assert.deepEqual([second.json().do_now.started, second.json().active_task], [false, id], label + ': queued behind the run');
+                const same = await api(gus, '/do-now', { goal: a.id });
+                assert.equal(same.status, 200, label + ': nor is the running goal’s own reservation its used-up budget: ' + same.text);
+                await finish(id, 0.01);
+                clock += 2 * 60000;
+                const [next] = await t.ctx.day.tick();
+                assert.ok(next, label + ': what was queued starts once the run returns what it did not use');
+                await finish(next, 0);
+                await t.ctx.s.db.query('UPDATE actor_day_goals SET do_now=false WHERE owner=$1', [owner]);
+                await t.ctx.s.db.query('DELETE FROM actor_day_usage WHERE owner=$1', [owner]);
+                await t.ctx.s.db.query('DELETE FROM actor_day_runs WHERE owner=$1', [owner]);
+            };
+            // Money: a run reserves up to $0.05 (the per-task allowance), here the whole day.
+            await queuedWhileBusy({ usd: 0.05, minutes: 60, runs: null }, 'money');
+            // Minutes: a brief reserves its 10 minutes, here the whole day.
+            await queuedWhileBusy({ usd: 1, minutes: 10 }, 'minutes');
+            // The account's spending: what it has left is what the run reserved.
+            const free = t.ctx.config.allowance.perDayUsd - 0.05 - 0.05;
+            await t.ctx.s.db.query(`INSERT INTO spend_daily (requester,day,usd,tasks) VALUES ($1,$2,$3,0)
+                ON CONFLICT (requester,day) DO UPDATE SET usd=EXCLUDED.usd`, [owner, day, free]);
+            await queuedWhileBusy({ usd: 1, minutes: 60 }, 'balance');
+            // What it really used still stops it: minutes worked while it runs, and money it spent.
+            assert.equal((await api(gus, '', { caps: { usd: 1, minutes: 10 } }, 'PATCH')).status, 200);
+            await t.ctx.s.db.query('UPDATE spend_daily SET usd=0 WHERE requester=$1 AND day=$2', [owner, day]);
+            const working = (await api(gus, '/do-now', { goal: a.id })).json().active_task;
+            await tasks.updateTask(t.ctx.s, working, { state: 'running' });
+            await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, working));
+            clock += 10 * 60000;
+            const late = await api(gus, '/do-now', { goal: b.id });
+            assert.equal(late.status, 409, late.text);
+            assert.match(late.json().detail, /time limit is reached \(10 minutes\)/);
+            assert.equal((await t.ctx.s.db.maybe('SELECT do_now FROM actor_day_goals WHERE id=$1', [b.id])).do_now, false, 'nothing queued');
+            await finish(working, 0);
+            await api(gus, '/pause', {});
+        });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
