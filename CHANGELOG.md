@@ -9,8 +9,12 @@
   answer gives only where the file went and its size. Approval works as for `computer_write` (kind `computer.write`,
   and one exact copy may be always allowed); at level "ask" the person approves the write on that computer.
 - **Nothing is written** when a read fails, comes back short or says no size, when the file changes size between
-  pieces, when it is larger than 256 KB, or when the task was stopped during the read. A short write says the copy is
-  not whole.
+  pieces, when it is larger than 256 KB, or when the task was stopped during the read; a size that is not a number
+  counts as no size. A short write says the copy is not whole.
+- **A write whose outcome Bot cannot vouch for** (it expired, Bot answered 5xx or something that is not its answer, the
+  reply was lost, or the machine took it without saying how much it wrote) is reported as perhaps already there, with
+  `uncertain: true`, never as not written: the agent looks before it copies again. Only Bot's refusal before sending
+  and the machine's own no say nothing was written.
 - **Off by default:** `ACTOR_COMPUTER_FILE_COPY=1` offers it. With the switch off, the tool is not in the list, and a
   call that names it anyway sends nothing. It is in no Day lane and not in the old runtime.
 

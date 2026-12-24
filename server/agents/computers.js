@@ -210,7 +210,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return null;
     };
     /** One command through Bot; the machine's answer, or its refusal (a nack's reason), as an error. */
-    async function command(subject, machine, kind, value, { signal, windowMs }) {
+    async function command(subject, machine, kind, value, { signal, windowMs, settled = false }) {
         const ses = SESSION_MACHINE.exec(String(machine || ''));
         if (ses) {
             // A desk on a desk host: only its page (screen, input, browser), through Run, which names the desk itself.
@@ -233,6 +233,22 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
             return { error: r.data.reason || `the desk host refused it (${r.data.result})` };
         }
         const r = await call('POST', `/machines/${machine}/commands`, subject, { body: { kind, value, ms: windowMs }, signal, timeoutMs: windowMs + 10_000 });
+        if (settled) {
+            // `settled`: the caller must know whether the machine may have run it (copy's write). Only Bot's refusal
+            // before sending (delivery not_delivered, or a 4xx that names no delivery: auth, ownership, input) and the
+            // machine's own nack are sure; everything else is marked uncertain.
+            const d = r.data && typeof r.data === 'object' ? r.data : null;
+            const delivery = d && typeof d.delivery === 'string' ? d.delivery : null;
+            if (!r.ok) {
+                const sure = r.status < 500 && d && (delivery === 'not_delivered' || (!delivery && d.code !== 'bot.command_pending'));
+                return sure ? problem(r, `the ${kind} command`) : { ...problem(r, `the ${kind} command`), uncertain: true };
+            }
+            if (!d) return { error: `Bot answered ${r.status} with no result for the ${kind} command`, uncertain: true };
+            if (d.result === 'ack') return { data: d.data || {} };
+            if (d.result === 'nack') return { error: d.reason || 'the machine refused it (nack)' };
+            if (d.result === 'refused' && delivery !== 'uncertain' && d.code !== 'bot.command_pending') return { error: d.reason || 'Bot refused it' };
+            return { error: d.result === 'expired' ? 'the machine did not answer in time' : (d.reason || `the machine's answer was ${d.result}`), uncertain: true };
+        }
         if (!r.ok) return problem(r, `the ${kind} command`);
         if (r.data.result === 'ack') return { data: r.data.data || {} };
         if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there)' };
@@ -323,7 +339,8 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
      * in create mode, so an existing file is never replaced. The bytes go Bot → Actor → Bot and nowhere else: they are
      * never in the answer, so the model never sees them. At most 256 KB (the contract's one write). Nothing is written
      * when any read fails, comes back short, or the file changes size while it is read; a stop before the write sends
-     * nothing. → { from, to, bytes } or { error }
+     * nothing. A write whose outcome is not known (expired, a 5xx, a lost reply) is { error, uncertain: true }: the
+     * file may be there. → { from, to, bytes } or { error, uncertain? }
      */
     async function copy(subject, from, fromPath, to, toPath, { signal } = {}) {
         for (const m of [from, to]) {
@@ -339,8 +356,9 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         do {
             const r = await command(subject, from, 'fs', { op: 'read', path: fromPath, offset: got, length: MAX_READ }, { signal, windowMs: READ_WINDOW_MS });
             if (r.error) return { error: `nothing was copied: ${r.error}` };
-            const n = Number(r.data.size);
-            if (!Number.isSafeInteger(n) || n < 0) return { error: 'nothing was copied: the machine did not say how big the file is' };
+            // Only a number is a size: Number(null), Number('') and Number(false) are 0, and would copy an empty file.
+            const n = r.data.size;
+            if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return { error: 'nothing was copied: the machine did not say how big the file is' };
             if (n > MAX_COPY) return { error: `nothing was copied: the file is ${n} bytes, and at most ${MAX_COPY} (256 KB) can be copied` };
             if (size != null && n !== size) return { error: 'nothing was copied: the file changed while it was read' };
             size = n;
@@ -353,8 +371,23 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         // The person may have pressed Stop while the file was read: nothing is written after that.
         if (signal && signal.aborted) return { error: 'nothing was copied: the task was stopped' };
         const content = Buffer.concat(parts);
-        const w = await command(subject, to, 'fs', { op: 'write', path: toPath, content_b64: content.toString('base64'), mode: 'create' }, { signal, windowMs: ACT_WINDOW_MS });
+        // Bot says whether a command reached the machine (bot.command-result@1 delivery): only a refusal before sending
+        // or the machine's own no means nothing was written. A timeout, a 5xx, an answer that is not Bot's or a lost
+        // reply may come after the machine wrote the file, so the copy is then reported as perhaps there, never as not.
+        let w;
+        try {
+            w = await command(subject, to, 'fs', { op: 'write', path: toPath, content_b64: content.toString('base64'), mode: 'create' }, { signal, windowMs: ACT_WINDOW_MS, settled: true });
+        } catch (err) {
+            if (signal && signal.aborted) throw err;
+            w = { error: (err && err.message) || String(err), uncertain: true };
+        }
+        if (w.error && w.uncertain) {
+            return { error: `the copy may be on the other computer already: ${w.error}. Look for ${toPath} there with computer_list before you copy it again, and do not copy it to another path instead`, uncertain: true };
+        }
         if (w.error) return { error: `the copy was not written: ${w.error}` };
+        if (typeof w.data.written !== 'number') {
+            return { error: `the copy may be on the other computer: it took the write but did not say how much it wrote. Look at ${toPath} there with computer_list before you copy it again`, uncertain: true };
+        }
         if (Number(w.data.written) !== content.length) return { error: `the copy is not whole: the other computer wrote ${Number(w.data.written) || 0} of ${content.length} bytes` };
         return { from: { machine: from, path: fromPath }, to: { machine: to, path: w.data.path || toPath }, bytes: content.length };
     }

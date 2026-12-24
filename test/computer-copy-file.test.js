@@ -27,7 +27,7 @@ const configOf = (on) => ({
  * A fake Bot with two machines and their files. `onRead(value, n)` may change what a read answers (n counts reads);
  * a write in create mode is refused when the file is there, as Link's fs write does.
  */
-function fakeBot({ files = {}, onRead = null, writeAnswer = null } = {}) {
+function fakeBot({ files = {}, onRead = null, writeAnswer = null, writeReply = null } = {}) {
     const calls = [];
     const disk = { [LAPTOP]: new Map(Object.entries(files)), [DESKTOP]: new Map() };
     let reads = 0;
@@ -51,6 +51,7 @@ function fakeBot({ files = {}, onRead = null, writeAnswer = null } = {}) {
             return reply(200, { result: 'ack', data: { path: v.path, size: f.length, offset: v.offset, length: piece.length, truncated: v.offset + piece.length < f.length, content_b64: piece.toString('base64') } });
         }
         if (v.op === 'write') {
+            if (writeReply) return writeReply(v);
             if (writeAnswer) return reply(200, writeAnswer(v));
             if (v.mode === 'create' && here.has(v.path)) return reply(200, { result: 'nack', reason: 'the file exists' });
             const bytes = Buffer.from(v.content_b64, 'base64');
@@ -158,8 +159,64 @@ const run = async (bot, args, opts) => {
     await check('a short or refused write says the copy is not there', async () => {
         const short = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(1000) }, writeAnswer: (v) => ({ result: 'ack', data: { path: v.path, written: 10 } }) });
         assert.match((await run(short, copyArgs())).body.error, /not whole: the other computer wrote 10 of 1000 bytes/);
-        const late = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, writeAnswer: () => ({ result: 'expired' }) });
-        assert.match((await run(late, copyArgs())).body.error, /not written: the machine did not answer in time/);
+        // The machine's own no and Bot's refusal before sending are the only answers that say nothing was written.
+        const no = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, writeAnswer: () => ({ result: 'nack', reason: 'the owner denied it on the machine', delivery: 'delivered' }) });
+        const denied = await run(no, copyArgs());
+        assert.match(denied.body.error, /not written: the owner denied it/);
+        assert.strictEqual(denied.body.uncertain, undefined);
+    });
+
+    await check('a read whose size is not a number is never taken for an empty file', async () => {
+        for (const size of [null, '', false, [], '10']) {
+            const bot = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, onRead: (v) => ({ result: 'ack', data: { path: v.path, size, content_b64: '' } }) });
+            const out = await run(bot, copyArgs());
+            assert.strictEqual(out.isError, true, JSON.stringify(size));
+            assert.match(out.body.error, /nothing was copied: the machine did not say how big/, JSON.stringify(size));
+            assert.strictEqual(bot.writes().length, 0, `size ${JSON.stringify(size)}: nothing written`);
+        }
+    });
+
+    await check('a write Bot cannot vouch for is reported as perhaps there, never as not written', async () => {
+        // bot.command-result@1: only not_delivered is safe to repeat; an expired, pending or lost answer may come after
+        // the machine wrote the file (OpenVibe.Bot server/command-delivery.js marks them uncertain).
+        const raw = (status, text) => () => new Response(text, { status, headers: { 'content-type': 'text/html' } });
+        const json = (status, body) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+        const cases = [
+            ['expired', { writeAnswer: () => ({ result: 'expired', delivery: 'uncertain', retry: { safe: false } }) }, /did not answer in time/],
+            ['an ack with no count', { writeAnswer: (v) => ({ result: 'ack', data: { path: v.path } }) }, /did not say how much it wrote/],
+            ['a 502 page', { writeReply: raw(502, '<html>Bad Gateway</html>') }, /Bot answered 502/],
+            ['a 503 problem', { writeReply: json(503, { code: 'bot.unavailable', detail: 'Bot is restarting' }) }, /Bot is restarting/],
+            ['a pending refusal', { writeReply: json(409, { code: 'bot.command_pending', detail: 'the same id is in flight', delivery: 'uncertain' }) }, /in flight/],
+            ['a 200 that is not Bot\'s', { writeReply: raw(200, 'oops') }, /no result/],
+            ['a lost reply', { writeReply: () => { throw new TypeError('fetch failed'); } }, /fetch failed/],
+        ];
+        for (const [what, opts, why] of cases) {
+            const bot = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, ...opts });
+            const out = await run(bot, copyArgs());
+            assert.strictEqual(out.isError, true, what);
+            assert.strictEqual(out.body.uncertain, true, what);
+            assert.match(out.body.error, /^the copy may be on the other computer/, what);
+            assert.doesNotMatch(out.body.error, /not written/, what);
+            assert.match(out.body.error, why, what);
+            assert.match(out.body.error, /\/home\/me\/Desktop\/report\.pdf/, `${what}: it says where to look`);
+            assert.strictEqual(bot.writes().length, 1, `${what}: one write, never a second`);
+        }
+        // Refused before it was sent: nothing is there.
+        const refusals = [
+            json(409, { code: 'bot.device_offline', detail: 'the machine is offline', delivery: 'not_delivered', retry: { safe: true } }),
+            json(404, { code: 'bot.device_not_found', detail: 'no such machine of yours' }),
+        ];
+        for (const writeReply of refusals) {
+            const out = await run(fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, writeReply }), copyArgs());
+            assert.match(out.body.error, /^the copy was not written: (the machine is offline|no such machine of yours)/);
+            assert.strictEqual(out.body.uncertain, undefined);
+        }
+    });
+
+    await check('Stop pressed while the write waits: the task stops, and no answer claims the copy', async () => {
+        const stop = new AbortController();
+        const bot = fakeBot({ files: { '/home/me/report.pdf': Buffer.alloc(10) }, writeReply: () => { stop.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } });
+        await assert.rejects(() => registry.run('computer_copy_file', copyArgs(), ctxFor(bot, { signal: stop.signal })), /aborted/);
     });
 
     await check('a desk host, a machine that is not an id and the same file in the same place are refused before Bot', async () => {
