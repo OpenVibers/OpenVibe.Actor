@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased — the trace marks a call whose token limit was raised (plan 258)
+
+- A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
+  task's Trace fold now marks that call in words: it answered, it still gave nothing, it was not asked again, or the
+  second call failed, with the raised limit ("asked again with 9,096 tokens"). A call with no answer is in the
+  fold's count ("4 calls, 1 with no answer") and uses the warning colour. The trace API and the account export carry
+  the same two fields, `answer_room` and `room_tokens`.
+- Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
+  and the challenge. Migration 0094 adds the two columns (a code and a number, no text). Older spans have no mark.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
