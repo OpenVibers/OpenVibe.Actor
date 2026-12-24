@@ -10,7 +10,8 @@
   commit id alone still moves it between 18.0 and 18.1, so the HTML brotli budget is 18.5 (was 18).
 - **First page load:** a fresh test server minifies each shared file on its first request, so the first `/you` takes
   5 to 13 s. `test/actor-you-errors-chrome.test.js` and `test/actor-page-chrome.test.js` give a page load 30 s; each
-  step still has 10 s.
+  step still has 10 s. `test/chat-canvas-scroll-chrome.test.js` met the same cold start on its first `/chat` (its events
+  request came 15 to 17 s in, against 8.5 s): page loads and that first events response have 30 s, each step 8.5 s.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
