@@ -121,6 +121,20 @@ const cardHtml = (text, id) => {
             assert.deepStrictEqual(bb.price && [bb.price.usd, bb.price.shown, bb.price.free], [null, null, true], JSON.stringify(bb.price));
             assert.match(cardHtml((await t.get('/experts')).text, 'bp_budget_coach'), /<span class="ex-card-price">Free on your allowance<\/span>/);
         });
+
+        await check('a retired version has no price on the API or its page, as it takes no new run; the newest keeps its own', async () => {
+            t.ctx.expertPrices = reader(exchange());
+            const before = await t.get(`/experts/${ID}?version=1`);
+            assert.match(before.text, /Version 1 costs about \$0\.015 a run/);
+            await t.ctx.s.db.query("UPDATE agent_blueprint_versions SET state = 'retired' WHERE blueprint_id = $1 AND version = 1", [ID]);
+            const one = (await t.get(`/api/v1/gallery/${ID}?version=1`)).json();
+            assert.deepStrictEqual([one.blueprint.version, one.blueprint.state, one.price], [1, 'retired', null]);
+            const page = await t.get(`/experts/${ID}?version=1`);
+            assert.strictEqual(page.status, 200);
+            assert.ok(!page.text.includes('ex-price') && !/a run</.test(page.text), 'no price line on a retired version');
+            const two = (await t.get(`/api/v1/gallery/${ID}?version=2`)).json();
+            assert.deepStrictEqual([two.blueprint.state, two.price && two.price.version, two.price && two.price.shown], ['published', 2, '$0.044']);
+        });
     } finally {
         await t.close();
     }

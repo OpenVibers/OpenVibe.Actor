@@ -203,7 +203,8 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
-        const price = ctx.expertPrices ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
+        // A retired version takes no new run (as runCommand), so it shows no price a run.
+        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
         const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}

@@ -141,11 +141,13 @@ function pricesOf(ctx) {
 /**
  * One run of DOC as a gallery card carries it (Design's gallery reads Actor's list, plan 254): bound to the version it
  * prices, with `shown` rounded up the way Actor's own pages show it. null means no price is known (off, Exchange unread or
- * failed, nothing it may use is priced). null is never free and never $0.
+ * failed, nothing it may use is priced, or the version is retired and takes no new run). null is never free and never $0.
  */
 async function priceWire(ctx, doc) {
     const prices = pricesOf(ctx);
     if (!prices || !doc || !(Number(doc.version) >= 1)) return null;
+    // Only a published version takes a new run (blueprints.get gives a version its own state): a retired one has no price.
+    if (doc.state && doc.state !== 'published') return null;
     const p = await prices.perRun(doc).catch(() => null);
     if (!p || (p.usd == null && p.free !== true)) return null;
     return { version: Number(doc.version), usd: p.usd, shown: p.usd == null ? null : dollars(p.usd), currency: 'USD',
