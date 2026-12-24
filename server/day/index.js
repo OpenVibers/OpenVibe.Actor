@@ -6,6 +6,7 @@ const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
+const limits = require('./limit-today');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
 // What Run's reply must say for a sign-in Ask's screen step to count as done (AW-02): a save says it saved, and a
 // hand-back names the Actor as the screen's holder. An empty, partial or other reply is not taken as done.
@@ -122,8 +123,10 @@ function createDay(ctx) {
             const locked = await s.db.maybe('SELECT * FROM actors WHERE owner = $1 FOR UPDATE', [owner]);
             if (locked.active_task && Object.keys(body).some(k => ['computer', 'caps'].includes(k))) fail('Pause your Actor before changing its settings.', 409);
             const latest = { ...locked, ...body, caps: budget(body.caps || locked.caps, locked.caps, true) };
-            const saved = await s.db.maybe(`UPDATE actors SET name=$2,avatar=$3::jsonb,brain=$4,computer=$5::jsonb,caps=$6::jsonb,updated_at=$7,adult_opt_in=$8 WHERE owner=$1 RETURNING *`,
-                [owner, latest.name.trim(), JSON.stringify(latest.avatar), latest.brain, JSON.stringify(latest.computer), JSON.stringify(latest.caps), s.iso(), next.adult_opt_in]);
+            // New saved limits end a raise for today: a lower limit holds at once.
+            const saved = await s.db.maybe(`UPDATE actors SET name=$2,avatar=$3::jsonb,brain=$4,computer=$5::jsonb,caps=$6::jsonb,updated_at=$7,adult_opt_in=$8,
+                limit_today=CASE WHEN $9 THEN NULL ELSE limit_today END WHERE owner=$1 RETURNING *`,
+                [owner, latest.name.trim(), JSON.stringify(latest.avatar), latest.brain, JSON.stringify(latest.computer), JSON.stringify(latest.caps), s.iso(), next.adult_opt_in, Object.prototype.hasOwnProperty.call(body, 'caps')]);
             // Your Actor is your first agent (the owner, 11-15): its name is that agent's name too.
             // A picture chosen here replaces a kept face on your first agent too (it is your Actor): the strip and the card agree.
             if (saved && Object.prototype.hasOwnProperty.call(body, 'avatar') && !wornFace(latest.avatar)) await s.db.query(`UPDATE actor_agents
@@ -282,11 +285,13 @@ function createDay(ctx) {
         // (PUT /api/v1/agents/actor/face) is named with this host.
         const face = wornFace(a.avatar);
         const avatarUrl = face ? `${String((config && config.baseUrl) || '').replace(/\/+$/, '')}/faces/${face}` : null;
+        const stop = await limitStop(a);
         return { ...a, avatar: a.avatar || { person: owner.slice(5) }, avatar_url: avatarUrl, now: {
-            current_step: pending.length ? pending[0].text : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
+            current_step: pending.length ? pending[0].text : stop ? `Stopped by today’s ${stop.limit === 'usd' ? 'money' : 'minutes'} limit.` : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
             looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
-            cost_today: (await usage(a.id)).cost_usd, minutes_today: await minutesToday(a.id), runs_today: await runsToday(a.id) }, asks: pending };
+            cost_today: (await usage(a.id)).cost_usd, minutes_today: await minutesToday(a.id), runs_today: await runsToday(a.id),
+            caps_today: limits.capsToday(a, dayOf(s.now())), limit_stop: stop }, asks: pending };
     }
     async function setEnabled(owner, enabled) {
         await ensure(owner);
@@ -319,22 +324,24 @@ function createDay(ctx) {
     // "Do it now" can say why it cannot start instead of quietly doing nothing.
     // `besides` (the run it is on) is counted by what it used, for "Do it now" asked while it works: what that run does
     // not use comes back when it ends, so only what is really used up refuses the next assignment.
-    async function room(a, besides = null) {
+    // `caps` are today's limits (plan 250): the saved ones, or one the person raised for today; the limit Ask passes the
+    // raise it would offer, to see whether that alone lets a goal start.
+    async function room(a, besides = null, caps = limits.capsToday(a, dayOf(s.now()))) {
         const used = await usage(a.id, null, besides);
         const balance = await tasks.spendToday(s, a.owner);
         const held = besides ? await s.db.maybe('SELECT budget_task FROM tasks WHERE id=$1 AND state = ANY($2)', [besides, tasks.OPEN]) : null;
         const reserved = Math.max(0, balance.reserved - (held ? Number(held.budget_task) : 0));
         const available = Math.max(0, config.allowance.perDayUsd - balance.usd - reserved - a.caps.balance_floor_usd);
-        const usd = Math.min(a.caps.usd - used.usd, available, config.allowance.perTaskUsd);
-        const minutes = a.caps.minutes - used.minutes;
-        const runs = a.caps.runs != null ? await runsToday(a.id) : null;
+        const usd = Math.min(caps.usd - used.usd, available, config.allowance.perTaskUsd);
+        const minutes = caps.minutes - used.minutes;
+        const runs = caps.runs != null ? await runsToday(a.id) : null;
         // Rechecked under the Actor's lock before the task is written, so two ticks cannot both take the last one.
-        const stop = a.caps.usd - used.usd <= 0.000001 ? 'usd' : minutes < 1 / 6 ? 'minutes'
-            : runs != null && runs >= a.caps.runs ? 'runs' : usd <= 0.000001 ? 'balance' : null;
-        return { usd, minutes, runs, used, stop };
+        const stop = caps.usd - used.usd <= 0.000001 ? 'usd' : minutes < 1 / 6 ? 'minutes'
+            : runs != null && runs >= caps.runs ? 'runs' : usd <= 0.000001 ? 'balance' : null;
+        return { usd, minutes, runs, used, stop, caps };
     }
-    async function pick(a) {
-        const { usd, minutes, stop } = await room(a);
+    async function pick(a, caps) {
+        const { usd, minutes, stop } = await room(a, null, caps);
         if (stop) return null;
         // A goal asked for with "Do it now" comes first, so it is the next assignment, as the page says.
         for (const g of queue(await goals(a.owner))) {
@@ -345,6 +352,66 @@ function createDay(ctx) {
             if (money > 0.000001 && time >= 1 / 6) return { goal: g, usd: money, ms: Math.floor(time * 60000) };
         }
         return null;
+    }
+    // Task creation's other gates (tasks/create.js), the same rules: the day's task count, and the operator's ceiling over
+    // everyone with what open tasks may still spend. Only the limit Ask reads them, so it never offers a raise these would
+    // refuse; a run they refuse anyway is refused by task creation, which says why ("Do it now" shows its words).
+    async function creatable(a, usd) {
+        const balance = await tasks.spendToday(s, a.owner);
+        if (balance.tasks >= config.allowance.tasksPerDay) return false;
+        const everyone = await tasks.spendToday(s, '*');
+        if (everyone.usd >= config.spendCapUsdPerDay) return false;
+        const open = await s.db.maybe('SELECT COALESCE(sum(budget_task), 0) AS reserved FROM tasks WHERE state = ANY($1)', [tasks.OPEN]);
+        return usd <= config.spendCapUsdPerDay - everyone.usd - Number(open.reserved) + 1e-9;
+    }
+    // Plan item 250: the Actor's own daily limit is what keeps a due goal from starting, and raising it would start one.
+    // Not when the account's allowance, its floor, the day's task count, the operator's ceiling, a goal's own budget or the
+    // schedule stops it: raising would not help.
+    async function limitStop(a) {
+        if (!a || !a.enabled || a.active_task || config.drill || !checkpoints || !checkpoints.enabled) return null;
+        const day = dayOf(s.now());
+        const caps = limits.capsToday(a, day);
+        const use = await usage(a.id);
+        const limit = limits.used(caps, use);
+        const o = limit && limits.offer(a, day, limit);
+        if (!o) return null;
+        // Would a goal start with the offered raise alone, every other limit as it is today (the other one, the day's count
+        // of assignments)? If one of them is used up too, this raise starts nothing, so it is not offered. Nor when task
+        // creation would refuse the run it starts.
+        const chosen = await pick(a, { ...caps, [limit]: o.to });
+        if (!chosen || !(await creatable(a, chosen.usd))) return null;
+        // The Ask is for this UTC day: an answer is bound to it, so it never raises another day's limit.
+        return { ...o, day, used: limit === 'usd' ? Math.round(use.usd * 100) / 100 : Math.round(use.minutes) };
+    }
+    async function answerLimit(owner, body) {
+        await ensure(owner);
+        const keys = object(body) ? Object.keys(body) : [];
+        if (!keys.length || keys.some((k) => !['limit', 'decision', 'to', 'day', 'actor'].includes(k)) || !limits.LIMITS.includes(body.limit)
+            || !['raise', 'not_now'].includes(body.decision) || (body.decision === 'raise' && !Number.isFinite(body.to))
+            || typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)
+            || typeof body.actor !== 'string' || !body.actor || body.actor.length > 64) fail('Choose a limit and whether to raise it for today.');
+        await s.tx(async () => {
+            // Task creation's locks first, in its order (the day's spend rows, then the Actor): the raise and the run it
+            // starts commit together, or neither does.
+            await tasks.lockSpendToday(s, owner);
+            const a = await s.db.maybe('SELECT * FROM actors WHERE owner=$1 FOR UPDATE', [owner]);
+            // The Ask the person saw was for one Actor: a page left open while the browser switched accounts never raises
+            // the next account's limit.
+            if (body.actor !== a.id) fail('That Ask was for another account’s Actor. Look at your own limits again.', 409);
+            // The Ask the person saw was for one UTC day; an answer to it never counts on another.
+            if (body.day !== dayOf(s.now())) fail('That Ask was for another day. Look at today’s limits again.', 409);
+            const stop = await limitStop(a);
+            if (!stop || stop.limit !== body.limit) fail('That limit is not what stops your Actor now.', 409);
+            // The person agrees to the amount they saw; anything else changed under them.
+            if (body.decision === 'raise' && body.to !== stop.to) fail('That limit changed. Look at it again before you raise it.', 409);
+            const next = limits.answer(a, stop.day, body.limit, body.decision, stop.to);
+            await s.db.query('UPDATE actors SET limit_today=$2::jsonb,updated_at=$3 WHERE id=$1', [a.id, JSON.stringify(next), s.iso()]);
+            if (body.decision !== 'raise') return;
+            // A raise is kept only with the run it starts: when task creation refuses it, the raise is undone with it.
+            const started = await startOne(await s.db.maybe('SELECT * FROM actors WHERE id=$1', [a.id]));
+            if (!started) fail('Your Actor could not start with that raise, so your limit stays as it was.', 409);
+        });
+        return now(owner);
     }
     // `why.detail` is set when a refusal from the task layer, not a limit, kept the assignment from starting.
     async function startOne(a, why = {}) {
@@ -376,7 +443,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
                 if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true,read_at=$3 WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id, s.iso()]);
             } });
-        if (out.status === 201) { engine.submit(out.task.id); return out.task; }
+        // Inside a raise's transaction (answerLimit) the engine starts the task only once both have committed.
+        if (out.status === 201) { const go = () => engine.submit(out.task.id); if (s.db.inTransaction && s.db.inTransaction()) s.db.afterCommit(go); else go(); return out.task; }
         why.detail = out.detail || null;
         return null;
     }
@@ -687,7 +755,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review });
-    return { ...page, review, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, asks, ask, answer, switchRunModel,
+    return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

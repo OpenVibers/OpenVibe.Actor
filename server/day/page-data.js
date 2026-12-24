@@ -133,7 +133,8 @@ function createPageData(ctx, day) {
         // for midnight UTC to spend again.
         // The run it is on now counts by what it used: its unused reservation comes back when it ends.
         const left = await day.room(a, a.active_task);
-        const reason = left.stop && limitReason(a.caps, left);
+        // Today's limits (left.caps): a limit raised for today is the one it reached (plan 250).
+        const reason = left.stop && limitReason(left.caps, left);
         if (reason) fail(reason, 409, 'actor.day.limit_reached');
         const spent = await day.usage(a.id, goal.id, a.active_task);
         if (goal.budget.usd - spent.usd <= 0.000001 || goal.budget.minutes - spent.minutes < 1 / 6) fail(goal.budget.usd <= 0 || goal.budget.minutes <= 0
@@ -165,7 +166,8 @@ function createPageData(ctx, day) {
         // and the reason is said.
         await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=$3 WHERE id=$1', [goal.id, goal.next_due_at, Boolean(goal.do_now)]);
         const fresh = await day.get(owner);
-        const limit = fresh.enabled && limitReason(fresh.caps, await day.room(fresh));
+        const rest = fresh.enabled ? await day.room(fresh) : null;
+        const limit = rest && limitReason(rest.caps, rest);
         if (limit) fail(limit, 409, 'actor.day.limit_reached');
         fail('It could not start this goal now' + (out.detail ? ': ' + String(out.detail).replace(/\.?$/, '.') : '.') + (goal.do_now ? ' It keeps its place in the queue; try again in a moment.' : ' Nothing is queued; try again in a moment.'), 409, 'actor.day.not_started');
     }
