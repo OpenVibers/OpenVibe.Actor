@@ -83,6 +83,20 @@ const cardHtml = (text, id) => {
             for (const c of (await t.get('/api/v1/gallery')).json().experts) if (c.price) assert.strictEqual(c.price.version, c.version, c.id);
         });
 
+        await check('specific-version-card-price-agree: ?version=1 with version 2 published names version 1 on the card, its price and its blueprint; latest says 2 apart', async () => {
+            t.ctx.expertPrices = reader(exchange());
+            const one = (await t.get(`/api/v1/gallery/${ID}?version=1`)).json();
+            assert.deepStrictEqual([one.version, one.blueprint.version, one.price && one.price.version, one.latest], [1, 1, 1, 2], JSON.stringify({ version: one.version, latest: one.latest }));
+            assert.deepStrictEqual([one.name, one.summary], [one.blueprint.name, one.blueprint.summary], 'the card\'s words are the version it names');
+            const two = (await t.get(`/api/v1/gallery/${ID}`)).json();
+            assert.deepStrictEqual([two.version, two.blueprint.version, two.price && two.price.version, two.latest], [2, 2, 2, 2]);
+            // The list's cards are each Expert's newest (kept a minute, so whichever was newest then): version and latest agree, so does the price.
+            for (const c of (await t.get('/api/v1/gallery')).json().experts) {
+                assert.strictEqual(c.version, c.latest, c.id);
+                if (c.price) assert.strictEqual(c.price.version, c.version, c.id);
+            }
+        });
+
         await check('a version pinned to a model Exchange does not offer has no price, not the cheapest one\'s', async () => {
             t.ctx.expertPrices = reader(exchange());
             const cur = (await blueprints.get(t.ctx.s, 'service:actor', ID)).doc;

@@ -354,12 +354,17 @@ async function gallery(s, { limit = 100 } = {}) {
     return rows.map((row) => ({ row: rowOut(row), doc: parse(row.latest_doc) })).filter((x) => x.doc);
 }
 
-/** A gallery card: what a list shows of one Expert (its whole document is one more read). */
+/**
+ * A gallery card: what a list shows of one Expert (its whole document is one more read). `version` is the version DOC is,
+ * the one whose name, summary, starters and price the card carries (GET /api/v1/gallery/:id?version=1 names 1, not the
+ * newest); `latest` is the newest published, said apart, so a reader can tell an older version from the current one.
+ */
 function card(row, doc) {
     const soul = doc.soul || {};
+    const latest = row.latest == null ? null : Number(row.latest);
     return {
         id: row.id, name: doc.name, summary: doc.summary, tags: doc.tags || [], face: doc.face || null,
-        who: soul.who || null, author: doc.author, official: row.owner === 'service:actor', version: Number(row.latest),
+        who: soul.who || null, author: doc.author, official: row.owner === 'service:actor', version: Number(doc.version) || latest, latest,
         licence: doc.licence || null, starters: (doc.starters || []).slice(0, 6), inputs: (doc.inputs || []).map((i) => ({ id: i.id, label: i.label || i.id })),
         installs: Number(row.installs) || 0, remixes: Number(row.remixes) || 0, forked_from: row.forked_from || null, updated_at: row.updated_at,
     };
