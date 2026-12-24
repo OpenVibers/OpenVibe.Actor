@@ -278,9 +278,9 @@ async function until(fn) {
         assert.deepEqual(rv.decisions.decided.map((x) => [x.id, x.decided_on]), [[ask.id, today]], 'the Ask raised yesterday says when it was decided');
         assert.match(render({ actor: (await api(ana)).json(), review: rv }), /Decided \d{4}-\d{2}-\d{2}<\/p>/);
 
-        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0092). Only its UPDATE
+        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0093). Only its UPDATE
         // runs here: the service's own role may change rows, not tables (on PostgreSQL the owner role ran the ALTERs).
-        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0092_actor_day_run_goal_snapshot.sql'), 'utf8')
+        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0093_actor_day_run_goal_snapshot.sql'), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((x) => x.trim()).filter((x) => /^UPDATE /.test(x));
         assert.equal(backfill.length, 1, 'the backfill is one UPDATE from the run’s own task');
         await t.ctx.s.db.query('UPDATE actor_day_runs SET lane=NULL,goal_text=NULL WHERE task_id=$1', [id]);
