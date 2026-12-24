@@ -112,6 +112,10 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         // enforces who may read or change its audience.
         const youShare=async()=>{const r=await t.get('/you?fragment=1',{as:user});assert.equal(r.status,200,r.text);return r.text;};
         const youLive=await youShare();
+        // Main's Review the day (#892) and this Share row are drawn together on /you: the review card stays, the Share row
+        // stays in Now.
+        assert.match(youLive,/<section id="ay-review"[^>]*>[\s\S]*Review the day/,'the day review card');
+        assert.match(youLive,/<section id="ay-now"[\s\S]*data-ov-share-sheet[\s\S]*<section id="ay-review"/,'Share in Now, the review after it');
         assert.match(youLive,new RegExp('data-ov-share-sheet[^>]*data-kind="run"[^>]*data-id="'+ids[0]+'"'));
         assert.match(youLive,/data-run-audience="public"> Who can open it: <strong>Everyone<\/strong>/);
         assert.doesNotMatch(youLive,/Only me/,'a run anyone can open is never called Only me');
