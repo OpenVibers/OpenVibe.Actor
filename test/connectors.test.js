@@ -650,6 +650,11 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         const events = await store.eventsDetailed(s, id, 0);
         assert.ok(!events.some((e) => e.tool === 'weather_now'), 'the sub-agent\'s own steps stay off the page');
         assert.ok(!('refused_connector' in (await store.eventsAfter(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result')), 'the mark is not on the wire');
+        // Main's sub-step list (plan 126) still records the child's step: catching the refusal does not swallow it.
+        const delegated = (await store.eventsDetailed(s, id, 0, { childSteps: true })).find((e) => e.tool === 'delegate' && e.step === 'tool_result');
+        assert.ok(delegated && delegated.sub_steps && delegated.sub_steps.list.length === 1, 'the refused step is listed under the sub-agent');
+        assert.strictEqual(delegated.sub_steps.list[0].ok, false, 'the refused step is marked failed');
+        assert.deepStrictEqual(delegated.refused_connector, ['openvibe']);
         const box = ((await t.get(`/chat/turn/${id}`, { as: kim })).text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
         assert.match(box, /Not used in this turn: OpenVibe search\./);
         assert.match(box, /<b>OpenVibe search<\/b><span>none of 1 left<\/span>/);
