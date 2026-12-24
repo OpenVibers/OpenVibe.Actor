@@ -182,8 +182,36 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
             assert.deepStrictEqual(h.ran.map((r) => r.input.action), reruns ? ['open'] : [], `${answer}: only step 2, never the batch`);
             assert.strictEqual(h.asked.length, reruns, `${answer}: the gate asked again for the step that ran`);
             const said = toolMessage(h.models, 'c1');
-            assert.match(said.result, reruns ? /Step 2 of the batch \(computer_browser\) was run again/ : /said it happened/);
+            assert.match(said.result, reruns ? /Step 2 of the batch \(computer_browser\) was run again/ : /said step 2 of the batch \(computer_browser\) happened/);
+            assert.match(said.result, /Step 1 had run before it\. Step 3 of the batch did not run\./, `${answer}: the model learns which steps ran and which did not`);
         }
+    });
+
+    await ok('"It happened" for a step of a batch: the model is told the steps after it never ran, not that the batch is done', async () => {
+        const first = harness({ steps: [open, click, list] });
+        await first.loop.run({ ...first.base, task: 'Open the page and click Next on my computer.' });
+        const saved = first.ran[0].lastSave;   // stopped while step 1 (open) ran: click and list never started
+        const h = harness();
+        await h.loop.run({ ...h.base, task: 'Open the page and click Next on my computer.', resume: { state: saved }, askPerson: async () => 'It happened, go on' });
+        assert.deepStrictEqual(h.ran, [], 'nothing runs again');
+        const said = toolMessage(h.models, 'c1');
+        assert.match(said.result, /said step 1 of the batch \(computer_browser\) happened/);
+        assert.match(said.result, /Steps 2 to 3 of the batch did not run/, 'the click and the list are not reported as done');
+        const confirmed = h.events.find((e) => e.step === 'tool_result' && /said step 1/.test(e.text || ''));
+        assert.strictEqual(confirmed && confirmed.tool, 'computer_browser', 'the confirmed action is the step\'s own tool');
+    });
+
+    await ok('long step outputs: where the batch stopped and the failed step\'s words still reach the model', async () => {
+        const big = JSON.stringify({ out: 'a "quoted" line '.repeat(120) });
+        const six = [1, 2, 3, 4, 5, 6].map((i) => ({ tool: 'computer_list', input: { machine: MACHINE, path: `/p${i}` } }));
+        const h = harness({ steps: six, onRun: async (name, input, n) => (n === 6 ? { text: 'disk is gone', isError: true } : { text: big }) });
+        await h.loop.run({ ...h.base, task: 'List the folders on my computer.' });
+        assert.strictEqual(h.ran.length, 6);
+        const said = JSON.parse(toolMessage(h.models, 'c1').result);   // the model's copy must still be whole JSON
+        assert.strictEqual(said.stopped, 'stopped at step 6');
+        assert.deepStrictEqual(said.steps.map((s) => [s.step, s.ok, Boolean(s.evidence)]), [1, 2, 3, 4, 5, 6].map((n) => [n, n < 6, true]));
+        assert.strictEqual(said.steps[5].result, 'disk is gone');
+        assert.ok(said.steps[0].result.length > 40, 'each step keeps some of its output');
     });
 
     await ok('a fork that takes computer_batch off does not get it back; a resume keeps it only while the switch is on', async () => {

@@ -451,12 +451,19 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: acts ? 'action' : 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: o.isError || undefined, ...(o.artifacts && o.artifacts.length ? { artifacts: o.artifacts } : {}), ...(o.computer !== undefined ? { computer: o.computer } : {}) });
             if (state.brain) { state.brain.tools.add(name); state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: name, ok: !o.isError }); }
-            done.push({ step: n, tool: shown, evidence: item.id, ok: !o.isError, result: o.secret === true ? '[a secret: not repeated here]' : clip(o.text, each) });
+            done.push({ step: n, tool: shown, evidence: item.id, ok: !o.isError, result: o.secret === true ? '[a secret: not repeated here]' : clip(o.text, resultChars) });
             if (o.isError) { noteFailure(state, name, o.text); break; }
         }
         const last = done[done.length - 1];
         const stopped = last && !last.ok ? `stopped at step ${last.step}${last.step < steps.length ? `: steps ${last.step + 1} to ${steps.length} did not run` : ''}` : null;
-        return { text: JSON.stringify({ ran: done.filter((d) => d.ok).length, of: steps.length, steps: done, ...(stopped ? { stopped } : {}) }), isError: Boolean(stopped), sources: [], data: null };
+        // The model reads this answer clipped to resultChars, and a step's text grows when it is quoted (a JSON output
+        // doubles its quotes). So where it stopped comes first, and each step's text is cut until the whole answer fits:
+        // every step's outcome and evidence id, and the failed step's own words, always reach the model.
+        const compose = (limit) => JSON.stringify({ ran: done.filter((d) => d.ok).length, of: steps.length, ...(stopped ? { stopped } : {}), steps: done.map((d) => ({ ...d, result: clip(d.result, limit) })) });
+        let limit = each;
+        let text = compose(limit);
+        while (text.length >= resultChars && limit > 40) { limit = Math.floor(limit / 2); text = compose(limit); }
+        return { text, isError: Boolean(stopped), sources: [], data: null };
     }
     async function specialistBrief(name) {
         if (!name || !specialists) return '';
@@ -1196,6 +1203,15 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };
+        // What a batch's resume says about the steps around the one it asked about: which ran before it, and which never ran.
+        const batchAround = (intent, args) => {
+            const n = intent.batch_step;
+            const total = args && Array.isArray(args.steps) ? args.steps.length : n;
+            const ran = Array.isArray(intent.batch_done) ? intent.batch_done : [];
+            const before = ran.length ? ` ${ran.length === 1 ? 'Step' : 'Steps'} ${ran.join(', ')} had run before it.` : '';
+            const after = n + 1 === total ? ` Step ${total} of the batch did not run.` : n < total ? ` Steps ${n + 1} to ${total} of the batch did not run.` : ' It was the last step of the batch.';
+            return `${before}${after}`;
+        };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
             const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
@@ -1219,17 +1235,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
             if (choice === 'happened') {
-                const text = 'The person said it happened; Actor did not run it again.';
-                const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
+                const intent = byCall.get(id);
+                // A batch's card named one step: the person confirmed that step, not the batch. The model is told which
+                // step happened and that the steps after it never ran, so it does not take the whole batch as done.
+                const step = name === BATCH.NAME && Number.isInteger(intent.batch_step) ? intent.batch_step : null;
+                const tool = step ? String(intent.tool) : name;
+                const text = step
+                    ? `The person said step ${step} of the batch (${tool}) happened; Actor did not run it again.${batchAround(intent, args)}`
+                    : 'The person said it happened; Actor did not run it again.';
+                const item = state.ledger.add({ tool, input: step ? intent.input : args, text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
                 // The action belongs to the task and attempt that started it, not to this one that only asked. An
                 // intent from before AW-06 names neither, and one may name only its task: what it does not name stays
                 // unknown, never this attempt's and never attempt 0.
-                const intent = byCall.get(id);
                 const owner = ownerOf(intent.task_id, intent.attempt);
-                noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'confirmed', evidence: item.id, owner });
-                await ctx.emit({ step: 'tool_result', tool: name, text, seen_by: owner });
-                note(name, true);
+                noteSeen(state, { call_id: id, step: intent.step, tool, kind: 'action', outcome: 'confirmed', evidence: item.id, owner });
+                await ctx.emit({ step: 'tool_result', tool, text, seen_by: owner });
+                note(tool, true);
             } else if (choice === 'again' && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
             } else if (choice === 'again' && name === BATCH.NAME) {
@@ -1244,7 +1266,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 } else {
                     try {
                         const out = await registry.run(intent.tool, intent.input, ctx);
-                        await record(intent.tool, intent.input, { ...out, text: `Step ${intent.batch_step} of the batch (${intent.tool}) was run again after a stop: ${out.text} The steps after it did not run.` }, id, startedAt);
+                        await record(intent.tool, intent.input, { ...out, text: `Step ${intent.batch_step} of the batch (${intent.tool}) was run again after a stop: ${out.text}${batchAround(intent, args)}` }, id, startedAt);
                     } catch (err) {
                         await spanCall(ctx.trace, { kind: 'tool', name: intent.tool, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
                         await recordError(name, args, id, `the tool failed: ${(err && err.message) || err}`);
