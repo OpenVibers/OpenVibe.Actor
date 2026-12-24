@@ -42,6 +42,37 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.equal(listed.next_cursor, null);
         });
 
+        await check('a retried append with the same idempotency key writes one line, not two', async () => {
+            const post = (json, key) => t.get('/api/v1/me/actor/worklog', { as: bea, json, method: 'POST', headers: { ...SAME, ...(key ? { 'idempotency-key': key } : {}) } });
+            const line = { team_id: 'retry', text: 'Lead owner: ship it' };
+            const first = await post(line, 'click-0001');
+            assert.equal(first.status, 201, first.text);
+            assert.ok(!('idem_key' in first.json()), 'the key never comes back in a response');
+            const again = await post(line, 'click-0001');
+            assert.equal(again.status, 201, again.text);
+            assert.equal(again.json().id, first.json().id, 'the retry answers with the line already written');
+            // Two at once (a double click): still one line.
+            const both = await Promise.all([post({ team_id: 'retry', text: 'twice at once' }, 'click-0002'), post({ team_id: 'retry', text: 'twice at once' }, 'click-0002')]);
+            assert.deepEqual(both.map((r) => r.status), [201, 201]);
+            assert.equal(both[0].json().id, both[1].json().id);
+            // The key in the body works the same as the header.
+            const viaBody = await post({ ...line, text: 'by body', idempotency_key: 'click-0003' });
+            assert.equal((await post({ ...line, text: 'by body', idempotency_key: 'click-0003' })).json().id, viaBody.json().id);
+            const items = (await api(bea, '/worklog?team=retry')).json().items;
+            assert.deepEqual(items.map((r) => r.text), ['by body', 'twice at once', 'Lead owner: ship it'], 'one line per key');
+            const reused = await post({ team_id: 'retry', text: 'something else' }, 'click-0001');
+            assert.equal(reused.status, 409, 'the same key for a different line is a conflict, never the wrong line replayed');
+            assert.equal((await post(line, 'bad key!')).status, 422, 'a malformed key is refused');
+            // Keys are per person: another person's same key writes their own line.
+            const theirs = await t.get('/api/v1/me/actor/worklog', { as: other, json: line, method: 'POST', headers: { ...SAME, 'idempotency-key': 'click-0001' } });
+            assert.equal(theirs.status, 201, theirs.text);
+            assert.notEqual(theirs.json().id, first.json().id);
+            // No key: each append is its own line, as before.
+            await post({ team_id: 'retry', text: 'no key' });
+            await post({ team_id: 'retry', text: 'no key' });
+            assert.equal((await api(bea, '/worklog?team=retry')).json().items.filter((r) => r.text === 'no key').length, 2);
+        });
+
         // Forced races (review round 4): both callers' first reads are held until BOTH have read the line
         // as open, and their conditional UPDATEs are then released one at a time in a chosen order. So the
         // loser always took the stale-open path, its UPDATE matches nothing, and the answer comes from the
