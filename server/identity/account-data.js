@@ -26,7 +26,7 @@ const { readCutoff, recentReads, expireReadCopies } = require('../fabric/read-re
  * store `user:usr_…` (server/tasks/store.js takes the requester straight from the principal).
  */
 const TABLES = [
-    // The teams a person named on their Actor day and the people they enrolled in them (A10, migration 0095):
+    // The teams a person named on their Actor day and the people they enrolled in them (A10, migration 0096):
     // enrollment only. A member row names two people: the person enrolled (subject) and the team's owner (team_owner).
     // The enrolled person's export carries their memberships; the owner's carries the rosters they enrolled. Erasure
     // deletes both by their own column, before the teams, so the rows a team's cascade would take are counted.
