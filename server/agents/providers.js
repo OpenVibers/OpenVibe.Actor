@@ -143,10 +143,12 @@ function priceUsage(rates, { input = 0, cached = 0, output = 0, calls = 0 }) {
  */
 function chatClient({ baseUrl, apiKey, model, rates, fetchImpl = globalThis.fetch, timeoutMs = 90_000, extraBody = null }) {
     const reasoning = /^(gpt-5|o\d)/i.test(model || '');
-    return async function chat({ messages, tools = null, json = false, maxTokens = 1500, signal, onDelta = null } = {}) {
+    // The output allowance the provider is sent for a maxTokens: a reasoning model gets 1024 more to think in.
+    const allowanceFor = (maxTokens) => (reasoning ? maxTokens + 1024 : maxTokens);
+    async function chat({ messages, tools = null, json = false, maxTokens = 1500, signal, onDelta = null } = {}) {
         const body = { model, messages, ...(extraBody || {}) };
         // "low" is the one effort every reasoning chat model we call accepts (`minimal` is not offered by gpt-5.1).
-        if (reasoning) { body.max_completion_tokens = maxTokens + 1024; body.reasoning_effort = 'low'; } else { body.max_tokens = maxTokens; body.temperature = 0.2; }
+        if (reasoning) { body.max_completion_tokens = allowanceFor(maxTokens); body.reasoning_effort = 'low'; } else { body.max_tokens = allowanceFor(maxTokens); body.temperature = 0.2; }
         if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
         if (json) body.response_format = { type: 'json_object' };
         let j;
@@ -172,7 +174,9 @@ function chatClient({ baseUrl, apiKey, model, rates, fetchImpl = globalThis.fetc
             usage,
             cost_usd: priceUsage(rates, usage),
         };
-    };
+    }
+    chat.allowanceFor = allowanceFor;
+    return chat;
 }
 
 /** Every URL the answer cites: url_citation annotations first, then bare links in the text. */
