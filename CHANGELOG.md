@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased — a retried work log line is written once (recheck of #861)
+
+- **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
+  `idempotency_key` in the body, 8-128 characters). The log is append-only, so a double click or a resent request used
+  to write a second line that could never be removed; now the same key from the same person answers with the line
+  already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
+  the key column. Test: `test/actor-worklog.test.js`.
+
 ## Unreleased — a long run's first model stays on its receipt (plan 249)
 
 - **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a
