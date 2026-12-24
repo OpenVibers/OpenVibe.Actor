@@ -35,6 +35,7 @@ function router(ctx) {
     r.get('/', route((owner) => day.now(owner)));
     r.patch('/', route((owner, req) => day.update(owner, req.body)));
     r.get('/page', route(owner => day.pageData(owner)));
+    r.get('/review', route((owner, req) => day.review(owner, req.query.day)));
     r.post('/runs/:id/model', route((owner, req) => day.switchRunModel(owner, req.params.id, req.body && req.body.model)));
     r.post('/limits/today', route((owner, req) => day.answerLimit(owner, req.body)));
     r.post('/do-now', route((owner, req) => day.doNow(owner, req.body.goal)));

@@ -59,6 +59,11 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         await t.waitFor(now.active_task);
         await t.ctx.day.tick();
         assert.match((await t.get('/you', { as: bea })).text, /of \$2\.00/, 'the bar shows today’s limit');
+        // Review the day (main's #892) names the limit the day was held to: today's raise, not the saved $1.
+        const reviewed = (await api(bea, '/review')).json();
+        assert.equal(reviewed.money.cap_usd, 2, 'the day’s review shows today’s raised limit');
+        assert.equal(reviewed.minutes.cap, 60, 'and leaves the limit that was not raised');
+        assert.match((await t.get('/you', { as: bea })).text, /Limit \$2\.00 and 60 min a day/, 'the review card says so too');
 
         // A saved limit written by a release that never clears today's raise (the previous release's PATCH) ends it too:
         // the person set $0, so nothing more is spent today, whatever was raised before.

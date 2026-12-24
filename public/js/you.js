@@ -99,7 +99,9 @@
                 if (!r.ok) return;
                 const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
                 if (seen !== changes) { again = true; continue; }
-                for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-goals','ay-replies','ay-brain']) {
+                // A sheet opened, or the screen taken, while the page was read: nothing under it is replaced.
+                if (controlling || document.querySelector('dialog[open]')) return;
+                for (const id of ['ay-header','ay-now','ay-asks','ay-today','ay-review','ay-goals','ay-replies','ay-brain']) {
                     // Read on each section: a section swapped before this one may have handed the keyboard to this one.
                     const current = document.getElementById(id), next = doc.getElementById(id), focused = document.activeElement;
                     if (current && current.querySelector('.ay-msg')) continue;
@@ -116,6 +118,8 @@
                         // A menu or fold the control sits in (More, Earlier days) is drawn closed: it stays open as you had it,
                         // or the control could not take the keyboard.
                         for (let o = focused.parentElement, d = twin.parentElement; o && o !== current && d; o = o.parentElement, d = d.parentElement) if (o.tagName === 'DETAILS' && o.open) d.open = true;
+                        // What you were typing in it (an Ask's answer) stays typed: the server draws the field empty.
+                        if ('value' in focused && !/^(checkbox|radio|button|submit|reset)$/i.test(focused.type || '') && 'value' in twin && !twin.value) twin.value = focused.value;
                         twin.focus({ preventScroll: true });
                     }
                     // The twin may still refuse it (drawn hidden, as Hand back is once the screen is handed back).
