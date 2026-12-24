@@ -24,7 +24,7 @@
  *
  * A person's Network token (or this site's session) only: an app's token gets the same 404 as another person's run,
  * so nothing confirms that a run exists. Read-only: creating, stopping and answering an approval are the engine's
- * later routes and are not here. No table changes.
+ * later routes and are not here. The task keeps the chip's model source and name with its id (migration 0092).
  */
 const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
@@ -40,13 +40,16 @@ const LOOP_AGENT = 'openvibe-runtime';
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT_ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const IDEMPOTENCY = /^[A-Za-z0-9._:-]{8,128}$/;
+const MODEL_SOURCES = new Set(['openvibe', 'keys', 'machines', 'plans']);
+const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
 /**
  * What a body says about the model (PR #891 review: "distinguish no change, Auto, explicit swap"):
  *   { given: false }            no `model` at all: no change, the conversation keeps the model it runs on
  *   { given: true, id: null }   Auto: null, '', 'auto', 'openvibe' or 'openvibe/auto' (bare or as the chip's { id })
- *   { given: true, id }         an exact id: the chip's { id, source, name } (the Frame forwards it) or a bare id
+ *   { given: true, id, source?, name? }  an exact id: the chip's { id, source, name } (the Frame forwards it) or a bare id
  *   { error }                   anything else, refused in words rather than read as "no change"
- * The id rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js).
+ * The id rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js). The chip's
+ * source (who pays) and display name ride beside the id (migration 0092), so the run says both.
  */
 function modelAsked(b) {
     if (!b || typeof b !== 'object' || b.model === undefined) return { given: false };
@@ -56,7 +59,22 @@ function modelAsked(b) {
     const clean = raw === null ? '' : raw.trim();
     if (!clean || autoModel(clean)) return { given: true, id: null };
     if (clean.length > 256) return { error: 'model: an exact model id, at most 256 characters' };
-    return { given: true, id: clean };
+    const out = { given: true, id: clean };
+    if (m && typeof m === 'object') {
+        if (MODEL_SOURCES.has(m.source)) out.source = m.source;
+        if (typeof m.name === 'string') {
+            const name = m.name.replace(/\s+/g, ' ').trim().slice(0, 200);
+            if (name) out.name = name;
+        }
+    }
+    return out;
+}
+/** A row's kept source and name for its model (migration 0092), beside the id. */
+function keptMeta(row) {
+    const out = {};
+    if (row && MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
+    if (row && typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
+    return out;
 }
 /**
  * The way a run is worked (server/engines; 11-16, "swap between … the different ways"): the session's choice
@@ -182,14 +200,14 @@ function runOf(row, names, now) {
     return out;
 }
 
-// agents.run@1 model.id: what the contract takes, so a stored id it would refuse is left out rather than cut.
-const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
 /**
  * The model the run was asked to use (agents.run@1 `model`, "as the picker chose it"), by the one rule the run executes
  * (engines.runModel): Actor's agent runs the engine's model, else the turn's (the chip's, kept by the next message); one
  * model and Decisions run their engine's; the other engines run none of the person's choosing. Auto names none, so a
  * reopened session on another device says which model it runs on and never claims one it does not run; the model that
- * actually answered stays on the turn's receipt step.
+ * actually answered stays on the turn's receipt step. Who pays for it and its name (migration 0092) ride beside the id
+ * when it is the model the task kept them for; an engine's own model has neither. RUN_MODEL_ID is what the contract
+ * takes, so a stored id it would refuse is left out rather than cut.
  */
 function chosenModel(row, way) {
     // The turn's model is only ever read by Actor's loop (tasks/engine.js useLoop). Private mode keeps the task on the
@@ -200,7 +218,9 @@ function chosenModel(row, way) {
     const standalone = way && typeof way === 'object' && (way.kind === 'model' || way.kind === 'decisions');
     if (!standalone && (row.mode === 'private' || (row.agent && row.agent !== LOOP_AGENT))) return null;
     const clean = runModel(way, row.model) || '';
-    return clean && !autoModel(clean) && RUN_MODEL_ID.test(clean) ? { id: clean } : null;
+    if (!clean || autoModel(clean) || !RUN_MODEL_ID.test(clean)) return null;
+    const own = typeof row.model === 'string' ? row.model.trim() : '';
+    return clean === own ? { id: clean, ...keptMeta(row) } : { id: clean };
 }
 
 const oneLine = (v, n) => clip(String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), n);
@@ -513,7 +533,8 @@ function createRunsRoutes(ctx) {
                 ...(typeof b.agent === 'string' && AGENT_ID.test(b.agent) ? { agent_id: b.agent } : {}),
                 ...(IDEMPOTENCY.test(key) ? { idempotency_key: key } : {}) };
             // The engine as the request named it, for the idempotency key's hash: the same start retried is the same request.
-            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, namedEngine: engineIn(b), personToken: bearerOf(req), timezone: tzOf(req) });
+            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, namedEngine: engineIn(b),
+                modelSource: model ? asked.source : null, modelName: model ? asked.name : null, personToken: bearerOf(req), timezone: tzOf(req) });
             if (out.code) return failed(req, res, out);
             // A group conversation's turn (Network's groups, 11-21): the group shows the answer, so the done and failed
             // alerts are claimed now and never sent ("Your task is done — You are Design in a group conversation…").
@@ -620,7 +641,10 @@ function createRunsRoutes(ctx) {
         const pin = takesModel(storedWay) ? runModel(storedWay, kept) : kept;
         const { model: picked, way } = selected(asked, named !== undefined ? named : stored);
         const model = asked.given ? picked : takesModel(way) && way.model ? way.model : pin;
+        // Who pays for it and its name: the swap's, or what the newest turn kept when the turn runs on its model still.
+        const meta = asked.given ? asked : model && model === kept ? keptMeta(latest) : {};
         const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...(model ? { model } : {}), ...(way !== undefined ? { engine: way } : {}) },
+            modelSource: model ? meta.source : null, modelName: model ? meta.name : null,
             parentId: latest.id, personToken: bearerOf(req), timezone: tzOf(req) });
         if (out.code) return failed(req, res, out);
         await started(req, out.task, text, rootId);

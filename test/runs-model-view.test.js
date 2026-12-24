@@ -39,17 +39,20 @@ const { boot, check, done } = require('./helpers/boot');
     try {
         let runId = null;
 
+        // The chip's source (who pays) and name ride beside the id (main #920, migration 0092) wherever the run is read.
+        const SONNET = { id: 'anthropic/claude-sonnet-5-5', source: 'openvibe', name: 'Sonnet 5.5' };
+        const DEEPSEEK = { id: 'deepseek/deepseek-v4-flash', source: 'openvibe', name: 'DeepSeek' };
         await check('a conversation started on the chip\'s model says that model, on start and when it is read again', async () => {
             answer('Hello.');
             const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Plan my week', model: { id: 'anthropic/claude-sonnet-5-5', source: 'openvibe', name: 'Sonnet 5.5' } } });
             assert.strictEqual(r.status, 201, r.text);
             runId = r.json().id;
-            assert.deepStrictEqual(r.json().model, { id: 'anthropic/claude-sonnet-5-5' });
+            assert.deepStrictEqual(r.json().model, SONNET);
             await t.waitFor(runId);
             const run = await frameRead(runId);
-            assert.deepStrictEqual(run.model, { id: 'anthropic/claude-sonnet-5-5' });
+            assert.deepStrictEqual(run.model, SONNET);
             valid(run);
-            assert.deepStrictEqual((await listed(runId)).model, { id: 'anthropic/claude-sonnet-5-5' });
+            assert.deepStrictEqual((await listed(runId)).model, SONNET);
         });
 
         await check('the next message keeps it, and the run still says it', async () => {
@@ -57,7 +60,7 @@ const { boot, check, done } = require('./helpers/boot');
             const r = await t.get(`/api/v1/runs/${runId}/messages`, { bearer: kimB, json: { text: 'Add a gym day' } });
             assert.strictEqual(r.status, 202, r.text);
             await t.waitFor(await newest());
-            assert.deepStrictEqual((await frameRead(runId)).model, { id: 'anthropic/claude-sonnet-5-5' });
+            assert.deepStrictEqual((await frameRead(runId)).model, SONNET);
         });
 
         await check('a swap mid-conversation shows the new model wherever the run is read', async () => {
@@ -124,12 +127,12 @@ const { boot, check, done } = require('./helpers/boot');
             assert.deepStrictEqual(row.engine, { kind: 'model', model: 'deepseek/deepseek-v4-flash' }, 'the engine runs the swapped model');
             assert.deepStrictEqual(await asked(row.id), ['Asking deepseek/deepseek-v4-flash, one call, no tools.'], 'the one-model engine was called with B');
             assert.strictEqual(row.model, 'deepseek/deepseek-v4-flash');
-            assert.deepStrictEqual((await frameRead(id)).model, { id: 'deepseek/deepseek-v4-flash' });
+            assert.deepStrictEqual((await frameRead(id)).model, DEEPSEEK);
             answer('Lisbon.');
             assert.strictEqual((await say(id, { text: 'And Portugal?' })).status, 202);
             const kept = await turnRow(await newest());
             assert.deepStrictEqual(kept.engine, { kind: 'model', model: 'deepseek/deepseek-v4-flash' }, 'and keeps B after');
-            assert.deepStrictEqual((await frameRead(id)).model, { id: 'deepseek/deepseek-v4-flash' });
+            assert.deepStrictEqual((await frameRead(id)).model, DEEPSEEK);
         });
 
         await check('an agent-engine conversation swapped from A to B runs B in the loop, and says B', async () => {
@@ -153,12 +156,12 @@ const { boot, check, done } = require('./helpers/boot');
             answer('Oslo.');
             const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Capital of Norway?', model: { id: 'deepseek/deepseek-v4-flash', source: 'openvibe' }, engine: { kind: 'model', model: 'openai/gpt-5.2' } } });
             assert.strictEqual(r.status, 201, r.text);
-            assert.deepStrictEqual(r.json().model, { id: 'deepseek/deepseek-v4-flash' });
+            assert.deepStrictEqual(r.json().model, { id: 'deepseek/deepseek-v4-flash', source: 'openvibe' });
             const row = await turnRow(r.json().id);
             assert.deepStrictEqual(row.engine, { kind: 'model', model: 'deepseek/deepseek-v4-flash' }, 'the engine runs the launcher\'s model');
             assert.deepStrictEqual(await asked(row.id), ['Asking deepseek/deepseek-v4-flash, one call, no tools.']);
             assert.strictEqual(row.model, 'deepseek/deepseek-v4-flash');
-            assert.deepStrictEqual((await frameRead(row.id)).model, { id: 'deepseek/deepseek-v4-flash' });
+            assert.deepStrictEqual((await frameRead(row.id)).model, { id: 'deepseek/deepseek-v4-flash', source: 'openvibe' });
             answer('Planned.');
             const a = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Plan a hike', model: 'deepseek/deepseek-v4-flash', engine: { kind: 'agent', model: 'openai/gpt-5.2' } } });
             assert.strictEqual(a.status, 201, a.text);
@@ -268,8 +271,8 @@ const { boot, check, done } = require('./helpers/boot');
             assert.strictEqual(r.status, 201, r.text);
             const id = r.json().id;
             await t.waitFor(id);
-            assert.deepStrictEqual((await listed(id)).model, { id: 'openai/gpt-5.2' }, 'the other device\'s list names A');
-            assert.deepStrictEqual((await frameRead(id)).model, { id: 'openai/gpt-5.2' }, 'and so does its read of the session');
+            assert.deepStrictEqual((await listed(id)).model, { id: 'openai/gpt-5.2', source: 'openvibe' }, 'the other device\'s list names A');
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'openai/gpt-5.2', source: 'openvibe' }, 'and so does its read of the session');
             for (const [i, body] of [{}, { engine: { kind: 'decisions' } }, { engine: { kind: 'model' } }].entries()) {
                 answer(`Passive ${i}.`);
                 const m = await say(id, { text: `Next ${i}`, ...body });
@@ -277,7 +280,7 @@ const { boot, check, done } = require('./helpers/boot');
                 const row = await turnRow(await newest());
                 assert.strictEqual(row.engine.model, 'openai/gpt-5.2', `${JSON.stringify(body)}: runs A`);
                 assert.strictEqual(row.model, 'openai/gpt-5.2');
-                assert.deepStrictEqual((await frameRead(id)).model, { id: 'openai/gpt-5.2' });
+                assert.deepStrictEqual((await frameRead(id)).model, { id: 'openai/gpt-5.2', source: 'openvibe' });
             }
             answer('Chosen.');
             assert.strictEqual((await say(id, { text: 'Use DeepSeek', model: { id: 'deepseek/deepseek-v4-flash' } })).status, 202);
@@ -339,6 +342,47 @@ const { boot, check, done } = require('./helpers/boot');
             // A different request under the same key is still refused.
             const other = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0001' }, json: { ...start, engine: { kind: 'model', model: 'anthropic/claude-sonnet-5-5' } } });
             assert.strictEqual(other.status, 409, other.text);
+        });
+
+        // The merge with main's source and name (#920): main's release hashed them only when the task's model was the
+        // turn's, which an agent engine with its own model was not. The retry is matched on that too, not on the
+        // aligned engine that now keeps them.
+        await check('a start with the chip\'s source and name, retried across the alignment, is the same run', async () => {
+            person('ori-retry-source');
+            answer('Hello.');
+            const chip = { id: 'deepseek/deepseek-v4-flash', source: 'keys', name: 'DeepSeek (my key)' };
+            const start = { text: 'Plan my day', model: chip, engine: { kind: 'agent', model: 'openai/gpt-5.2' } };
+            const first = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0002' }, json: start });
+            assert.strictEqual(first.status, 201, first.text);
+            await t.waitFor(first.json().id);
+            const row = await db.maybe('SELECT model, model_source, model_name FROM tasks WHERE id = $1', [first.json().id]);
+            assert.deepStrictEqual(row, { model: chip.id, model_source: 'keys', model_name: 'DeepSeek (my key)' }, 'the aligned run keeps the chip\'s source and name');
+            assert.deepStrictEqual(first.json().model, chip);
+            // What main's create.js hashed: the named engine, and no source or name (its model was the engine's, not the turn's).
+            const { allowance } = t.ctx.config;
+            const before = require('crypto').createHash('sha256').update(JSON.stringify({ task: 'Plan my day', mode: 'balanced', budget: [allowance.perTaskUsd, allowance.perDayUsd], agent: null,
+                model: chip.id, engine: { kind: 'agent', model: 'openai/gpt-5.2' } })).digest('hex');
+            await db.query('UPDATE tasks SET idem_hash = $1 WHERE id = $2', [before, first.json().id]);
+            const again = await t.get('/api/v1/runs', { bearer: kimB, headers: { 'idempotency-key': 'retry-key-0002' }, json: start });
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json().id, first.json().id, 'the same run');
+        });
+
+        // The source and name describe the turn's model: a way that brings its own model runs that one, and names no payer.
+        await check('an engine\'s own model names no source or name the turn kept for another', async () => {
+            person('uma-engine-own');
+            answer('Hi.');
+            const r = await t.get('/api/v1/runs', { bearer: kimB, json: { text: 'Hello there', model: { id: 'anthropic/claude-sonnet-5-5', source: 'keys', name: 'Sonnet (my key)' } } });
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json().id;
+            await t.waitFor(id);
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'anthropic/claude-sonnet-5-5', source: 'keys', name: 'Sonnet (my key)' });
+            answer('Rome.');
+            const m = await say(id, { text: 'Capital of Italy?', engine: { kind: 'model', model: 'openai/gpt-5.2' } });
+            assert.strictEqual(m.status, 202, m.text);
+            const row = await db.maybe('SELECT model, model_source, model_name FROM tasks WHERE id = $1', [await newest()]);
+            assert.deepStrictEqual(row, { model: 'openai/gpt-5.2', model_source: null, model_name: null });
+            assert.deepStrictEqual((await frameRead(id)).model, { id: 'openai/gpt-5.2' }, 'not Sonnet\'s payer under GPT\'s id');
         });
     } finally {
         await done(t);
