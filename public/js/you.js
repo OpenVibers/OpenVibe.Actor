@@ -287,6 +287,11 @@
         ev.preventDefault();
         input({action:'scroll',dy:Math.sign(ev.deltaY)*3}).catch(err=>fail(err,ev.target));
     },{passive:false});
+    // A change saved in the Share sheet redraws Now as the sheet closes (the page does not redraw under an open dialog),
+    // so "Who can open it" says the new audience at once instead of at the next poll.
+    let shareChanged = false;
+    document.addEventListener('ov-share:change', () => { shareChanged = true; });
+    document.addEventListener('close', ev => { if (shareChanged && ev.target.matches && ev.target.matches('dialog.ov-share')) { shareChanged = false; refresh().catch(()=>{}); } }, true);
     const poll=setInterval(() => { if (!document.querySelector('[data-actor-page]')) return clearInterval(poll); if (!document.hidden) refresh().catch(()=>{}); },15000);
     const frames=setInterval(async () => {
         const img=$('#ay-screen'); if (!document.querySelector('[data-actor-page]')) return clearInterval(frames); if (!img || document.hidden) return;
