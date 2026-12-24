@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased — main is green again: the home's size budget and the /you browser tests
+
+- **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
+  followed production (17.5 KB brotli when it did not answer in a second, 18.0 when it did) and failed main with no
+  change here. It now serves a recorded copy of the catalog (`test/fixtures/tools/openvibe-tools-catalog.json`, the
+  34 tools of 2026-12-24) and measures the page as `https://openvibe.actor` names itself, not a random port. The page's
+  commit id alone still moves it between 18.0 and 18.1, so the HTML brotli budget is 18.5 (was 18).
+- **First page load:** a fresh test server minifies each shared file on its first request, so the first `/you` takes
+  5 to 13 s. `test/actor-you-errors-chrome.test.js` and `test/actor-page-chrome.test.js` give a page load 30 s; each
+  step still has 10 s.
+
 ## Unreleased — computer tools in one line, their details on demand (plan 255)
 
 - **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
