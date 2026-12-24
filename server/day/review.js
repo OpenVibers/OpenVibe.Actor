@@ -9,7 +9,7 @@
 const LIVE = ['queued', 'running', 'verifying', 'needs_you'];
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
 // The day loop's prompt names the goal and its lane ("Work on this standing goal: <text>\nLane: <lane>. Ask before: ").
-// A run the previous release started after migrations/0094 ran (a rollback, or both running while one replaces the
+// A run the previous release started after migrations/0095 ran (a rollback, or both running while one replaces the
 // other) has no lane or goal_text of its own; its prompt still says them, so the review reads them from there, as the
 // migration's backfill did for older runs. A prompt that does not say leaves them unknown.
 const PROMPT_LANE = '^Work on this standing goal: .*?\\nLane: ([a-z_]+)\\. Ask before: ';

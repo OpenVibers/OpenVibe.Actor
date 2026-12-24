@@ -10,7 +10,7 @@ const time = v => v ? '<time datetime="' + e(v) + '">' + e(new Date(v).toISOStri
 const card = (id, title, body) => '<section id="' + id + '" class="ay-card ovk-answer"><header class="ay-section-head"><h2>' + title + '</h2></header>' + body + '</section>';
 const input = (name, label, attrs = '') => '<label>' + e(label) + '<input name="' + name + '" ' + attrs + '></label>';
 function render(data, viewer = {}) {
-    const { actor: a, goals = [], journal = [], messages = [], earnings = [], weekly = [], models = [], session_id: session, model_switch_enabled: modelSwitch = false, active_run: activeRun = null } = data;
+    const { actor: a, goals = [], journal = [], messages = [], queue = [], queue_total: queueTotal = queue.length, earnings = [], weekly = [], models = [], session_id: session, model_switch_enabled: modelSwitch = false, active_run: activeRun = null } = data;
     const asks = a.asks || [], now = a.now || {};
     const state = asks.length ? 'Waiting for you' : !a.enabled ? 'Paused' : a.status === 'working' ? 'Working' : 'Resting';
     const today = data.today || new Date().toISOString().slice(0, 10);
@@ -54,13 +54,24 @@ function render(data, viewer = {}) {
         + '<optgroup label="Your own machines">' + runOption('own:link','Your computer') + '</optgroup>'
         + '</select><button class="ovk-btn ovk-btn--quiet">Switch</button></div>'
         + '<p class="ay-run-model-note">Steps already run keep the model and cost they used. A tool the new model cannot use stays off.</p></form>' : '';
-    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
+    // What you told it that it has not read yet (plan 55): numbered in the order its next step reads them, each with Remove.
+    // Once a run reads one it leaves this list for "You told it" below; one that was read cannot be taken back.
+    const clipped = v => { const x = String(v || ''); return x.length > 280 ? x.slice(0, 279) + '…' : x; };
+    const queued = queue.length ? '<section id="ay-queue" class="ay-queue" aria-labelledby="ay-queue-h"><h3 id="ay-queue-h">Waiting to be read <span class="ovk-badge">' + queueTotal + '</span></h3>'
+        + '<p class="ay-muted">' + (state === 'Working' ? 'It reads these in order at its next step.' : 'It reads these in order when it next works.') + '</p><ol class="ay-queue-list">'
+        + queue.map((m, i) => '<li data-message="' + e(m.id) + '"><span class="ay-queue-n" aria-hidden="true">' + (i + 1) + '</span><p>' + e(clipped(m.text))
+            + ((m.attachments || []).length ? ' <small>· ' + m.attachments.length + (m.attachments.length === 1 ? ' file' : ' files') + '</small>' : '') + '</p>'
+            + '<button type="button" class="ovk-btn ovk-btn--quiet" data-unqueue="' + e(m.id) + '" aria-label="Remove message ' + (i + 1) + '">Remove</button></li>').join('')
+        + '</ol>' + (queueTotal > queue.length ? '<p class="ay-muted">' + (queueTotal - queue.length) + ' more after these. They show here as it reads or you remove the ones above.</p>' : '') + '</section>' : '';
+    const nowHtml = card('ay-now','Now', screen + '<p class="ay-current">' + (state === 'Working' ? pulse : '') + e(now.current_step || state) + '</p>' + (now.looking_at ? '<p class="ay-looking">' + thread.icon('read') + e(now.looking_at) + '</p>' : '') + queued + runModel + '<ol class="ay-steps">' + (now.last_three_steps || []).map(j => '<li>' + time(j.created_at) + '<span>' + e(j.text) + '</span></li>').join('') + '</ol>' + next + (state === 'Resting' && now.next ? button('Do it now','data-action="do-now"',true) : '') + spend);
     const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
     // The composer is docked at the bottom of the screen, above the app's bar: it was a card half way down the page, and
     // its note was drawn over the page under it. What the person said, and what came back, is a section of its own.
     const tellWord = state === 'Waiting for you' ? 'Answer, or tell it something…' : state === 'Working' ? 'Steer it: say what to change…' : 'Tell your Actor something…';
     const dock = '<div class="ay-dock"><div class="ovt ay-thread" data-ov-thread>' + thread.composer({ id:'ay-tell-form',action:'/api/v1/me/actor/tell',placeholder:tellWord,maxlength:4000,attach:{name:'files',accept:'.txt,.md,.csv,.json'} }) + '</div></div>';
-    const said = '<section id="ay-tell" class="ay-card ovk-answer ay-said"' + (messages.length ? '' : ' hidden') + '><header class="ay-section-head"><h2>You told it</h2></header><div class="ovt ay-thread"><div id="ay-replies">' + messages.slice().reverse().map(m => thread.turn({ id:m.id,you:{text:m.text},reply:m.reply ? thread.answer({html:'<p>' + e(m.reply.answer || m.reply.text || '') + '</p>'}) : '<p class="ay-muted">Kept for the next step.</p>' })).join('') + '</div></div></section>';
+    // Only what a run has read: every unread message is the queue's, also those past the 50 it lists.
+    const told = messages.filter(m => m.task_id || m.read_at);
+    const said = '<section id="ay-tell" class="ay-card ovk-answer ay-said"' + (told.length ? '' : ' hidden') + '><header class="ay-section-head"><h2>You told it</h2></header><div class="ovt ay-thread"><div id="ay-replies">' + told.slice().reverse().map(m => thread.turn({ id:m.id,you:{text:m.text},reply:m.reply ? thread.answer({html:'<p>' + e(m.reply.answer || m.reply.text || '') + '</p>'}) : '<p class="ay-muted">Kept for the next step.</p>' })).join('') + '</div></div></section>';
     function timeline(list) {
         const groups = new Map();
         for (const j of list) { const g = groups.get(j.goal_id) || []; g.push(j); groups.set(j.goal_id,g); }

@@ -101,9 +101,10 @@ function youPage(cards) {
     };
     return page;
 }
-// The cards of /you in a version: an Ask that waits ('before') or none ('after'), the review and a goal's switch.
+// The cards of /you in a version: an Ask that waits ('before', or 'stale': drawn before you answered) or none ('after'),
+// the review and a goal's switch.
 const youCards = (v) => [
-    new El('section', { id: 'ay-asks', 'data-v': v }, v === 'before' ? [new El('article', { class: 'ay-ask' }, [
+    new El('section', { id: 'ay-asks', 'data-v': v }, v === 'before' || v === 'stale' ? [new El('article', { class: 'ay-ask' }, [
         new El('button', { 'data-answer': 'q1', 'data-text': 'Remote' }), new El('button', { 'data-decline': 'q1' }),
         new El('form', { 'data-answer-form': 'q1' }, [new El('input', { name: 'text' })])])] : []),
     new El('section', { id: 'ay-review', 'data-v': v }, [new El('a', { 'data-jump': 'ay-asks' })]),
@@ -213,21 +214,26 @@ async function until(fn) {
         await real.resolveRead(0, fragment);
         assert.equal(real.card('ay-review').getAttribute('data-v'), 'fragment', 'refresh replaces the review card');
 
-        // ::both-reply-orders: a poll leaves, you answer the Ask, and the answer's refresh leaves after it. Whichever reply
-        // comes back first, the page ends on the newer one (the Ask gone, the new spend), never on "Waiting for you" again,
-        // and the keyboard stays in the card it was in.
-        for (const order of [[1, 0], [0, 1]]) {
+        // ::both-reply-orders: a poll leaves, and you answer the Ask while it is out. Main's rule for the page's refresh
+        // (plan 55) holds: one page read at a time, the answer's refresh runs after the poll's, and the poll's reply, drawn
+        // before the answer, is dropped and the page read again. The page ends on the newer one (the Ask gone, the new
+        // spend), never on "Waiting for you" again, and the keyboard stays in the card it was in.
+        {
             const page = youPage(youCards);
             const answerButton = page.card('ay-asks').querySelector('[data-answer="q1"]');
             page.document.activeElement = answerButton;
             page.poll();
             page.click(answerButton);
             await flush(); await flush();
-            assert.equal(page.reads.length, 2, 'the answer reads the page again even while a poll is out (' + order + ')');
-            for (const i of order) await page.resolveRead(i, i === 0 ? 'before' : 'after');
+            assert.equal(page.reads.length, 1, 'one page read at a time: the answer waits for the poll out');
+            await page.resolveRead(0, 'stale');
+            assert.equal(page.card('ay-asks').getAttribute('data-v'), 'before', 'the reply drawn before the answer is dropped');
+            assert.equal(page.reads.length, 2, 'the answer reads the page again after the poll');
+            await page.resolveRead(1, 'after');
             assert.deepEqual(['ay-asks', 'ay-review', 'ay-goals'].map((cid) => page.card(cid).getAttribute('data-v')), ['after', 'after', 'after'],
-                'the older reply never puts the Waiting Ask back (' + order + ')');
-            assert.equal(page.document.activeElement, page.card('ay-asks'), 'the answered Ask’s card keeps the keyboard (' + order + ')');
+                'the older reply never puts the Waiting Ask back');
+            assert.equal(page.document.activeElement, page.card('ay-asks'), 'the answered Ask’s card keeps the keyboard');
+            assert.equal(page.reads.length, 2, 'and nothing more is read');
         }
         // A poll while you are on a goal's switch, or typing an answer, leaves you there with what you typed.
         const typing = youPage(youCards);
@@ -278,16 +284,16 @@ async function until(fn) {
         assert.deepEqual(rv.decisions.decided.map((x) => [x.id, x.decided_on]), [[ask.id, today]], 'the Ask raised yesterday says when it was decided');
         assert.match(render({ actor: (await api(ana)).json(), review: rv }), /Decided \d{4}-\d{2}-\d{2}<\/p>/);
 
-        // ::previous-release: the release before this one, still running after migrations/0094 ran (a rollback, or both
+        // ::previous-release: the release before this one, still running after migrations/0095 ran (a rollback, or both
         // running while one replaces the other), starts runs with its own INSERT, without lane or goal_text. Their prompt
         // still names both, and the review says them instead of "not recorded".
         await t.ctx.s.db.query('UPDATE actor_day_runs SET lane=NULL,goal_text=NULL WHERE task_id=$1', [id]);
         rv = (await api(ana, '/review?day=' + today)).json();
         assert.deepEqual([rv.runs[0].lane, rv.runs[0].goal_text, rv.lanes.map((l) => l.lane)], ['find_work', 'Find two remote design roles', ['find_work']],
             'a run the previous release started is read from its own prompt');
-        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0094). Only its UPDATE
+        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0095). Only its UPDATE
         // runs here: the service's own role may change rows, not tables (on PostgreSQL the owner role ran the ALTERs).
-        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0094_actor_day_run_goal_snapshot.sql'), 'utf8')
+        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0095_actor_day_run_goal_snapshot.sql'), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((x) => x.trim()).filter((x) => /^UPDATE /.test(x));
         assert.equal(backfill.length, 1, 'the backfill is one UPDATE from the run’s own task');
         await t.ctx.s.db.query('UPDATE actor_day_runs SET lane=NULL,goal_text=NULL WHERE task_id=$1', [id]);
