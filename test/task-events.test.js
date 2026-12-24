@@ -42,7 +42,7 @@ const end = (state, s) => ({ kind: 'end', state, at: at(s) });
     const out = lines([call('Eiffel Tower height', '02'), end('failed', '30')], { final: true, state: 'failed' });
     const results = out.filter((l) => l.t === 'tool_result');
     assert.strictEqual(results.length, 1, 'an unanswered call settles when the task has ended');
-    assert.strictEqual(results[0].ok, true);
+    assert.strictEqual(results[0].ok, null, 'no result recorded is not a success: its outcome is not known');
     assert.match(results[0].output, /No result was recorded/);
     assert.strictEqual(out.filter((l) => l.t === 'done')[0].ok, false, 'a failed task says so on its done line');
 }

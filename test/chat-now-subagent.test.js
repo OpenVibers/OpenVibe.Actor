@@ -36,7 +36,8 @@ function realLoop(taskId, goal) {
 }
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
-const ITEM = /<li class="ct-now-item">[\s\S]*?<\/li>/g;
+// Each item carries its task's id (data-ct-panel-row, the Waiting-for-you queue's row key).
+const ITEM = /<li class="ct-now-item"[^>]*>[\s\S]*?<\/li>/g;
 const stepIn = (item) => ((item || '').match(/<span class="ct-now-step">([\s\S]*?)<\/span>/) || [])[1];
 
 (async () => {

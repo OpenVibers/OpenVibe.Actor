@@ -104,6 +104,32 @@ const LONG = `Searched the web for ${'the price of B in every shop that sells it
             assert.match(page, /shop one[\s\S]*shop two/);
         });
 
+        await check('a sub-agent the ended task never answered is a row with no mark, beside the one that came back; same answers fold', async () => {
+            const ended = await newTask('Ask twice, then fail');
+            await store.appendEvent(s, ended, { kind: 'output', step: 'tool_call', tool: 'delegate', call_id: 'e1', args: { goal: 'Price of B' }, input: 'Price of B' });
+            await store.appendEvent(s, ended, { kind: 'output', step: 'tool_result', tool: 'delegate', call_id: 'e1', text: 'Sub-agent: 1 step, 1 finding. B costs 42.' });
+            await store.appendEvent(s, ended, { kind: 'output', step: 'tool_call', tool: 'delegate', call_id: 'e2', args: { goal: 'Price of B' }, input: 'Price of B' });
+            await store.appendEvent(s, ended, { kind: 'output', step: 'tool_call', tool: 'search_web', call_id: 'e3', args: { query: 'B shops' }, input: 'B shops' });
+            await store.updateTask(s, ended, { state: 'failed' });
+            const page = (await t.get(`/chat/${ended}`, { as: kim })).text;
+            const rows = page.match(ROW) || [];
+            const parents = rows.filter((r) => /Price of B/.test(r));
+            assert.strictEqual(parents.length, 2, parents.join('\n'));
+            assert.match(parents[0], /^<li class="ovt-w-tool is-ok">[\s\S]*B costs 42\./, 'the one that came back is done');
+            assert.match(parents[1], /^<li class="ovt-w-tool is-done">[\s\S]*No result was recorded for this step\./, 'the one never answered has no success mark');
+            const search = rows.find((r) => /B shops/.test(r));
+            assert.match(search, /^<li class="ovt-w-tool is-done">[\s\S]*No result was recorded for this step\./, 'any call never answered: no mark');
+            // A proven same call that came back the same folds into one row, done, with its count.
+            const same = await newTask('Ask the same twice');
+            for (const id of ['f1', 'f2']) {
+                await store.appendEvent(s, same, { kind: 'output', step: 'tool_call', tool: 'delegate', call_id: id, args: { goal: 'Price of D' }, input: 'Price of D' });
+                await store.appendEvent(s, same, { kind: 'output', step: 'tool_result', tool: 'delegate', call_id: id, text: 'Sub-agent: 1 step, 1 finding. D costs 9.' });
+            }
+            const folded = ((await t.get(`/chat/${same}`, { as: kim })).text.match(ROW) || []).filter((r) => /Price of D/.test(r));
+            assert.strictEqual(folded.length, 1, folded.join('\n'));
+            assert.match(folded[0], /^<li class="ovt-w-tool is-ok">[\s\S]*Price of D \u00d72[\s\S]*D costs 9\./);
+        });
+
         await check('the steps are the owner\'s: a shared reader, the public event body and the task page never get them', async () => {
             await shareWithLink(id);
             const reader = await t.get(`/chat/${id}`, { as: bo });
@@ -118,6 +144,21 @@ const LONG = `Searched the web for ${'the price of B in every shop that sells it
             assert.strictEqual(body.sub_steps, undefined, 'kept out of the public body (the API stream, webhooks)');
             assert.ok(!JSON.stringify(await store.eventsDetailed(s, id, 0)).includes('Read example.com'), 'off unless the owner\'s page asks');
             assert.strictEqual(subRows((await t.get(`/chat/${id}`, { as: kim })).text).length, 3, 'the owner still sees them');
+        });
+
+        await check('a delegate result keeps who ran it (seen_by) and its steps beside the event, neither on the public body', async () => {
+            const seenBy = { task_id: id, attempt: 0, attribution: 'known' };
+            const steps = { list: [{ title: 'Read example.com', ok: true }], more: 0 };
+            const saved = await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'delegate', call_id: 'd9', text: 'Sub-agent: 1 step, 0 findings. Done.', seen_by: seenBy, sub_steps: steps });
+            assert.strictEqual(saved.seen_by, undefined);
+            assert.strictEqual(saved.sub_steps, undefined);
+            const pick = (evs) => evs.find((e) => e.seq === saved.seq);
+            const owner = pick(await store.eventsDetailed(s, id, 0, { childSteps: true }));
+            assert.deepStrictEqual(owner.seen_by, seenBy);
+            assert.deepStrictEqual(owner.sub_steps, steps);
+            const plain = pick(await store.eventsDetailed(s, id, 0));
+            assert.deepStrictEqual(plain.seen_by, seenBy);
+            assert.strictEqual(plain.sub_steps, undefined);
         });
     } finally {
         await t.close();
