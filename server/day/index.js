@@ -42,8 +42,11 @@ function createDay(ctx) {
     const get = (owner) => s.db.maybe('SELECT * FROM actors WHERE owner = $1', [owner]);
     const run = (id) => s.db.maybe(`SELECT r.*, a.enabled, a.computer, COALESCE(g.brain_override,a.brain) AS brain, a.caps, g.lane, g.asks_before
         FROM actor_day_runs r JOIN actors a ON a.id = r.actor_id JOIN actor_day_goals g ON g.id = r.goal_id WHERE r.task_id = $1`, [id]);
-    async function ensure(owner) {
+    function signedIn(owner) {
         if (!/^user:usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(owner)) fail('Sign in to your own account.', 401);
+    }
+    async function ensure(owner) {
+        signedIn(owner);
         // A new Actor wears the face its first agent already has (faces.use writes the Actor's row only when there is one).
         await s.db.query(`INSERT INTO actors (id,owner,next_due_at,created_at,updated_at,avatar)
             VALUES ($1,$2,$3,$3,$3,(SELECT jsonb_build_object('face', substring(g.face from 6), 'url', '/faces/' || substring(g.face from 6))
@@ -175,7 +178,7 @@ function createDay(ctx) {
             minutes: v.minutes + Math.max(0, Number(r.reserved_ms) - Number(r.active_ms)) / 60000,
             cost_usd: v.cost_usd }), { usd: Number(actual.usd), minutes: Number(actual.ms) / 60000, cost_usd: Number(actual.usd) });
     }
-    // The daily ledger: spend and active time on the UTC day they happened, and (0095) each run's start and each
+    // The daily ledger: spend and active time on the UTC day they happened, and (0096) each run's start and each
     // model switch on its own day, kept when the task is pruned so the scorecard's counts stay with its spend.
     async function addUsage(r, day, usd, ms, { runs = 0, switches = 0 } = {}) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms,runs,model_switches) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -231,7 +234,7 @@ function createDay(ctx) {
     // later journal row happened to carry it, and pruning a task keeps its run and switches counted beside its spend.
     // The journal (kept too: pruning only clears its task_id) gives the row count; an active day is one with a charge,
     // active time, a run, a switch or a journal row.
-    // Runs and switches pruned before the counts existed (0095) left their spend but no count: an actor that existed at
+    // Runs and switches pruned before the counts existed (0096) left their spend but no count: an actor that existed at
     // that upgrade has `counts_from`, and a window starting before it reports `counts_complete: false` (its tasks and
     // switches are a lower bound), never zero counts passed off as complete beside the spend.
     async function scorecard(owner, days = 30) {
@@ -330,8 +333,9 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 if (still.length !== messages.length) return { status: 409, detail: 'The messages changed.' };
             }, afterInsert: async (task) => {
                 await s.db.query('UPDATE tasks SET timeout_ms=$2 WHERE id=$1', [task.id, chosen.ms]);
-                await s.db.query(`INSERT INTO actor_day_runs (task_id,actor_id,goal_id,owner,day,reserved_usd,reserved_ms,created_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso()]);
+                // The run keeps the lane and goal text it worked on: a later edit of the goal does not rewrite the day's review.
+                await s.db.query(`INSERT INTO actor_day_runs (task_id,actor_id,goal_id,owner,day,reserved_usd,reserved_ms,created_at,lane,goal_text)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso(), g.lane, g.text]);
                 await addUsage({ actor_id: a.id, goal_id: g.id, owner: a.owner }, dayOf(s.now()), 0, 0, { runs: 1 });
                 await s.db.query("UPDATE actors SET active_task=$2,status='working',updated_at=$3 WHERE id=$1", [a.id, task.id, s.iso()]);
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
@@ -394,9 +398,10 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const r = await run(taskId);
         if (r) await journal(r, 'Looked at the screen.', { thumbnail: artifact, looking_at: plain(question, 300) });
     }
-    const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id
-        WHERE q.owner=$1 AND ($2 OR (q.answered IS NULL AND t.state IN ('queued','running','verifying','needs_you')))
-        ORDER BY q.created_at DESC LIMIT 100`, [owner, all])).map(askView);
+    // Pending: unanswered, its run still open and its wait still answerable (answer() refuses an ended or expired wait).
+    const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id
+        WHERE q.owner=$1 AND ($2 OR (q.answered IS NULL AND t.state IN ('queued','running','verifying','needs_you') AND w.status='waiting' AND w.deadline_at>$3))
+        ORDER BY q.created_at DESC LIMIT 100`, [owner, all, s.iso()])).map(askView);
     async function ask(taskId, input, actionHash = null) {
         const r = await run(taskId);
         if (!r || !r.enabled || !checkpoints || !checkpoints.enabled) fail('This Actor is paused.', 409);
@@ -498,8 +503,9 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (config.drill || config.nodeEnv === 'test') return [];
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage });
-    return { ...page, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
+    const review = require('./review').createReview(ctx, { signedIn, get, askView });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, now, tick, journalPage, review });
+    return { ...page, review, ensure, get, update, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };
