@@ -643,6 +643,7 @@ function createApi(ctx) {
         if (out.error) return problem(req, res, out.status || 404, 'actor.skill.not_found', out.error);
         res.status(204).end();
     });
+    const BLUEPRINT_PIN = /^(bp_[A-Za-z0-9_]{1,64})@([1-9][0-9]{0,5})$/;
     const isWatchRun = (req) => Boolean(req.principal && req.principal.kind === 'app' && req.principal.via === 'service:watch');
     const validWatchKey = (key) => typeof key === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(key);
     // Authenticated read-only replay is not a new run. The app's per-address limit still covers this route.
@@ -688,7 +689,15 @@ function createApi(ctx) {
             key: priorLookup?.key, hash: priorLookup?.hash,
             binding: trigger && { id: trigger.id, agentId: row.id, watchId: trigger.watch_id },
         } : null;
+        // A run asked for by blueprint version (plan 254, Link's `agent run`): that version or nothing.
+        let pin = null;
+        if (body.blueprint != null) {
+            const m = typeof body.blueprint === 'string' ? BLUEPRINT_PIN.exec(body.blueprint) : null;
+            if (!m) return problem(req, res, 422, 'actor.install.pin', 'blueprint is the installed version, as bp_…@N (GET /api/v1/agents/:id/install).');
+            pin = { blueprint: m[1], version: Number(m[2]) };
+        }
         const out = await personal.run(ctx, row, body.input || '', {
+            pin,
             origin: viaWatch ? 'routine' : 'person',
             watchDelivery, idempotencyKey: watchDelivery && watchDelivery.key,
             level: trigger ? trigger.level : null,
@@ -699,7 +708,7 @@ function createApi(ctx) {
         });
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         res.set('Location', `/api/v1/tasks/${out.task.id}`);
-        res.status(out.status).json(await wireTask(out.task));
+        res.status(out.status).json({ ...(await wireTask(out.task)), ...(pin ? { blueprint: `${pin.blueprint}@${pin.version}` } : {}) });
     });
     r.get('/me/agents/:id/runs', principal.requireCapability('actor.agent.run'), owner, limits.reads('actor.agent.run'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;

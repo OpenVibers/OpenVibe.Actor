@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased — run an installed Expert by its version (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
+  names, for a caller that runs an Expert when asked to (Link's `agent run`, next). The run starts only while the
+  agent's install is still that version of that blueprint and the agent is the row its prompt was made from, both read
+  under lock in the run's own transaction: a version moved on answers 409 `actor.install.version_moved`, a change as it
+  started 409 `actor.agent.changed`, another blueprint or an agent made by hand 404 `actor.install.not_found`, a bad pin
+  422 `actor.install.pin`, and none of them runs anything. The answer names the version it ran. Without `blueprint` a
+  run is as before. Test: `test/agent-run-pinned.test.js`.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size

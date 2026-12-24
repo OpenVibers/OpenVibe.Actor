@@ -455,7 +455,12 @@ function personText(task) {
     return end < 0 ? t : t.slice(0, end);
 }
 
-async function run(ctx, agent, input = '', { origin = 'person', level = null, triggerId = null, goal = null, parentId = null, mailNote = '', afterInsert = null, budgetUsd = null, idempotencyKey = null, watchDelivery = null } = {}) {
+/**
+ * Run AGENT once. PIN ({ blueprint, version }, plan 254) is what the caller asked for by name, as Link's
+ * `agent run` does: the run starts only while the agent's install is still that version of that blueprint and the
+ * agent is the row its prompt was made from, both read under lock in the run's own transaction; otherwise nothing runs.
+ */
+async function run(ctx, agent, input = '', { origin = 'person', level = null, triggerId = null, goal = null, parentId = null, mailNote = '', afterInsert = null, budgetUsd = null, idempotencyKey = null, watchDelivery = null, pin = null } = {}) {
     const { s, config, engine, webhooks } = ctx;
     if (typeof input !== 'string' || input.length > 8000) return { status: 422, code: 'actor.agent.invalid', detail: 'input must be at most 8000 characters.' };
     // A goal's run (plan HO3) does a piece of the work and then answers the goal's done-test, in one line
@@ -470,8 +475,14 @@ async function run(ctx, agent, input = '', { origin = 'person', level = null, tr
     const capped = budgetUsd == null ? null : Number(budgetUsd);
     const cap = capped != null && Number.isFinite(capped) && capped >= 0 ? Math.min(Number(agent.budget_per_run_usd), capped) : Number(agent.budget_per_run_usd);
     const out = await createTask({ s, config, engine, webhooks, principal: { requester: agent.owner, via: `agent:${agent.id}`, project: null }, parentId, body: { task: prompt(agent, notes, runInput, installed, { mailNote }), mode: agent.mode, budget: { per_task_usd: cap }, ...(level ? { level } : {}), ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}) }, assignmentOrigin: origin, assignmentLevel: level, triggerId, watchDelivery, afterInsert, beforeInsert: async () => {
-        const current = await s.db.maybe('SELECT daily_runs_max FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agent.id, agent.owner]);
+        const current = await s.db.maybe('SELECT daily_runs_max, updated_at FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agent.id, agent.owner]);
         if (!current) return { status: 404, code: 'actor.agent.not_found', detail: 'No such agent.' };
+        if (pin) {
+            const inst = await s.db.maybe('SELECT blueprint_id, version FROM agent_installs WHERE agent_id = $1 AND owner = $2 FOR UPDATE', [agent.id, agent.owner]);
+            if (!inst || inst.blueprint_id !== pin.blueprint) return { status: 404, code: 'actor.install.not_found', detail: `This agent was not installed from ${pin.blueprint}. Nothing ran.` };
+            if (Number(inst.version) !== pin.version) return { status: 409, code: 'actor.install.version_moved', detail: `This agent now runs ${inst.blueprint_id}@${Number(inst.version)}, not @${pin.version}. Nothing ran.` };
+            if (String(current.updated_at) !== String(agent.updated_at)) return { status: 409, code: 'actor.agent.changed', detail: 'This agent changed as the run started. Nothing ran: look at it and run it again.' };
+        }
         const count = Number(await s.db.value('SELECT count(*) FROM tasks WHERE via = $1 AND created_at >= $2', [`agent:${agent.id}`, `${s.iso().slice(0, 10)}T00:00:00.000Z`]));
         if (count >= current.daily_runs_max) return { status: 429, code: 'actor.agent.limit', detail: `This agent has reached ${current.daily_runs_max} runs today.` };
         return null;
