@@ -8,6 +8,12 @@
  */
 const LIVE = ['queued', 'running', 'verifying', 'needs_you'];
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
+// The day loop's prompt names the goal and its lane ("Work on this standing goal: <text>\nLane: <lane>. Ask before: ").
+// A run the previous release started after migrations/0094 ran (a rollback, or both running while one replaces the
+// other) has no lane or goal_text of its own; its prompt still says them, so the review reads them from there, as the
+// migration's backfill did for older runs. A prompt that does not say leaves them unknown.
+const PROMPT_LANE = '^Work on this standing goal: .*?\\nLane: ([a-z_]+)\\. Ask before: ';
+const PROMPT_GOAL = '^Work on this standing goal: (.*?)\\nLane: [a-z_]+\\. Ask before: ';
 const fail = (text) => { throw Object.assign(new Error(text), { status: 422, code: 'actor.day.invalid' }); };
 
 function createReview(ctx, day) {
@@ -29,7 +35,8 @@ function createReview(ctx, day) {
         // The day's runs are those it touched: started that day, charged or asked that day, decided on that day, or (today)
         // still open. Each carries what it cost on the day (its journal charges dated that day, UTC) and, apart from it,
         // the whole run's receipt, so a run that crosses midnight is counted on each day for what it spent there.
-        const rows = await s.db.many(`SELECT r.task_id,r.goal_id,r.day,r.created_at,r.finished_at,r.active_ms,r.lane,r.goal_text,t.state,
+        const rows = await s.db.many(`SELECT r.task_id,r.goal_id,r.day,r.created_at,r.finished_at,r.active_ms,t.state,
+                COALESCE(r.lane,substring(t.task from $5)) AS lane,COALESCE(r.goal_text,substring(t.task from $6)) AS goal_text,
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner) AS recorded_usd,
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner AND substr(j.created_at,1,10)=$3) AS day_usd,
                 (SELECT count(*)::int FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner) AS steps,
@@ -39,7 +46,7 @@ function createReview(ctx, day) {
                 OR EXISTS (SELECT 1 FROM actor_day_journal j WHERE j.task_id=r.task_id AND j.owner=r.owner AND substr(j.created_at,1,10)=$3)
                 OR EXISTS (SELECT 1 FROM actor_day_asks q WHERE q.task_id=r.task_id AND q.owner=r.owner AND (substr(q.created_at,1,10)=$3 OR substr(q.answered->>'at',1,10)=$3))
                 OR ($4 AND r.finished_at IS NULL AND t.state IN ('queued','running','verifying','needs_you')))
-            ORDER BY r.created_at,r.task_id`, [owner, a.id, date, date === today]);
+            ORDER BY r.created_at,r.task_id`, [owner, a.id, date, date === today, PROMPT_LANE, PROMPT_GOAL]);
         const runs = rows.map((r) => ({ task_id: r.task_id, goal: r.goal_id, goal_text: r.goal_text ?? null, lane: r.lane ?? null, state: r.state,
             started: r.created_at, started_day: r.day, finished: r.finished_at || null, minutes: Math.round(Number(r.active_ms) / 600) / 100,
             steps: r.steps, day_usd: usd(r.day_usd), recorded_usd: usd(r.recorded_usd), outcome: r.last_step || null }));

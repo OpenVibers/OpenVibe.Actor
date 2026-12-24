@@ -278,9 +278,16 @@ async function until(fn) {
         assert.deepEqual(rv.decisions.decided.map((x) => [x.id, x.decided_on]), [[ask.id, today]], 'the Ask raised yesterday says when it was decided');
         assert.match(render({ actor: (await api(ana)).json(), review: rv }), /Decided \d{4}-\d{2}-\d{2}<\/p>/);
 
-        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0093). Only its UPDATE
+        // ::previous-release: the release before this one, still running after migrations/0094 ran (a rollback, or both
+        // running while one replaces the other), starts runs with its own INSERT, without lane or goal_text. Their prompt
+        // still names both, and the review says them instead of "not recorded".
+        await t.ctx.s.db.query('UPDATE actor_day_runs SET lane=NULL,goal_text=NULL WHERE task_id=$1', [id]);
+        rv = (await api(ana, '/review?day=' + today)).json();
+        assert.deepEqual([rv.runs[0].lane, rv.runs[0].goal_text, rv.lanes.map((l) => l.lane)], ['find_work', 'Find two remote design roles', ['find_work']],
+            'a run the previous release started is read from its own prompt');
+        // Runs from before the snapshot columns take them from their own task's prompt (migrations/0094). Only its UPDATE
         // runs here: the service's own role may change rows, not tables (on PostgreSQL the owner role ran the ALTERs).
-        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0093_actor_day_run_goal_snapshot.sql'), 'utf8')
+        const backfill = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0094_actor_day_run_goal_snapshot.sql'), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((x) => x.trim()).filter((x) => /^UPDATE /.test(x));
         assert.equal(backfill.length, 1, 'the backfill is one UPDATE from the run’s own task');
         await t.ctx.s.db.query('UPDATE actor_day_runs SET lane=NULL,goal_text=NULL WHERE task_id=$1', [id]);
