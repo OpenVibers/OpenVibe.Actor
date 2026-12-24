@@ -10,6 +10,7 @@
  *     come back, the same, and nothing cut short: a repeat still running, settled for lack of a result, or whose result
  *     differs or was clipped (two sub-agents given the same goal) is a line of its own;
  *   - a task that has ended settles each call it never answered as done, with "No result was recorded for this step."
+ *     and no outcome (ok: null), so it is never drawn as a success;
  *   - the run's real time is the task's own: first event → last event, on the done line;
  *   - a plan the loop states becomes one divider naming the step in hand ("Step 2 of 4 · Read the pages"), so the
  *     calls under it read as that step's (Actor v2, stage V2-5); plan(text) reads the plan back for the plan card.
@@ -254,10 +255,11 @@
         }
 
         if (opts.final) {
-            // A task that ended settles each call it never answered, one by one; a settled-for-it call never folds.
+            // A task that ended settles each call it never answered, one by one; a settled-for-it call never folds. Its
+            // outcome is not known (ok: null): it ends without a spinner, but is never drawn as a success.
             calls.forEach(function (c) {
                 if (c.result) return;
-                c.resultLine = { t: 'tool_result', id: c.line.id, name: c.tool, ok: true, output: 'No result was recorded for this step.' };
+                c.resultLine = { t: 'tool_result', id: c.line.id, name: c.tool, ok: null, output: 'No result was recorded for this step.' };
                 out.push(c.resultLine);
             });
         }

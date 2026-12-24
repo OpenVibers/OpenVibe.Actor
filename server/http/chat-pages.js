@@ -239,7 +239,8 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             else if (l.t === 'handoff') rows.push({ kind: 'step', text: `Handed to ${l.to || 'another agent'}${l.reason ? `: ${clip(l.reason, 160)}` : ''}` });
             else if (l.t === 'tool') {
                 const res = results.get(l.id);
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                // A call the ended task never answered (ok: null) has no mark: neither a success nor a failure.
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res && res.ok != null ? Boolean(res.ok) : null, running: !res });
                 // A sub-agent's own steps (plan 126) follow its row, one each, in words, from the structured list its
                 // result carries (never read out of text). Each opens to its full description and how it ended; a step
                 // with no result recorded says so and has no mark, never a success.
