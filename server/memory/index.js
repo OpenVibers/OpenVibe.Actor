@@ -284,7 +284,7 @@ async function forget(s, owner, { id = null, agentId = null } = {}) {
 }
 
 /**
- * The cleaning migrations/0094_actor_memory_forgotten.sql did once, again: the previous release deletes notes without
+ * The cleaning migrations/0097_actor_memory_forgotten.sql did once, again: the previous release deletes notes without
  * clearing these words, while it runs beside this one during a deploy or after a rollback. Run by the tidy's jobs
  * (server/memory/tidy.js startJobs); returns how many changes it cleaned.
  */
