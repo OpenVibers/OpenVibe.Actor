@@ -25,10 +25,14 @@ const tile = (task, desk, teach) => `<div class="ovt-turn" data-task="${task}"><
 // handler desks.js chained on it has run, so a test waits on the outcome instead of a clock.
 const settledProbe = `<script>window.__settled=[];(function(f,j){var note=function(p,k){var n=function(){setTimeout(function(){window.__settled.push(k);},0);};p.then(n,n);return p;};
 window.fetch=function(u){return note(f.apply(this,arguments),String(u));};Response.prototype.json=function(){return note(j.apply(this,arguments),this.url+'#json');};})(window.fetch,Response.prototype.json);</script>`;
+// The offers' own ends (10 s watching, 5 s gone) wait on this clock: a test moves it on with `__clock.fire()`.
+const clock = `<script>(function(st,ct){var n=0,q=[];window.__clock={fire:function(){q.splice(0).forEach(function(t){t.f();});}};
+window.setTimeout=function(f,ms){if(ms>=5000){var id='c'+(++n);q.push({id:id,f:f});return id;}return st.apply(this,arguments);};
+window.clearTimeout=function(id){for(var i=q.length-1;i>=0;i--)if(q[i].id===id)q.splice(i,1);return ct(id);};})(window.setTimeout,window.clearTimeout);</script>`;
 const page = (theme, body) => `<!doctype html><html lang="en" data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Actor</title>
 <style>:root{--line:#2a3344;--bg-card:#0a0c10;--text-primary:#e6edf7;--text-secondary:#a8b3c7;--accent:#f97316;--on-accent:#fff;--ovnav-appbar-h:58px}
 [data-theme="light"]{--line:#d5dbe5;--bg-card:#ffffff;--text-primary:#0f172a;--text-secondary:#475569}body{margin:0}</style>
-<style>${css}</style>${settledProbe}</head><body>
+<style>${css}</style>${clock}${settledProbe}</head><body>
 ${body}
 <script src="/desks.js"></script></body></html>`;
 
@@ -36,23 +40,31 @@ ${body}
     const calls = [];
     // The stand-in Actor: tsk_1's desk, who drives it, whether the task ended; `hold` keeps a matching POST unanswered.
     let mock;
-    const reset = () => { mock = { desk: 'desk-1', driving: false, ended: false, teaching: false, hold: null, held: [], waiters: [], inputs: [] }; };
+    const reset = () => { mock = { desk: 'desk-1', driving: false, ended: false, teaching: false, cancelFails: false, hold: null, held: [], waiters: [], inputs: [] }; };
     reset();
     const land = (url) => {
         if (/take-over$/.test(url)) mock.driving = true;
         if (/hand-back$/.test(url)) mock.driving = false;
         if (/\/cancel$/.test(url)) { mock.ended = true; mock.driving = false; }
     };
-    const answer = (res, url) => { land(url); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); };
+    const answer = (res, url) => {
+        // Actor's cancel page failing (a 5xx): the task was not stopped.
+        if (/\/cancel$/.test(url) && mock.cancelFails) { res.writeHead(500, { 'content-type': 'text/plain' }); return res.end('That did not work.'); }
+        land(url); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+    };
     const nextHeld = () => new Promise((resolve) => { if (mock.held.length) resolve(); else mock.waiters.push(resolve); });
-    const release = () => { const { res, url } = mock.held.shift(); mock.hold = null; answer(res, url); };
+    const release = () => { const { send } = mock.held.shift(); mock.hold = null; send(); };
     const server = http.createServer((req, res) => {
         const url = req.url.split('?')[0];
         if (url === '/desks.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(js); }
         if (url === '/api/v1/tasks/tsk_1/desks') {
-            res.writeHead(200, { 'content-type': 'application/json' });
-            // Like Actor's route: a task that ended lists no desk (store.taskDesk/taskComputer are open tasks only).
-            return res.end(JSON.stringify({ desks: mock.ended ? [] : [{ id: mock.desk, width: 1280, height: 800, driving: mock.driving, teaching: mock.teaching }] }));
+            const send = () => {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                // Like Actor's route: a task that ended lists no desk (store.taskDesk/taskComputer are open tasks only).
+                res.end(JSON.stringify({ desks: mock.ended ? [] : [{ id: mock.desk, width: 1280, height: 800, driving: mock.driving, teaching: mock.teaching, still: '/still' }] }));
+            };
+            if (mock.hold && mock.hold.test(url)) { mock.held.push({ url, send }); mock.waiters.splice(0).forEach((w) => w()); return; }
+            return send();
         }
         if (url === '/api/v1/tasks/tsk_2/desks') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ desks: [{ id: 'desk-9', width: 1280, height: 800, driving: false, ended: false }] })); }
         if (req.method === 'POST') {
@@ -61,7 +73,7 @@ ${body}
             req.on('end', () => {
                 calls.push(url);
                 if (/\/input$/.test(url)) mock.inputs.push(JSON.parse(body || '{}'));
-                if (mock.hold && mock.hold.test(url)) { mock.held.push({ res, url }); mock.waiters.splice(0).forEach((w) => w()); return; }
+                if (mock.hold && mock.hold.test(url)) { mock.held.push({ url, send: () => answer(res, url) }); mock.waiters.splice(0).forEach((w) => w()); return; }
                 answer(res, url);
             });
             return;
@@ -150,6 +162,7 @@ ${body}
                 await t.go(theme);
                 await t.click('[data-ct-desk-open]');
                 await t.ev(`document.querySelector('[data-ct-viewer-close]').click(); document.querySelector('[data-ct-desk]').remove();`);
+                mock.ended = true;
                 await t.click('[data-ct-reopen]');
                 assert.ok(await t.until(`/That desk is gone/.test(document.querySelector('.ct-reopen').textContent)`), `${label}: a gone desk says so`);
                 s = await t.state();
@@ -271,6 +284,75 @@ ${body}
                 s = await t.state();
                 assert.ok(s.bar && /replaced/.test(s.text) && !s.reopen, `${label}: a replaced desk's offer goes at once, got ${JSON.stringify(s)}`);
                 noErrors(t, label);
+                await t.p.close();
+            } finally { await t.ctx.dispose(); }
+        }
+
+        // ── slow-check, failed-stop, page-swap ─────────────────────────────────────────────────────────────────────
+        {
+            const label = 'slow-check';
+            const t = await tab(1280, 900, 'dark');
+            try {
+                const driving = `document.querySelector('.ct-viewer').dataset.control === '1'`;
+                // Reopen pressed on a watching offer, Actor's check slow to answer, the offer's 10 s end comes meanwhile:
+                // the person asked for the view, so it opens once Actor answers.
+                await t.click('[data-ct-desk-open]');
+                await t.click('[data-ct-viewer-close]');
+                mock.hold = /\/desks$/;
+                await t.click('[data-ct-reopen]');
+                await nextHeld();
+                await t.ev(`window.__clock.fire();`);
+                release();
+                assert.ok(await t.until(`!document.querySelector('.ct-viewer').hidden`), `${label}: Reopen still opens the view after a slow check, got ${JSON.stringify(await t.state())}`);
+                let s = await t.state();
+                assert.deepStrictEqual([s.viewer, s.task, s.desk, s.control, s.bar], [true, 'tsk_1', 'desk-1', '0', false], `${label}: the watched view is back`);
+                noErrors(t, label);
+
+                // Stop answered with an error: the task was not stopped. The view stays and says so, and closing it later
+                // while driving still offers Reopen.
+                const l2 = 'failed-stop';
+                await t.go('dark');
+                mock.cancelFails = true;
+                await t.click('[data-ct-desk-open]');
+                await t.click('[data-ct-viewer-stop]');
+                assert.ok(await t.settled('/\\/cancel$/'), `${l2}: the cancel answered`);
+                s = await t.state();
+                assert.ok(s.viewer && /could not stop/.test(s.hint), `${l2}: a failed Stop keeps the view and says so, got ${JSON.stringify(s)}`);
+                await t.click('[data-ct-viewer-take]');
+                assert.ok(await t.until(driving), `${l2}: driving`);
+                await t.click('[data-ct-viewer-close]');
+                s = await t.state();
+                assert.ok(s.bar && s.reopen && /You still have the desk, so Actor waits/.test(s.text), `${l2}: the task still runs, so its closed view is offered back, got ${JSON.stringify(s)}`);
+                // Closed while the Stop was on its way, and the Stop then failed: the view is offered back.
+                await t.click('[data-ct-reopen]');
+                assert.ok(await t.until(driving), `${l2}: reopened in the person's hands`);
+                mock.hold = /\/cancel$/;
+                await t.click('[data-ct-viewer-stop]');
+                await nextHeld();
+                await t.escape();
+                s = await t.state();
+                assert.deepStrictEqual([s.viewer, s.bar], [false, false], `${l2}: nothing offered while the Stop is on its way`);
+                await t.ev(`window.__settled.length = 0;`);
+                release();
+                assert.ok(await t.settled('/\\/cancel$/'), `${l2}: the cancel answered`);
+                s = await t.state();
+                assert.ok(s.bar && s.reopen && /Actor waits/.test(s.text), `${l2}: a Stop that failed offers the closed view back, got ${JSON.stringify(s)}`);
+                noErrors(t, l2);
+
+                // The person moves to another chat in place (boost swaps the page's main part) and presses Reopen: Actor
+                // still lists that desk as theirs, so the view comes back in their hands, never "the task ended".
+                const l3 = 'page-swap';
+                await t.go('dark');
+                await t.click('[data-ct-takeover]');
+                assert.ok(await t.until(driving), `${l3}: driving`);
+                await t.click('[data-ct-viewer-close]');
+                await t.ev(`document.querySelectorAll('.ovt-turn').forEach((n) => n.remove()); document.dispatchEvent(new Event('ov:boost:load'));`);
+                await t.click('[data-ct-reopen]');
+                assert.ok(await t.until(`!document.querySelector('.ct-viewer').hidden || /gone|replaced/.test(document.querySelector('.ct-reopen').textContent)`), `${l3}: Reopen answered`);
+                s = await t.state();
+                assert.deepStrictEqual([s.viewer, s.task, s.desk, s.control, s.badge], [true, 'tsk_1', 'desk-1', '1', 'You are driving'], `${l3}: the desk comes back in the person's hands on another chat, got ${JSON.stringify(s)}`);
+                assert.strictEqual(calls.filter((c) => /take-over$/.test(c)).length, 1, `${l3}: no second take-over`);
+                noErrors(t, l3);
                 await t.p.close();
             } finally { await t.ctx.dispose(); }
         }

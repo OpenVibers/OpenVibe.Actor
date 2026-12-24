@@ -26,6 +26,7 @@
     var reopenBar = null;
     var viewSeq = 0;        // each opened view has its own number: a late answer only ever lands on the view that asked
     var stopped = new Set();   // tasks the person stopped here: nothing of theirs is offered back
+    var parked = null;      // a view closed while its Stop was on the way: offered back if Actor did not stop the task
 
     function taskOf(el) { return el.getAttribute('data-task'); }
     function deskIdOf(el) { return el.getAttribute('data-desk'); }
@@ -286,7 +287,8 @@
         clearInterval(viewer._timer);
         viewer.querySelectorAll('iframe').forEach(function (f) { f.remove(); });
         document.querySelectorAll('[data-ct-desk]').forEach(function (tile) { var st = streams.get(tile); if (st) paint(tile, st); });
-        if (offer === true && was && !stopped.has(was.task)) offerReopen(was);
+        if (offer === true && was && stopped.has(was.task)) parked = was;
+        else if (offer === true && was) offerReopen(was);
     }
 
     // ── Reopen (undo close) ─────────────────────────────────────────────────────────────────────────────────────────
@@ -319,7 +321,11 @@
             : 'View closed.';
         bar.querySelector('[data-ct-reopen]').hidden = false;
         bar.hidden = false;
-        // Watching ends on its own; while the person holds the desk (or a take-over is still on its way) it stays.
+        armOffer(bar, was);
+    }
+    /** Watching ends on its own; while the person holds the desk (or a take-over is still on its way) it stays. */
+    function armOffer(bar, was) {
+        clearTimeout(bar._timer);
         if (!was.control && !was.pending) bar._timer = setTimeout(hideReopen, 10000);
     }
     function offerReopen(was) {
@@ -351,25 +357,44 @@
         if (!was) return hideReopen();
         var button = reopenBar.querySelector('[data-ct-reopen]');
         button.disabled = true;
+        // The person pressed Reopen: the watching offer's own end must not drop it while Actor is asked.
+        clearTimeout(reopenBar._timer);
         // A take-over or hand-back still on its way settles first, so the check below sees where it landed.
         if (was.pending) await was.pending.catch(function () {});
         var desks = null, failed = false;
         try { desks = (await api.desks(was.task)).desks || []; } catch (err) { if (err && err.status === 404) desks = []; else failed = true; }
         button.disabled = false;
         if (closed !== was) return;   // dismissed, or another view opened, while Actor was asked
-        if (failed) { reopenBar.querySelector('[data-ct-reopen-text]').textContent = 'Actor could not check the desk. Try Reopen again.'; return; }
+        if (failed) { reopenBar.querySelector('[data-ct-reopen-text]').textContent = 'Actor could not check the desk. Try Reopen again.'; armOffer(reopenBar, was); return; }
         var found = desks.find(function (d) { return d.id === was.desk; }) || null;
         var tile = tileFor(was.task, was.desk);
         // Actor lists no desk for a task that ended (stopped here or anywhere else).
         if (stopped.has(was.task) || !desks.length) return offerGone(GONE);
         if (!found) return offerGone(REPLACED);
-        if (!tile) return offerGone(taskHasTile(was.task) ? REPLACED : GONE);
+        if (!tile && taskHasTile(was.task)) return offerGone(REPLACED);
+        // Not on this page (the person moved to another chat in place): Actor still lists that very desk, so it opens
+        // from Actor's own answer; the task did not end.
+        if (!tile) tile = tileFromDesk(was.task, found);
         openTile(tile, false, was.teach);
         // Private typing is a protection the person turned on: it stays on until they turn it off or hand back.
         if (was.teach && was.private) setPrivate(viewer, true);
         // Still the person's desk, as Actor confirms: back in their hands without a second take-over step.
         if (was.control && found.driving) showControl(viewer);
         else if (was.control) viewer.querySelector('[data-ct-viewer-hint]').textContent = 'Actor has the desk again: take over to use it.';
+    }
+    /** A desk Actor lists, without its card on this page: a tile of its own, not in the page, that openTile reads. */
+    function tileFromDesk(task, d) {
+        var t = document.createElement('figure');
+        t.setAttribute('data-ct-desk', '');
+        t.setAttribute('data-task', task);
+        t.setAttribute('data-desk', d.id);
+        t.setAttribute('data-label', d.label || 'The desk');
+        if (d.still) t.setAttribute('data-still', d.still);
+        t.setAttribute('data-width', String(d.width || 1280));
+        t.setAttribute('data-height', String(d.height || 800));
+        if (d.teaching) t.setAttribute('data-teach', '1');
+        streams.set(t, { tile: t, live: d.live || null, frame: null, timer: 0, visible: false, paused: false, blob: null });
+        return t;
     }
     function setPrivate(v, on) {
         v.dataset.private = on ? '1' : '0';
@@ -446,10 +471,12 @@
             else showWatching(viewer, note);
             return;
         }
-        if (closed && closed.view === view) {
-            closed.pending = null;
-            if (!err) { closed.control = control; if (!control) closed.private = false; }
-            renderOffer(closed);
+        // The closed view's offer, or a view closed while its Stop is on the way (offered back if the Stop fails).
+        var was = closed && closed.view === view ? closed : parked && parked.view === view ? parked : null;
+        if (was) {
+            was.pending = null;
+            if (!err) { was.control = control; if (!control) was.private = false; }
+            if (was === closed) renderOffer(was);
         }
     }
     function takeOver(v) { return handoff(v, true, null); }
@@ -510,13 +537,25 @@
             if (v._img) v._img.hidden = true;
         }
     }
-    /** Stop ends the task: nothing of it is offered back, and its late answer closes only the view that stopped it. */
+    /**
+     * Stop ends the task: nothing of it is offered back, and its late answer closes only the view that stopped it. A
+     * Stop that failed (no answer, or an error instead of the page's redirect) stopped nothing: the view stays and says
+     * so, and a view closed meanwhile is offered back as it was.
+     */
     function stopViewer(v) {
         var view = v._view, task = v.dataset.task;
         stopped.add(task);
         if (closed && closed.task === task) hideReopen();
         fetch('/tasks/' + encodeURIComponent(task) + '/cancel', { method: 'POST', credentials: 'same-origin', redirect: 'manual' })
-            .catch(function () {}).then(function () {
+            .then(function (r) { return r.type === 'opaqueredirect' || r.ok; }, function () { return false; }).then(function (ok) {
+                var was = parked && parked.view === view ? parked : null;
+                if (was) parked = null;
+                if (!ok) {
+                    stopped.delete(task);
+                    if (viewer && !viewer.hidden && viewer._view === view) viewer.querySelector('[data-ct-viewer-hint]').textContent = 'Actor could not stop the task. Try Stop again.';
+                    else if (was && !closed && (!viewer || viewer.hidden)) offerReopen(was);
+                    return;
+                }
                 if (closed && closed.task === task) hideReopen();
                 if (viewer && !viewer.hidden && viewer._view === view) closeViewer(false);
             });

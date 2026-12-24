@@ -23,6 +23,10 @@
   offer, never a view opened since; Stop's late answer closes only its own view. Reopen asks Actor first: the very desk
   that was closed, still the person's, or it says the desk ended or was replaced. Private typing in a lesson stays on
   across close and Reopen.
+- **Reopen holds when Actor is slow, fails or the page changes:** a pressed Reopen is no longer dropped by the watching
+  offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
+  and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
+  the desk Actor still lists instead of saying the task ended.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
