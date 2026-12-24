@@ -37,6 +37,10 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
+- **Test, cold first page:** `test/chat-canvas-scroll-chrome.test.js` waited 8.5 s for the first chat page's events
+  answer, but a fresh server minifies each shared file on its first request (16 to 18 s on one CPU, about 1.5 s
+  after), so its first pass failed in CI on this and other branches. The page load and that answer now get 30 s, as in
+  #981; each step still has 8.5 s.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
