@@ -1,6 +1,20 @@
 # Changelog
 
 
+## Unreleased — what you told your Actor, in the order it reads it (plan 55)
+
+- **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
+  numbered in the order its next step reads it, each with a Remove button (`DELETE /api/v1/me/actor/messages/:id`).
+  Only an unread message can be removed: one a run has read answers 409 `actor.day.message_read`, a second press or
+  someone else's id 404. A message removed while a run is starting never reaches it (the start locks and re-checks
+  the messages it read, and tries again on the next tick). Test: `test/actor-you-queue.test.js`.
+- **Read stays read:** a message now records when a run read it (`read_at`, migration 0094). "Read" was only its task,
+  and pruning a task after 30 days cleared that, so a message read a month ago came back as waiting, removable and fed
+  to the next run again. More than 50 waiting: the count is all of them and the rest are named, none of them is shown
+  as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
+  it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
+  `test/actor-you-queue-chrome.test.js`.
+
 ## Unreleased — a task waiting for your yes is not done (plan 61)
 
 - **One item for one decision:** in the Action Center feed (`GET /api/v1/actions`), a coding task that the engine
