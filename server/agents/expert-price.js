@@ -11,7 +11,7 @@
  *
  * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one for up to an
  * hour, after which there is no price until a read succeeds. The switch is ACTOR_EXPERT_PRICES (off by default): off, the
- * Expert page shows no price.
+ * Expert page shows no price, and the gallery's cards (GET /api/v1/gallery, /experts) say price null or none.
  */
 
 const bp = require('openvibe-sdk/agents/blueprint');
@@ -124,4 +124,32 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
     return { perRun };
 }
 
-module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, TURNS, MAX_AGE_MS };
+/** A price in dollars, rounded up at the shown precision so it never reads lower than the estimate. */
+function dollars(n) {
+    const d = n >= 1 ? 2 : n >= 0.01 ? 3 : 4;
+    const v = Math.ceil(n * 10 ** d - 1e-9) / 10 ** d;
+    return v > 0 ? `$${v.toFixed(d)}` : '$0';
+}
+
+/** The process's one price reader, so the pages and the API share one catalog; off unless ACTOR_EXPERT_PRICES. A test may put its own in ctx. */
+function pricesOf(ctx) {
+    const config = ctx.config || {};
+    if (ctx.expertPrices === undefined) ctx.expertPrices = config.ai && config.ai.expertPrices && !config.drill ? createExpertPrices({ config }) : null;
+    return ctx.expertPrices;
+}
+
+/**
+ * One run of DOC as a gallery card carries it (Design's gallery reads Actor's list, plan 254): bound to the version it
+ * prices, with `shown` rounded up the way Actor's own pages show it. null means no price is known (off, Exchange unread or
+ * failed, nothing it may use is priced). null is never free and never $0.
+ */
+async function priceWire(ctx, doc) {
+    const prices = pricesOf(ctx);
+    if (!prices || !doc || !(Number(doc.version) >= 1)) return null;
+    const p = await prices.perRun(doc).catch(() => null);
+    if (!p || (p.usd == null && p.free !== true)) return null;
+    return { version: Number(doc.version), usd: p.usd, shown: p.usd == null ? null : dollars(p.usd), currency: 'USD',
+        free: p.free === true, turns: p.turns, model: p.model || null };
+}
+
+module.exports = { createExpertPrices, choicesOf, priceOf, slugOfModel, dollars, pricesOf, priceWire, TURNS, MAX_AGE_MS };

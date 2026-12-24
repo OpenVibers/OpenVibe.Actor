@@ -31,7 +31,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
-const { createExpertPrices } = require('../agents/expert-price');
+const { dollars, pricesOf, priceWire } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -86,11 +86,11 @@ function authorLine(row, doc) {
     return `By ${who} · version ${doc.version}${doc.licence ? ` · ${doc.licence}, remix it` : ''}`;
 }
 
-/** A price in dollars, rounded up at the shown precision so it never reads lower than the estimate. */
-function dollars(n) {
-    const d = n >= 1 ? 2 : n >= 0.01 ? 3 : 4;
-    const v = Math.ceil(n * 10 ** d - 1e-9) / 10 ** d;
-    return v > 0 ? `$${v.toFixed(d)}` : '$0';
+/** A gallery card's price (expert-price.js priceWire): one short line, or nothing when no price is known. */
+function cardPrice(p) {
+    if (!p) return '';
+    const words = p.shown == null ? 'Free on your allowance' : `About ${p.shown} a run${p.free ? ', or free on your allowance' : ''}`;
+    return html`<span class="ex-card-price">${words}</span>`;
 }
 
 /** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
@@ -103,7 +103,7 @@ function priceLine(doc, p) {
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
     // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
-    if (ctx.expertPrices === undefined) ctx.expertPrices = config.ai && config.ai.expertPrices && !config.drill ? createExpertPrices({ config }) : null;
+    pricesOf(ctx);
     const r = asyncRouter();
     r.use('/experts', express.urlencoded({ extended: false, limit: '32kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
@@ -152,6 +152,8 @@ function createExpertPages(ctx) {
         const counts = new Map();
         for (const x of all) for (const t of x.doc.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
         const tags = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8).map(([t]) => t);
+        // Each card's price is of the version the card opens (its latest), the same one the API's card carries.
+        const prices = await Promise.all(shown.map((x) => priceWire(ctx, x.doc)));
         const body = html`<header class="ex-hero">
 <h1>Experts</h1>
 <p class="ex-lede">Agents with a personality and a job. Read who each one is and what it may do, then install it as your own agent, or remix it into your own.</p>
@@ -161,10 +163,11 @@ ${tags.length ? html`<nav class="ex-tags" aria-label="Show Experts about">
 </nav>` : ''}
 ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could not be read', text: 'Try again in a minute.' }))
     : !shown.length ? raw(kit.empty({ icon: 'robot', title: 'No Experts here yet', text: 'Make one on Actor and share it in public.' }))
-        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
+        : html`<ul class="ex-grid">${shown.map(({ row, doc }, i) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
+${cardPrice(prices[i])}
 ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spark', { size: 14 }))}<span>${doc.starters[0].label}</span></span>` : ''}
 </a></li>`)}</ul>`}
 <p class="ex-foot"><a href="/experts/new">Make your own Expert</a>: say what it is for, give it a soul (or bring a SOUL.md), and share it here. <a href="/experts/mine">Yours</a>.</p>`;

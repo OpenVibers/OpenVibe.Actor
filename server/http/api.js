@@ -59,6 +59,7 @@ const recorder = require('../teach/recorder');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
+const { priceWire } = require('../agents/expert-price');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const USER_ID = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -324,15 +325,20 @@ function createApi(ctx) {
     // to share. Anyone may read them; the list is kept a minute, so a busy gallery costs one query a minute. One Expert
     // is its latest published version (or ?version=) with the asks its install screen shows; a link-only one answers
     // to its address too, and a private one is 404.
+    // Each card carries `price`: one run of the version the card names, on OpenVibe.Exchange's credits (plan 254,
+    // expert-price.js), or null when none is known. It is worked out on each read from the kept documents, so a list
+    // kept from before the switch or a stale catalog never holds an old price.
     let galleryKept = null;
     r.get('/gallery', limits.reads('actor.gallery.read'), async (req, res) => {
         try {
-            if (!galleryKept || Date.now() - galleryKept.at > 60_000) galleryKept = { at: Date.now(), cards: (await blueprints.gallery(s)).map((x) => blueprints.card(x.row, x.doc)) };
+            if (!galleryKept || Date.now() - galleryKept.at > 60_000) galleryKept = { at: Date.now(), items: (await blueprints.gallery(s)).map((x) => ({ card: blueprints.card(x.row, x.doc), doc: x.doc })) };
         } catch (err) {
             if (!galleryKept) return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
+        const kept = galleryKept.items;
+        const prices = await Promise.all(kept.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
         res.set('Cache-Control', 'public, max-age=60');
-        res.json({ experts: galleryKept.cards });
+        res.json({ experts: kept.map((x, i) => ({ ...x.card, price: prices[i] })) });
     });
     r.get('/gallery/:id', limits.reads('actor.gallery.read'), async (req, res) => {
         let got = null;
@@ -341,7 +347,8 @@ function createApi(ctx) {
         }
         if (!got || got.doc.state === 'draft') return problem(req, res, 404, 'actor.blueprint.not_found', 'No such published Expert.');
         res.set('Cache-Control', 'public, max-age=60');
-        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc) });
+        // The price is of the version this answer is (?version=, else the latest), as the Expert's page shows it.
+        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc), price: await priceWire(ctx, got.doc) });
     });
 
     r.get('/blueprints', principal.requireCapability('actor.agent.manage'), personOnly, limits.reads('actor.agent.manage'), bpRoute(async (req, res) => {
