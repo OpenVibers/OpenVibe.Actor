@@ -32,6 +32,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
+const { dollars, pricesOf, priceWire } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -86,6 +87,20 @@ function authorLine(row, doc) {
     return `By ${who} · version ${doc.version}${doc.licence ? ` · ${doc.licence}, remix it` : ''}`;
 }
 
+/** A gallery card's price (expert-price.js priceWire): one short line, or nothing when no price is known. */
+function cardPrice(p) {
+    if (!p) return '';
+    const words = p.shown == null ? 'Free on your allowance' : `About ${p.shown} a run${p.free ? ', or free on your allowance' : ''}`;
+    return html`<span class="ex-card-price">${words}</span>`;
+}
+
+/** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
+function priceLine(doc, p) {
+    if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
+    const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
+    return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
 /**
  * Run it on your computer: the copyable `openvibe-agent run bp_x@N` for the version on the page (the SDK reads exactly
  * that version from GET /api/v1/gallery/:id?version=N). Only a published version takes a new run, so a retired one
@@ -101,6 +116,8 @@ ${raw(kit.snippet({ code, id: 'ex-run-cmd', label: 'Copy the command' }))}</sect
 
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
+    // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
+    pricesOf(ctx);
     const r = asyncRouter();
     r.use('/experts', express.urlencoded({ extended: false, limit: '32kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
@@ -151,6 +168,8 @@ function createExpertPages(ctx) {
         const counts = new Map();
         for (const x of all) for (const t of x.doc.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
         const tags = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8).map(([t]) => t);
+        // Each card's price is of the version the card opens (its latest), the same one the API's card carries.
+        const prices = await Promise.all(shown.map((x) => priceWire(ctx, x.doc)));
         const body = html`<header class="ex-hero">
 <h1>Experts</h1>
 <p class="ex-lede">Agents with a personality and a job. Read who each one is and what it may do, then install it as your own agent, or remix it into your own.</p>
@@ -160,11 +179,12 @@ ${tags.length ? html`<nav class="ex-tags" aria-label="Show Experts about">
 </nav>` : ''}
 ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could not be read', text: 'Try again in a minute.' }))
     : !shown.length ? raw(kit.empty({ icon: 'robot', title: 'No Experts here yet', text: 'Make one on Actor and share it in public.' }))
-        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
+        : html`<ul class="ex-grid">${shown.map(({ row, doc }, i) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
 ${grades.of(row) ? html`<span class="ex-card-grade">Checked on its examples: ${grades.of(row).mean.toFixed(1)} of 5</span>` : ''}
+${cardPrice(prices[i])}
 ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spark', { size: 14 }))}<span>${doc.starters[0].label}</span></span>` : ''}
 </a></li>`)}</ul>`}
 <p class="ex-foot"><a href="/experts/new">Make your own Expert</a>: say what it is for, give it a soul (or bring a SOUL.md), and share it here. <a href="/experts/mine">Yours</a>.</p>`;
@@ -186,6 +206,8 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
+        // A retired version takes no new run (as runCommand), so it shows no price a run.
+        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
         const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}
@@ -193,6 +215,7 @@ ${face(doc, 72)}
 ${soul.who ? html`<p class="ex-who">${soul.who}</p>` : ''}
 <p class="ex-sum">${doc.summary}</p>
 <p class="ex-meta">${authorLine(row, doc)}</p>
+${price ? priceLine(doc, price) : ''}
 ${older ? html`<p class="ex-note">An older version. Try it, Install and Remix use this one. <a href="${here(req, `/experts/${row.id}`)}">See version ${String(row.latest)}, the newest</a></p>` : ''}</div>
 <div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0">${pinField(doc)}<button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
 <a class="ex-btn" href="/experts/${row.id}/install?version=${String(doc.version)}">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
@@ -318,4 +341,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf, pinned, runCommand };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, runCommand };
