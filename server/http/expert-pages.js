@@ -160,6 +160,8 @@ function createExpertPages(ctx) {
     });
     r.get('/experts', async (req, res) => {
         const list = await blueprints.gallery(s).catch(() => null);
+        // Plan 254 (ACTOR_EXPERT_GRADES=1): each card says the grade of the version it shows, when that version has one.
+        const grades = await checks.galleryGrades(s, config, list || []);
         const tag = /^[a-z][a-z0-9-]{0,40}$/.test(String(req.query.tag || '')) ? String(req.query.tag) : '';
         const all = (list || []).map((x) => ({ row: x.row, doc: x.doc }));
         const shown = tag ? all.filter((x) => (x.doc.tags || []).includes(tag)) : all;
@@ -181,12 +183,13 @@ ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could n
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
+${grades.of(row) ? html`<span class="ex-card-grade">Checked on its examples: ${grades.of(row).mean.toFixed(1)} of 5</span>` : ''}
 ${cardPrice(prices[i])}
 ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spark', { size: 14 }))}<span>${doc.starters[0].label}</span></span>` : ''}
 </a></li>`)}</ul>`}
 <p class="ex-foot"><a href="/experts/new">Make your own Expert</a>: say what it is for, give it a soul (or bring a SOUL.md), and share it here. <a href="/experts/mine">Yours</a>.</p>`;
         page(req, res, {
-            title: 'Experts: agents with a personality and a job', index: true, cache: PUBLIC_CACHE, crumbs: [{ label: 'Experts' }],
+            title: 'Experts: agents with a personality and a job', index: true, cache: checks.galleryCache(grades.state), crumbs: [{ label: 'Experts' }],
             description: 'OpenVibe\'s Experts: a purchase researcher, a stream producer, a security reviewer and more. Read who each is and what it may do, then install it as your own agent.',
             body,
         });

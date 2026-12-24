@@ -41,6 +41,7 @@ const trace = require('../runtime/trace');
 const personal = require('../agents/personal');
 const contacts = require('../agents/contacts');
 const blueprints = require('../agents/blueprints');
+const expertChecks = require('../agents/expert-checks');
 const voice = require('../agents/voice');
 const memoryStore = require('../memory');
 const approvals = require('../agents/approvals');
@@ -325,20 +326,32 @@ function createApi(ctx) {
     // to share. Anyone may read them; the list is kept a minute, so a busy gallery costs one query a minute. One Expert
     // is its latest published version (or ?version=) with the asks its install screen shows; a link-only one answers
     // to its address too, and a private one is 404.
-    // Each card carries `price`: one run of the version the card names, on OpenVibe.Exchange's credits (plan 254,
+    // Each card carries the measured grade of the version it names (plan 254, ACTOR_EXPERT_GRADES=1), or null: a card's
+    // grade is never another version's. `grades` says 'ok', 'off' or 'unread'; a list whose grades could not be read is
+    // kept 15 s, not a minute, so the grades come back soon; its Cache-Control (and one Expert's, and the /experts
+    // page's) says 15 s at most, so no cache after Actor holds the miss for a minute either.
+    // Each card also carries `price`: one run of the version the card names, on OpenVibe.Exchange's credits (plan 254,
     // expert-price.js), or null when none is known. It is worked out on each read from the kept documents, so a list
     // kept from before the switch or a stale catalog never holds an old price.
     let galleryKept = null;
     r.get('/gallery', limits.reads('actor.gallery.read'), async (req, res) => {
         try {
-            if (!galleryKept || Date.now() - galleryKept.at > 60_000) galleryKept = { at: Date.now(), items: (await blueprints.gallery(s)).map((x) => ({ card: blueprints.card(x.row, x.doc), doc: x.doc })) };
+            if (!galleryKept || Date.now() - galleryKept.at > galleryKept.keep) {
+                const list = await blueprints.gallery(s);
+                const grades = await expertChecks.galleryGrades(s, config, list);
+                galleryKept = {
+                    at: Date.now(), keep: grades.state === 'unread' ? expertChecks.UNREAD_KEEP_MS : 60_000, grades: grades.state,
+                    items: list.map((x) => ({ card: { ...blueprints.card(x.row, x.doc), grade: grades.of(x.row) }, doc: x.doc })),
+                };
+            }
         } catch (err) {
             if (!galleryKept) return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
-        const kept = galleryKept.items;
-        const prices = await Promise.all(kept.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
-        res.set('Cache-Control', 'public, max-age=60');
-        res.json({ experts: kept.map((x, i) => ({ ...x.card, price: prices[i] })) });
+        const kept = galleryKept;
+        const prices = await Promise.all(kept.items.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
+        // An 'unread' list is cached downstream no longer than Actor keeps it itself (at most 15 s), never a minute.
+        res.set('Cache-Control', expertChecks.galleryCache(kept.grades, kept.keep - (Date.now() - kept.at)));
+        res.json({ experts: kept.items.map((x, i) => ({ ...x.card, price: prices[i] })), grades: kept.grades });
     });
     r.get('/gallery/:id', limits.reads('actor.gallery.read'), async (req, res) => {
         let got = null;
@@ -346,11 +359,13 @@ function createApi(ctx) {
             return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
         if (!got || got.doc.state === 'draft') return problem(req, res, 404, 'actor.blueprint.not_found', 'No such published Expert.');
-        res.set('Cache-Control', 'public, max-age=60');
+        // The grade of the version answered (?version=N or the latest), the same way the list's cards carry theirs.
+        const grades = await expertChecks.galleryGrades(s, config, [{ row: { id: got.row.id, latest: Number(got.doc.version) } }]);
+        res.set('Cache-Control', expertChecks.galleryCache(grades.state));
         // got.doc carries the version's own state (blueprints.get): a retired version says so, and
         // `openvibe-agent run bp_…@N` (openvibe-sdk/agents/local) refuses it a new run.
-        // The price is of the version this answer is (?version=, else the latest), as the Expert's page shows it.
-        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc), price: await priceWire(ctx, got.doc) });
+        // The price is of the version this answer is (?version=, else the latest), as the Expert's page shows it; so is the grade.
+        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc), grade: grades.of({ id: got.row.id, latest: Number(got.doc.version) }), grades: grades.state, price: await priceWire(ctx, got.doc) });
     });
 
     r.get('/blueprints', principal.requireCapability('actor.agent.manage'), personOnly, limits.reads('actor.agent.manage'), bpRoute(async (req, res) => {

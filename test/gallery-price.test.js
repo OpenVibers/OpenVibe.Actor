@@ -135,6 +135,55 @@ const cardHtml = (text, id) => {
             const two = (await t.get(`/api/v1/gallery/${ID}?version=2`)).json();
             assert.deepStrictEqual([two.blueprint.state, two.price && two.price.version, two.price && two.price.shown], ['published', 2, '$0.044']);
         });
+
+        await check('with grades on (#985) a card carries its version\'s grade and price together; an unread grade keeps 15 s and still prices', async () => {
+            const DEBT = 'bp_debt_planner';
+            const s = t.ctx.s;
+            const realNow = Date.now;
+            let shift = 61_000; // past the minute the earlier checks' list was kept
+            Date.now = () => realNow() + shift;
+            const many = s.db.many.bind(s.db);
+            let gradeFails = false;
+            s.db.many = async (sql, params) => {
+                if (gradeFails && /FROM expert_checks/.test(sql)) throw new Error('database gone');
+                return many(sql, params);
+            };
+            t.ctx.config.expert.grades = true;
+            try {
+                t.ctx.expertPrices = reader(exchange());
+                await s.db.query(`INSERT INTO expert_checks (blueprint_id, version, example, ask, good, answer, score, level, model, cost_usd)
+                    VALUES ($1, 1, 0, 'ask', 'good', 'An answer.', 4, 'Good', 'test', 0)`, [DEBT]);
+                const r = await t.get('/api/v1/gallery');
+                assert.strictEqual(r.json().grades, 'ok');
+                const card = r.json().experts.find((c) => c.id === DEBT);
+                assert.deepStrictEqual([card.version, card.grade && card.grade.version, card.grade && card.grade.mean, card.price && card.price.version], [1, 1, 4, 1], JSON.stringify(card));
+                assert.ok(card.price.shown, 'a dollar figure');
+                const one = (await t.get(`/api/v1/gallery/${DEBT}`)).json();
+                assert.deepStrictEqual([one.grades, one.grade && one.grade.mean, one.price && one.price.version], ['ok', 4, 1]);
+                const html = cardHtml((await t.get('/experts')).text, DEBT);
+                assert.match(html, /<span class="ex-card-grade">Checked on its examples: 4\.0 of 5<\/span>/);
+                assert.match(html, /<span class="ex-card-price">About \$[0-9.]+ a run/);
+
+                gradeFails = true;
+                shift += 61_000;
+                const miss = await t.get('/api/v1/gallery');
+                assert.strictEqual(miss.json().grades, 'unread');
+                const age = Number((/^public, max-age=(\d+)$/.exec(miss.headers.get('cache-control') || '') || [])[1]);
+                assert.ok(age >= 10 && age <= 15, `an unread list: what is left of 15 s, not a minute (${miss.headers.get('cache-control')})`);
+                const m = miss.json().experts.find((c) => c.id === DEBT);
+                assert.deepStrictEqual([m.grade, m.price && m.price.version], [null, 1], 'no grade read, the price still worked out');
+                // A price read later on the same kept list (Exchange now down) is worked out again, not kept.
+                const down = exchange();
+                down.fail(true);
+                t.ctx.expertPrices = reader(down);
+                shift += 1_000;
+                assert.ok((await t.get('/api/v1/gallery')).json().experts.every((c) => c.price === null));
+            } finally {
+                Date.now = realNow;
+                s.db.many = many;
+                t.ctx.config.expert.grades = false;
+            }
+        });
     } finally {
         await t.close();
     }
