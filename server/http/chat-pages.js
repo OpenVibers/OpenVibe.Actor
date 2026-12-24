@@ -23,6 +23,9 @@ const { html, raw, esc } = require('../render/html');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const approvals = require('../agents/approvals');
+const spend = require('../agents/spend');
+const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
 const { MODES } = require('../agents/router');
@@ -61,6 +64,13 @@ const MODE_LABEL = { cheapest: 'Cheapest', balanced: 'Balanced', best: 'Best', f
 const LIVE_TEXT = { queued: 'Starting', running: 'Working', verifying: 'Checking the answer' };
 // The Now strip is what is running (a queued task is not yet; it has no steps).
 const NOW_STATES = ['running', 'verifying'];
+const LIVE_CAP = 20;   // rows the Now strip lists; the rest is counted exactly ("+N more running")
+// What a strip row says instead of a one-tap Approve (the detail page's own cautions, agent-pages.js CAUTION).
+const REVIEW_FIRST = {
+    delete: 'This deletes something.',
+    password: 'This types a password or a secret.',
+    new_recipient: 'This sends to someone your agent has not written to before.',
+};
 // Composer v2's mode chip: the same modes as the router, in the owner's words (11-12: "Fast/Balanced/Best").
 const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'Best'], ['cheapest', 'Cheapest'], ['private', 'Private']];
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
@@ -429,7 +439,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
      * this person, with the last thing it did, what it has cost and Stop. Hidden when nothing runs; js/chat.js refreshes it from
      * GET /chat/now while a turn is open.
      */
-    function nowStrip(live) {
+    function nowStrip(live, total = live.length) {   // total null: the exact count could not be read
         if (!live.length) return html`<section class="ct-now" data-ct-now hidden></section>`;
         // What the run has cost so far of its own budget (plan 247), as the task page's head says it. A row from before
         // the run was first metered has no cost yet: it has spent nothing.
@@ -443,14 +453,91 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
-<ul class="ct-now-list">${live.map(({ row, event }) => html`<li class="ct-now-item">
+<ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
 <span class="ct-now-step">${stepOf(row, event)}</span>
 ${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
-</li>`)}</ul></section>`;
+</li>`)}${total == null ? (live.length >= LIVE_CAP ? html`<li class="ct-now-more">More may be running</li>` : '') : (total > live.length ? html`<li class="ct-now-more">+${String(total - live.length)} more running</li>` : '')}</ul></section>`;
+    }
+
+    /**
+     * What waits for the person while they chat (plan item 82, W9 — the panel the old Console's Waiting card
+     * folded away with it): pending approvals and pending agent suggestions, exact counts (pendingCount /
+     * pendingProposalCount, never a capped list's length), the newest few of each, and one-tap
+     * Approve/Decline on approvals (the same POST /me/approvals/:id the inbox page uses). Hidden when
+     * nothing waits. Machine approvals stay on the machine/Bot (the console said so too) — linking there
+     * is the cross-service remainder, still open.
+     */
+    async function waitingFor(requester) {
+        // A failed read is not an empty queue: it throws, and the callers say "could not load" (the page) or
+        // answer 503 (the fragment, so the open page keeps the strip it has) instead of hiding what waits.
+        const [nApprovals, asked, nProposals, props] = await Promise.all([
+            approvals.pendingCount(s, requester),
+            approvals.list(s, requester),
+            personal.pendingProposalCount(s, requester),
+            personal.pendingProposals(s, requester, 4),
+        ]);
+        const approvalRows = asked.filter((a) => a.state === 'pending').slice(0, 4);
+        // A tip row carries what paying it takes from the agent's weekly allowance (the detail page shows the
+        // same), so the strip can say the amount, the recipient and what is left before anyone taps Pay.
+        for (const a of approvalRows) {
+            try { a._payload = typeof a.payload === 'string' ? JSON.parse(a.payload || '{}') : (a.payload || {}); } catch { a._payload = {}; }
+            if (a.kind === 'money' && a._payload?.spend === 'tip' && a.agent_id) {
+                a._allowance = await spend.check(s, { owner: requester, agentId: a.agent_id, amount: a._payload.amount }).catch(() => null);
+            }
+        }
+        return { nApprovals, nProposals, approvalRows, proposalRows: props };
+    }
+    /**
+     * One approval's strip row, with the controls its kind can actually honour (the detail page's rules):
+     * device.camera/location are answered only with a photo or a location, never a bare Approve (422);
+     * a tip names its amount, recipient and remaining allowance and its button says Pay; any other money
+     * step approves for a retry and pays nothing here; ordinary steps keep one-tap Approve/Decline.
+     */
+    function waitingApprovalItem(a) {
+        const link = html`<a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a>`;
+        const form = (inner) => html`<form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts">${inner}</form>`;
+        const decline = html`<button type="submit" name="decision" value="decline">Decline</button>`;
+        if (a.kind === 'device.camera' || a.kind === 'device.location') {
+            const answer = a.kind === 'device.camera' ? 'Answer with a photo' : 'Share location';
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta">${answer}</span>${form(decline)}</li>`;
+        }
+        if (a.kind === 'money' && a._payload && a._payload?.spend === 'tip') {
+            const amount = Number(a._payload.amount);
+            const amountKnown = Number.isInteger(amount) && amount > 0;
+            const to = clip(a._payload.to_label || a._payload.to || '', 60);
+            const recipientKnown = typeof a._payload.to === 'string' && Boolean(a._payload.to.trim());
+            const allowance = a._allowance;
+            const pay = amountKnown && recipientKnown && allowance?.ok;
+            const details = amountKnown && recipientKnown ? html`<span>Pay ${String(amount)} Vibes to ${to}</span>` : html`<span>Tip details are unavailable.</span>`;
+            const left = allowance
+                ? html`<span>${String(allowance.left)} of ${String(allowance.weekly)} Vibes left this week</span>${amountKnown && recipientKnown && !allowance.ok ? html`<span>Not enough allowance to pay this tip.</span>` : ''}`
+                : html`<span>Allowance unavailable. Pay is not available.</span>`;
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-tip">${details}${left}</span>${form(html`${pay ? html`<button type="submit" name="decision" value="approve">Pay</button>` : ''}${decline}`)}</li>`;
+        }
+        // A step the detail page cautions about (a deletion, a password, a new recipient) or a mail reply whose exact
+        // words only that page shows is never approved from a clipped summary: the strip says so and offers Decline.
+        const caution = a.kind === 'money' ? [] : approvals.floorOf(a).map((c) => REVIEW_FIRST[c]).filter(Boolean);
+        if (a.kind === 'send' && a.fabric_reply_key) caution.push('This sends a reply.');
+        if (caution.length) {
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-review">${caution.join(' ')} Open it to read the whole request before you approve.</span>${form(decline)}</li>`;
+        }
+        const label = a.kind === 'money' ? 'Approve for a retry' : 'Approve';
+        return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
+    }
+    function waitingStrip(w) {
+        if (w.failed) return html`<section class="ct-waiting" data-ct-queue><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you</h2><p class="ct-waiting-meta" role="status">What is waiting could not be loaded. Reload to try again; your approvals are in <a href="/me/approvals">Approvals</a>.</p></section>`;
+        const total = w.nApprovals + w.nProposals;
+        if (!total) return html`<section class="ct-waiting" data-ct-queue hidden></section>`;
+        const parts = [];
+        if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
+        if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
+        return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
+<ul class="ct-waiting-list">${w.approvalRows.map(waitingApprovalItem)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item" data-ct-panel-row="${p.id}"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
+${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
 
     function answerBlock(row, t) {
@@ -835,7 +922,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
 
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
     async function liveFor(requester) {
-        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT 20', [requester, NOW_STATES]);
+        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT $3', [requester, NOW_STATES, LIVE_CAP]);
         const events = await Promise.all(rows.map((row) => store.lastEvent(s, row.id).catch(() => null)));
         return rows.map((row, i) => ({ row, event: events[i] }));
     }
@@ -846,11 +933,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      */
     async function render(req, res, { row = null, problem = null, text = '', status = 200, shared = false } = {}) {
         const requester = requesterOf(req);
-        const [chats, turns, today, live] = await Promise.all([
+        const [chats, turns, today, live, nLive, waiting] = await Promise.all([
             shared ? Promise.resolve([]) : chatsFor(requester),
             row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
+            shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => null),
+            shared ? Promise.resolve(null) : waitingFor(requester).catch(() => ({ failed: true })),
         ]);
         const first = turns[0] || null;
         const lastTurn = turns[turns.length - 1] || null;
@@ -870,12 +959,12 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // v2 draws the box (ov-composer.js, 4.215.0).
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
-            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : []), ...(shared && first && row ? ['js/ask-keep-draft.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
+            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', ...(!shared ? ['js/chat-panels.js'] : []), 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : []), ...(shared && first && row ? ['js/ask-keep-draft.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
-                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live))),
+                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(html`<div class="ct-panels" data-ct-panels tabindex="0" role="region" aria-label="Current work and approvals">${nowStrip(live, nLive)}${waitingStrip(waiting || { nApprovals: 0, nProposals: 0 })}</div>`)),
                 turns: turnHtmls.map(String),
                 empty: first ? '' : String(html`<div class="ct-hello"><span class="ct-hello-mark" aria-hidden="true"></span><h2>What should Actor do?</h2><p>It browses, clicks and types for you. Watch it work, steer it, or go do something else.</p>
 <ul class="ct-suggest">${STARTERS.slice(0, 4).map(([icon, k, v]) => html`<li><button type="button" class="ct-suggest-chip" data-ovt-starter="${v}">${raw(glyphs.svg(icon, { size: 16 }))}<span>${k}</span></button></li>`)}</ul></div>`),
@@ -1057,11 +1146,24 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
         return res.redirect(303, '/chat/settings?saved=run-policy#ct-set-asks');
     });
 
+    // The "Waiting for you" strip, refreshed in place by js/chat.js (and by the messenger after it mounts)
+    // whenever new asks may have landed. Owner only; hidden-empty when nothing waits.
+    r.get('/chat/waiting', async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (!signedIn(req)) return res.status(401).type('text/html').send('');
+        // 503, not an empty strip, when the queue cannot be read: the page keeps what it shows (js/chat-panels.js).
+        const waiting = await waitingFor(requesterOf(req)).catch(() => null);
+        if (!waiting) return res.status(503).type('text/html').send('');
+        return res.type('text/html').send(String(waitingStrip(waiting)));
+    });
+
     // The "Now" strip, refreshed in place by js/chat.js while a turn is open. Its owner only; empty when nothing runs.
     r.get('/chat/now', async (req, res) => {
         res.set('Cache-Control', 'private, no-store');
         if (!signedIn(req)) return res.status(401).type('text/html').send('');
-        return res.type('text/html').send(String(nowStrip(await liveFor(requesterOf(req)))));
+        const live = await liveFor(requesterOf(req));
+        const total = await store.liveCount(s, requesterOf(req), NOW_STATES).catch(() => null);
+        return res.type('text/html').send(String(nowStrip(live, total)));
     });
 
     r.get('/chat/model', async (req, res) => {
