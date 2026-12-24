@@ -42,6 +42,19 @@ function createPageData(ctx, day) {
         if (a.computer.kind !== 'openvibe') return { sites: [] };
         return computers.profileSites(owner.slice(5), a.id, site);
     }
+    /**
+     * Who can open the running task, as the sharing system has it now, and its question as the Share sheet titles it.
+     * The run starts as the person's default for new runs (createTask), which may be People, Link or Everyone, and the
+     * sheet can change it at any time: the page reads it on every render. A lookup that failed, and a run not yet
+     * registered (the row lands just after the run starts), give audience null, so the page makes no claim at all.
+     */
+    async function runShare(taskId) {
+        const sharing = ctx.sharing;
+        if (!sharing) return { audience: null, title: null };
+        const audience = await Promise.resolve().then(() => sharing.audienceOf(taskId)).catch(() => null);
+        const about = await Promise.resolve().then(() => sharing.describe(sharing.refOf(taskId))).catch(() => null);
+        return { audience: sharing.AUDIENCES.includes(audience) ? audience : null, title: (about && about.title) || null };
+    }
     // The plan of the task your Actor works on now: the loop's newest plan event (server/runtime/loop.js planText), read
     // back as the task page reads it. Only the owner's own task; a plan with no steps is no plan.
     async function activePlan(owner, taskId) {
@@ -73,7 +86,7 @@ function createPageData(ctx, day) {
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
         return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner).catch(() => null),
             review: await day.review(owner),
-            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, plan: await activePlan(owner, a.active_task),
+            model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, run_share: a.active_task ? await runShare(a.active_task) : null, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
     async function doNow(owner, id) {
