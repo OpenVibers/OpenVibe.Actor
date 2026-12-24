@@ -99,6 +99,7 @@ html[data-ov-motion=off] .ay-bar{transition:none}
 /* Task 168 (12-17): the section rail wraps at every width, so Computer is never clipped in a scroll rail (#1920/#512). */
 .ay-journal--earlier li{display:block}
 .ay-journal--earlier time{white-space:normal}
+.ay-limits{margin-bottom:18px}.ay-limits h3{margin-top:0}.ay-limits .ay-form-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr));align-items:end}
 /* Plan 55: an error stands by what failed (kit's .ovk-msg, tone error). In the status bar it hangs under the bar, on the
    card's own colour so the page under it does not show through, and stays with the bar while it is on screen. */
 .ay-page .ay-msg{margin:8px 0 0}
