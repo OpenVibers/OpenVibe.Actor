@@ -661,6 +661,62 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }] } });
     });
 
+    await check('plan 380: a sub-agent stopped after a refused call still shows the box on the stopped turn', async () => {
+        // Main's plan 126 writes a stopped sub-agent's record on the way out; the refusal mark rides on that record too.
+        const store = require('../server/tasks/store');
+        const { createLoop } = require('../server/runtime/loop');
+        const configLib = require('../server/config');
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 1 }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        await s.db.query('DELETE FROM actor_person_connector_settings WHERE requester = $1', [kimReq]);
+        const switches = await connectors.load(s, { requester: kimReq });
+        assert.strictEqual((await switches.take('openvibe')).ok, true);
+        const ac = new AbortController();
+        const stop = () => Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        let parentCalls = 0;
+        let childCalls = 0;
+        const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
+        const models = {
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+            async chat(req) {
+                if (ac.signal.aborted) throw stop();
+                const sys = String((req.messages[0] || {}).content || '');
+                if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
+                if (/You plan one task/.test(sys)) return say(JSON.stringify({ assumptions: [], steps: [{ goal: 'Look it up' }] }));
+                if (/You are a sub-agent/.test(sys)) {
+                    if (childCalls++ === 0) return say('', [{ id: 'k1', type: 'function', function: { name: 'weather_now', arguments: JSON.stringify({ place: 'Berlin' }) } }]);
+                    // The person stops the task while the sub-agent thinks about its next step.
+                    ac.abort();
+                    throw stop();
+                }
+                return parentCalls++ === 0 ? say('', [{ id: 'p1', type: 'function', function: { name: 'delegate', arguments: JSON.stringify({ goal: 'The weather in Berlin' }) } }]) : say('I could not look it up today.');
+            },
+        };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' }), models, registry, log: { warn() {}, log() {} } });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: kimReq, task: 'What is the weather in Berlin?', mode: 'best', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const thrown = await loop.run({
+            task: 'What is the weather in Berlin?', requester: kimReq, taskId: id, mode: 'best', signal: ac.signal,
+            emit: async (e) => store.appendEvent(s, id, { kind: 'output', ...e }), meter: async () => {}, budgetLeft: () => 1,
+            connectorSwitches: switches,
+        }).then(() => null, (err) => err);
+        assert.ok(thrown, 'the stop ends the run');
+        assert.strictEqual(childCalls, 2, 'the sub-agent was stopped on its second step');
+        await store.updateTask(s, id, { state: 'cancelled', finished_at: s.iso() });
+        const delegated = (await store.eventsDetailed(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result');
+        assert.ok(delegated, 'the stopped sub-agent\'s record is written');
+        assert.match(String(delegated.text), /stopped before it finished/);
+        assert.deepStrictEqual(delegated.refused_connector, ['openvibe'], 'the refusal is marked on the stopped record');
+        assert.ok(!('refused_connector' in (await store.eventsAfter(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result')), 'the mark is not on the wire');
+        const box = ((await t.get(`/chat/turn/${id}`, { as: kim })).text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+        assert.match(box, /Not used in this turn: OpenVibe search\./);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 1 left<\/span>/);
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }] } });
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
