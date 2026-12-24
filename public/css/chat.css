@@ -333,6 +333,13 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-viewer-note { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .ct-viewer-note input { flex: 1 1 180px; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: #0b1220; color: inherit; font: inherit; }
 .ct-viewer[data-control="0"] .ct-viewer-note { display: none; }
+/* Reopen (undo close): a closed desk view comes back, in the same hands, from this bar above the app bar. */
+.ct-reopen { position: fixed; z-index: 59; left: 12px; right: 12px; bottom: calc(var(--ovnav-appbar-h, 0px) + 12px + env(safe-area-inset-bottom, 0px)); display: flex; align-items: center; gap: 8px; max-width: 480px; margin: 0 auto; padding: 6px 6px 6px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-card); color: var(--text-primary); }
+.ct-reopen[hidden] { display: none; }
+.ct-reopen p { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+.ct-reopen button { flex: none; min-height: 44px; min-width: 44px; padding: 0 16px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 700; cursor: pointer; }
+.ct-reopen button[hidden] { display: none; }
+.ct-reopen .ct-reopen-x { padding: 0; background: transparent; color: var(--text-secondary); font-size: 20px; font-weight: 400; }
 @media (min-width: 900px) {
   .ct-viewer { grid-template-columns: minmax(0, 1.6fr) minmax(280px, .8fr); grid-template-rows: minmax(0, 1fr) auto; }
   .ct-viewer-stage { grid-column: 1; grid-row: 1 / span 2; }
@@ -414,3 +421,7 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 
 /* Task 168 (12-17): a failed turn's Try again and Details must not sit under the sticky composer at 360x844 (#1919/#732). */
 .ovt-main:has(.ovt-turn:last-child .ovt-card.is-bad) > .ovt-dock, .ovt-main:has(.ovt-turn:last-child .ct-ways) > .ovt-dock { position: static; }
+
+/* A chat shared with you: the note and its one Ask your agent chip (plan item 122), wrapping on a phone. */
+.ct-shared-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 16px; color: var(--text-muted, #7386a3); font-size: 14px; }
+.ct-shared-note > p { margin: 0; min-width: 0; }

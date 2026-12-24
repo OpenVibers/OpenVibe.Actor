@@ -37,6 +37,22 @@
   step still has 10 s. `test/chat-canvas-scroll-chrome.test.js` met the same cold start on its first `/chat` (its events
   request came 15 to 17 s in, against 8.5 s): page loads and that first events response have 30 s, each step 8.5 s.
 
+## Unreleased — reopen a closed desk view (plan 129, undo close)
+
+- **Reopen:** closing the desk viewer (Close or Escape) never closed the desk, but it left no way back to it, and a
+  person who closed it while driving left Actor waiting with nothing on screen to say so. Now a small bar offers
+  **Reopen**, which brings the same desk back in the same hands: still driving (without a second take-over step on the
+  task) or watching. Closed while driving, the bar says Actor waits and stays until used; closed while watching, it
+  goes after 10 seconds. Stop offers nothing to reopen, and a desk that ended meanwhile says so.
+- **Reopen follows what Actor confirms:** a take-over or hand-back that answers after the view was closed changes the
+  offer, never a view opened since; Stop's late answer closes only its own view. Reopen asks Actor first: the very desk
+  that was closed, still the person's, or it says the desk ended or was replaced. Private typing in a lesson stays on
+  across close and Reopen.
+- **Reopen holds when Actor is slow, fails or the page changes:** a pressed Reopen is no longer dropped by the watching
+  offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
+  and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
+  the desk Actor still lists instead of saying the task ended.
+
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
 - **Work log retries:** `POST /api/v1/me/actor/worklog` takes an idempotency key (the `Idempotency-Key` header or
