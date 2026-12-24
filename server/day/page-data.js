@@ -1,7 +1,31 @@
 'use strict';
 const tasks = require('../tasks/store');
 const taskEvents = require('../../public/js/task-events');
-const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status }); };
+const fail = (text, status = 422, code) => { throw Object.assign(new Error(text), { status, ...(code ? { code } : {}) }); };
+// A limit in the units it was saved in: $0.016 stays $0.016 (cents when it has none finer).
+const exactUsd = (n) => { const v = Number(n || 0), cents = v.toFixed(2); return '$' + (Number(cents) === v ? cents : String(v)); };
+// Why "Do it now" cannot start today, from the first daily limit that stops it.
+function limitReason(caps, left) {
+    if (left.stop === 'usd') return caps.usd <= 0 ? 'Its money limit is $0 a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s money limit is reached (' + exactUsd(caps.usd) + '). Raise it under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'minutes') return caps.minutes <= 0 ? 'Its time limit is 0 minutes a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s time limit is reached (' + caps.minutes + ' minutes). Raise it under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'runs') return caps.runs === 0 ? 'Its limit is 0 assignments a day, so it cannot start. Raise it under Daily limits.'
+        : 'Today’s assignments are used (' + left.runs + ' of ' + caps.runs + '). Raise the limit under Daily limits, or it starts again after midnight UTC.';
+    if (left.stop === 'balance') return 'Your account’s spending for today is used, down to the balance it keeps. It can start again after midnight UTC.';
+    return null;
+}
+// What a goal queued with "Do it now" while the Actor works waits for: the assignment in hand, then each goal asked for
+// before it, in the order it takes them.
+function queuedNotice(ahead) {
+    const tail = ', if today’s limits still leave room.';
+    if (!ahead.length) return 'Queued: it starts this goal when the assignment it is on now finishes' + tail;
+    if (ahead.length === 1) {
+        const text = String(ahead[0].text || ''), name = text.length > 60 ? text.slice(0, 59).trimEnd() + '…' : text;
+        return 'Queued: after the assignment it is on now, it takes “' + name + '”, which you asked for first, then this goal' + tail;
+    }
+    return 'Queued: after the assignment it is on now, it takes the ' + ahead.length + ' goals you asked for first, then this goal' + tail;
+}
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
     async function session(owner) {
@@ -85,14 +109,61 @@ function createPageData(ctx, day) {
             model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, run_share: a.active_task ? await runShare(a.active_task) : null, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
     }
-    async function doNow(owner, id) {
+    // One person's "Do it now" presses are taken one at a time (two tabs, a double click), so each reply's place in the
+    // queue is read after the asks before it were written.
+    const asking = new Map();
+    function doNow(owner, id) {
+        const turn = (asking.get(owner) || Promise.resolve()).then(() => askNow(owner, id));
+        const tail = turn.then(() => {}, () => {});
+        asking.set(owner, tail);
+        tail.then(() => { if (asking.get(owner) === tail) asking.delete(owner); });
+        return turn;
+    }
+    async function askNow(owner, id) {
         const a = await day.ensure(owner);
         if (!a.enabled) fail('Resume your Actor first.', 409);
-        const goal = id ? (await day.goals(owner)).find(g => g.id === id) : (await day.goals(owner)).find(g => g.enabled);
+        // No goal named: the one the page shows as Next (the order pick takes them in).
+        const goal = id ? (await day.goals(owner)).find(g => g.id === id) : day.queue(await day.goals(owner)).find(g => g.enabled);
         if (!goal || !goal.enabled) fail('Choose an enabled goal.');
-        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, s.iso()]);
-        await s.db.query('UPDATE actors SET next_due_at=$2 WHERE id=$1', [a.id, s.iso()]);
-        await day.tick(); return day.now(owner);
+        // A limit that is used up, or set to zero, is said plainly and nothing is queued: "Do it now" never waits silently
+        // for midnight UTC to spend again.
+        // The run it is on now counts by what it used: its unused reservation comes back when it ends.
+        const left = await day.room(a, a.active_task);
+        const reason = left.stop && limitReason(a.caps, left);
+        if (reason) fail(reason, 409, 'actor.day.limit_reached');
+        const spent = await day.usage(a.id, goal.id, a.active_task);
+        if (goal.budget.usd - spent.usd <= 0.000001 || goal.budget.minutes - spent.minutes < 1 / 6) fail(goal.budget.usd <= 0 || goal.budget.minutes <= 0
+            ? 'This goal’s daily budget is zero, so it cannot start. Raise its budget first.'
+            : 'This goal’s budget for today is used. Raise its budget, or it can work on it again after midnight UTC.', 409, 'actor.day.limit_reached');
+        const busy = a.active_task;
+        // Its next_due_at is the time of the ask, after every goal asked for before it (a millisecond on when they share
+        // one), so pick's order is the order they were asked in, never the order of their ids. A goal already asked for
+        // keeps its place: pressing "Do it now" on the Next goal never puts it behind the ones asked for after it. Only
+        // the enabled queue counts, so a goal switched off never lends a later ask its own due time.
+        if (!goal.do_now) {
+            const last = (await day.goals(owner)).filter((g) => g.enabled && g.do_now && g.id !== goal.id).reduce((n, g) => Math.max(n, Date.parse(g.next_due_at) + 1), 0);
+            await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, new Date(Math.max(s.now(), last)).toISOString()]);
+        }
+        // This person's Actor starts here and now; the answer is what happened, never a guess about the next check.
+        const out = await day.startNow(owner);
+        const after = await day.now(owner);
+        const current = after.active_task ? await day.run(after.active_task) : null;
+        const started = Boolean(current && after.active_task !== busy && current.goal_id === goal.id);
+        if (started) return { ...after, do_now: { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' } };
+        // Busy with another assignment: it is queued behind the goals asked for before it (pick's order), limits permitting.
+        // Only the first in that queue is told it starts when the current assignment finishes.
+        if (after.active_task) {
+            const asked = day.queue(await day.goals(owner)).filter((g) => g.enabled && g.do_now);
+            const ahead = asked.slice(0, Math.max(0, asked.findIndex((g) => g.id === goal.id)));
+            return { ...after, do_now: { goal: goal.id, started: false, ahead: ahead.map((g) => g.id), notice: queuedNotice(ahead) } };
+        }
+        // Idle and it did not start: this press leaves nothing queued (a goal asked for before keeps the place it had),
+        // and the reason is said.
+        await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=$3 WHERE id=$1', [goal.id, goal.next_due_at, Boolean(goal.do_now)]);
+        const fresh = await day.get(owner);
+        const limit = fresh.enabled && limitReason(fresh.caps, await day.room(fresh));
+        if (limit) fail(limit, 409, 'actor.day.limit_reached');
+        fail('It could not start this goal now' + (out.detail ? ': ' + String(out.detail).replace(/\.?$/, '.') : '.') + (goal.do_now ? ' It keeps its place in the queue; try again in a moment.' : ' Nothing is queued; try again in a moment.'), 409, 'actor.day.not_started');
     }
     async function earn(owner, body) {
         const a = await day.ensure(owner);
