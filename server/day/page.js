@@ -32,8 +32,8 @@ function planCard(plan) {
 const input = (name, label, attrs = '') => '<label>' + e(label) + '<input name="' + name + '" ' + attrs + '></label>';
 function render(data, viewer = {}) {
     const { actor: a, goals = [], journal = [], messages = [], queue = [], queue_total: queueTotal = queue.length, earnings = [], weekly = [], models = [], session_id: session, model_switch_enabled: modelSwitch = false, active_run: activeRun = null, plan = null } = data;
-    const asks = a.asks || [], now = a.now || {};
-    const state = asks.length ? 'Waiting for you' : !a.enabled ? 'Paused' : a.status === 'working' ? 'Working' : 'Resting';
+    const asks = a.asks || [], now = a.now || {}, stop = now.limit_stop || null, caps = now.caps_today || a.caps;
+    const state = asks.length || stop ? 'Waiting for you' : !a.enabled ? 'Paused' : a.status === 'working' ? 'Working' : 'Resting';
     const today = data.today || new Date().toISOString().slice(0, 10);
     const pc = a.computer.kind === 'openvibe' ? 'OpenVibe computer' : a.computer.kind === 'link' ? 'On your Link computer' : 'No computer';
     // Friendly labels for the saved Brain: the person's own key names and either Link label stay human, never
@@ -53,7 +53,7 @@ function render(data, viewer = {}) {
     const stateLine = (state === 'Working' ? pulse : '<span class="ay-dot" aria-hidden="true"></span>') + '<span>' + state + (asks.length > 1 ? ' · ' + asks.length + ' asks' : '') + (state === 'Resting' && now.next ? ' until ' + time(now.next.at) : '') + '</span>';
     const head = '<header id="ay-header" class="ay-bar" data-state="' + stateKey + '"><span class="ay-avatar">' + avatar + '</span>'
         + '<div class="ay-id"><button type="button" class="ay-name-button" data-rename title="Rename your Actor">' + e(a.name) + '</button><span class="ay-state" data-state="' + state + '">' + stateLine + '</span></div>'
-        + '<a class="ay-bar-spend" href="#ay-money" data-jump="ay-money" title="Today’s spending, of your daily cap"><strong>' + money(now.cost_today) + '</strong><small>of ' + capMoney(a.caps.usd) + '</small></a>'
+        + '<a class="ay-bar-spend" href="#ay-money" data-jump="ay-money" title="Today’s spending, of your daily cap"><strong>' + money(now.cost_today) + '</strong><small>of ' + capMoney(caps.usd) + '</small></a>'
         + '<button type="button" class="ay-bar-btn' + (a.enabled ? '' : ' is-go') + '" data-action="' + (a.enabled ? 'pause' : 'resume') + '" aria-label="' + (a.enabled ? 'Pause your Actor' : 'Resume your Actor') + '" title="' + (a.enabled ? 'Pause' : 'Resume') + '">' + kit.icon(a.enabled ? 'pause' : 'play') + '<span>' + (a.enabled ? 'Pause' : 'Resume') + '</span></button>'
         + '<details class="ay-more"><summary class="ay-bar-btn ay-bar-btn--icon" aria-label="More: its model and its computer" title="More">' + kit.icon('more') + '</summary><div class="ay-more-pop">'
         + '<button type="button" class="ay-more-item" data-ovk-sheet="#ay-brain">' + kit.icon('spark') + '<span><b>Model</b><small>' + e(model) + '</small></span></button>'
@@ -61,7 +61,7 @@ function render(data, viewer = {}) {
         + '</div></details></header>';
     const screen = session ? '<div class="ay-screen" data-session="' + e(session) + '"><img id="ay-screen" src="/api/v1/me/actor/computer/still" alt="Your Actor’s live computer screen" tabindex="0"><div class="ay-screen-note" role="status"></div></div><div class="ay-actions">' + button('Take over', 'data-take') + button('Watch full screen', 'data-fullscreen') + '<button type="button" class="ovk-btn" data-back hidden>Hand back</button></div><form id="ay-type" hidden>' + input('text','Type on its screen','autocomplete="off" type="password" maxlength="8000"') + '<button class="ovk-btn">Type</button>' + button('Enter','data-key="Return"') + button('Tab','data-key="Tab"') + button('Backspace','data-key="BackSpace"') + '</form>' : '';
     const next = now.next ? '<p class="ay-next">Next: ' + e(now.next.text) + ' · ' + time(now.next.at) + '</p>' : '<p class="ay-next">' + (goals.length ? 'No goal is due right now.' : 'Give it a goal and it starts working.') + '</p>';
-    const spend = '<div class="ay-spend"><span>Today <strong>' + money(now.cost_today) + '</strong> of ' + capMoney(a.caps.usd) + '</span><progress value="' + Math.min(Number(now.cost_today || 0), a.caps.usd) + '" max="' + (a.caps.usd || 1) + '" aria-label="Today’s spending"></progress></div>';
+    const spend = '<div class="ay-spend"><span>Today <strong>' + money(now.cost_today) + '</strong> of ' + capMoney(caps.usd) + '</span><progress value="' + Math.min(Number(now.cost_today || 0), caps.usd) + '" max="' + (caps.usd || 1) + '" aria-label="Today’s spending"></progress></div>';
     const rawRunBrain = activeRun?.model_override || activeRun?.brain || a.brain;
     const runBrain = rawRunBrain === 'own:node' ? 'own:link' : rawRunBrain;
     const runOption = (id,label) => '<option value="'+e(id)+'" '+(runBrain===id?'selected':'')+'>'+e(label)+'</option>';
@@ -94,8 +94,15 @@ function render(data, viewer = {}) {
         // What the card is about: the state and the assignment in hand. you.js keeps a card showing an error only while
         // this is unchanged, so a refusal of "Do it now" goes once another tab or the scheduler has it working.
         ' data-ay-state="' + e(stateKey + ':' + (a.active_task || '')) + '"');
-    // Each Ask carries its id (data-ask), so the page's refresh puts focus back only on the same Ask's control (you.js keyOf).
-    const asksHtml = asks.length ? card('ay-asks','Asks <span class="ovk-badge">' + asks.length + '</span>', asks.map(q => '<article class="ay-ask" data-ask="' + e(q.id) + '"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
+    // Plan item 250: today's own limit stopped it. The Ask names that limit and raises only it, only for today.
+    const limitWord = { usd: ['money', capMoney], minutes: ['minutes', n => Number(n) + ' min'] };
+    const stopHtml = stop && limitWord[stop.limit] ? '<article class="ay-ask" data-limit-ask="' + e(stop.limit) + '"><h3>Today’s ' + limitWord[stop.limit][0] + ' limit stopped your Actor.</h3>'
+        + '<p class="ay-muted">It used ' + e(limitWord[stop.limit][1](stop.used)) + ' of ' + e(limitWord[stop.limit][1](stop.cap)) + ' today. Your saved limit stays the same; tomorrow starts fresh.</p><div class="ay-actions">'
+        + button('Raise to ' + limitWord[stop.limit][1](stop.to) + ' for today', 'data-limit="' + e(stop.limit) + '" data-limit-day="' + e(stop.day) + '" data-limit-to="' + e(stop.to) + '" data-limit-actor="' + e(a.id) + '"', true)
+        + button('Not now', 'data-limit="' + e(stop.limit) + '" data-limit-day="' + e(stop.day) + '" data-limit-actor="' + e(a.id) + '" data-limit-not-now') + '</div></article>' : '';
+    const count = asks.length + (stopHtml ? 1 : 0);
+    // Each Ask carries its id (data-ask), the limit Ask its limit (data-limit-ask), so the page's refresh puts focus back only on the same Ask's control (you.js keyOf).
+    const asksHtml = count ? card('ay-asks','Asks <span class="ovk-badge">' + count + '</span>', stopHtml + asks.map(q => '<article class="ay-ask" data-ask="' + e(q.id) + '"><h3>' + e(q.text) + '</h3>' + (q.evidence?.text ? '<blockquote>' + e(q.evidence.text) + '</blockquote>' : '') + '<div class="ay-actions">' + q.options.map(o => q.kind === 'sign_in' && o !== 'Done' ? button('Sign in on its screen','data-sign-in',true) : button(o,'data-answer="' + e(q.id) + '" data-text="' + e(o) + '"',true)).join('') + button('Not now','data-decline="' + e(q.id) + '"') + '</div>' + (q.kind === 'answer_question' ? '<form data-answer-form="' + e(q.id) + '">' + input('text','Your answer','required maxlength="4000"') + '<button class="ovk-btn">Answer</button></form>' : '') + '</article>').join('')) : '<div id="ay-asks" hidden></div>';
     // The composer is docked at the bottom of the screen, above the app's bar: it was a card half way down the page, and
     // its note was drawn over the page under it. What the person said, and what came back, is a section of its own.
     const tellWord = state === 'Waiting for you' ? 'Answer, or tell it something…' : state === 'Working' ? 'Steer it: say what to change…' : 'Tell your Actor something…';
@@ -141,13 +148,17 @@ function render(data, viewer = {}) {
     // or refused by the browser), and only the fields you change are sent (you.js), so two open tabs keep each other's
     // edits. The page's refresh replaces #ay-limits-status (today's use) and leaves an unsaved draft in the fields.
     // Minutes are active minutes, live while a run works (day.now), shown to a tenth and never rounded up past the limit.
-    const caps = a.caps || {}, runsToday = Number(now.runs_today || 0), minutesToday = Math.floor(Number(now.minutes_today || 0) * 10) / 10;
+    // The line of today's use reads today's limits (caps, plan 250: with a raise for today in them); the fields are the
+    // saved limits, which a raise never changes.
+    const saved = a.caps || {}, raised = caps.usd !== saved.usd || caps.minutes !== saved.minutes;
+    const runsToday = Number(now.runs_today || 0), minutesToday = Math.floor(Number(now.minutes_today || 0) * 10) / 10;
     const limitsHtml = '<form id="ay-limits" class="ay-limits"><h3>Daily limits</h3><div id="ay-limits-status"><p class="ay-muted">Today: ' + money(now.cost_today) + ' of ' + capMoney(caps.usd)
         + ' · ' + minutesToday + ' of ' + Number(caps.minutes || 0) + ' minutes · ' + runsToday + (caps.runs != null ? ' of ' + caps.runs : '') + (runsToday === 1 && caps.runs == null ? ' assignment' : ' assignments') + '. It stops for the day at the first limit it reaches.</p>'
+        + (raised ? '<p class="ay-muted">Raised for today only. The saved limits below hold again tomorrow.</p>' : '')
         + (a.active_task ? '<p class="ay-muted">Pause it to change limits while it works.</p>' : '') + '</div><div class="ay-form-grid">'
-        + input('usd', 'Money a day (USD)', 'type="number" min="0" max="1000" step="any" required inputmode="decimal" value="' + e(String(Number(caps.usd || 0))) + '"')
-        + input('minutes', 'Minutes of work a day', 'type="number" min="0" max="1440" step="any" required inputmode="decimal" value="' + e(String(caps.minutes ?? '')) + '"')
-        + input('runs', 'Assignments a day', 'type="number" min="0" max="500" step="1" inputmode="numeric" placeholder="No limit" value="' + e(caps.runs == null ? '' : String(caps.runs)) + '"')
+        + input('usd', 'Money a day (USD)', 'type="number" min="0" max="1000" step="any" required inputmode="decimal" value="' + e(String(Number(saved.usd || 0))) + '"')
+        + input('minutes', 'Minutes of work a day', 'type="number" min="0" max="1440" step="any" required inputmode="decimal" value="' + e(String(saved.minutes ?? '')) + '"')
+        + input('runs', 'Assignments a day', 'type="number" min="0" max="500" step="1" inputmode="numeric" placeholder="No limit" value="' + e(saved.runs == null ? '' : String(saved.runs)) + '"')
         + '</div><button class="ovk-btn">Save limits</button></form>';
     const moneyHtml = card('ay-money','Money', limitsHtml + '<div id="ay-money-total" class="ay-money-total"><div><span>Model spend today</span><strong>' + money(now.cost_today) + '</strong></div><div><span>Confirmed earnings</span><strong>' + money(earnings.reduce((n,x)=>n+Number(x.usd),0)) + '</strong></div></div><p class="ay-muted"><a href="https://openvibe.network/wallet">Model and computer charges ' + kit.icon('open') + '</a></p><details><summary>Model spending</summary><ul>' + journal.filter(j=>Number(j.cost_usd)>0).map(j=>'<li>' + time(j.created_at) + ' · ' + e(j.text) + ' · ' + money(j.cost_usd) + '</li>').join('') + '</ul></details>' + (a.computer.kind==='openvibe'?'<div id="ay-computer-time"></div>' + button('Show computer time','data-computer-time'):'') + '<h3>This week · cost per result</h3>' + (weekly.map(w => { const n = Number(w.results || 0); return '<div class="ay-week"><span>' + e(labels[w.lane]) + '</span><meter min="0" max="' + Math.max(1,...weekly.map(x=>x.results?Number(x.usd)/x.results:0)) + '" value="' + (n?Number(w.usd)/n:0) + '" aria-label="' + e(labels[w.lane]) + ' cost"></meter><span>' + (n ? money(Number(w.usd)/n) : money(w.usd) + ' · no result yet') + '</span></div>'; }).join('') || '<p class="ay-muted">Your first result starts the weekly view.</p>') + '<details><summary>Confirmed earnings <span class="ovk-badge">' + earnings.length + '</span></summary><ul>' + earnings.map(x=>'<li>' + e(x.text) + ' · ' + money(x.usd) + '</li>').join('') + '</ul></details><form id="ay-earn">' + input('text','What did you earn?','required maxlength="500" placeholder="A paid project"') + input('usd','Amount in USD','type="number" min="0.01" step="0.01" required') + '<label class="ay-check"><input name="confirmed" type="checkbox" required> I received this money</label><button class="ovk-btn">Add earnings</button></form>');
     const machineChoice = viewer.machine || a.computer.machine_id || '';
