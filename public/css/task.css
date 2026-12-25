@@ -118,6 +118,8 @@
 .tr-ms, .tr-cost { text-align: right; }
 .tr-bad { color: var(--danger-text, var(--danger, #ef4444)); font-size: .75rem; font-weight: 800; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; }
 .tr.is-bad .tr-name { color: var(--danger-text, var(--danger, #ef4444)); }
+.tr-room { grid-column: 1 / -1; color: var(--text-secondary, #96a7c2); font-size: .75rem; overflow-wrap: anywhere; }
+.tr-room.is-empty { color: var(--warning-text, var(--warning, #f59e0b)); font-weight: 700; }
 .trace-more { margin: .5rem 0 0; font-size: .8rem; }
 .trace-tot { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: .55rem 0 0; font-size: .8rem; font-weight: 700; color: var(--text-secondary, #96a7c2); }
 
@@ -275,6 +277,9 @@
 .rel-what b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .rel-cmp { min-height: 36px; }
 html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="off"] .rel-fold > summary::after { transition: none; }
+/* A retry after an action whose result is unsure waits for the person's check (plan AW-06); only this page draws it. */
+.retry-check { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.retry-check label { display: flex; gap: 10px; flex-basis: 100%; min-height: 44px; }
 
 /* The run header on a phone (plan 247): state, cost and Stop, one line that sticks under the site bar (or at the top
    while the bar is tucked away). It is in the page's flow, so it covers nothing at rest; a plan step, its evidence or
