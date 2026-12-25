@@ -154,5 +154,52 @@ function parentSeen() {
         } finally { await t.close(); }
     });
 
+    await check('an action the task\'s event log settled is counted the way boot recovery settles it (main\'s rule, #886)', async () => {
+        const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY } });
+        try {
+            const s = t.ctx.s;
+            const zoe = t.network.addUser('zoe');
+            const make = async (id, state) => {
+                await store.insertTask(s, { id, requester: `user:${zoe.subject}`, task: `Send the notes (${id.slice(-2)})`, mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+                await store.updateTask(s, id, { state, finished_at: s.iso(), result: null });
+            };
+            const intent = (id, call, tool, afterSeq) => ({ call_id: call, tool, input: {}, step: 2, started_at: s.iso(), task_id: id, attempt: 0, after_seq: afterSeq });
+
+            // Stopped after four actions had started: the log records one finished, one refused before the tool ran,
+            // one that ended in an error, and nothing for the fourth.
+            const E = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNE1';
+            await make(E, 'cancelled');
+            const run = { taskId: E, task: 'x', seen: [], seenBy: ownerOf(E, 0) };
+            noteSeen(run, { call_id: 'r1', step: 1, tool: 'lookup', kind: 'read' });
+            run.acting = [intent(E, 'a1', 'send_note', 0), intent(E, 'a2', 'send_mail', 0), intent(E, 'a3', 'tip', 0), intent(E, 'a4', 'post', 0)];
+            await t.ctx.checkpoints.save({ taskId: E, step: 2, state: snapshot(run) });
+            await store.appendEvent(s, E, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'a1', outcome: 'confirmed', text: 'Sent.' });
+            await store.appendEvent(s, E, { kind: 'output', step: 'tool_result', tool: 'send_mail', call_id: 'a2', outcome: 'refused', is_error: true, text: 'Not allowed here.' });
+            await store.appendEvent(s, E, { kind: 'output', step: 'tool_result', tool: 'tip', call_id: 'a3', is_error: true, text: 'Timed out.' });
+            const page = (await t.get(`/tasks/${E}`, { as: zoe })).text;
+            assert.match(page, /<p class="account-total">1 read and 1 action\.<\/p>/, 'the action the log says finished is counted, the refused one is not');
+            assert.match(page, /Not counted here: 1 action whose outcome is not recorded; 1 action that ended without a clear result\./);
+            assert.doesNotMatch(page, /4 actions whose outcome/, 'an action the log settled is never called unrecorded');
+
+            // An older result of the same call id never settles a newer action (store.actionOutcomes' after_seq).
+            const G = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNG1';
+            await make(G, 'cancelled');
+            await store.appendEvent(s, G, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'g1', outcome: 'confirmed', text: 'Sent.' });
+            const reused = { taskId: G, task: 'x', seen: [], seenBy: ownerOf(G, 0), acting: [intent(G, 'g1', 'send_note', 1)] };
+            await t.ctx.checkpoints.save({ taskId: G, step: 2, state: snapshot(reused) });
+            const old = (await t.get(`/tasks/${G}`, { as: zoe })).text;
+            assert.match(old, /No reads or actions of its own yet\./);
+            assert.match(old, /Not counted here: 1 action whose outcome is not recorded\./);
+
+            // Without the log (it could not be read), nothing is settled.
+            assert.strictEqual(sessionAccount(run.seen, E, { acting: run.acting }).unsettled, 4);
+            const settled = sessionAccount(run.seen, E, { acting: run.acting, outcomes: new Map([['a1', { outcome: 'confirmed' }], ['a2', { outcome: 'refused' }], ['a3', { outcome: 'unknown' }]]) });
+            assert.deepStrictEqual(settled.total, { reads: 1, actions: 1 });
+            assert.deepStrictEqual(settled.attempts, [{ attempt: 0, reads: 1, actions: 1 }]);
+            assert.strictEqual(settled.unsettled, 2);
+            assert.strictEqual(settled.unclear, 1);
+        } finally { await t.close(); }
+    });
+
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

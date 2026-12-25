@@ -34,9 +34,8 @@ const trace = require('../runtime/trace');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
-const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
+const { recoveryUnsure, RECOVERY_MAX, sessionAccount, seenPartial } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
-const { sessionAccount, seenPartial } = require('../runtime/checkpoint-state');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOOP_AGENT = 'openvibe-runtime';
@@ -325,14 +324,16 @@ function sessionAccountBlock(account) {
     const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
     const both = ({ reads, actions }) => [part(reads, 'read'), part(actions, 'action')].join(' and ');
     const any = (c) => c.reads > 0 || c.actions > 0;
-    const { total, attempts, inherited, unknown, unsettled = 0, partial = false } = account;
+    const { total, attempts, inherited, unknown, unsettled = 0, unclear = 0, partial = false } = account;
     if (!any(total) && !any(inherited) && !any(unknown) && !unsettled && !partial) return '';
     const label = (a) => (a === null ? 'A run not written down' : a === 0 ? 'First run' : `Picked up again (${a})`);
     const apart = [
         any(inherited) ? `${both(inherited)} from the run it was forked from` : '',
         any(unknown) ? `${both(unknown)} whose run is not known` : '',
-        // Started and never returned (a stop, a cancel or a restart inside it): it may have happened.
-        unsettled ? `${part(unsettled, 'action')} whose outcome is not recorded` : '',
+        // Started and never returned (a stop, a cancel or a restart inside it): it may have happened. One whose recorded
+        // result is an error, a timeout or a wait for the person is not clear either (store.actionOutcomes 'unknown').
+        unsettled - unclear > 0 ? `${part(unsettled - unclear, 'action')} whose outcome is not recorded` : '',
+        unclear ? `${part(unclear, 'action')} that ended without a clear result` : '',
     ].filter(Boolean);
     const counted = any(total) ? `${partial ? 'At least ' : ''}${both(total)}.`
         : (partial ? 'Its own reads and actions could not all be counted.' : 'No reads or actions of its own yet.');
@@ -1193,9 +1194,15 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         // The saved steps (stage V2-9) and the runs this one can be compared with. A running task has no fork dialog.
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
         // This run's own reads and actions (plan 18, AW-06), from its newest checkpoint, once it is not running.
+        // An action the checkpoint holds as started is settled by the task's own event log, as boot recovery settles
+        // it (store.actionOutcomes); a log that cannot be read settles nothing.
         const account = !shared && !live && checkpointsOn
-            ? await checkpoints.last(row.id).then((cp) => (cp && cp.state
-                ? sessionAccount(cp.state.seen, row.id, { acting: cp.state.acting, partial: seenPartial(cp.state) }) : null), () => ({ unreadable: true }))
+            ? await checkpoints.last(row.id).then(async (cp) => {
+                if (!cp || !cp.state) return null;
+                const calls = Array.isArray(cp.state.acting) ? cp.state.acting.filter((a) => a && typeof a === 'object' && a.call_id != null) : [];
+                const outcomes = calls.length ? await store.actionOutcomes(s, row.id, calls).catch(() => new Map()) : new Map();
+                return sessionAccount(cp.state.seen, row.id, { acting: cp.state.acting, partial: seenPartial(cp.state), outcomes });
+            }, () => ({ unreadable: true }))
             : null;
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')

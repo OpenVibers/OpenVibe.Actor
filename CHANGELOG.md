@@ -37,6 +37,12 @@
   cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
   1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
   the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
+- **Settled by the task's own record, as boot recovery settles it (#886):** before naming a started action as unrecorded,
+  the page reads the task's event log the way boot recovery and the resume do (`store.actionOutcomes`). One that
+  finished is counted as done by the attempt that started it, one Actor refused before the tool ran is not counted,
+  one that ended in an error, a timeout or a wait for the person is named as "ended without a clear result", and an
+  older result of a reused call id settles nothing. A log that cannot be read settles nothing. Test:
+  `test/session-account.test.js`.
 
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
