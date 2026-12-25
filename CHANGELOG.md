@@ -15,6 +15,24 @@
 - The same answer reaches the agents' tool, the runtime's tool and a desk on a desk host. The "did not answer in time"
   error of every computer command now says it may still run. Test: `test/desk-receipt.test.js`.
 
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
+
+## Unreleased — the trace marks a call whose token limit was raised (plan 258)
+
+- A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
+  task's Trace fold now marks that call in words: it answered, it still gave nothing, it was not asked again, or the
+  second call failed, with the raised limit ("asked again with 9,096 tokens"). A call with no answer is in the
+  fold's count ("4 calls, 1 with no answer") and uses the warning colour. The trace API and the account export carry
+  the same two fields, `answer_room` and `room_tokens`.
+- Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
+  and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
