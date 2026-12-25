@@ -7,11 +7,13 @@
  *     an interrupted action the person confirms on a resume lands on the step that started it, in the checkpoint too;
  *     what the check's revision fetches lands on the step in hand (the last); a checkpoint written before step
  *     evidence existed resumes without claiming its earlier items for the step in hand;
+ *     the live plan events (#969's "Step 1 found: E1" lines) carry what the linking put on each step, as it runs;
  *   - the page: a finished task shows "Found" chips under each step, only for ids the result's evidence has, escaped;
  *     a task that did not succeed (no Evidence fold to open) shows none.
  */
 const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
+const taskEvents = require('../public/js/task-events');
 const configLib = require('../server/config');
 const { boot, check, done } = require('./helpers/boot');
 
@@ -78,6 +80,23 @@ async function loopRun() {
         assert.deepStrictEqual(out.plan.steps[0].evidence, ['E1', 'E2'], 'both reads of the first turn are step 1\'s');
         assert.deepStrictEqual(out.plan.steps[1].evidence, ['E3'], 'the second turn\'s read is step 2\'s');
         assert.strictEqual(out.plan.steps[2].evidence, undefined, 'the third step found nothing');
+    });
+
+    await check('the live plan events say what the linking put on each step, as the run goes (no step evidence set by hand)', async () => {
+        const plans = [];
+        const loop = loopWith([
+            { tools: [call('lookup', { q: 'a' }, 'c1'), call('lookup', { q: 'b' }, 'c2')] },
+            { tools: [call('lookup', { q: 'c' }, 'c3')] },
+            { text: 'A and B [E1][E2], then C [E3].' },
+        ]);
+        const out = await loop.run(runArgs({ emit: async (e) => { if (e.step === 'plan') plans.push(e.text); } }));
+        await loop.close(out.state);
+        const found = plans.map((p) => p.split('\n').filter((l) => /^Step \d+ found:/.test(l)));
+        assert.ok(found.some((f) => f.join('|') === 'Step 1 found: E1, E2'), `after the first turn only step 1 has found something: ${JSON.stringify(plans)}`);
+        assert.ok(found.some((f) => f.join('|') === 'Step 1 found: E1, E2|Step 2 found: E3'), `then step 2 its own read: ${JSON.stringify(plans)}`);
+        const read = taskEvents.plan(plans[plans.length - 1]);
+        assert.deepStrictEqual(read.steps.map((st) => st.evidence), [['E1', 'E2'], ['E3'], undefined], 'the page reads them back onto their steps');
+        assert.deepStrictEqual(read.steps.map((st) => st.goal), GOALS, 'the goals stay the goals');
     });
 
     await check('a three-step plan moves on one step per turn: one read each for A, B and C lands on A, B and C', async () => {
