@@ -13,14 +13,20 @@ const store = require('../server/tasks/store');
 const KEY = crypto.randomBytes(32).toString('hex');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const REPO = 'OpenVibers/OpenVibe.Actor';
+const CODES_TASK = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
 
-async function run(t, bea, { cancelAt }) {
+async function run(t, bea, { cancelAt, codes = false }) {
     let woke = null;
+    // A run that started a Codes task before it parked: its events name that task, so the cancel passes the Stop on.
+    const stops = [];
+    t.ctx.adapters.stop = { codes: async (args) => { stops.push(args); return { state: 'cancelled' }; } };
     let cancelled = null;
     const realCreate = t.ctx.waits.create;
     const realRemaining = t.ctx.waits.setRemaining;
     t.ctx.waits.create = async (args) => {
         const row = await realCreate(args);
+        if (codes) await store.appendEvent(t.ctx.s, args.taskId, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: ${PAGE}` });
         woke = await t.ctx.waits.wakeByPerson(row.id);
         if (cancelAt === 'tool') cancelled = await t.ctx.engine.cancel(args.taskId, bea.requester || null);
         return row;
@@ -55,6 +61,14 @@ async function run(t, bea, { cancelAt }) {
         const again = await t.ctx.engine.resumeWithNotice(id, 'late');
         assert.strictEqual(again, null, `${cancelAt}: a late wake does not reopen a cancelled task`);
         assert.strictEqual((await store.getTask(t.ctx.s, id)).state, 'cancelled');
+        // It ends as every cancel does: a Codes task the run started gets the Stop once, and the row keeps its link.
+        if (codes) {
+            assert.deepStrictEqual(stops.map((a) => a.taskId), [CODES_TASK], `${cancelAt}: the Stop is passed on to the Codes task`);
+            assert.deepStrictEqual(store.parseJson(ended.result) && store.parseJson(ended.result).handoff,
+                { to: 'codes', state: 'cancelled', task_id: CODES_TASK, url: PAGE, stop: true }, `${cancelAt}: the cancelled row keeps the Codes link`);
+        } else {
+            assert.strictEqual(stops.length, 0, `${cancelAt}: no Stop is passed on where no Codes task was started`);
+        }
     } finally {
         t.ctx.waits.create = realCreate;
         t.ctx.waits.setRemaining = realRemaining;
@@ -68,6 +82,7 @@ async function run(t, bea, { cancelAt }) {
         const bea = t.network.addUser('bea');
         await run(t, bea, { cancelAt: 'parked' });
         await run(t, bea, { cancelAt: 'tool' });
+        await run(t, bea, { cancelAt: 'parked', codes: true });
     } finally {
         await t.close();
     }
