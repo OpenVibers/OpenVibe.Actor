@@ -40,6 +40,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
 const replay = require('../tasks/replay');
+const approvalFollow = require('../tasks/approval-follow');
 const { subSteps, stepStatus } = require('../runtime/subagent');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
@@ -95,9 +96,12 @@ const askAboutShared = (title, viewedId, baseUrl) => kit.askAgent({
     text: `About this chat shared with me, "${title}" (${baseUrl || 'https://openvibe.actor'}/chat/${viewedId}): `,
 });
 
-/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, unfinished }], newest
- *  first. unfinished: the newest turn handed work to the person's machine that Actor did not see end (tasks/handoff.js). */
-function chatsOf(rows) {
+/** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, unfinished, asks,
+ *  unknown }], newest first. unfinished: the newest turn handed work to the person's machine that Actor did not see end
+ *  (tasks/handoff.js). `asking` is the turn ids whose coding task waits for the person's yes (tasks/approval-follow.js):
+ *  their chat is marked as needing them. When those could not be read (`asking` null), a chat with a turn that asked
+ *  (row.asked) is marked unknown: its status is unavailable, never left to look settled. */
+function chatsOf(rows, asking = new Set()) {
     const byId = new Map(rows.map((r) => [r.id, r]));
     const rootOf = (row) => {
         let cur = row;
@@ -112,6 +116,8 @@ function chatsOf(rows) {
         c.turns += 1;
         if (String(row.created_at) > String(c.last)) c.last = row.created_at;
         if (OPEN.includes(row.state) || row.state === 'needs_you') c.open = true;
+        if (asking && asking.has(row.id)) c.asks = true;
+        if (!asking && row.asked === true) c.unknown = true;
         chats.set(root.id, c);
     }
     return [...chats.values()].sort((a, b) => (String(b.last) > String(a.last) ? 1 : String(b.last) < String(a.last) ? -1 : 0));
@@ -145,6 +151,8 @@ function createChatPages(ctx, { computers = null } = {}) {
     const pageKit = () => require('./pages');
     const signedIn = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const requesterOf = (req) => `user:${req.viewer.subject}`;
+    // Who is looking, for what only a turn's owner may see (tasks/approval-follow.js): null when signed out.
+    const viewerOf = (req) => (signedIn(req) ? requesterOf(req) : null);
     const now = () => (typeof s.now === 'function' ? s.now() : Date.now());
     /** The one Share sheet's button: its owner gets the audience part too; a reader gets Send it only. */
     const shareButton = (row, owner) => {
@@ -187,10 +195,12 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
 
     async function chatsFor(requester) {
         const rows = await s.db.many(
-            "SELECT id, parent_id, fork_of_step, task, state, created_at, COALESCE(state = 'succeeded' AND result->>'unfinished' = 'true', false) AS unfinished FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2",
+            "SELECT id, parent_id, fork_of_step, task, state, created_at, COALESCE(state = 'succeeded' AND result->>'unfinished' = 'true', false) AS unfinished, COALESCE(state = 'succeeded' AND result->'approval'->>'id' IS NOT NULL, false) AS asked FROM tasks WHERE requester = $1 AND hidden_at IS NULL ORDER BY id DESC LIMIT $2",
             [requester, SIDEBAR_ROWS],
         );
-        return chatsOf(rows);
+        // Which turns wait for a yes is extra: when it cannot be read, the page still draws and says it is unavailable.
+        const asking = await approvalFollow.waitingTurns(s, requester).catch(() => null);
+        return chatsOf(rows, asking);
     }
 
     /** The turns of the chat through `row`: its follow-up chain up to the first turn, then on through the newest
@@ -620,6 +630,17 @@ ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href
         }));
     }
 
+    /**
+     * A turn that asked before a coding task on the person's machine (tasks/approval-follow.js): it is not an answer.
+     * It says where the yes stands now, and once approved it links the task that yes started, so a reopened page
+     * follows that same task. A reader it was shared with is told only that it asked its owner.
+     */
+    function approvalBlock(follow, readOnly = false) {
+        const v = approvalFollow.view(follow);
+        return raw(thread.card({ tone: v.tone, title: v.title, text: v.text,
+            html: v.link && !readOnly ? String(html`<p><a class="ovt-card-btn ct-go" href="${v.link.href}">${v.link.label}</a></p>`) : '' }));
+    }
+
     /** Work handed to the person's machine that Actor did not see end: not finished, with where to follow it. */
     function unfinishedBlock(result) {
         if (!handoffs.isUnfinished(result)) return '';
@@ -871,7 +892,7 @@ ${list}
 </section>`;
     }
 
-    async function turnHtml(row, { events = null, files = null, readOnly = false } = {}) {
+    async function turnHtml(row, { events = null, files = null, readOnly = false, viewer = null } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         // A sub-agent's own steps are private detail: loaded for the task's owner only, never for a shared reader.
@@ -879,7 +900,10 @@ ${list}
         const owner = !readOnly;
         const open = OPEN.includes(row.state);
         let reply;
-        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
+        // The status of a turn that asked is its owner's: a read-only view never reads it (tasks/approval-follow.js).
+        const follow = await approvalFollow.followOf(s, row, readOnly ? null : viewer);
+        if (follow) reply = html`${workBlock(row, evs, false, owner)}${approvalBlock(follow, readOnly)}`;
+        else if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
         else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false, owner)}${questionBlock(row, evs, readOnly)}`;
         else if (row.state === 'failed') reply = html`${workBlock(row, evs, false, owner)}${failedBlock(row, t, readOnly)}`;
         else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false, owner)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
@@ -918,7 +942,8 @@ ${list}
             newHref: '/chat',
             groups: thread.group(chats, (c) => c.last, now()).map((g) => ({
                 name: g.name,
-                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open, meta: c.unfinished ? 'Not finished' : '' })),
+                items: g.items.map((c) => ({ href: `/chat/${c.id}`, title: c.title, current: c.id === currentId, live: c.open,
+                    meta: c.unfinished ? 'Not finished' : c.unknown ? 'Status unavailable' : '', ...(c.asks && !c.open ? { dot: 'needs' } : {}) })),
             })),
             findAction: '/chat',
             // Actor's places as the network sidebar's rows, as Codes' are (kit.sidebar, plan L35). The Console is
@@ -1033,7 +1058,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
         const fileMap = await inputs.list(s, turns.map((t) => t.id));
         const canvasRow = row && !shared && first ? await canvases.forThread(s, first.id) : null;
         const canvasDoc = canvasRow ? canvases.docOf(canvasRow) : null;
-        const turnHtmls = await Promise.all(turns.map((t) => turnHtml(t, { files: fileMap.get(t.id) || [], readOnly: shared })));
+        const turnHtmls = await Promise.all(turns.map((t) => turnHtml(t, { files: fileMap.get(t.id) || [], readOnly: shared, viewer: viewerOf(req) })));
         const title = first ? clip(first.task, 60) : 'New chat';
         // The run settings are in Settings now (one-agent system, stage 1); the chat only carries the model in its head.
         // Remove (2026-12-07): off your lists, with an Undo on the next page (POST /tasks/:id/remove). Not while it works: Stop comes first.
@@ -1339,7 +1364,7 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (!allowed) return res.status(404).end();
         }
-        res.type('html').send(require('../render/html').render(await turnHtml(row, { readOnly: !mine })));
+        res.type('html').send(require('../render/html').render(await turnHtml(row, { readOnly: !mine, viewer: viewerOf(req) })));
     });
 
     // An attached file, to its own person only: an image shown in place; a PDF downloaded as itself; anything else
@@ -1528,7 +1553,7 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
             await ctx.triggers.onMessage({ owner: req.viewer.subject, agentId: row.agent_id, text,
                 conversation: `chat:${root.id}`, turnTaskId: row.id, place: `/chat/${row.id}` });
         }
-        if (wantsJson) return res.status(201).json({ id: row.id, chat: parent ? undefined : row.id, url: `/chat/${row.id}`, turn: require('../render/html').render(await turnHtml(row, { events: [] })) });
+        if (wantsJson) return res.status(201).json({ id: row.id, chat: parent ? undefined : row.id, url: `/chat/${row.id}`, turn: require('../render/html').render(await turnHtml(row, { events: [], viewer: viewerOf(req) })) });
         return res.redirect(303, `/chat/${row.id}#t-${row.id}`);
     });
 
