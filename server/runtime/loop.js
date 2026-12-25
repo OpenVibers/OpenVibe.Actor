@@ -29,6 +29,7 @@
 
 const turnShape = require('./turn-shape');
 const { block: inputBlock } = require('../tasks/inputs');
+const handoffs = require('../tasks/handoff');
 const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
@@ -1482,6 +1483,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 for (const text of control.pending.splice(0)) await applyAssumptions(text);
             }
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1517,6 +1519,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1698,9 +1701,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
+    }
+
+    /**
+     * A Stop that lands between steps throws a fresh error, but a codes_task step may already have answered an open
+     * hand-off (running, or not known). The error carries that link (marked `unstopped`: nothing has passed the Stop on
+     * to the Codes task yet, so the engine does, and keeps the link in the state Codes answers, never as stopped before).
+     */
+    function keepLink(err, state) {
+        if (!err || typeof err !== 'object' || err.handoff || !state || !state.ledger) return;
+        const stopped = err.code === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
+        const open = stopped ? handoffs.unfinishedOf({ state: { ledger: state.ledger } }) : null;
+        // `unstopped`: the run's codes_task step ended earlier, so nothing passed this Stop on to the Codes task; the engine does.
+        if (open) err.handoff = { ...open, unstopped: true };
     }
 
     /** Stop the task's desks when the engine is finished with the run (however the check ended). */
