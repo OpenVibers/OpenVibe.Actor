@@ -42,7 +42,7 @@ const end = (state, s) => ({ kind: 'end', state, at: at(s) });
     const out = lines([call('Eiffel Tower height', '02'), end('failed', '30')], { final: true, state: 'failed' });
     const results = out.filter((l) => l.t === 'tool_result');
     assert.strictEqual(results.length, 1, 'an unanswered call settles when the task has ended');
-    assert.strictEqual(results[0].ok, true);
+    assert.strictEqual(results[0].ok, null, 'no result recorded is not a success: its outcome is not known');
     assert.match(results[0].output, /No result was recorded/);
     assert.strictEqual(out.filter((l) => l.t === 'done')[0].ok, false, 'a failed task says so on its done line');
 }
@@ -53,6 +53,77 @@ const end = (state, s) => ({ kind: 'end', state, at: at(s) });
     assert.strictEqual(out.filter((l) => l.t === 'tool_result').length, 0);
     assert.strictEqual(out.filter((l) => l.t === 'done').length, 0);
     assert.deepStrictEqual(out.filter((l) => l.t === 'state').map((l) => l.state), ['running']);
+}
+
+// The same call that came back differently is two lines, each with its own result (two sub-agents given the same goal);
+// only a repeat that came back the same folds. A third identical repeat folds into the line it matches.
+{
+    const del = (input, s) => ({ kind: 'output', step: 'tool_call', tool: 'delegate', input, at: at(s) });
+    const rep = (text, s, extra) => ({ kind: 'output', step: 'tool_result', tool: 'delegate', text, at: at(s), ...extra });
+    const out = lines([
+        del('Price of B', '01'), rep('Sub-agent: 1 step, 1 finding. B costs 42.', '02', { sub_steps: { list: [{ title: 'shop one', ok: true }], more: 0 } }),
+        del('Price of B', '03'), rep('Sub-agent: 1 step, 1 finding. B costs 40.', '04', { sub_steps: { list: [{ title: 'shop two', ok: true }], more: 0 } }),
+        del('Price of B', '05'), rep('Sub-agent: 1 step, 1 finding. B costs 40.', '06', { sub_steps: { list: [{ title: 'shop two', ok: true }], more: 0 } }),
+    ], { final: true, state: 'succeeded' });
+    const tools = out.filter((l) => l.t === 'tool');
+    const results = out.filter((l) => l.t === 'tool_result');
+    assert.deepStrictEqual(tools.map((l) => l.what), ['Price of B', 'Price of B ×2'], 'a different result is its own line; the same one folds');
+    assert.deepStrictEqual(results.map((l) => [l.id, l.output]), [[tools[0].id, 'Sub-agent: 1 step, 1 finding. B costs 42.'], [tools[1].id, 'Sub-agent: 1 step, 1 finding. B costs 40.']]);
+    assert.deepStrictEqual(results.map((l) => l.sub_steps.list[0].title), ['shop one', 'shop two'], 'each keeps its own steps');
+    assert.strictEqual(results[1].duration_ms, 1000, 'the unfolded call keeps its own time');
+    // Same text, different steps: still two runs.
+    const steps = lines([
+        del('Goal', '01'), rep('Same.', '02', { sub_steps: { list: [{ title: 'a', ok: true }] } }),
+        del('Goal', '03'), rep('Same.', '04', { sub_steps: { list: [{ title: 'b', ok: false }] } }),
+    ], { final: true, state: 'succeeded' });
+    assert.strictEqual(steps.filter((l) => l.t === 'tool').length, 2);
+}
+
+// both-orders-open-ended-clipped-and-duplicate: two sub-agents given the same goal each settle their own row. A result
+// lands on the call it names (call_id), whatever order they finish in; a call still running, settled for lack of a
+// result, or whose text was cut short never folds; a second result for a call already answered lands nowhere.
+{
+    const del = (id, s, extra) => ({ kind: 'output', step: 'tool_call', tool: 'delegate', call_id: id, input: 'Price of B', args: { goal: 'Price of B' }, at: at(s), ...extra });
+    const rep = (id, text, s, extra) => ({ kind: 'output', step: 'tool_result', tool: 'delegate', call_id: id, text, at: at(s), ...extra });
+    const shape = (out) => {
+        const tools = out.filter((l) => l.t === 'tool');
+        return { what: tools.map((l) => l.what), results: out.filter((l) => l.t === 'tool_result').map((l) => [tools.findIndex((x) => x.id === l.id), l.output]) };
+    };
+    // Both orders: the second call's result first, then the first's. Each lands on its own call.
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+        const answers = { a: 'B costs 42.', b: 'B costs 40.' };
+        const out = lines([del('a', '01'), del('b', '02'), ...order.map((id, k) => rep(id, answers[id], `0${3 + k}`))], { final: true, state: 'succeeded' });
+        const got = shape(out);
+        assert.deepStrictEqual(got.what, ['Price of B', 'Price of B'], `order ${order}: two rows`);
+        assert.deepStrictEqual(got.results.sort(), [[0, 'B costs 42.'], [1, 'B costs 40.']], `order ${order}: each result on its own call`);
+        // The same answer in both orders folds once both came back.
+        const same = lines([del('a', '01'), del('b', '02'), ...order.map((id, k) => rep(id, 'B costs 42.', `0${3 + k}`))], { final: true, state: 'succeeded' });
+        assert.deepStrictEqual(shape(same), { what: ['Price of B ×2'], results: [[0, 'B costs 42.']] }, `order ${order}: proven same folds`);
+    }
+    // Open-ended: the first came back, the second is still running. Two rows; the running one has no result.
+    const running = lines([del('a', '01'), rep('a', 'B costs 42.', '02'), del('b', '03')], { final: false });
+    assert.deepStrictEqual(shape(running), { what: ['Price of B', 'Price of B'], results: [[0, 'B costs 42.']] }, 'a call still running is a row of its own');
+    // Interleaved, with no ids (the public stream): the second call's result is not swallowed by the fold.
+    const plain = (x) => { const { call_id, args, ...rest } = x; return rest; };
+    const interleaved = lines([del('a', '01'), del('b', '02'), rep('a', 'B costs 42.', '03'), rep('b', 'B costs 40.', '04')].map(plain), { final: true, state: 'succeeded' });
+    assert.deepStrictEqual(shape(interleaved), { what: ['Price of B', 'Price of B'], results: [[0, 'B costs 42.'], [1, 'B costs 40.']] });
+    // Ended with one never answered: it settles on its own, as no result, and does not fold into the answered one.
+    const ended = lines([del('a', '01'), rep('a', 'B costs 42.', '02'), del('b', '03'), end('failed', '04')], { final: true, state: 'failed' });
+    assert.deepStrictEqual(shape(ended), { what: ['Price of B', 'Price of B'], results: [[0, 'B costs 42.'], [1, 'No result was recorded for this step.']] });
+    // Clipped: two texts cut short at the same place cannot prove the answers were the same.
+    const cutShort = `Sub-agent: 1 step, 1 finding. ${'B costs about forty two in most shops '.repeat(20)}`.slice(0, 599) + '\u2026';
+    const clipped = lines([del('a', '01'), rep('a', cutShort, '02'), del('b', '03'), rep('b', cutShort, '04')], { final: true, state: 'succeeded' });
+    assert.deepStrictEqual(shape(clipped).what, ['Price of B', 'Price of B'], 'a clipped result never folds');
+    // A clipped goal (the event input cut at 300) with no full arguments cannot prove the same goal either.
+    const longGoal = 'g'.repeat(299) + '\u2026';
+    const goals = lines([del('a', '01', { args: undefined, input: longGoal }), rep('a', 'Same.', '02'), del('b', '03', { args: undefined, input: longGoal }), rep('b', 'Same.', '04')], { final: true, state: 'succeeded' });
+    assert.strictEqual(goals.filter((l) => l.t === 'tool').length, 2, 'a clipped input never folds');
+    // Different full goals behind the same clipped input are different calls.
+    const twoGoals = lines([del('a', '01', { args: { goal: 'x'.repeat(400) + '1' } }), rep('a', 'Same.', '02'), del('b', '03', { args: { goal: 'x'.repeat(400) + '2' } }), rep('b', 'Same.', '04')], { final: true, state: 'succeeded' });
+    assert.strictEqual(twoGoals.filter((l) => l.t === 'tool').length, 2, 'what was asked in full decides');
+    // Duplicate: an old callback for a call already answered lands nowhere, not on the call still running.
+    const dup = lines([del('a', '01'), rep('a', 'B costs 42.', '02'), del('b', '03'), rep('a', 'B costs 42.', '04')], { final: false });
+    assert.deepStrictEqual(shape(dup), { what: ['Price of B', 'Price of B'], results: [[0, 'B costs 42.']] }, 'the repeat does not answer the other call');
 }
 
 // Identical calls separated by what the agent said are two tries, not one.
