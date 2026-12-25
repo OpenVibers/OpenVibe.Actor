@@ -7,7 +7,7 @@
   deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
   the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
   says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link; its answer says
-  whether the run heard it (`run_told`). Migration `0099_device_answer_revoke.sql` adds `answer_revoked_at` and
+  whether the run heard it (`run_told`). Migration `0101_device_answer_revoke.sql` adds `answer_revoked_at` and
   `answer_revoke_told_at`.
 - **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
   An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
