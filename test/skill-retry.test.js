@@ -32,12 +32,12 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         const listing = (await skills.get(t.ctx.s, 'research-brief')).skill;
         const listingRow = await db.maybe('SELECT id, skill, skill_text FROM actor_skill_listings WHERE slug = $1', ['research-brief']);
         // A failed skill run, as POST /runs writes it: the first line pins slug@version, the instructions follow.
-        async function failedRun(requester = `user:${alice.subject}`, { slug = listing.slug } = {}) {
+        async function failedRun(requester = `user:${alice.subject}`, { slug = listing.slug, code = 'actor.agents.exhausted', detail = 'No agent finished this task.' } = {}) {
             const id = ids.newId('task');
             const text = `Use the skill “${listing.name}” (${listing.slug}@${listing.version}) for this request.\n\n${listing.instructions}\n\nPerson's input: {"title":"Trams"}\n\nAsk the person for missing details before acting. Keep the result for their review.`;
             await db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, error_code, error_detail, created_at, finished_at, skill_slug, skill_name, skill_subject_title)
-                VALUES ($1, $2, $3, 'cheapest', 0.001, 1, 'failed', 'actor.agents.exhausted', 'No agent finished this task.', $4, $4, $5, $6, 'Trams')`,
-            [id, requester, text, new Date().toISOString(), slug, slug ? listing.name : null]);
+                VALUES ($1, $2, $3, 'cheapest', 0.001, 1, 'failed', $7, $8, $4, $4, $5, $6, 'Trams')`,
+            [id, requester, text, new Date().toISOString(), slug, slug ? listing.name : null, code, detail]);
             return id;
         }
         const retry = (id, o = {}) => t.get(`/api/v1/tasks/${id}/retry`, { as: alice, json: {}, headers: SAME, ...o });
@@ -121,6 +121,32 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
                 await setVersion(listing.version);
             }
             assert.deepStrictEqual((await dockActions(id)).actions, ['open', 'retry'], 'back at its version, it is offered again');
+        });
+
+        // Main's rule for a stop after an action that may have happened (plan AW-06) asks the person to say they checked
+        // it before a retry; that checked retry is still a retry of the skill's old words, so the catalogue decides too.
+        await check('a stop after an unsure action, on a skill since archived, offers no checked retry either', async () => {
+            const id = await failedRun(`user:${alice.subject}`, { code: 'actor.acting.unresolved', detail: 'Actor stopped inside an action.' });
+            const offered = await taskPage(id);
+            assert.ok(offered.includes('retry-check'), 'while it is offered, the task page asks the person to check first');
+            assert.strictEqual((await retry(id)).json().code, 'actor.task.check_first', 'the route asks for the check first');
+            await setCurator('archived');
+            try {
+                const before = await count();
+                const res = await retry(id, { json: { checked: true } });
+                assert.deepStrictEqual([res.status, res.json().code], [409, 'actor.skill.not_runnable'], res.text);
+                assert.strictEqual(await count(), before, 'no task was made');
+                const item = await dockActions(id);
+                assert.deepStrictEqual(item.actions, ['open'], 'the Dock offers no Retry');
+                assert.strictEqual(item.run_error.next, 'Open the task and check what its last action did before you try again.', 'the unsure stop keeps its words');
+                const details = await taskPage(id);
+                assert.ok(!details.includes('retry-check') && !details.includes('Try again in Best mode'), 'the task page offers no checked retry');
+                assert.ok(details.includes('not offered any more'), 'and says why');
+                const page = await t.get(`/chat/${id}`, { as: alice });
+                assert.ok(!page.text.includes('ct-retry'), 'the conversation offers no Try again');
+            } finally {
+                await setCurator('active');
+            }
         });
 
         // The twins of the retry route. Each starts the run's old words as a new task, so each asks the catalogue again
