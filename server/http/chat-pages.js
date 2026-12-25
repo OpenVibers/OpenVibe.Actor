@@ -488,11 +488,26 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             if (!r) return '';
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
+        // A sub-agent writes no event until it ends (plan 126): while one works, the strip names the step it is on, read
+        // from the loop like the owner's run card, not the parent's last step ("Using Sub-agent: …"). The strip is its
+        // owner's only (liveFor), and only a task still running has a row, so an entry the loop has not let go of yet
+        // never brings back a stopped task. If the loop cannot say, the parent's own last step shows, as before.
+        const subOf = (row) => {
+            let busy = [];
+            try { busy = ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 1) || [] : []; } catch { busy = []; }
+            if (!Array.isArray(busy) || !busy.length) return '';
+            const stepIn = (w) => { const l = w && w.steps && Array.isArray(w.steps.list) ? w.steps.list : []; return l.length ? l[l.length - 1].title : ''; };
+            // The newest to start that has taken a step; else the newest to start, by its goal.
+            const on = [...busy].reverse().find((w) => stepIn(w)) || busy[busy.length - 1];
+            const who = busy.length === 1 ? 'Sub-agent' : `${busy.length} sub-agents`;
+            const step = stepIn(on);
+            return step ? `${who}: ${clip(step, 100)}` : `${who} starting: ${clip(on && on.goal, 100)}`;
+        };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
 <ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
-<span class="ct-now-step">${stepOf(row, event)}</span>
+<span class="ct-now-step">${subOf(row) || stepOf(row, event)}</span>
 ${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
