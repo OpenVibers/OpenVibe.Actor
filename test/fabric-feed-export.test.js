@@ -60,3 +60,26 @@ test('fabric-feed::export: an account export never carries a Feed request past i
         assert.equal(part.files.filter(f => f.name === 'work-fabric-observe.json').length, 1, 'the observe rows are exported once');
     } finally { await fixture.close(); }
 });
+
+test('fabric-feed::export: observe rows cut at the export row limit are named in the part truncated list', async () => {
+    const fixture = await createTestDb({ migrations: path.join(__dirname, '..', 'migrations'), service: 'actor', store: process.env.ACTOR_TEST_STORE || 'pglite', max: 2 });
+    try {
+        const { db } = fixture;
+        const at = (days) => new Date(Date.now() - days * DAY).toISOString();
+        await db.query("INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, status, created_at, updated_at) VALUES ($1,$2,'Fixture','Build requested features','balanced',1,1,'off','active',$3,$3)",
+            [agent, owner, at(4)]);
+        for (const [i, days] of [[1, 3], [2, 2], [3, 1]]) {
+            await db.query('INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, record, created_at) VALUES ($1,$2,$3,$4,$5::jsonb,$6)',
+                ['obs_' + i, agent, owner, i, JSON.stringify({ would: 'run', trigger_ids: ['t_' + i] }), at(days)]);
+        }
+        const { createAccountData } = require('openvibe-sdk/account-data');
+        const exporter = (rowLimit) => createAccountData({ db, service: 'actor', tables: accountData.TABLES, extraExport: accountData.exportExtra, rowLimit, log: { warn() {}, error() {}, info() {} } });
+        const cut = await exporter(2).exportPart(alice);
+        assert.deepEqual(cut.files.find(f => f.name === 'work-fabric-observe.json').content.map(r => r.id), ['obs_3', 'obs_2'], 'the newest rows, up to the limit');
+        assert.ok(cut.truncated.includes('work-fabric-observe.json'), 'the cut observe file is named as cut');
+        assert.ok(!cut.files.some(f => f.name === 'work-fabric-export-limits.json'), 'no side file instead of the marker');
+        const whole = await exporter(3).exportPart(alice);
+        assert.equal(whole.files.find(f => f.name === 'work-fabric-observe.json').content.length, 3);
+        assert.ok(!whole.truncated.includes('work-fabric-observe.json'), 'exactly the limit is complete');
+    } finally { await fixture.close(); }
+});
