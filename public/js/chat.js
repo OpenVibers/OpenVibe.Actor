@@ -520,6 +520,14 @@
                             list.innerHTML = fresh.innerHTML;
                             sending.forEach(function (r) { list.appendChild(r); });
                         } else if (fresh) turn.querySelector('.ovt-reply').innerHTML = next.querySelector('.ovt-reply').innerHTML;
+                        // The card's own "a sub-agent is at work" mark (plan 126) is the server's of the moment, like its
+                        // work list: kept from the first load, it would have the card read every two seconds after the
+                        // sub-agent ended.
+                        var cardNow = turn.querySelector('[data-ct-run]'), cardFresh = next.querySelector('[data-ct-run]');
+                        if (cardNow && cardFresh) {
+                            if (cardFresh.hasAttribute('data-ct-sub-live')) cardNow.setAttribute('data-ct-sub-live', '');
+                            else cardNow.removeAttribute('data-ct-sub-live');
+                        }
                         // The card's state (Starting → Working → Checking) updates in place too.
                         var stateNow = turn.querySelector('[data-ct-run-state]'), stateFresh = next.querySelector('[data-ct-run-state]');
                         if (stateNow && stateFresh && stateNow.outerHTML !== stateFresh.outerHTML) stateNow.replaceWith(stateFresh);
@@ -542,32 +550,44 @@
                         if (note) note.textContent = '';
                         syncSend();
                         refreshNow();
-                        if (text && fine) text.focus();
+                        refreshWaiting();
+                        if (text && fine && !chat.querySelector('[data-ct-panels]:focus-within')) text.focus();
                     }
                     if (stay) toBottom(true);
                     if (done && finished) done();
                 })
                 .catch(function () {});
         }
-        // The "Now" strip (the Console's Now card, in the chat): refreshed from GET /chat/now while something runs.
-        var nowTimer = 0;
-        function paintNow() {
-            return fetch('/chat/now', { credentials: 'same-origin' })
-                .then(function (r) { return r.ok ? r.text() : null; })
-                .then(function (h) {
-                    if (h == null) return;
-                    var box = chat.querySelector('[data-ct-now]');
-                    if (!box) return;
-                    var tmp = document.createElement('div'); tmp.innerHTML = h;
-                    var fresh = tmp.firstElementChild;
-                    if (fresh) box.replaceWith(fresh);
-                })
-                .catch(function () {});
+        // The "Now" strip (the Console's Now card, in the chat) and the Waiting queue: refreshed from GET /chat/now and
+        // GET /chat/waiting by js/chat-panels.js, which keeps focus and scroll, and drops an answer that comes back after a
+        // newer one was painted (two reads can be in flight: the timer and a step), so the cost and step never step back.
+        var nowTimer = 0, waitingTimer = 0;
+        // The height of the slot the strip sits in, for the scroll margin that keeps a turn or a run card's step brought
+        // into view below it.
+        var nowSize = null;
+        function measureNow() {
+            if (!chat.isConnected) { if (nowSize) nowSize.disconnect(); return; }
+            var box = chat.querySelector('[data-ct-panels]') || chat.querySelector('[data-ct-now]');
+            chat.style.setProperty('--ct-now-h', (box && !box.hidden ? box.offsetHeight : 0) + 'px');
         }
+        measureNow();
+        // A turn or a rotated phone can wrap the strip's rows: the column it sits in and the slot are watched, not the
+        // strips, which a refresh replaces.
+        if (window.ResizeObserver) {
+            nowSize = new ResizeObserver(measureNow);
+            nowSize.observe(chat.querySelector('.ovt-main') || chat);
+            var slot = chat.querySelector('[data-ct-panels]');
+            if (slot) nowSize.observe(slot);
+        }
+        function painted(p) { return p ? p.then(measureNow) : p; }
+        function paintNow() { if (window.ActorChatPanels) return painted(window.ActorChatPanels.refresh(chat, 'now')); }
+        function paintWaiting() { if (window.ActorChatPanels) return painted(window.ActorChatPanels.refresh(chat, 'queue')); }
         function refreshNow() { if (nowTimer) return; nowTimer = setTimeout(function () { nowTimer = 0; paintNow(); }, 350); }
+        function refreshWaiting() { if (waitingTimer) return; waitingTimer = setTimeout(function () { waitingTimer = 0; paintWaiting(); }, 350); }
         setInterval(function () {
             if (document.hidden) return;
             if (chat.querySelector('[data-ct-run]') || chat.querySelector('[data-ct-now]:not([hidden])')) paintNow();
+            if (chat.querySelector('[data-ct-queue]')) paintWaiting();
         }, 5000);
 
         // What Actor sees: the last picture, fetched every two seconds while the turn works (only when it changed).
@@ -650,6 +670,11 @@
             streams.push(src);
             var timer = 0;
             function soon() { if (timer) return; timer = setTimeout(function () { timer = 0; refresh(turn); }, 450); }
+            // A sub-agent at work writes no event until it ends (plan 126): while its rows show, the card is read again.
+            var subPoll = setInterval(function () {
+                if (!turn.isConnected || !turn.hasAttribute('data-open')) { clearInterval(subPoll); return; }
+                if (!document.hidden && turn.querySelector('[data-ct-sub-live]')) soon();
+            }, 2000);
             src.addEventListener('output', function (m) {
                 try {
                     var e = JSON.parse(m.data);

@@ -41,6 +41,9 @@ const inView = (box, vw, vh) => box && box.x >= 0 && box.y >= 0 && box.x + box.w
             await context.addCookies([{ name, value: rest.join('='), url: t.base }]);
             const page = await context.newPage(), errors = [];
             page.setDefaultTimeout(10000);
+            // A fresh server minifies each shared file on its first request (openvibe-shared/serve, once per release),
+            // so the first /you here loads in 5 to 13 s and failed main at 10 s; every load after it takes about 1 s.
+            page.setDefaultNavigationTimeout(30000);
             page.on('pageerror', e => errors.push(e.message));
             page.on('console', m => { if (m.type() === 'error' && /Content Security Policy|Refused to|Uncaught/i.test(m.text())) errors.push(m.text()); });
             assert.equal((await page.goto(t.base + '/you', { waitUntil: 'load' })).status(), 200);
