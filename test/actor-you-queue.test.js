@@ -82,9 +82,11 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         const stepped = (await api('/tell', { text: 'Echo, read at a step' })).json();
         assert.deepEqual((await t.ctx.day.stepMessages(task.id)).map(m => m.id), [stepped.id]);
         await api('/pause', {});
-        // Pausing cancels the run, which then writes its end (state, events, the day's bookkeeping) in the background.
-        // A task 30 days old is long over: let that end finish before the prune, or the two lock the task's rows in
-        // opposite orders and PostgreSQL may call a deadlock.
+        // Pausing aborts the run; it ends a moment later. Prune a task that has ended, as a 30-day-old one has: pruning it
+        // mid-ending races its last writes (on PostgreSQL the cascade and the run's end lock the same rows: a deadlock).
+        assert.equal((await t.waitFor(task.id)).state, 'cancelled', 'the paused run has ended');
+        // The cancelled state can be written before the run's last bookkeeping (events, the day's task state): let the
+        // engine have nothing running or waiting before the prune, too.
         for (const by = Date.now() + 15000; t.ctx.engine.status().running || t.ctx.engine.status().waiting;) {
             assert.ok(Date.now() < by, 'the cancelled run ends');
             await new Promise(setImmediate);

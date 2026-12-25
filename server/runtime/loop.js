@@ -278,6 +278,8 @@ async function spanModel(trace, { tier, family, startedAt, ms, result, error, st
         ok: !error,
         errorCode: error ? codeOf(error, 'actor.model.failed') : null,
         step,
+        // A raised token limit (plan 258): on the answer, or on the error of a second call that failed.
+        answerRoom: (result && result.answer_room) || (error && error.answer_room) || null,
     });
 }
 

@@ -128,6 +128,10 @@ Date.now = () => realNow() + shift;
             };
             shift += 61_000;
             gradeFails = true;
+            // Each card's price is worked out on its read (plan 254): a price reader that takes time must not shorten the
+            // fresh list's 15 s, which is measured when the list is read, not after its prices are awaited.
+            const prices = t.ctx.expertPrices;
+            t.ctx.expertPrices = { perRun: async () => { shift += 5; return null; } };
             try {
                 const list = await t.get('/api/v1/gallery');
                 assert.strictEqual(list.json().grades, 'unread');
@@ -144,6 +148,7 @@ Date.now = () => realNow() + shift;
                 assert.ok(maxAge(page) <= 15, `the /experts page, unread, is cached ${maxAge(page)} s`);
             } finally {
                 gradeFails = false;
+                t.ctx.expertPrices = prices;
             }
             shift += 6_000;
             const back = await t.get('/api/v1/gallery');

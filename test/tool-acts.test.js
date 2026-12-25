@@ -25,6 +25,7 @@ const EXPECTED = {
     load_skill: false,
     list_my_computers: false,
     list_my_robots: false,
+    link_terms: false,   // reads the public terms registry and links names in the answer: changes nothing outside it
     locker_fill_login: false,
     setup_save_key: true,
     market_quote: false,

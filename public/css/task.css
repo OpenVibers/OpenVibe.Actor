@@ -118,6 +118,8 @@
 .tr-ms, .tr-cost { text-align: right; }
 .tr-bad { color: var(--danger-text, var(--danger, #ef4444)); font-size: .75rem; font-weight: 800; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; }
 .tr.is-bad .tr-name { color: var(--danger-text, var(--danger, #ef4444)); }
+.tr-room { grid-column: 1 / -1; color: var(--text-secondary, #96a7c2); font-size: .75rem; overflow-wrap: anywhere; }
+.tr-room.is-empty { color: var(--warning-text, var(--warning, #f59e0b)); font-weight: 700; }
 .trace-more { margin: .5rem 0 0; font-size: .8rem; }
 .trace-tot { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: .55rem 0 0; font-size: .8rem; font-weight: 700; color: var(--text-secondary, #96a7c2); }
 
