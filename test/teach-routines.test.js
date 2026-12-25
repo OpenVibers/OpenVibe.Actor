@@ -130,10 +130,13 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             first = true;
             const other = await routines.record(unseen, { owner, agentId: agent.id, routine: { ...ROUTINE, steps: [ROUTINE.steps[0], { ...ROUTINE.steps[1], match: [['button']] }] } });
             assert.strictEqual(other.status, 409);
-            // Two repairs of version 1 at once: both read 1 as the newest; the one that comes second is refused, not a 500.
+            // Two repairs of version 2 (the one in use, stopped at save) at once: both read 1 as the newest; the one that
+            // comes second meets version 2's number and is refused, not a 500.
+            assert.strictEqual((await post(`${v(2)}/receipt`, { state: 'held', hold: 'not_found', at: 'save', counts: [0] })).status, 200);
             const staleTop = beside({ value: async () => 1 });
-            const raced = await routines.repair(staleTop, { owner, agentId: agent.id, name: ROUTINE.name, version: 1, step: 'save', match: [['#other-save']] });
+            const raced = await routines.repair(staleTop, { owner, agentId: agent.id, name: ROUTINE.name, version: 2, step: 'save', match: [['#other-save']] });
             assert.strictEqual(raced.status, 409, JSON.stringify(raced));
+            assert.match(raced.error, /Another version of this routine was just kept/, 'refused by the race, not by an earlier rule');
             const list = (await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json();
             assert.deepStrictEqual(list.versions.map((x) => x.version), [2, 1], 'nothing was lost or doubled');
         });
@@ -149,6 +152,31 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             const fresh = await post(`${v(1)}/repair`, { step: 'save', match: [['#a-new-one']] });
             assert.strictEqual(fresh.status, 409, 'a new repair still needs a stop to repair');
             assert.strictEqual((await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json().versions.length, 2);
+        });
+
+        await check('a version a later approved one replaced offers no repair and is not repaired: that would bring back its steps', async () => {
+            // Version 2 is in use; a late run of version 1 stops at save. Repairing version 1 now would make version 3 from
+            // version 1's steps, and approving it would quietly undo version 2.
+            const late = await post(`${v(1)}/receipt`, { state: 'held', hold: 'not_found', at: 'save', counts: [0] });
+            assert.strictEqual(late.status, 200, late.text);
+            assert.strictEqual(late.json().repair, null, 'no repair on offer for a version no longer in use');
+            const stale = await post(`${v(1)}/repair`, { step: 'save', match: [['#from-a-stale-client']] });
+            assert.strictEqual(stale.status, 409, stale.text);
+            assert.strictEqual(stale.json().code, 'actor.routine.conflict');
+            assert.match(stale.json().detail, /Version 2 is the one in use now/);
+            assert.deepStrictEqual((await t.get(`${base}/${encodeURIComponent(ROUTINE.name)}`, { as: kim })).json().versions.map((x) => x.version), [2, 1], 'nothing kept');
+            const retry = await post(`${v(1)}/repair`, { step: 'save', match: [['form#note button[type=submit]']] });
+            assert.strictEqual(retry.status, 200, 'the retry of the repair that made version 2 is still that version');
+            assert.strictEqual(retry.json().version.version, 2);
+        });
+
+        await check('a routine named "." or ".." is refused: its address would lose that segment, so it could never be approved', async () => {
+            for (const name of ['.', '..']) {
+                const r = await post(base, { routine: { ...ROUTINE, name } });
+                assert.strictEqual(r.status, 422, `${name}: ${r.text}`);
+                assert.strictEqual(r.json().code, 'actor.routine.invalid');
+            }
+            assert.strictEqual((await post(base, { routine: { ...ROUTINE, name: '...' } })).status, 201, 'three dots are a plain segment');
         });
 
         await check('an agent or version deleted while a request waited is no such routine, never a server error or a stray row', async () => {

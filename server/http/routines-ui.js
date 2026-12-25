@@ -17,7 +17,8 @@ const STOPPED = { not_found: 'it found nothing that matched', ambiguous: 'it mat
 /** The person's routines on this agent (up to ten, the latest first), each as teach/routines.list() says it. */
 async function load(s, agent) {
     const names = await routines.names(s, agent.owner, agent.id);
-    return Promise.all(names.map((name) => routines.list(s, agent.owner, agent.id, name)));
+    // A routine whose versions went between the two reads (its agent or account deleted meanwhile) is not shown.
+    return (await Promise.all(names.map((name) => routines.list(s, agent.owner, agent.id, name)))).filter((r) => r.versions.length);
 }
 
 /** A step's match in words: each candidate's selectors (all on one element) joined by "+", the candidates by "or". */

@@ -59,6 +59,9 @@ function httpsOrigin(v) {
 function shapeError(r) {
     if (!r || typeof r !== 'object' || Array.isArray(r)) return 'routine is an object';
     if (typeof r.name !== 'string' || !r.name.trim() || r.name.length > 80) return 'routine name is 1 to 80 characters';
+    // A name is a segment of its own address (/routines/<name>/<version>): "." and ".." would be read as a path step
+    // by every browser and client, so that routine could never be approved or repaired.
+    if (r.name === '.' || r.name === '..') return 'routine name is not "." or ".."';
     if (!isInt(r.version, 1, 1000000)) return 'routine version is a whole number from 1';
     if (!httpsOrigin(r.origin)) return 'routine origin is one exact https origin';
     const declared = r.inputs === undefined ? [] : r.inputs;
@@ -157,6 +160,9 @@ async function report(s, { owner, agentId, receipt }) {
 function offer(row, versions) {
     const h = row && row.last_hold;
     if (!h || !REPAIRABLE.includes(h.hold) || row.state !== 'approved') return null;
+    // Only the version in use (the newest approved): a repair of one a later version replaced would bring back its steps.
+    const inUse = versions.find((v) => v.state === 'approved');
+    if (inUse && Number(inUse.version) !== Number(row.version)) return null;
     const step = row.routine.steps.find((x) => x.id === h.at);
     if (!step || !step.match) return null;
     const earlier = versions.filter((v) => v.worked_at && v.state === 'approved' && Number(v.version) < Number(row.version)).map((v) => ({
@@ -185,7 +191,11 @@ async function repair(s, { owner, agentId, name, version, step, match }) {
     const change = (made) => ({ step, before: was.match, after: made.routine.steps.find((x) => x.id === step).match });
     const had = was && was.match ? await madeBefore() : null;
     if (had) return { row: had, change: change(had), created: false };
-    const on = offer(row, []);
+    // Checked again here, after the page or the client last looked: a later version approved meanwhile is the one in use.
+    const all = await versionsOf(s, owner, agentId, name);
+    const inUse = all.find((v) => v.state === 'approved');
+    if (inUse && Number(inUse.version) !== Number(row.version)) return fail(`Version ${Number(inUse.version)} is the one in use now: look again before repairing.`, 409);
+    const on = offer(row, all);
     if (!on || on.step !== step) return fail('Only a step that stopped as not found or ambiguous can be repaired.', 409);
     if (canonical(match) === canonical(on.match)) return fail('That is the match the step already has.');
     const top = Number(await s.db.value('SELECT max(version) FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3', [owner, agentId, name]));

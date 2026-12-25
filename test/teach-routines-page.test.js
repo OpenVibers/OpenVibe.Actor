@@ -117,6 +117,42 @@ const routineOf = (name, version, save) => ({
             assert.match(page, /<span class="tc-ver">v4<\/span> Waiting for you/, 'the other repair still waits, it is not dropped');
         });
 
+        await check('a repair form sent after a later version became the one in use is refused: it would bring back the old steps', async () => {
+            // The tab offered the repair of v2. Meanwhile the Link recorded v3 (one more step) and the person approved it
+            // in another tab: the form from the first tab must not make v4 out of v2's steps.
+            await stage(agent, 'Moved');
+            const offered = await tab(agent);
+            assert.match(offered, /Step <b>save<\/b> stopped in v2/);
+            const more = routineOf('Moved', 3, [['button.three']]);
+            more.steps.push({ id: 'close', do: 'click', match: [['a.close']], expect: { text: 'Closed' } });
+            assert.strictEqual((await api(agent, '', { routine: more })).status, 201);
+            assert.strictEqual((await form(`${at(agent, 'Moved', 3)}/approve`)).status, 303);
+            for (const body of [{ step: 'save', from: '1' }, { step: 'save', selector: 'button.mine' }]) {
+                const r = await form(`${at(agent, 'Moved', 2)}/repair`, body);
+                assert.strictEqual(r.status, 409, `${JSON.stringify(body)}: ${r.status}`);
+                assert.match(r.text, /<p role="alert">Version 3 is the one in use now: look again before repairing\.<\/p>/);
+            }
+            assert.deepStrictEqual((await versions(agent, 'Moved')).map((v) => [v.version, v.state]), [[1, 'approved'], [2, 'approved'], [3, 'approved']], 'nothing kept');
+            const now = await tab(agent);
+            const moved = now.slice(now.indexOf('Moved</h3>'), now.indexOf('</li></ul>\n</li>', now.indexOf('Moved</h3>')));
+            assert.ok(/v3 in use/.test(moved) && !/class="rt-repair"/.test(moved), 'and the tab offers no repair of v2 any more');
+        });
+
+        await check('a routine whose versions went between the two reads (its agent deleted meanwhile) is left out, not a 500', async () => {
+            assert.strictEqual((await api(agent, '', { routine: routineOf('Gone soon', 1, [['button.save']]) })).status, 201);
+            const names = routines.names;
+            routines.names = async (...args) => {
+                const got = await names(...args);
+                await s.db.query('DELETE FROM actor_routine_versions WHERE agent_id = $1 AND name = $2', [agent.id, 'Gone soon']);
+                return got;
+            };
+            try {
+                const r = await t.get(`/me/agents/${agent.id}?tab=teach`, { as: kim });
+                assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+                assert.ok(r.text.includes('Moved</h3>') && !r.text.includes('Gone soon'), 'the others are listed, the gone one is not');
+            } finally { routines.names = names; }
+        });
+
         await check('routines that could not be read are said, not shown as none; the rest of the tab still works', async () => {
             const names = routines.names;
             routines.names = async () => { throw new Error('database gone'); };
