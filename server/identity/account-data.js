@@ -59,7 +59,8 @@ const TABLES = [
     // The tree of delegated work (plan §12 A-2): one row per hand-off, with the agent, task, level and budget
     // state. Before tasks, so the rows are counted before a task's cascade could take them.
     { table: 'actor_assignments', subject: 'owner', value: (usr) => `user:${usr}`, file: 'assignments.json',
-        columns: ['id', 'owner', 'root', 'parent', 'depth', 'origin', 'mode', 'reply', 'agent_id', 'task_id', 'level', 'effective_level', 'budget_usd', 'budget_spent_usd', 'state', 'created_at', 'updated_at', 'started_at', 'ended_at'] },
+        columns: ['id', 'owner', 'root', 'parent', 'depth', 'origin', 'mode', 'reply', 'agent_id', 'task_id', 'level', 'effective_level', 'budget_usd', 'budget_spent_usd', 'state', 'created_at', 'updated_at', 'started_at', 'ended_at',
+            'grant_tools', 'grant_files', 'grant_budget_usd'] },
     // The ladder's shared work log (item 84, migration 0091): one append-only log per team, owner-scoped.
     { table: 'actor_work_log', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-log.json', erase: 'delete',
         columns: ['id', 'owner', 'team_id', 'agent_id', 'author_kind', 'text', 'state', 'resolution', 'created_at', 'settled_at'] },
@@ -143,7 +144,7 @@ const TABLES = [
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
     // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
     { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
-    // The Feed requests they approved on /me/feed-requests and the Codes task each started (plan new 124, migration 0100).
+    // The Feed requests they approved on /me/feed-requests and the Codes task each started (plan new 124, migration 0101).
     { table: 'actor_feed_approvals', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-feed-approvals.json', erase: 'delete' },
     { table: 'actor_agents', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agents.json' },
     // The agents they made as blueprints (agents.blueprint@1, migration 0071): their drafts and how they are shared. The
