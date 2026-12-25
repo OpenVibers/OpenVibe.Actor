@@ -275,7 +275,7 @@ function queueEdit(pending, edit) {
     return { ok: true, queued: true };
 }
 
-function planText(plan, brain = null) {
+function planText(plan, brain = null, opts = {}) {
     const lines = [];
     if (plan.assumptions.length) lines.push(`Assumptions: ${plan.assumptions.join('; ')}`);
     plan.steps.forEach((s, i) => {
@@ -285,7 +285,18 @@ function planText(plan, brain = null) {
     // The ledgers ride in the existing plan event (stage V2-8), so the live plan shows them without a second event.
     if (brain && brain.ledger) lines.push(ledgerText(brain.ledger, brain.progress));
     if (brain && Array.isArray(brain.work) && brain.work.length) lines.push(`Open work:\n${workText(brain.work)}`);
-    return lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    let text = lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    // What each step found (plan 247), for the live plan card: "Step 2 found: E3, E4", one line a step, last, and only
+    // whole lines that fit, so a long plan loses these before its ledgers and never keeps half an id. Only the plan
+    // event asks for them (opts.evidence); the model's own prompt reads the plan as before.
+    if (opts.evidence) {
+        plan.steps.forEach((s, i) => {
+            const ids = [...new Set((Array.isArray(s.evidence) ? s.evidence : []).map(String))].filter((id) => /^E\d{1,3}$/.test(id));
+            const line = ids.length ? `\nStep ${i + 1} found: ${ids.join(', ')}` : '';
+            if (line && text.length + line.length <= MAX_PLAN_CHARS) text += line;
+        });
+    }
+    return text;
 }
 
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
@@ -555,7 +566,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // A quick ask's one step is not a plan worth a card (11-21: "Plan · 0 of 1" over a one-line reply).
         if (state.plan.quick && state.plan.steps.length <= 1 && !(state.plan.assumptions || []).length && !(state.brain && state.brain.progressLedger && state.brain.progressLedger.state.replans)) return Promise.resolve();
         // An unchanged plan is not said again (11-18: the same "Assumptions: …" eight times in one run, each a Thought block).
-        const text = planText(state.plan, state.brain);
+        const text = planText(state.plan, state.brain, { evidence: true });
         if (text === state.lastPlanText) return Promise.resolve();
         state.lastPlanText = text;
         return ctx.emit({ step: 'plan', text });

@@ -192,12 +192,15 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
     // checks its shape again), and only while hand-off notes are on; nothing is read again from the stopped run.
     const note = config.handoffNotes === true ? require('../runtime/handoff').frozen(payload && payload.handoff_note) : null;
-    // The yes is taken once: the request is claimed, its standing permission made and the task inserted in one
-    // transaction (tasks/create.js beforeInsert/afterInsert), so a second click, a second tab or a decline that came
-    // first finds the request no longer pending and starts nothing; a task that cannot start leaves it pending.
+    // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
+    // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
+    // the person's machine, and the task the approval links is the only one that runs. The yes is also taken once: the
+    // request is claimed, its standing permission made and the task inserted in one transaction (tasks/create.js
+    // beforeInsert/afterInsert), so a decline that came first finds the request no longer pending and starts nothing;
+    // a task that cannot start leaves it pending.
     let allowRow = null;
     let done = null;
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
         beforeInsert: async () => {
             const open = await s.db.maybe("SELECT id FROM actor_approvals WHERE id = $1 AND owner = $2 AND state = 'pending' AND expires_at >= $3 FOR UPDATE", [id, owner, s.iso()]);
             if (!open) return { status: 409, code: 'actor.approval.decided', detail: 'This request was already answered.' };
@@ -218,6 +221,11 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
             return { error: now && now.state !== 'pending' ? `This request is already ${now.state}.` : out.detail, status: 409 };
         }
         return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    }
+    // The same key answered the task the other yes started (its transaction claimed the request): the approval links it.
+    if (!done) {
+        const now = await get(s, owner, id);
+        return { row: now, task: out.task, allow: now && now.allow_id ? now.allow_id : null };
     }
     return { row: done, task: out.task, allow: allowRow ? allowRow.id : null };
 }

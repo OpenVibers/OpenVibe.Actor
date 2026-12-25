@@ -21,7 +21,10 @@
  * to answer. When the person cancels the task, even while the start is in flight, the Codes task is cancelled too, and
  * the stop is said as confirmed (Codes answers it cancelled, or nothing was ever sent or taken), already ended, or asked
  * but not confirmed (Codes answers a task it has only reserved, with no job yet, as still queued: the stop is asked a
- * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing. Every answer, every stop, and every error about a task Codes took or may have taken carries `handoff`
+ * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing: the boot follows
+ * the same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has,
+ * and `repo` is the repository the first run sent to Codes, so following it never makes another one. Every answer,
+ * every stop, and every error about a task Codes took or may have taken carries `handoff`
  * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `handoffNote` is an earlier run's note (runtime/handoff.js): it follows the task in the prompt only, whole or not at
@@ -228,7 +231,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         }
     }
 
-    async function run({ task, requester, signal, emit, taskId = null, agent = null }, note, seen) {
+    async function run({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null }, note, seen) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -242,7 +245,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // A Stop the person gave before anything was sent: nothing reached Codes, so nothing can be running, and nothing
         // is made for it either (not even the scratch repository below).
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        let repo = repoIn(task);
+        // Following a task Codes already has (a restart): the repository it was sent with. Making the private one again
+        // is refused (its name exists), which said "Name the repository" while the machine went on with the work.
+        let repo = repoIn(sentRepo) || repoIn(task);
         // Nothing named: the work gets a private repository of its own on OpenVibe Git, in the person's namespace
         // (11-18: "Test code something" never reached Codes, because nothing could run without a repository).
         if (!repo) repo = await scratchRepo(task, subject, taskId, emit);
@@ -311,6 +316,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!took(started)) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         let t = started.data.task;
         await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        // The same key answered the task Codes already had: nothing new started, Actor follows that one.
+        if (started.data.created === false) await emit({ step: 'text', text: 'Following the same coding task on your machine: nothing new was started.' });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;

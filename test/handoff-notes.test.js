@@ -29,7 +29,7 @@
  *   errored-action       an action that answered with an error may still have happened (a payment sent, its reply
  *                        lost): it is named as never confirmed, not to be done again, and the summary tells the person
  *   approve-once         two approvals of one coding request at once (a double click, two tabs, the JSON route) start
- *                        one task with one note; the other answers that the request is already approved
+ *                        one task with one note; the other answers that same task, or that the request is already approved
  *   person-words         what the person said while the run worked (steering, the answer to its question, an edit
  *                        of its plan's assumptions, a step or its remaining steps, heard or not yet) counts as private:
  *                        the plan, the next step and later queries stay with Actor
@@ -302,9 +302,13 @@ function fakeCodes(start) {
             const before = asked.length;
             const post = () => t.get(`/me/approvals/${one}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
             const answers = await Promise.all([post(), post()]);
-            assert.deepStrictEqual(answers.map((r) => r.status === 303).filter(Boolean).length, 1, answers.map((r) => r.status).join(','));
             const started = await tasksOf(1);
             assert.strictEqual(started.length, 1, `one task, not ${started.length}`);
+            // Both may answer (the request's own key gives the second yes the same task back) or the second is refused;
+            // every yes that answers leads to the one task.
+            const led = answers.filter((r) => r.status === 303);
+            assert.ok(led.length >= 1 && answers.every((r) => r.status === 303 || r.status === 409), answers.map((r) => r.status).join(','));
+            for (const r of led) assert.ok(String(r.headers.get('location')).includes(started[0]), r.headers.get('location'));
             await t.waitFor(started[0]);
             assert.strictEqual(asked.length, before + 1, 'Codes is asked once, with one note');
             const decided = await approvals.get(t.ctx.s, owner, one);
@@ -315,9 +319,9 @@ function fakeCodes(start) {
             const both = await Promise.all([approvals.decide(ctx, owner, two, 'approve', { idempotent: true }), approvals.decide(ctx, owner, two, 'approve')]);
             const made = await tasksOf(2);
             assert.strictEqual(made.length, 1, `one task, not ${made.length}`);
-            assert.strictEqual(both.filter((o) => o.task).length, 1, JSON.stringify(both.map((o) => o.error || o.row && o.row.state)));
-            const other = both.find((o) => !o.task);
-            assert.ok(other.status === 409 || (other.row && other.row.state === 'approved'), JSON.stringify(other));
+            const answered = both.filter((o) => o.task);
+            assert.ok(answered.length >= 1 && answered.every((o) => o.task.id === made[0] && o.row && o.row.state === 'approved' && o.row.result_task_id === made[0]), JSON.stringify(both.map((o) => o.error || o.row && o.row.state)));
+            for (const other of both.filter((o) => !o.task)) assert.ok(other.status === 409 || (other.row && other.row.state === 'approved'), JSON.stringify(other));
             await t.waitFor(made[0]);
             // Declined while the yes was on its way: nothing starts.
             const three = await pending(3);
