@@ -496,6 +496,8 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         await put([{ id: 'files', enabled: true, daily_cap: 4 }]);
         const refused = await call('look');
         assert.strictEqual(refused.isError, true);
+        // Main's rule (#886): a refusal before the tool ran is marked as not run, so boot recovery never asks about it.
+        assert.strictEqual(refused.notRun, true, 'a call refused for its daily limit never ran');
         const error = JSON.parse(refused.text).error;
         assert.match(error, /OpenVibe search has had all 1 calls of today/);
         assert.match(error, /Calls left today: OpenVibe search none of 1; Files 3 of 4\. Counts start again at midnight UTC\.$/);
