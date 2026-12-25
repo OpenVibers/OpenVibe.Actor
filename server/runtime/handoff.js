@@ -24,7 +24,8 @@
  * result (a page's address is the model's words; a search's results answer its query). An input no ledger entry names
  * counts as private from the first step: an attached file, the conversation a follow-up continues, a wait's event,
  * a Day run's messages, and what the person said to the run while it worked (steering, the answer to its question,
- * their edits of its plan).
+ * their edits of its plan). A long run's checkpoint drops its oldest messages, so it records which of these the run
+ * ever heard (`heard`), and a checkpoint that dropped any (or one too old to say) counts as private from the first step.
  *
  * Actions keep their explicit confirmation: an action that started and never confirmed (it never returned, or it
  * answered with an error, which does not say it did not happen) is named as not known, never
@@ -79,20 +80,55 @@ const PERSON_SAID = {
     steps: 'The person edited the plan\'s remaining steps. ',
 };
 const textOf = (c) => (typeof c === 'string' ? c : JSON.stringify(c == null ? '' : c));
-function privateInputsOf(snap) {
-    const said = (Array.isArray(snap.messages) ? snap.messages : []).filter((m) => m && m.role === 'user').map((m) => textOf(m.content));
+// Each kind of input the person's messages can carry, as the checkpoint keeps it (checkpoint-state.js `heard`) and as
+// the note names it. The order is the order the note lists them in.
+const HEARD = {
+    files: 'the attached files',
+    event: 'the event that ended a wait',
+    day: 'the person\'s later messages',
+    steer: 'what the person said while it worked',
+    answer: 'the person\'s answer to its question',
+    plan: 'the person\'s edits of its plan',
+};
+/** The kinds of private input these messages carry (keys of HEARD), whichever of them are still there. */
+function heardIn(messages) {
+    const said = (Array.isArray(messages) ? messages : []).filter((m) => m && m.role === 'user').map((m) => textOf(m.content));
     const out = [];
-    if (said.some((c) => c.includes('<attached_file '))) out.push('the attached files');
+    if (said.some((c) => c.includes('<attached_file '))) out.push('files');
+    if (said.some((c) => c.includes('<untrusted_event '))) out.push('event');
+    if (said.some((c) => c.startsWith('New messages from your person'))) out.push('day');
+    if (said.some((c) => c.startsWith(PERSON_SAID.steer))) out.push('steer');
+    if (said.some((c) => c.startsWith(PERSON_SAID.answer))) out.push('answer');
+    if (said.some((c) => c.startsWith(PERSON_SAID.assumptions) || c.startsWith(PERSON_SAID.step) || c.startsWith(PERSON_SAID.steps))) out.push('plan');
+    return out;
+}
+/** The kinds a run ever heard: those the checkpoint recorded before it dropped old messages, and those still kept. */
+function heardOf(prior, messages) {
+    const had = new Set([...(Array.isArray(prior) ? prior : []).filter((k) => Object.prototype.hasOwnProperty.call(HEARD, k)), ...heardIn(messages)]);
+    return Object.keys(HEARD).filter((k) => had.has(k));
+}
+// A checkpoint keeps at most this many messages (checkpoint-state.js MAX_MESSAGES) and this many records (MAX_SEEN).
+const KEPT_MESSAGES = 2000;
+const KEPT_SEEN = 1000;
+function privateInputsOf(snap) {
+    const heard = new Set(heardOf(snap.heard, snap.messages));
+    const out = [];
+    if (heard.has('files')) out.push(HEARD.files);
     if (Array.isArray(snap.context) && snap.context.length) out.push('the earlier conversation');
-    if (said.some((c) => c.includes('<untrusted_event '))) out.push('the event that ended a wait');
-    if ((Array.isArray(snap.dayMessageIds) && snap.dayMessageIds.length) || said.some((c) => c.startsWith('New messages from your person'))) out.push('the person\'s later messages');
-    if (said.some((c) => c.startsWith(PERSON_SAID.steer))) out.push('what the person said while it worked');
+    if (heard.has('event')) out.push(HEARD.event);
+    if (heard.has('day') || (Array.isArray(snap.dayMessageIds) && snap.dayMessageIds.length)) out.push(HEARD.day);
+    if (heard.has('steer')) out.push(HEARD.steer);
     const answered = snap.brain && typeof snap.brain.personAnswer === 'string' && snap.brain.personAnswer.trim();
-    if (answered || said.some((c) => c.startsWith(PERSON_SAID.answer))) out.push('the person\'s answer to its question');
+    if (answered || heard.has('answer')) out.push(HEARD.answer);
     // A step edit counts whether the model heard it (its message), not yet (the checkpoint keeps the note) or long ago
     // (a long run's kept messages may have dropped it; the plan's revision still says the person edited its steps).
     const stepsEdited = (typeof snap.planNote === 'string' && snap.planNote.trim() !== '') || count(snap.planEdits) > 0;
-    if (stepsEdited || said.some((c) => c.startsWith(PERSON_SAID.assumptions) || c.startsWith(PERSON_SAID.step) || c.startsWith(PERSON_SAID.steps))) out.push('the person\'s edits of its plan');
+    if (stepsEdited || heard.has('plan')) out.push(HEARD.plan);
+    // A long run's checkpoint dropped its oldest messages or records: what they said is not known any more (one written
+    // before `heard` was kept says nothing of them), so it counts as private, whatever is still there.
+    const messages = Array.isArray(snap.messages) ? snap.messages.length : 0;
+    const records = Array.isArray(snap.seen) ? snap.seen.length : 0;
+    if (snap.messagesTrimmed === true || snap.seenTrimmed === true || messages >= KEPT_MESSAGES || records >= KEPT_SEEN) out.push('the earlier steps of a long run, no longer kept');
     return out;
 }
 
@@ -365,4 +401,4 @@ function frozen(value) {
     };
 }
 
-module.exports = { fromCheckpoint, fit, text, summary, settle, reason, frozen, PUBLIC_TOOLS, MAX_TEXT, PERSON_SAID };
+module.exports = { fromCheckpoint, fit, text, summary, settle, reason, frozen, heardOf, PUBLIC_TOOLS, MAX_TEXT, PERSON_SAID };

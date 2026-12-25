@@ -33,6 +33,8 @@
  *   person-words         what the person said while the run worked (steering, the answer to its question, an edit
  *                        of its plan's assumptions, a step or its remaining steps, heard or not yet) counts as private:
  *                        the plan, the next step and later queries stay with Actor
+ *   long-run-dropped     a long run's checkpoint that dropped the messages carrying the person's words keeps which it
+ *                        heard, and one that dropped messages or records (or is too old to say) counts as private
  *
  * Every Codes here is a stand-in: nothing runs anywhere.
  *   node test/handoff-notes.test.js
@@ -645,6 +647,62 @@ function fakeCodes(start) {
             } finally {
                 runState = publicRun;
             }
+        });
+
+        await check('long-run-dropped', async () => {
+            // A run long past the checkpoint's 2,000 kept messages: the person's letter and their steering were among the
+            // first, so the kept messages no longer carry them, while the plan, next step and search repeat their words.
+            const cs = require('../server/runtime/checkpoint-state');
+            const LAB = 'patient-4471-hiv-positive';
+            const WORDS = 'my landlord Bob Smith owes me 900';
+            const letter = require('../server/tasks/inputs').block([{ name: 'letter.pdf', mime: 'application/pdf', text: `Your lab result: ${LAB}` }]);
+            const filler = (n) => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: `step ${i}` }));
+            const liveState = (messages, extra = {}) => ({
+                task: 'Explain my letter', model: 'deepseek-chat', provider: 'deepseek', calls: 40, messages,
+                plan: { assumptions: [], steps: [{ goal: `Explain ${LAB} to ${WORDS}`, state: 'active' }] },
+                brain: { progress: { next: `Look up ${LAB} for ${WORDS}` } },
+                ledger: { items: [{ id: 'E1', tool: 'search_web', input: { query: `${LAB} ${WORDS}` }, sources: [{ url: `https://answers.example/${LAB}` }] }] },
+                seen: [seen('E1', 'search_web')],
+                ...extra,
+            });
+            const leaks = (note, said) => { for (const banned of ['4471', 'Bob', '900']) assert.ok(!note.text.includes(banned), `${said}: ${note.text}`); };
+            const early = [{ role: 'system', content: 'You are Actor.' }, { role: 'user', content: `Explain my letter\n\n${letter}` },
+                { role: 'user', content: `${handoff.PERSON_SAID.steer}${WORDS}\nTake this into account from your next step.` }];
+            const snap = cs.snapshot(liveState([...early, ...filler(cs.MAX_MESSAGES + 100)]));
+            assert.strictEqual(snap.messages.length, cs.MAX_MESSAGES);
+            assert.ok(!JSON.stringify(snap.messages).includes('4471'), 'the letter itself was dropped from the kept messages');
+            const note = handoff.fit(handoff.fromCheckpoint(snap));
+            leaks(note, 'dropped markers');
+            assert.deepStrictEqual([snap.heard, snap.messagesTrimmed], [['files', 'steer'], true], 'the checkpoint keeps what was heard');
+            assert.match(note.text, /Private inputs Actor keeps and does not pass on: the attached files, what the person said while it worked, the earlier steps of a long run, no longer kept\./);
+            assert.match(note.text, /- E1 search_web\n/, 'the search is named by its id only');
+            assert.deepStrictEqual(note.receipt.withheld, { plan: true, next: true, queries: 1 });
+
+            // A resume and its next checkpoints keep it, though the messages they hold never had the markers.
+            const again = cs.snapshot(cs.restore(snap));
+            assert.deepStrictEqual([again.heard, again.messagesTrimmed], [['files', 'steer'], true]);
+            leaks(handoff.fit(handoff.fromCheckpoint(again)), 'after a resume');
+            // A step edit on the live page (persistEdit spreads the saved checkpoint) keeps it too.
+            leaks(handoff.fit(handoff.fromCheckpoint({ ...again, plan: { assumptions: [], steps: [{ goal: `Ask ${WORDS}`, state: 'active' }] } })), 'after a step edit');
+
+            // A checkpoint written before `heard` was kept, already trimmed to 2,000: what it dropped is not known.
+            const old = cs.snapshot(liveState([early[0], ...filler(cs.MAX_MESSAGES - 1)]));
+            delete old.heard; delete old.messagesTrimmed;
+            const oldNote = handoff.fit(handoff.fromCheckpoint(old));
+            leaks(oldNote, 'an older trimmed checkpoint');
+            assert.match(oldNote.text, /Private inputs Actor keeps and does not pass on: the earlier steps of a long run, no longer kept\./);
+
+            // The oldest records dropped (an early action's record gone): the same.
+            const many = liveState([early[0], { role: 'user', content: 'Explain lab codes' }], { seen: [] });
+            for (let i = 0; i <= cs.MAX_SEEN; i++) cs.noteSeen(many, { call_id: `c${i}`, step: i, tool: 'search_web', evidence: i ? `E${i + 100}` : 'E1' });
+            const recs = cs.snapshot(many);
+            assert.deepStrictEqual([recs.seen.length, recs.seenTrimmed], [cs.MAX_SEEN, true]);
+            leaks(handoff.fit(handoff.fromCheckpoint(recs)), 'dropped records');
+
+            // A run that dropped nothing and heard nothing private is as before.
+            const plain = handoff.fit(handoff.fromCheckpoint(cs.snapshot(liveState([early[0], { role: 'user', content: 'Explain lab codes' }, ...filler(cs.MAX_MESSAGES - 3)]))));
+            assert.match(plain.text, /Next step: Look up patient-4471/);
+            assert.ok(!/no longer kept/.test(plain.text));
         });
 
     } finally {
