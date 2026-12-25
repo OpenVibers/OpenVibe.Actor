@@ -74,6 +74,22 @@ const A = 'usr_01JZ0000000000000000000AAA';
             assert.ok(!t.logs().includes('injected words'), 'a request body cannot write into the log');
         });
 
+        await check('a failure with no string form still settles the try (reading its text never stops the settle)', async () => {
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'bare', text: 'bare' });
+            assert.equal(await f.drain(owner, agent, { reply: async () => { throw Object.create(null); } }), true);
+            const w = await row('bare');
+            assert.equal(w.state, 'pending', 'the failed try is settled, not left running until its lease expires');
+            assert.equal(w.attempts, 1);
+            for (let i = 2; i <= MAX_DELIVERY_ATTEMPTS; i++) {
+                clock = (await row('bare')).due;
+                assert.equal(await f.drain(owner, agent, { reply: async () => { throw Object.create(null); } }), true);
+            }
+            assert.equal((await row('bare')).state, 'dropped');
+            const lines = warnings().filter(l => l.includes(`work ${w.id},`));
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].endsWith('last error: delivery_failed'), lines[0]);
+        });
+
         await check('a reply stored already past the cap by an older release is logged when it is dropped', async () => {
             const before = warnings().length;
             await worker.command('reply', { conversation: 'global', source: 'chat', key: 'old', text: 'old one' });

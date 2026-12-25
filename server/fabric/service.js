@@ -11,7 +11,12 @@ const { WORK_RETENTION_MS, readCutoff, recentReads, expireReadCopies } = require
 // The drain's own failure text rides on the settle under this key: a JSON request body cannot carry a Symbol,
 // so a caller of the command API cannot put words into the operator's log.
 const FAILURE = Symbol('fabric.settle.failure');
-const failureText = (err) => String((err && err.message) || err || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+// Reading the text must never stop the failed settle: a thrown value with no string form (a null-prototype object)
+// is logged as the plain reason instead of rejecting the drain before the attempt is counted.
+const failureText = (err) => {
+    try { return String((err && err.message) || err || '').replace(/\s+/g, ' ').trim().slice(0, 160); }
+    catch { return ''; }
+};
 function createFabric({ s, enabled = false, readMail, log = console, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
