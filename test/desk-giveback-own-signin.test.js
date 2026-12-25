@@ -84,8 +84,9 @@ const grants = (run) => run.calls.filter((c) => c.path.endsWith('/control/grant'
         await check('the day page\'s give back (/me/actor/computer/back) goes to Run as the person', async () => {
             const run = ownerOnlyRun(kim.subject);
             const pcs = createComputers({ config, tokens, fetchImpl: run.fetchImpl });
-            const ctx = { s: { db: { maybe: async () => ({ session_id: SESSION }) } }, computers: pcs };
-            const day = createPageData(ctx, { ensure: async () => ({ active_task: 'tsk_01JZ0000000000000000000000' }) });
+            // The screen is the one main's checked lookup confirms (an open sign-in Ask's, Run says it runs for this task).
+            const ctx = { s: { db: { many: async () => [{ session_id: SESSION, open: true }], maybe: async () => null } }, computers: pcs };
+            const day = createPageData(ctx, { ensure: async () => ({ enabled: true, active_task: 'tsk_01JZ0000000000000000000000' }), liveScreen: async (owner, id) => id === SESSION });
             await assert.rejects(day.computerCall(`user:${kim.subject}`, 'back', {}), (err) => err.status === 401);
             assert.strictEqual(grants(run).length, 0);
             const out = await day.computerCall(`user:${kim.subject}`, 'back', {}, { token: kimToken });
@@ -171,7 +172,7 @@ const grants = (run) => run.calls.filter((c) => c.path.endsWith('/control/grant'
                 const passed = [];
                 const { computerCall, answer } = own.ctx.day;
                 own.ctx.day.computerCall = async (owner, action, body, opts) => { passed.push(opts && opts.token); return { ok: true }; };
-                own.ctx.day.answer = async (owner, askId, body, decline, opts) => { passed.push(opts && opts.token); return { ok: true }; };
+                own.ctx.day.answer = async (owner, askId, body, decline, opts) => { passed.push(opts && opts.signIn); return { ok: true }; };
                 try {
                     assert.strictEqual((await own.get('/api/v1/me/actor/computer/back', { bearer: OWNER_TOKEN, json: {} })).status, 200);
                     assert.strictEqual((await own.get('/api/v1/me/actor/asks/ask_01JZ0000000000000000000000/answer', { bearer: OWNER_TOKEN, json: { text: 'Done' } })).status, 200);

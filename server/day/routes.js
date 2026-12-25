@@ -50,7 +50,8 @@ function router(ctx) {
     r.post('/computer/:action', route((owner, req) => day.computerCall(owner, req.params.action, req.body, { token: ownToken(req) })));
     r.get('/computer/history', route(owner => day.computerCall(owner, 'history')));
     r.get('/computer/still', async (req, res) => {
-        const id = await day.session(req.principal.requester);
+        let id;
+        try { id = await day.session(req.principal.requester); } catch { return res.sendStatus(502); }
         if (!id) return res.sendStatus(404);
         const shot = await ctx.computers.still(req.principal.requester.slice(5), id);
         if (!shot || shot.error) return res.sendStatus(502);
@@ -65,8 +66,13 @@ function router(ctx) {
     r.patch('/goals/:id', route((owner, req) => day.saveGoal(owner, req.body, req.params.id)));
     r.delete('/goals/:id', route((owner, req) => day.removeGoal(owner, req.params.id)));
     r.get('/asks', route((owner, req) => day.asks(owner, req.query.all === 'true')));
-    r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body, false, { token: ownToken(req) })));
+    r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body, false, { signIn: ownToken(req) })));
     r.post('/asks/:id/decline', route((owner, req) => day.answer(owner, req.params.id, req.body, true)));
+    r.get('/receipts', route(async (owner, req) => {
+        const items = await day.receipts(owner, String(req.query.before || ''), req.query.limit);
+        return { items, next_cursor: items.length ? items[items.length - 1].id : null };
+    }));
+    r.get('/scorecard', route((owner, req) => day.scorecard(owner, req.query.days)));
     r.get('/journal', route(async (owner, req) => {
         const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };

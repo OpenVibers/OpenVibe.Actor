@@ -28,14 +28,20 @@ function queuedNotice(ahead) {
 }
 function createPageData(ctx, day) {
     const { s, computers } = ctx;
+    // The Actor's open screen, only while Run says it is running for the Actor's current task (AW-02, the same check as a
+    // sign-in answer): the screen an Ask names comes from the model, so it could be closed or another task's. The task's
+    // screens are tried in turn, the likeliest first: an open sign-in Ask's, the one the task itself opened last, then
+    // the newest answered Ask's. The first Run confirms is the one, so an Ask whose screen has closed cannot hide the
+    // screen the task opened in its place. Throws (502) when Run cannot be reached.
     async function session(owner) {
         const a = await day.ensure(owner);
-        if (!a.active_task) return null;
-        const q = await s.db.maybe('SELECT session_id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1', [a.active_task]);
-        if (q) return q.session_id;
+        if (!a.enabled || !a.active_task) return null;
+        const asked = await s.db.many('SELECT session_id,answered IS NULL AS open FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 2', [a.active_task]);
         const t = await tasks.getTask(s, a.active_task);
         const c = t && await tasks.taskComputer(s, t);
-        return c && c.session_id || null;
+        const ids = new Set([...asked.filter((q) => q.open).map((q) => q.session_id), c && c.session_id, ...asked.filter((q) => !q.open).map((q) => q.session_id)].filter(Boolean));
+        for (const id of ids) if (await day.liveScreen(owner, id, a.active_task)) return id;
+        return null;
     }
     async function computerCall(owner, action, body, { token = null } = {}) {
         const id = await session(owner);
@@ -102,7 +108,7 @@ function createPageData(ctx, day) {
         const entries = ctx.models.aiCatalog ? await ctx.models.aiCatalog() || [] : [];
         const activeRun = a.active_task ? await s.db.maybe(`SELECT r.model_override,r.model_switches,COALESCE(g.brain_override,a.brain) AS brain
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
-        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
+        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner).catch(() => null),
             review: await day.review(owner),
             model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, run_share: a.active_task ? await runShare(a.active_task) : null, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
