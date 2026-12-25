@@ -104,7 +104,7 @@ async function check({ task, answer, evidence = [], models, writerFamily = null,
                 ],
                 json: true, maxTokens, signal,
             });
-            if (trace) await trace.record({ kind: 'check', name: r.model || d.model, tier: 'check', family: r.family || d.family, startedAt, ms: now() - startedAt, costUsd: r.cost_usd, tokensIn: (r.usage && r.usage.input) || null, tokensOut: (r.usage && r.usage.output) || null, ok: true });
+            if (trace) await trace.record({ kind: 'check', name: r.model || d.model, tier: 'check', family: r.family || d.family, startedAt, ms: now() - startedAt, costUsd: r.cost_usd, tokensIn: (r.usage && r.usage.input) || null, tokensOut: (r.usage && r.usage.output) || null, ok: true, answerRoom: r.answer_room });
             startedAt = null;
             cost += r.cost_usd || 0;
             const m = String(r.text || '').match(/\{[\s\S]*\}/);

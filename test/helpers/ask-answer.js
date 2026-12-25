@@ -1,13 +1,21 @@
 'use strict';
 // What the resumed model was actually told about one Ask. The answer reaches it as the actor.ask.answered wake event
-// (server/day wakePayload, runtime/loop.js resume): a user message holding the event as untrusted data. The check
-// parses that event and matches the Ask by id, so the question's own choices (which name the right answer too) never
-// count as the answer having arrived.
+// (server/day wakePayload, runtime/loop.js resume): a user message holding the event as untrusted data, its payload
+// { latest, earlier: [] } with each entry { id, kind, asked, decision, text? }. The check parses that event and matches
+// the Ask by id, so the question's own choices (which name the right answer too) never count as the answer having arrived.
 const assert = require('assert');
 
 const EVENT = /<untrusted_event type="actor\.ask\.answered"[^>]*>\n([\s\S]*)\n<\/untrusted_event>$/;
 
-/** The `answered` record ({at, decision, text}) the stand-in providers received for this Ask, or null. */
+// Every answered Ask one wake payload carries: the latest first, then the earlier ones that fit.
+const entries = (p) => [p && p.latest, ...(p && Array.isArray(p.earlier) ? p.earlier : [])].filter((x) => x && typeof x === 'object');
+// The same payload with each entry passed through `edit` (null drops it); a dropped latest leaves latest null.
+function mapEntries(p, edit) {
+    const latest = p.latest ? edit(p.latest) : null;
+    return { ...p, latest: latest || null, earlier: (Array.isArray(p.earlier) ? p.earlier : []).map(edit).filter(Boolean) };
+}
+
+/** The answer ({decision, text}) the stand-in providers received for this Ask, or null. */
 function answerSent(requests, askId) {
     for (const r of requests) for (const m of (r && r.body && r.body.messages) || []) {
         if (!m || m.role !== 'user' || typeof m.content !== 'string') continue;
@@ -15,8 +23,8 @@ function answerSent(requests, askId) {
         if (!ev) continue;
         let payload;
         try { payload = JSON.parse(ev[1]); } catch { continue; }
-        const a = (Array.isArray(payload.answers) ? payload.answers : []).find((x) => x && x.id === askId);
-        if (a && a.answered) return a.answered;
+        const a = entries(payload).find((x) => x.id === askId);
+        if (a && a.decision) return { decision: a.decision, text: a.text };
     }
     return null;
 }
@@ -41,8 +49,8 @@ function withAnswers(requests, edit) {
 function assertAnswerReached(requests, askId, text, wrong) {
     const sent = answerSent(requests, askId);
     assert.ok(sent && sent.decision === 'answer' && sent.text === text, `the answer ${JSON.stringify(text)} reaches the resumed model for ${askId}: ${JSON.stringify(sent)}`);
-    const changed = withAnswers(requests, (p) => ({ ...p, answers: p.answers.map((x) => (x.id === askId ? { ...x, answered: { ...x.answered, text: wrong } } : x)) }));
-    const missing = withAnswers(requests, (p) => ({ ...p, answers: p.answers.filter((x) => x.id !== askId) }));
+    const changed = withAnswers(requests, (p) => mapEntries(p, (x) => (x.id === askId ? { ...x, text: wrong } : x)));
+    const missing = withAnswers(requests, (p) => mapEntries(p, (x) => (x.id === askId ? null : x)));
     assert.ok(answeredWith(changed, askId, wrong), 'the wrong-answer control did change the recorded answer');
     assert.ok(JSON.stringify(changed).includes(text), `${text} still appears in the wrong-answer requests (the question's choices)`);
     assert.ok(!answeredWith(changed, askId, text), 'a wrong answer fails the check');

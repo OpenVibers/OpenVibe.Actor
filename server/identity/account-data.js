@@ -20,6 +20,7 @@
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 const { readCutoff, recentReads, expireReadCopies } = require('../fabric/read-retention');
+const { expireReviewCopies } = require('../fabric/review-retention');
 
 /**
  * The tables that hold a person's rows, with the value the subject column really stores. Tasks and daily spend both
@@ -136,8 +137,9 @@ const TABLES = [
     { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // The Actor runtime task behind a fabric Ticket (S4 executor adapters); the task row itself is exported above.
     { table: 'actor_fabric_tasks', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-tasks.json', erase: 'delete' },
-    // What a lane in observe would have done and every promotion/demotion with its reason (S5).
-    { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-observe.json', erase: 'delete' },
+    // What a lane in observe would have done and every promotion/demotion with its reason (S5). The observe rows are
+    // exported by exportFabric, after a held Feed request past its window is trimmed (fabric/review-retention.js).
+    { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
     // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
     { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
@@ -232,7 +234,7 @@ async function exportSpans(db, subject, { rowLimit = 5000 } = {}) {
     const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT s.id, s.task_id, s.parent_id, s.kind, s.name, s.tier, s.family, s.started_at, s.ms, s.cost_usd,
-                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step
+                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step, s.answer_room, s.room_tokens
            FROM actor_spans s JOIN tasks t ON t.id = s.task_id
           WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT $2`,
         [[`user:${subject}`], limit + 1],
@@ -274,13 +276,16 @@ async function exportConnectionTools(db, subject) {
 }
 
 // Fabric's inventory entries still erase the owner's rows. Export them here so both copies are
-// pruned before materializing the files, even with Fabric off and before any maintenance or snapshot.
+// pruned before materializing the files, even with Fabric off and before any maintenance or snapshot:
+// reads past 30 days, and a held Feed request past its review window.
 // A file cut at the SDK's row limit is marked truncated, so the export's README names it as cut.
 async function exportFabric(db, subject, { rowLimit = 5000 } = {}) {
     const owner = 'user:' + subject;
     const cutoff = readCutoff();
     const limit = Number(rowLimit);
     await expireReadCopies(db, owner, null, cutoff);
+    // A Feed request held past its review window leaves no words, link or Thread in either copy before export.
+    await expireReviewCopies(db, owner);
     const snapshots = await db.many('SELECT * FROM actor_work_fabric WHERE owner = $1 ORDER BY agent_id DESC LIMIT $2',
         [owner, limit + 1]);
     const ledger = await db.many('SELECT * FROM actor_fabric_reads WHERE owner = $1 AND created_at >= $2 ORDER BY created_at DESC, agent_id, seq DESC LIMIT $3',
@@ -291,6 +296,8 @@ async function exportFabric(db, subject, { rowLimit = 5000 } = {}) {
             { ...row, state: { ...row.state, reads: recentReads(row.state.reads, cutoff) } } : row) });
     }
     if (ledger.length) files.push({ name: 'work-fabric-reads.json', truncated: ledger.length > limit, content: ledger.slice(0, limit) });
+    const observe = await db.many('SELECT * FROM actor_fabric_observe WHERE owner = $1 ORDER BY created_at DESC LIMIT $2', [owner, limit + 1]);
+    if (observe.length) files.push({ name: 'work-fabric-observe.json', truncated: observe.length > limit, content: observe.slice(0, limit) });
     return files;
 }
 
