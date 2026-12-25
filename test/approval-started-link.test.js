@@ -120,6 +120,15 @@ const codingTasks = async (t, user, work) => (await t.ctx.s.db.many("SELECT id F
             let step = await card(t, ada, root, apr.id);
             assert.strictEqual(step.result.started.status, 'not_finished');
             assert.strictEqual(step.result.answer_label, 'Approved · the coding task is not finished on your machine');
+            // main's #885: a Stop is said only when OpenVibe.Codes confirmed it. A task stopped while its Codes task is not
+            // known to have ended keeps an open link, so the step says not finished, never stopped.
+            const link = { to: 'codes', task_id: null, url: 'https://openvibe.codes/tasks/x', stop: true };
+            await t.ctx.s.db.query("UPDATE tasks SET state = 'cancelled', result = $2::jsonb WHERE id = $1", [id, JSON.stringify({ handoff: { ...link, state: 'running' } })]);
+            step = await card(t, ada, root, apr.id);
+            assert.deepStrictEqual([step.result.started.status, step.result.answer_label], ['not_finished', 'Approved · the coding task is not finished on your machine']);
+            await t.ctx.s.db.query("UPDATE tasks SET state = 'cancelled', result = $2::jsonb WHERE id = $1", [id, JSON.stringify({ handoff: { ...link, state: 'cancelled' } })]);
+            step = await card(t, ada, root, apr.id);
+            assert.deepStrictEqual([step.result.started.status, step.result.answer_label], ['stopped', 'Approved · the coding task was stopped'], 'a stop Codes confirmed');
             await t.ctx.s.db.query('UPDATE tasks SET hidden_at = $2 WHERE id = $1', [id, new Date().toISOString()]);
             step = await card(t, ada, root, apr.id);
             assert.deepStrictEqual(step.result.started, { id, status: 'gone' });

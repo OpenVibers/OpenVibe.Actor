@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
+
+## Unreleased — the trace marks a call whose token limit was raised (plan 258)
+
+- A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
+  task's Trace fold now marks that call in words: it answered, it still gave nothing, it was not asked again, or the
+  second call failed, with the raised limit ("asked again with 9,096 tokens"). A call with no answer is in the
+  fold's count ("4 calls, 1 with no answer") and uses the warning colour. The trace API and the account export carry
+  the same two fields, `answer_room` and `room_tokens`.
+- Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
+  and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
@@ -78,7 +95,8 @@
 
 - **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
   now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
-  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end) and its chat (`url`). The
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end, and for a stop OpenVibe.Codes
+  did not confirm, never `stopped`) and its chat (`url`). The
   answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
   linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
 - **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
