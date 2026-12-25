@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
+
+- **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
+  for you, approved, or in use, when it last worked, its steps, and for a repair the one match it changes. A version
+  that waits has an **Approve** button. Pressing it twice is one approval.
+- **Repair:** after a step stopped as not found or ambiguous, the tab offers **Use what worked in vN** (the match is read
+  on the server from that earlier version, which must be approved, older and have worked) or a selector you write.
+  Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
+  worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
+  routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
+- **Migration renumbered** from `0092_actor_routines` to `0097_actor_routines`: main already has a `0092`
+  (`task_model_source`), and the migration runner refuses two migrations with one number.
+
 ## Unreleased — approved routines keep every version, and a stopped step is repaired by the person (plan 310)
 
 - **Routine versions:** `POST /api/v1/me/agents/:id/routines` keeps one version of a routine the agent's Link replays
@@ -11,7 +24,7 @@
 - **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
   repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
   only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
-  itself. Migration `0092_actor_routines`; the rows go with the person's export and deletion.
+  itself. Migration `0097_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)

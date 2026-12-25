@@ -11,6 +11,7 @@
  *                                                after a not_found or ambiguous stop, the person proposes the next
  *                                                version with only that step's match changed; it waits for approval
  *   list(s, owner, agentId, name)                every version, the current one, and the repair on offer
+ *   names(s, owner, agentId)                     the agent's routines, latest first (the Teach tab)
  *
  * Nothing is healed on its own: a stop never changes a routine, and a repair is the person's, anchored to the exact step
  * that stopped (same id, action, input, key, expect, retries and confirm). A version never changes once kept, so an
@@ -208,4 +209,10 @@ async function list(s, owner, agentId, name) {
     return { name, current: current ? Number(current.version) : null, repair: current ? offer(current, versions) : null, versions: versions.map(wire) };
 }
 
-module.exports = { record, approve, report, repair, list, offer, wire, canonical, digestOf, shapeError, matchError, REPAIRABLE };
+/** The names of an agent's routines, the one kept to most lately first (the Teach tab shows up to ten). */
+async function names(s, owner, agentId, limit = 10) {
+    const rows = await s.db.many('SELECT name FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 GROUP BY name ORDER BY max(created_at) DESC, name LIMIT $3', [owner, agentId, limit]);
+    return rows.map((r) => r.name);
+}
+
+module.exports = { record, approve, report, repair, list, names, offer, wire, canonical, digestOf, shapeError, matchError, REPAIRABLE };

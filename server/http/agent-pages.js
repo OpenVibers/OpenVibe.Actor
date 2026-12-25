@@ -20,6 +20,8 @@ const spend = require('../agents/spend');
 const skills = require('../skills');
 const skillDraftCard = require('./skill-draft-card');
 const teachUi = require('./teach-ui');
+const routinesUi = require('./routines-ui');
+const routines = require('../teach/routines');
 const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
 const { agentsNav } = require('../render/agents-nav');
@@ -502,6 +504,8 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         // Teach (plan §AD.33): the last lessons, and what the agent changed in the person's own skills after its runs.
         const lessons = await teach.sessionsOf(s, a.owner, a.id, 3);
         const skillChanges = suggestions.filter((p) => p.kind === 'skill' && p.updates_listing);
+        // Its routines (plan 310): a failed read is said on the tab, never shown as "no routines".
+        const routineList = await routinesUi.load(s, a).catch(() => null);
         // Its mail address (track HO6): what Mail gave it, whether it answers there, and the last ten letters it
         // answered with the thread each one stayed in.
         const mail = ctx.agentMail ? await ctx.agentMail.statusFor(a.owner, a).catch(() => ({ address: null, enabled: false, inboxId: null, available: false })) : { address: null, enabled: false, inboxId: null, available: false };
@@ -538,6 +542,7 @@ ${applied.length ? html`<details><summary>Added lately</summary><ul class="pa-no
 </div>
 <div class="pa-tabpanel" id="pa-tab-teach" role="tabpanel" data-pa-tab="teach"${tabHidden('teach')}>${teachUi.panel(a, lessons, { ready: req.query.teach === '1' })}
 ${skillDrafts.map((p) => skillDraftCard.card(a.id, p))}
+${routinesUi.section(a, routineList)}
 <section class="pa-panel" id="skills" aria-labelledby="pa-skills-h"><h2 id="pa-skills-h">Its skills</h2>
 <p class="pa-hint">Small how-to documents it reads for one kind of job: ones you taught it, ones it learned, and ones from the registry. It grants nothing: every step still goes through its level and your approvals.</p>
 ${installed.some((k) => k.own) ? teachUi.improveSwitch(a) : ''}
@@ -613,6 +618,31 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         const out = await teach.start(ctx, a, { what: body.what, url: way.how === 'words' ? '' : body.url, kind: way.kind, how: way.how, words: way.how === 'desk' ? '' : body.words, practice: body.practice });
         if (out.code) return page(req, res, 'Not started', html`<h1>The lesson did not start</h1><p role="alert">${out.detail}</p><p><a href="/me/agents/${a.id}#teach">Back to ${a.name}</a></p>`, out.status || 422);
         res.redirect(303, `/tasks/${out.task.id}`);
+    });
+    // A routine's version approved, or a stopped step repaired, from the Teach tab (plan 310): the person's own, with the
+    // same rules as the API (teach/routines.js). Approve pressed twice is the one approval; a repair sent twice is the one
+    // version it made. Back to the tab, or the reason it was not done.
+    const routineBack = (a) => `/me/agents/${a.id}?tab=teach#routines`;
+    const routineNot = (req, res, a, out) => page(req, res, 'Not done', html`<h1>Not done</h1><p role="alert">${out.error}</p><p><a href="${routineBack(a)}">Back to ${a.name}</a></p>`, out.status || 422);
+    const routineNumber = (v) => (/^[1-9][0-9]{0,6}$/.test(v) ? Number(v) : 0);
+    r.post('/me/agents/:id/routines/:name/:version/approve', async (req, res) => {
+        if (!write(req, res)) return;
+        const a = await find(req, res); if (!a) return;
+        const out = await routines.approve(s, { owner: a.owner, agentId: a.id, name: String(req.params.name), version: routineNumber(req.params.version) });
+        if (out.error && out.status !== 409) return routineNot(req, res, a, out);
+        res.redirect(303, routineBack(a));
+    });
+    r.post('/me/agents/:id/routines/:name/:version/repair', async (req, res) => {
+        if (!write(req, res)) return;
+        const a = await find(req, res); if (!a) return;
+        const name = String(req.params.name);
+        const version = routineNumber(req.params.version);
+        const list = await routines.list(s, a.owner, a.id, name);
+        const want = routinesUi.repairMatch(list, version, req.body || {});
+        if (want.error) return routineNot(req, res, a, want);
+        const out = await routines.repair(s, { owner: a.owner, agentId: a.id, name, version, step: want.step, match: want.match });
+        if (out.error) return routineNot(req, res, a, out);
+        res.redirect(303, routineBack(a));
     });
     r.post('/me/agents/:id/skills-improve', async (req, res) => {
         if (!write(req, res)) return;
