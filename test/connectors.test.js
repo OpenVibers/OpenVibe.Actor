@@ -481,6 +481,9 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
             assert.strictEqual(off.refused, c.id, `${tool.name} off`);
             const full = await registry.run(tool.name, {}, { requester: kimReq, config: t.config, connectorSwitches: { off: new Set(), connectors: { [c.id]: { cap: 3 } }, take: async () => ({ ok: false, used: 3, cap: 3 }) } });
             assert.strictEqual(full.refused, c.id, `${tool.name} out of calls`);
+            // Main's boot recovery (plan AW-06) reads the same refusal as an action that did not run: both marks stay.
+            assert.strictEqual(off.notRun, true, `${tool.name} off is a call that did not run`);
+            assert.strictEqual(full.notRun, true, `${tool.name} out of calls is a call that did not run`);
             assert.deepStrictEqual(connectors.refusedIn([{ step: 'tool_result', is_error: true, text: full.text, refused_connector: full.refused }]), [c.id]);
         }
         assert.deepStrictEqual(connectors.refusedIn([{ step: 'tool_result', is_error: true, text: JSON.stringify({ error: connectors.capMessage('openvibe', 3) }) }]), [], 'the words alone are not a refusal');
@@ -602,6 +605,9 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual(results.length, 1, JSON.stringify(results));
         assert.match(String(results[0].text), /has had all 1 calls of today/);
         assert.strictEqual(results[0].refused_connector, 'openvibe', 'the registry\'s refusal is marked on the stored event');
+        // Beside the mark, the event keeps main's outcome (plan AW-06): boot recovery reads the refusal as not run.
+        const settled = await store.actionOutcomes(s, real, [{ call_id: 'c1', after_seq: 0 }]);
+        assert.strictEqual((settled.get('c1') || {}).outcome, 'refused', JSON.stringify([...settled]));
         assert.ok(!('refused_connector' in (await store.eventsAfter(s, real, 0)).find((e) => e.step === 'tool_result')), 'the mark is not on the wire');
         const box = await boxOf(real);
         assert.match(box, /Not used in this turn: OpenVibe search\./);
