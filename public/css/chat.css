@@ -191,9 +191,17 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 
 /* ── The Now strip (the Console's "Now" card, folded into the chat): one row per running task, Stop on each, hidden
    when nothing runs. One line on a phone: the last step folds away and the title truncates. */
-.ct-now { position: sticky; top: calc(var(--ovt-top, 56px) + 52px); z-index: 18; margin: 0; padding: 6px 16px; background: var(--bg-primary, #0a0f1c); }
+/* A bounded slot shared by new and retained chats: never more than 28% of the screen, so it never buries the thread
+   or the composer. On a chat page it stays on screen under the head (plan 247: the strip is kept in view while the
+   thread scrolls); js/chat.js keeps --ct-now-h at its height for the scroll margin below. */
+.ct-panels { max-height: min(280px, 28dvh); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-margin-top: calc(var(--ovt-top, 56px) + 52px); }
+.chat .ct-panels { position: sticky; top: calc(var(--ovt-top, 56px) + 52px); z-index: 18; background: var(--bg-primary, #0a0f1c); }
+.ct-panels:not(:has(> section:not([hidden]))) { display: none; }
+.ct-now { margin: 0; padding: 6px 16px; background: var(--bg-primary, #0a0f1c); }
 .ct-now[hidden] { display: none; }
-.ct-now-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+/* The list is capped and scrolls independently: a dozen running tasks must not bury the
+   conversation (or the Waiting queue below it) under one tall sticky block. */
+.ct-now-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 168px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .ct-now-item { display: grid; grid-template-columns: auto minmax(0, .9fr) minmax(0, 1.1fr) auto auto auto; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--accent, #f97316) 4%, var(--bg-card, #131c2e)); }
 .ct-now-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, #f97316); animation: ct-breathe 1.4s ease-in-out infinite; }
 .ct-now-task { display: flex; align-items: center; min-width: 0; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; }
@@ -209,9 +217,28 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
   .ct-now-item { grid-template-columns: auto minmax(0, 1fr) auto auto auto; gap: 6px; }
   .ct-now-step, .ct-now-of { display: none; }
 }
+/* Waiting for you (item 82): pending approvals + agent suggestions on the chat itself, exact counts,
+   one-tap Approve/Decline. Hidden when nothing waits. */
+.ct-waiting { margin: 0; padding: 6px 16px 10px; background: var(--bg-primary, #0a0f1c); }
+.ct-waiting[hidden] { display: none; }
+.ct-waiting h2 { margin: 4px 0 8px; font-size: 13.5px; font-weight: 700; color: var(--text-primary, #e6edf7); }
+.ct-waiting .ct-count { padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #f97316) 16%, transparent); color: var(--accent, #f97316); font-size: 12px; font-weight: 700; }
+.ct-waiting-sub { font-weight: 500; color: var(--text-secondary, #a8b3c7); font-size: 12.5px; }
+.ct-waiting-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ct-waiting-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 44px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-card, #131c2e); }
+.ct-waiting-item a { display: flex; align-items: center; flex: 1 1 9em; min-width: 0; min-height: 44px; overflow-wrap: anywhere; color: var(--text-primary, #e6edf7); text-decoration: none; font-size: 13.5px; font-weight: 650; }
+.ct-waiting-meta { color: var(--text-secondary, #a8b3c7); font-size: 12.5px; overflow-wrap: anywhere; }
+.ct-waiting-tip { display: grid; flex: 1 0 100%; min-width: 0; }
+.ct-waiting-acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; max-width: 100%; }
+.ct-waiting-acts button { min-width: 60px; min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 650; cursor: pointer; }
+.ct-waiting-more { margin: 6px 0 0; font-size: 12.5px; }
+.ct-now-more { color: var(--text-secondary, #a8b3c7); font-size: 12.5px; padding: 2px 10px; }
+@media (max-width: 720px) {
+  .ct-waiting { padding: 6px 10px 10px; }
+}
 /* What the strip covers (plan 247): a turn, or a step of the run card, brought into view (a jump, a focus, the thread
-   following the work) lands below the head and the strip, not under them. js/chat.js keeps --ct-now-h at the strip's
-   height (0 while nothing runs); one row of it until the script has measured. */
+   following the work) lands below the head and the strip, not under them. js/chat.js keeps --ct-now-h at the height of
+   the slot the strip sits in (Now and Waiting; 0 while neither shows); one row of it until the script has measured. */
 .chat .ovt-turn, .chat .ct-run, .chat .ct-run-steps > li { scroll-margin-top: calc(var(--ovt-top, 56px) + 52px + var(--ct-now-h, 56px) + 8px); }
 
 /* ── A running task in the conversation is a card, not a separate panel: title, state, the last steps and Stop. The
@@ -306,6 +333,13 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-viewer-note { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .ct-viewer-note input { flex: 1 1 180px; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: #0b1220; color: inherit; font: inherit; }
 .ct-viewer[data-control="0"] .ct-viewer-note { display: none; }
+/* Reopen (undo close): a closed desk view comes back, in the same hands, from this bar above the app bar. */
+.ct-reopen { position: fixed; z-index: 59; left: 12px; right: 12px; bottom: calc(var(--ovnav-appbar-h, 0px) + 12px + env(safe-area-inset-bottom, 0px)); display: flex; align-items: center; gap: 8px; max-width: 480px; margin: 0 auto; padding: 6px 6px 6px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-card); color: var(--text-primary); }
+.ct-reopen[hidden] { display: none; }
+.ct-reopen p { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+.ct-reopen button { flex: none; min-height: 44px; min-width: 44px; padding: 0 16px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 700; cursor: pointer; }
+.ct-reopen button[hidden] { display: none; }
+.ct-reopen .ct-reopen-x { padding: 0; background: transparent; color: var(--text-secondary); font-size: 20px; font-weight: 400; }
 @media (min-width: 900px) {
   .ct-viewer { grid-template-columns: minmax(0, 1.6fr) minmax(280px, .8fr); grid-template-rows: minmax(0, 1fr) auto; }
   .ct-viewer-stage { grid-column: 1; grid-row: 1 / span 2; }
@@ -344,7 +378,8 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 /* The messenger fills what is left between the navbar and the app bar, and never more (Codex's UI note #32, 12-08, ranked
    second worst: at 320x480 it had 370 px but kept a 420 px minimum, so the prompt sat 50 px under the app bar; a phone
    with its keyboard up has the same short height). Its log scrolls inside; the composer stays in sight. */
-.ac-messenger { height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: min(420px, calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px))); box-sizing: border-box; }
+.ac-messenger { display: flex; flex-direction: column; height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: min(420px, calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px))); box-sizing: border-box; }
+.ac-messenger-body { flex: 1 1 0; min-width: 0; min-height: 0; }
 html.ac-has-messenger, html.ac-has-messenger body { overflow: hidden; }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
 /* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
@@ -386,3 +421,7 @@ html[data-ov-motion="off"] .ct-desk-teach button { animation: none; }
 
 /* Task 168 (12-17): a failed turn's Try again and Details must not sit under the sticky composer at 360x844 (#1919/#732). */
 .ovt-main:has(.ovt-turn:last-child .ovt-card.is-bad) > .ovt-dock, .ovt-main:has(.ovt-turn:last-child .ct-ways) > .ovt-dock { position: static; }
+
+/* A chat shared with you: the note and its one Ask your agent chip (plan item 122), wrapping on a phone. */
+.ct-shared-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 16px; color: var(--text-muted, #7386a3); font-size: 14px; }
+.ct-shared-note > p { margin: 0; min-width: 0; }

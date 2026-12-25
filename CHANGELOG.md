@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased — the trace marks a call whose token limit was raised (plan 258)
+
+- A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
+  task's Trace fold now marks that call in words: it answered, it still gave nothing, it was not asked again, or the
+  second call failed, with the raised limit ("asked again with 9,096 tokens"). A call with no answer is in the
+  fold's count ("4 calls, 1 with no answer") and uses the warning colour. The trace API and the account export carry
+  the same two fields, `answer_room` and `room_tokens`.
+- Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
+  and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
+
 ## Unreleased — an old attempt no longer writes over a newer one's checkpoint (plan 18, AW-06)
 
 - **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
@@ -47,7 +57,24 @@
   commit id alone still moves it between 18.0 and 18.1, so the HTML brotli budget is 18.5 (was 18).
 - **First page load:** a fresh test server minifies each shared file on its first request, so the first `/you` takes
   5 to 13 s. `test/actor-you-errors-chrome.test.js` and `test/actor-page-chrome.test.js` give a page load 30 s; each
-  step still has 10 s.
+  step still has 10 s. `test/chat-canvas-scroll-chrome.test.js` met the same cold start on its first `/chat` (its events
+  request came 15 to 17 s in, against 8.5 s): page loads and that first events response have 30 s, each step 8.5 s.
+
+## Unreleased — reopen a closed desk view (plan 129, undo close)
+
+- **Reopen:** closing the desk viewer (Close or Escape) never closed the desk, but it left no way back to it, and a
+  person who closed it while driving left Actor waiting with nothing on screen to say so. Now a small bar offers
+  **Reopen**, which brings the same desk back in the same hands: still driving (without a second take-over step on the
+  task) or watching. Closed while driving, the bar says Actor waits and stays until used; closed while watching, it
+  goes after 10 seconds. Stop offers nothing to reopen, and a desk that ended meanwhile says so.
+- **Reopen follows what Actor confirms:** a take-over or hand-back that answers after the view was closed changes the
+  offer, never a view opened since; Stop's late answer closes only its own view. Reopen asks Actor first: the very desk
+  that was closed, still the person's, or it says the desk ended or was replaced. Private typing in a lesson stays on
+  across close and Reopen.
+- **Reopen holds when Actor is slow, fails or the page changes:** a pressed Reopen is no longer dropped by the watching
+  offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
+  and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
+  the desk Actor still lists instead of saying the task ended.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
@@ -56,6 +83,28 @@
   to write a second line that could never be removed; now the same key from the same person answers with the line
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
+
+## Unreleased — raise a stopped daily limit for today (plan 250)
+
+- **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
+  the first Ask on `/you` says which limit stopped it and offers one button to raise that limit for today (once more
+  the saved amount, up to $1000 or 1440 minutes), or Not now. The saved limit never changes; a new UTC day or a change
+  to the saved limits ends the raise. No Ask when the account allowance, a goal's budget or the schedule is what stops
+  it, or when the limit is 0. `POST /api/v1/me/actor/limits/today`; migration `0096_actor_limit_today.sql` (expand).
+  An answer names the UTC day of its Ask and the Actor it was shown for, and holds for that day and that Actor only; the raise is offered only when it alone would
+  start a goal (not when the other limit, the day's task count or the operator's ceiling is used up), and it is kept
+  only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
+  (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
+  one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a long run's first model stays on its receipt (plan 249)
+
+- **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a
+  long run lost the model it started on and its receipt undercounted tokens, dollars and seconds. Now the oldest call is
+  folded into a running total for its rung, provider and model (`server/runtime/receipt-calls.js`), kept first in the
+  order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
+  The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
+  Nothing is switched on. Test: `test/receipt-fold.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
