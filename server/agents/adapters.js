@@ -185,7 +185,8 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         runtime: own ? chatClient({ baseUrl: own.url, apiKey: own.apiKey, model: own.model, rates: ownRates, fetchImpl, timeoutMs: 120_000 }) : null,
     };
 
-    return { run, checkers, tools: ovTools, codes };
+    // stop: the Stop passed on to a Codes task the run left (a repeat Stop, a restart cut its ledger) — absent when Codes is off.
+    return { run, checkers, tools: ovTools, stop: { codes: typeof codes.stop === 'function' ? codes.stop : null } };
 }
 
 module.exports = { createAdapters, MAX_TURNS };

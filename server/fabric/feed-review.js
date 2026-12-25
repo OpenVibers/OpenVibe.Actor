@@ -28,6 +28,8 @@ const MAX_REPOS = 3;
 const WHOLE_REPO = new RegExp(`^${REPO.source}$`);
 const ANY_REPO = new RegExp(REPO.source, 'g');
 const OPEN = new Set(['queued', 'running', 'verifying', 'needs_you']);
+// A Codes task's end states (tasks/handoff.js): of these only 'cancelled' says a Stop stopped it.
+const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 const VIA = 'feed';
 const clean = (url) => url.replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
 
@@ -48,7 +50,6 @@ function parseRepos(input) {
 
 const HTTPS = /^https:\/\/[^\s<>"]+$/;
 const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
-const REFUSED = 'actor.agent.cancel_refused';
 const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v) || {};
 
 /** The held Feed requests of one owner, newest first; each with its post link and its words. */
@@ -90,21 +91,23 @@ async function list(s, owner, { limit = 50, id = null } = {}) {
  *   state     the page's word: an Actor state, or approval / approved / not_started / placed / unknown
  *   open      the work may still be running, so Take over is offered
  *   actor_open  Actor's own task still runs (Take over stops it); else the work is Codes' alone (Take over cancels there)
+ *   codes_state where the Codes task stood when Actor last heard (a stopped task's link: 'cancelled' only when Codes said so)
  */
 function progressOf(task, approvalStates) {
-    if (!task) return { state: null, open: false, actor_state: null, actor_open: false, codes_task: null, url: null, approval: null };
+    if (!task) return { state: null, open: false, actor_state: null, actor_open: false, codes_task: null, codes_state: null, url: null, approval: null };
     const result = parse(task.result);
-    const base = { actor_state: task.state, actor_open: OPEN.has(task.state), codes_task: null, url: null, approval: null };
+    const link = result.handoff && typeof result.handoff === 'object' ? result.handoff : null;
+    const base = { actor_state: task.state, actor_open: OPEN.has(task.state), codes_task: null, codes_state: link && typeof link.state === 'string' ? link.state : null, url: null, approval: null };
     // Actor ended this task by asking its owner first: nothing has started, and nothing is done.
     if (task.state === 'succeeded' && result.approval && APPROVAL.test(String(result.approval.id))) {
         const a = approvalStates.get(result.approval.id);
         return { ...base, state: a === 'approved' ? 'approved' : (a === 'pending' ? 'approval' : 'not_started'), open: false, approval: result.approval.id };
     }
-    // Actor's own time ran out, or Codes' cancel was refused: the work may still be going on the owner's machine.
-    const handed = (task.state === 'succeeded' && handoffs.isUnfinished(result)) || (task.state === 'cancelled' && task.error_code === REFUSED && handoffs.isUnfinished(result));
+    // Actor's own time ran out, or a Stop reached Codes and Codes did not confirm it (engine.js stopLink keeps the link
+    // in the state Codes left it, 'cancelled' only when confirmed): the work may still be going on the owner's machine.
+    const handed = (task.state === 'succeeded' && handoffs.isUnfinished(result)) || (task.state === 'cancelled' && !!link && !!link.url && handoffs.isOpen(link));
     if (handed) {
-        const h = result.handoff;
-        return { ...base, state: ['queued', 'placed', 'running'].includes(h.state) ? h.state : 'unknown', open: true, codes_task: h.task_id || null, url: h.url };
+        return { ...base, state: ['queued', 'placed', 'running'].includes(link.state) ? link.state : 'unknown', open: true, codes_task: link.task_id || null, url: link.url };
     }
     return { ...base, state: task.state, open: base.actor_open };
 }
@@ -165,10 +168,18 @@ const runOf = async (s, owner, observeId, taskId) => {
     return { request, run: request && request.runs.find((x) => x.task_id === String(taskId || '')) };
 };
 
+/** What a Stop that did not stop the work says: it ended first (nothing was stopped), or Codes did not confirm it. */
+function notStopped(state, url) {
+    const where = url ? ` Stop it at ${url}, or try Take over again.` : ' Try Take over again.';
+    if (TERMINAL.has(state) && state !== 'cancelled') return { error: `It had already ended on your machine (${state}) before the stop reached it, so nothing was taken over.`, status: 409 };
+    return { error: `OpenVibe.Codes did not confirm that it stopped the job on your machine, so it may still be working.${where}`, status: 409 };
+}
+
 /**
  * The owner takes one started task over: the work stops (Actor's task, and the job on their machine with it), and it
- * says so only when it did. Actor signals its runner and Codes may refuse, so the page waits for the run to end, and
- * for Codes to confirm it, before it says "You took it over".
+ * says so only when it did. Actor signals its runner and the Stop is passed on to Codes, so the page waits for the run
+ * to end, and for Codes to answer the task cancelled (engine.js stopLink, codes.js cancelTask), before it says "You took
+ * it over". A Codes task that had already ended was not stopped, so it was not taken over either.
  */
 async function takeOver(ctx, owner, observeId, taskId) {
     const { s, engine } = ctx;
@@ -186,20 +197,28 @@ async function takeOver(ctx, owner, observeId, taskId) {
         // A task that ended between the page's reading and this click (it succeeded or failed) was not taken over: its
         // result stands, and the page must not send the owner to redo it. One still running here could not be stopped.
         if (now.actor_open) return { error: 'The task could not be stopped just now. Try again.', status: 409 };
-        // Codes refused the stop just now: the run ended, but the machine may still be working, so it is not taken over.
-        if (now.actor_state === 'cancelled' && now.open) return { error: `OpenVibe.Codes did not stop the job on your machine, so it may still be working.${now.url ? ` Stop it at ${now.url}, or try Take over again.` : ' Try Take over again.'}`, status: 409 };
-        if (!now.open && now.actor_state !== 'cancelled') return { error: 'This task has already stopped.', status: 409 };
-    }
-    if (now.open) {
+        if (now.actor_state !== 'cancelled') return { error: 'This task has already stopped.', status: 409 };
+        // Stopped, but Codes did not confirm it (the machine may still be working), or its task had already ended.
+        if (now.open || (now.codes_state && now.codes_state !== 'cancelled')) return notStopped(now.codes_state, now.url);
+    } else {
         // Actor's task is over but the work is still on the machine: only Codes can stop that, and it must say it did.
-        const codes = ctx.adapters && ctx.adapters.codes;
-        const where = now.url ? ` Stop it at ${now.url}.` : '';
-        if (!now.codes_task) return { error: `Actor does not know which OpenVibe.Codes task this is, so it cannot stop it.${where}`, status: 409 };
-        const out = codes && typeof codes.cancel === 'function' ? await codes.cancel({ requester: owner, task_id: now.codes_task }).catch(() => null) : null;
-        if (!out || !out.stopped) return { error: `OpenVibe.Codes did not confirm that it stopped the job on your machine, so it may still be working.${where}`, status: 409 };
+        if (!now.codes_task) return { error: `Actor does not know which OpenVibe.Codes task this is, so it cannot stop it.${now.url ? ` Stop it at ${now.url}.` : ''}`, status: 409 };
+        let state = null;
+        if (now.actor_state === 'cancelled') {
+            // A Stop Codes never confirmed: asked again through the task (engine.js repeatStop, as the owner), which
+            // keeps what Codes now answers, so the task's own page says it too.
+            await engine.cancel(run.task_id, owner);
+            const again = (await runOf(s, owner, observeId, taskId)).run;
+            state = again ? again.codes_state : null;
+        } else {
+            const stop = ctx.adapters && ctx.adapters.stop && ctx.adapters.stop.codes;
+            const out = typeof stop === 'function' ? await stop({ requester: owner, taskId: now.codes_task }).catch(() => null) : null;
+            state = out && typeof out.state === 'string' ? out.state : null;
+        }
+        if (state !== 'cancelled') return notStopped(state, now.url);
     }
     // Marked in place, in one statement: two take-overs of a request's tasks at once must both be kept (a list read
-    // before and written after would put back the other's copy without its mark). A row from before migration 0099
+    // before and written after would put back the other's copy without its mark). A row from before migration 0101
     // has only task_id.
     await s.db.query(`UPDATE actor_feed_approvals SET tasks = (
             SELECT jsonb_agg(CASE WHEN e->>'task_id' = $3 AND NOT (e ? 'taken_over_at') THEN e || jsonb_build_object('taken_over_at', $4::text) ELSE e END ORDER BY n)

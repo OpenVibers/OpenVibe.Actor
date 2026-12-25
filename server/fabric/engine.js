@@ -19,18 +19,12 @@ const FEED_REMOVED = Object.freeze({
  * The audit row left of a held Feed request once its text is gone: the same shape as any observe record, with no
  * Thread, no Trigger id, no link and no words from the post, only when it was held, when it went and why.
  */
-/**
- * When a held Feed request ends: the window from the later of now and the post's time, so it never ends before the post
- * is older than the window (sources.js feed). A post dated past one window ahead is not taken in at all.
- */
-function feedReviewUntil(now, postedAt) {
-    const at = Date.parse(postedAt);
-    return Math.max(now, Number.isFinite(at) ? Math.min(at, now + FEED_REVIEW_RETENTION_MS) : now) + FEED_REVIEW_RETENTION_MS;
-}
 function minimalReview(record, why, at) {
     const reason = FEED_REMOVED[why] || FEED_REMOVED.source_turned_off;
+    // A request the gate never admitted stays recorded as not admitted; only what it said and where it was goes.
+    const gate = record.gate?.admitted === false ? { admitted: false, strength: 'inferred' } : { admitted: true, strength: 'inferred', basis: null, decision: 'review' };
     return { id: record.id, seq: record.seq, at: record.at, thread: null, mode: 'observe', trigger_ids: [], rule_ids: [],
-        gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false, scope: null,
+        gate, decision: 'ignore', would_accept: false, scope: null,
         direction: emptyDirection(), rule_assessments: [], would_do: { action: 'review', summary: reason }, estimate: { ...NOTHING_RUNS },
         demoted_rules: [], reason, review: { source: 'feed', links: [], removed: why in FEED_REMOVED ? why : 'source_turned_off', removed_at: at } };
 }
@@ -67,9 +61,6 @@ class Engine {
         this.droppedReview = new Map();
         // Replies this command dropped as delivery_failed, for the service's warning after commit. Never stored.
         this.lost = [];
-    }
-    noteLost(w, lastError) {
-        this.lost.push({ work_id: w.id, kind: w.kind, attempts: w.attempts || 0, last_error: clip(lastError, 160) || 'delivery_failed' });
     }
     /** The Trigger ids among these that only the owner may take further (the Feed); no assessor or worker reads them. */
     reviewOnly(ids) {
@@ -110,6 +101,16 @@ class Engine {
             else if (!(this.now < this.s.review_until[id])) why.set(id, 'expired');
         }
         if (!why.size) return [];
+        // A post still in the Feed's newest 50 is read again every minute; once its window ended it must never come
+        // back with a fresh one. Its site's start time moves up to the post's own time (sources.js takes only later
+        // posts), so a quiet Feed cannot keep the text past the window. One time per site: nothing of the post stays.
+        for (const [id, reason] of why) {
+            const t = this.s.triggers[id], src = t && this.s.sources[t.source], at = t ? Date.parse(t.occurred_at) : NaN;
+            if (reason !== 'expired' || !src || src.kind !== 'feed' || !Number.isFinite(at)) continue;
+            if (!src.since || typeof src.since !== 'object') src.since = {};
+            const was = Object.hasOwn(src.since, t.source_scope) ? Date.parse(src.since[t.source_scope]) : NaN;
+            if (!(was >= at)) src.since[t.source_scope] = new Date(at).toISOString();
+        }
         const drop = new Set(why.keys());
         const hits = (ids) => (ids || []).some(id => drop.has(id));
         const carries = (w) => [...(Array.isArray(w.payload?.triggers) ? w.payload.triggers : []), w.payload?.trigger].some(t => t && drop.has(t.id));
@@ -144,6 +145,9 @@ class Engine {
             this.droppedReview.set(id, why.get(id));
         }
         return [...drop];
+    }
+    noteLost(w, lastError) {
+        this.lost.push({ work_id: w.id, kind: w.kind, attempts: w.attempts || 0, last_error: clip(lastError, 160) || 'delivery_failed' });
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
     iso() { return new Date(this.now).toISOString(); }
@@ -267,9 +271,7 @@ class Engine {
         this.s.triggers[t.id] = copy(t);
         // The Feed grants no authority: its Triggers are marked for the owner's review for as long as they are kept.
         const held = source.kind === 'feed';
-        // Its window runs from when it was taken in, or from the post's own time if that is later (the clocks differ):
-        // sources.js takes in no post older than the window, so a request the window removed is never read in again.
-        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = feedReviewUntil(this.now, t.occurred_at); }
+        if (held) { this.s.review_only[t.id] = source.kind; this.s.review_until[t.id] = this.now + FEED_REVIEW_RETENTION_MS; }
         const reached = new Map();
         for (const key of t.threads) {
             const th = this.thread(key);
@@ -320,6 +322,8 @@ class Engine {
                 decision: 'ignore', would_accept: false, scope: null,
                 would_do: { action: 'ignore', summary: 'The gate did not admit this message, so nothing would run.' },
                 estimate: { ...NOTHING_RUNS }, reason: 'Not admitted by the deterministic gate.',
+                // A Feed request the gate refused is still Feed content: marked, so opt-out and expiry trim it too.
+                ...(this.reviewOnly(ids).length ? { review: { source: 'feed', links: [] } } : {}),
             });
             return null;
         }

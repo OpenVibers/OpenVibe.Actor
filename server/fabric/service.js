@@ -1,6 +1,7 @@
 'use strict';
 const contracts = require('openvibe-contracts');
-const { Engine, initial, minimalReview } = require('./engine');
+const { Engine, initial } = require('./engine');
+const { trimReviewCopies } = require('./review-retention');
 const sources = require('./sources');
 const { assert } = require('./policy');
 const COMMANDS = new Set(['configure', 'start', 'decide', 'subscribe', 'attach', 'unsubscribe', 'handBack', 'read', 'end', 'stop', 'reply', 'claim', 'settle', 'delivered', 'bind', 'report', 'promote', 'demote']);
@@ -60,23 +61,6 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
         }
     }
 
-    /**
-     * The SQL copies of the observe records of Feed requests this command removed (engine.js dropLapsedReview) keep
-     * only the minimal audit row, including copies older than the aggregate's newest 500.
-     */
-    async function trimReviewCopies(db, agent, owner, dropped) {
-        if (!dropped || !dropped.size) return;
-        const ids = [...dropped.keys()];
-        const rows = await db.many(`SELECT id, record FROM actor_fabric_observe WHERE agent_id = $1 AND owner = $2
-            AND jsonb_exists(record, 'review') AND jsonb_exists_any(record->'trigger_ids', $3::text[])`, [agent, owner, ids]);
-        for (const r of rows) {
-            const record = typeof r.record === 'string' ? JSON.parse(r.record) : r.record;
-            const why = dropped.get((record.trigger_ids || []).find(id => dropped.has(id)));
-            await db.query('UPDATE actor_fabric_observe SET thread = NULL, record = $3::jsonb WHERE agent_id = $1 AND id = $2',
-                [agent, r.id, JSON.stringify(minimalReview(record, why, s.iso()))]);
-        }
-    }
-
     async function transact(owner, agent, command, options = {}) {
         enabledCheck();
         let lost = [];
@@ -91,7 +75,8 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
             const result = command(engine);
             assert(!result || typeof result.then !== 'function', 'Engine commands must be synchronous');
             await mirror(db, agent, owner, engine.s);
-            await trimReviewCopies(db, agent, owner, engine.droppedReview);
+            // The stored observe rows of the Feed requests this command removed keep only the minimal audit row.
+            await trimReviewCopies(db, agent, owner, engine.droppedReview, s.iso());
             await db.query('UPDATE actor_work_fabric SET state = $3::jsonb, revision = revision + 1, updated_at = $4 WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(engine.s), s.iso()]);
             lost = engine.lost;
             return structuredClone(result ?? null);
@@ -184,7 +169,8 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
                         source.owner_subject = owner.replace(/^user:/, '');
                         delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
-                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source carries no cursor over (sources.js receiveEvent): no post id stays after opt-out.
+                        if (old?.kind === source.kind && source.kind !== 'feed') { source.cursor = old.cursor; source.message_threads = old.message_threads; }
                         // A Feed Source takes in only what is posted while it is on: each site's time restarts whenever
                         // the owner turns it on again, so a post from a time it was off is never taken in.
                         if (source.kind === 'feed') source.since = sources.feedSince(old, source, s.iso());
@@ -281,7 +267,12 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
                 .filter(r => Object.values(r.state.sources || {}).some(x => x.kind === 'feed' && x.enabled));
             const out = [];
             for (const row of rows) {
-                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }))));
+                // A card no Trigger can carry (agent.trigger@1 refuses it before anything is stored) is skipped alone:
+                // it stays in the newest 50 for a while, and must not stop every owner's read each minute.
+                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => {
+                    try { return sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }); }
+                    catch (err) { if (err.status === 422) return [{ status: 'invalid' }]; throw err; }
+                })));
             }
             return out;
         },

@@ -17,6 +17,7 @@ const WORDS = 'Please add a dark mode toggle to https://github.com/ada/site';
 // Codes' own task ids, as the adapter's hand-off carries them.
 const HANDOFF = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
 const STUBBORN = 'tsk_01M4XENCR31NXDJQYDCCW2J9RA';
+const ENDED = 'tsk_01M4XENCR31NXDJQYDCCW2J9RB';
 const codesPage = (id) => `https://codes.example.test/run/tasks/${id}`;
 // The Feed card the fabric takes in (feed.item@1), as the Feed Source reads it from Network's one feed.
 const POSTER = 'usr_01JZ0000000000000000000AAA';
@@ -39,8 +40,9 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             async close() {},
         },
         adapters: {
-            // What Codes answers an owner's own stop of a task Actor no longer runs: { stopped } says whether it ended.
-            codes: { cancel: async (args) => { codesCancels.push(args); return { stopped: codesStops.shift() !== false, state: 'cancelled' }; } },
+            // A Stop passed on to a Codes task the run left (codes.js stop): { state } as Codes answers it, 'cancelled' only
+            // when it stopped (a false in codesStops: Codes still says running).
+            stop: { codes: async (args) => { codesCancels.push(args); return { state: codesStops.shift() === false ? 'running' : 'cancelled' }; } },
             checkers: { openai: async () => ({ text: '{"ok":true,"reason":"reports the change"}', cost_usd: 0 }) },
             run: {
                 codes: async ({ task, requester, taskId, signal }) => {
@@ -58,11 +60,16 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
                     if (repoIn(task).startsWith('https://github.com/ada/handoff')) {
                         return { text: 'Your machine is working on it. Follow it live.', sources: [], model: 'openvibe-codes', handoff: { state: 'running', task_id: HANDOFF, url: codesPage(HANDOFF) } };
                     }
-                    // Codes refuses the stop: the adapter ends the run with the hand-off the machine still holds.
+                    // Codes does not confirm the stop: the adapter ends the run cancelled with the hand-off in the state the stop
+                    // left it (codes.js: 'unknown' when Codes did not answer it cancelled).
                     if (repoIn(task).startsWith('https://github.com/ada/stubborn')) {
                         await new Promise((ok) => { finish.set('stubborn', ok); if (signal.aborted) return ok(); signal.addEventListener('abort', ok, { once: true }); });
-                        throw Object.assign(new Error(`OpenVibe.Codes did not stop the job on your machine, so it may still be working: ${codesPage(STUBBORN)}`),
-                            { code: 'actor.agent.cancel_refused', handoff: { state: 'running', task_id: STUBBORN, url: codesPage(STUBBORN) } });
+                        throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: { state: 'unknown', task_id: STUBBORN, url: codesPage(STUBBORN) } });
+                    }
+                    // The Codes task had already ended before the stop reached it: nothing was stopped.
+                    if (repoIn(task).startsWith('https://github.com/ada/ended')) {
+                        await new Promise((ok) => { if (signal.aborted) return ok(); signal.addEventListener('abort', ok, { once: true }); });
+                        throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: { state: 'succeeded', task_id: ENDED, url: codesPage(ENDED) } });
                     }
                     return { text: '**Done on your machine**.\n\nAdded the toggle.', sources: [], model: 'deepseek' };
                 },
@@ -85,6 +92,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
         state.triggers.trigger_e = trigger('trigger_e', 'Rebuild the docs site', 'https://openvibe.community/p/post_07');
         state.triggers.trigger_f = trigger('trigger_f', 'Fix the slow start by deleting the old cache file', 'https://openvibe.community/p/post_08');
         state.triggers.trigger_g = trigger('trigger_g', 'Rewrite the build script', 'https://openvibe.community/p/post_09');
+        state.triggers.trigger_h = trigger('trigger_h', 'Rename the main branch', 'https://openvibe.community/p/post_10');
         await t.ctx.s.db.query('INSERT INTO actor_work_fabric (agent_id, owner, state) VALUES ($1, $2, $3::jsonb)', [agent.id, owner, JSON.stringify(state)]);
         const held = (seq, ids, links, extra = {}) => ({ id: `obs_${seq}`, seq, at: `2026-12-22T10:0${seq}:00.000Z`, thread: `thread_${ids[0] || 'gone'}`, mode: 'observe', trigger_ids: ids, rule_ids: [],
             gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false,
@@ -99,6 +107,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             held(7, ['trigger_e'], ['https://openvibe.community/p/post_07']),
             held(8, ['trigger_f'], ['https://openvibe.community/p/post_08']),
             held(9, ['trigger_g'], ['https://openvibe.community/p/post_09']),
+            { ...held(9, ['trigger_h'], ['https://openvibe.community/p/post_10']), id: 'obs_ten', seq: 10, at: '2026-12-22T10:10:00.000Z' },
         ];
         for (const r of records) {
             await t.ctx.s.db.query(`INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, thread, rule_ids, record, created_at)
@@ -285,7 +294,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             const refused = await t.get(`/me/feed-requests/obs_7/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
             assert.strictEqual(refused.status, 409);
             assert.ok(refused.text.includes('role="alert">OpenVibe.Codes did not confirm') && !rowOf(refused.text, 'obs_7').includes('You took it over'));
-            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, task_id: HANDOFF }, 'Codes is asked to stop its own task, as the owner');
+            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, taskId: HANDOFF }, 'Codes is asked to stop its own task, as the owner');
             assert.ok(!(await runsOf('obs_7'))[0].taken_over_at, 'not recorded as taken over');
             assert.ok((await page()).includes(`action="/me/feed-requests/obs_7/take-over/${id}"`), 'it can be tried again');
             const took = await t.get(`/me/feed-requests/obs_7/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
@@ -294,28 +303,43 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.ok(rowOf(await page(), 'obs_7').includes('You took it over'));
         });
 
-        // The cancel went to Codes and Codes did not stop the job: the machine can keep editing after the owner resumes.
-        await check('a refused stop is not "You took it over", and it can be tried again', async () => {
+        // The cancel went to Codes and Codes did not confirm it stopped: the machine can keep editing after the owner resumes.
+        await check('a stop Codes did not confirm is not "You took it over", and it can be tried again', async () => {
             const res = await t.get('/me/feed-requests/obs_9/approve', { as: ada, form: { repos: 'https://github.com/ada/stubborn' }, headers: SAME });
             assert.strictEqual(res.status, 303);
             const id = await taskOf('obs_9');
             await t.waitFor(id, ['running']);
             const refused = await t.get(`/me/feed-requests/obs_9/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
             assert.strictEqual(refused.status, 409, JSON.stringify(await t.ctx.s.db.maybe('SELECT state, error_code, result FROM tasks WHERE id = $1', [id])));
-            assert.ok(refused.text.includes('role="alert">OpenVibe.Codes did not stop the job on your machine') && !rowOf(refused.text, 'obs_9').includes('You took it over'));
+            assert.ok(refused.text.includes('role="alert">OpenVibe.Codes did not confirm that it stopped the job on your machine') && !rowOf(refused.text, 'obs_9').includes('You took it over'));
             const row = await t.waitFor(id);
             assert.strictEqual(row.state, 'cancelled', 'Actor\'s run is over');
-            assert.strictEqual(row.error_code, 'actor.agent.cancel_refused');
             assert.strictEqual(resultOf(row).handoff.task_id, STUBBORN, 'the task keeps where the machine still works');
+            assert.strictEqual(resultOf(row).handoff.state, 'unknown', 'not said as stopped');
             assert.ok(!(await runsOf('obs_9'))[0].taken_over_at);
             const html = rowOf(await page(), 'obs_9');
-            assert.ok(html.includes('data-state="running">Working<') && !html.includes('You took it over'), html);
+            assert.ok(html.includes('data-state="unknown">') && !html.includes('You took it over') && !html.includes('>Done<'), html);
             assert.ok(html.includes(`action="/me/feed-requests/obs_9/take-over/${id}"`), 'Take over stays until Codes stops it');
+            // Tried again: the task's own repeat Stop (engine.js repeatStop) asks Codes, as the owner, and keeps its answer.
             codesStops.push(true);
             const again = await t.get(`/me/feed-requests/obs_9/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
             assert.strictEqual(again.status, 303);
-            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, task_id: STUBBORN });
+            assert.deepStrictEqual(codesCancels.at(-1), { requester: owner, taskId: STUBBORN });
+            assert.strictEqual(resultOf(await t.waitFor(id)).handoff.state, 'cancelled', 'the task now says it stopped too');
             assert.ok(rowOf(await page(), 'obs_9').includes('You took it over'));
+        });
+
+        // The stop reached a Codes task that had already finished: nothing was stopped, so nothing was taken over.
+        await check('a take-over that finds the Codes task already ended is not "You took it over"', async () => {
+            const res = await t.get('/me/feed-requests/obs_ten/approve', { as: ada, form: { repos: 'https://github.com/ada/ended' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const id = await taskOf('obs_ten');
+            await t.waitFor(id, ['running']);
+            const took = await t.get(`/me/feed-requests/obs_ten/take-over/${id}`, { as: ada, form: { go: '1' }, headers: SAME });
+            assert.strictEqual(took.status, 409);
+            assert.ok(took.text.includes('role="alert">It had already ended on your machine (succeeded)'), took.text.slice(0, 400));
+            assert.ok(!(await runsOf('obs_ten'))[0].taken_over_at, 'not recorded as taken over');
+            assert.ok(!rowOf(await page(), 'obs_ten').includes('You took it over'));
         });
 
         // A pending mandatory approval ends Actor's task as succeeded too, before anything has started.

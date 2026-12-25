@@ -214,25 +214,39 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             const o = e.s.observe.at(-1);
             assert.equal(o.review.removed, 'expired'); assert.deepEqual(o.review.links, []); assert.equal(o.thread, null);
             assert.deepEqual(o.trigger_ids, []); assert.match(o.reason, /removed unread after \d+ days/);
-            // The next minute's read still lists the post: it is not taken in again.
-            e.now += 60_000;
-            assert.deepEqual(sources.receiveEvent(e, feedEvent(card('kept'))), [], 'an expired request does not come back');
+            // The Feed still shows the post in its newest 50 and is read again: the window does not start over.
+            assert.deepEqual(sources.receiveEvent(e, feedEvent(card('kept'))), [], 'an expired post is never taken in again');
             gone(e, t.id);
+            assert.equal(e.s.sources.feed.since['feed:community'], card('kept').at, 'the site now starts after the expired post');
+            // A post newer than the one that expired is still taken in.
+            assert.deepEqual(sources.receiveEvent(e, feedEvent(card('newer', { at: '2026-12-22T10:00:01.000Z' }))).map(r => r.status), ['stored']);
         }
-        // A post dated after the moment it was taken in (the clocks differ): its window runs from its own time, so when
-        // the request is removed the post is already too old to be taken in again; one dated a window ahead is refused.
+        // A post dated after the moment it was taken in (the clocks differ) does not come back either: the site's start
+        // time moves up to the post's own time when its window ends.
         {
             const e = engine();
             const ahead = card('ahead', { at: new Date(e.now + 30 * 60_000).toISOString() });
             assert.equal(sources.receiveEvent(e, feedEvent(ahead))[0].status, 'stored');
             const t = Object.values(e.s.triggers)[0];
             e.start({ thread: t.threads[0] });
-            e.now = Date.parse(ahead.at) + FEED_REVIEW_RETENTION_MS; sources.tick(e);
-            assert.deepEqual(e.s.triggers, {}, 'removed at the end of its window');
-            e.now += 60_000;
+            e.now += FEED_REVIEW_RETENTION_MS; sources.tick(e);
+            gone(e, t.id);
+            e.now += 60 * 60_000;
             assert.deepEqual(sources.receiveEvent(e, feedEvent(ahead)), [], 'not taken in again');
-            const far = card('far', { at: new Date(engine().now + FEED_REVIEW_RETENTION_MS + 60_000).toISOString() });
-            assert.deepEqual(sources.receiveEvent(engine(), feedEvent(far)), [], 'a post dated past one window ahead is not taken in');
+        }
+        // A request the gate refused (a person the owner did not list) is Feed content too: opt-out and expiry trim it.
+        for (const off of [(e) => { const c = cfg(); c.sources.feed.enabled = false; e.configure({ sources: c.sources }); },
+            (e) => { e.now += FEED_REVIEW_RETENTION_MS; sources.tick(e); }]) {
+            const e = engine();
+            const [stored] = sources.receiveEvent(e, feedEvent(card('stranger', { subject: 'usr_01JZ0000000000000000000BBB' })));
+            assert.equal(stored.status, 'stored');
+            const t = Object.values(e.s.triggers)[0];
+            e.start({ thread: t.threads[0] });
+            assert.equal(e.s.observe.at(-1).gate.admitted, false); assert.deepEqual(e.s.observe.at(-1).review, { source: 'feed', links: [] });
+            off(e);
+            gone(e, t.id);
+            const o = e.s.observe.at(-1);
+            assert.equal(o.thread, null); assert.deepEqual(o.trigger_ids, []); assert.equal(o.gate.admitted, false); assert(o.review.removed);
         }
         // Revocation: turning the Source off drops the linked content of the observe record too.
         {
@@ -308,6 +322,7 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             assert(!Object.values(snap.state.triggers).some(x => x.source === 'feed'), 'the Feed text went with the opt-in');
             assert.deepEqual(snap.state.review_only, {});
             assert.deepEqual(snap.state.sources.feed.since, {});
+            assert(!JSON.stringify(snap.state).includes('f:community:post:on'), 'no card id is left in the Source (no cursor)');
             clock = Date.parse('2027-01-05T13:00:00.000Z');
             await g.command(owner, agent, 'configure', c);
             assert.deepEqual((await g.snapshot(owner, agent)).state.sources.feed.since, { 'feed:community': '2027-01-05T13:00:00.000Z' });
@@ -328,7 +343,6 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
                 .filter(r => JSON.stringify(r.record).includes(link));
             const audit = async (why) => (await g.observe(owner, agent, { limit: 200 })).filter(o => o.review?.removed === why);
             // Held at 10:30, still kept inside the window, removed at its end by the tick.
-            clock = Date.parse('2027-02-01T10:30:00.000Z');
             assert.deepEqual((await g.onFeedItems([card('aged', { at: '2027-02-01T10:30:00.000Z' })])).map(r => r.status), ['stored']);
             await g.tick();
             assert.equal((await rowsFor('https://openvibe.community/p/aged')).length, 1, 'the held request is in the owner\'s observe list');
@@ -340,26 +354,54 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             assert(!JSON.stringify(snap.state).includes('openvibe.community/p/aged'));
             const expired = await audit('expired');
             assert.equal(expired.length, 1); assert.equal(expired[0].thread, null); assert.deepEqual(expired[0].trigger_ids, []);
-            // The Feed is read again a minute later, and a quiet site's post is still among the newest 50: a request the
-            // window removed is not taken in again with its words, as a new request with a new window.
-            clock += 60_000;
-            assert.deepEqual(await g.onFeedItems([card('aged', { at: '2027-02-01T10:30:00.000Z' })]), [], 'an expired request does not come back');
-            snap = await g.snapshot(owner, agent);
-            assert(!JSON.stringify(snap.state).includes('openvibe.community/p/aged'), 'its words and link stay gone');
+            // The next minute's read still has the post in the Feed's newest 50: it is not stored again with a fresh window.
+            assert.deepEqual(await g.onFeedItems([card('aged', { at: '2027-02-01T10:30:00.000Z' })]), [], 'an expired post never comes back');
             await g.tick();
-            assert.deepEqual(await rowsFor('https://openvibe.community/p/aged'), [], 'no new review row for it');
+            snap = await g.snapshot(owner, agent);
+            assert(!JSON.stringify(snap.state).includes('openvibe.community/p/aged')); assert.deepEqual(await rowsFor('https://openvibe.community/p/aged'), []);
             // Opting out trims the stored row of a request still waiting.
             assert.deepEqual((await g.onFeedItems([card('revoked', { at: new Date(clock + 60_000).toISOString() })])).map(r => r.status), ['stored']);
             await g.tick();
             assert.equal((await rowsFor('https://openvibe.community/p/revoked')).length, 1);
+            // A post by someone the owner did not list is refused by the gate; its stored row is trimmed on opt-out too.
+            const stranger = card('stranger', { at: new Date(clock + 60_000).toISOString(), subject: 'usr_01JZ0000000000000000000BBB' });
+            const strangerId = sources.translate(feedEvent(stranger), 'feed', (await g.snapshot(owner, agent)).state.sources.feed, clock).id;
+            assert.deepEqual((await g.onFeedItems([stranger])).map(r => r.status), ['stored']);
+            await g.tick();
+            assert.equal((await rowsFor(strangerId)).length, 1, 'the refused request has its observe row');
+            snap = await g.snapshot(owner, agent);
+            assert(snap.state.sources.feed.cursor === undefined, 'a Feed Source keeps no cursor');
             const offBefore = (await audit('source_turned_off')).length;
             await g.command(owner, agent, 'configure', { sources: { feed: { ...c.sources.feed, enabled: false } } });
             assert.deepEqual(await rowsFor('https://openvibe.community/p/revoked'), [], 'opting out leaves no link in SQL');
             const thread = await s.db.many('SELECT thread FROM actor_fabric_observe WHERE agent_id = $1 AND jsonb_exists(record, \'review\') AND thread IS NOT NULL', [agent]);
             assert.deepEqual(thread, [], 'no stored row keeps the Feed Thread');
-            assert.equal((await audit('source_turned_off')).length, offBefore + 1, 'one minimal audit row for the request removed');
+            assert.equal((await audit('source_turned_off')).length, offBefore + 2, 'one minimal audit row for each request removed');
+            assert.deepEqual(await rowsFor(strangerId), [], 'no stored row names the refused request');
             snap = await g.snapshot(owner, agent);
             assert(!JSON.stringify(snap.state).includes('dark mode toggle'));
+        });
+        await check('fabric-feed::odd-links: a valid card whose link is not a strict URI never stops the Feed read for anyone', async () => {
+            // feed.item@1 allows any ^https?:// link up to 2000 characters; agent.trigger@1 needs a strict URI. A post
+            // with a non-ASCII slug or a stray | is a valid card: it must not throw the whole read, every minute.
+            const B = 'usr_01JZ0000000000000000000BBB', owner = `user:${B}`;
+            await contacts.ensureVibe(s, t.config, owner);
+            const agentB = (await contacts.list(s, t.config, owner))[0].id;
+            const c = cfg(); delete c.sources.feed.since;
+            c.policy.sources.feed.allowed = [B];
+            await f.command(owner, agentB, 'configure', c);
+            const at = new Date(Date.now() + 120_000).toISOString();
+            const slug = card('slug', { at, subject: B, url: 'https://openvibe.community/p/über-dark' });
+            const pipe = card('pipe', { at, subject: B, url: 'https://openvibe.community/p/1?q=a|b' });
+            const plain = card('plain', { at, subject: B });
+            const reader = createFabric({ s, enabled: true, readFeed: async () => [slug, pipe, plain] });
+            const results = await reader.pullFeed();
+            assert.deepEqual(results.map(r => r.status).sort(), ['invalid', 'stored', 'stored']);
+            const snap = await f.snapshot(owner, agentB);
+            const links = Object.values(snap.state.triggers).map(x => x.read_pointer).sort();
+            assert.deepEqual(links, ['https://openvibe.community/p/%C3%BCber-dark', 'https://openvibe.community/p/plain'],
+                'the slug keeps its link, percent-encoded; the card no Trigger can carry is skipped alone');
+            assert.deepEqual((await reader.pullFeed()).map(r => r.status).sort(), ['duplicate', 'duplicate', 'invalid']);
         });
     } finally { await t.close(); }
     done();
