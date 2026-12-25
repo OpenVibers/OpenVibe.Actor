@@ -216,7 +216,7 @@ function createDay(ctx) {
         const open = await s.db.many('SELECT segment_at,reserved_ms,active_ms FROM actor_day_runs WHERE actor_id=$1 AND finished_at IS NULL AND segment_at IS NOT NULL', [actorId]);
         return (Number(booked.ms) + open.reduce((n, r) => n + openToday(r), 0)) / 60000;
     }
-    // The daily ledger: spend and active time on the UTC day they happened, and (0097) each run's start and each
+    // The daily ledger: spend and active time on the UTC day they happened, and (0098) each run's start and each
     // model switch on its own day, kept when the task is pruned so the scorecard's counts stay with its spend.
     async function addUsage(r, day, usd, ms, { runs = 0, switches = 0 } = {}) {
         await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms,runs,model_switches) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -272,7 +272,7 @@ function createDay(ctx) {
     // later journal row happened to carry it, and pruning a task keeps its run and switches counted beside its spend.
     // The journal (kept too: pruning only clears its task_id) gives the row count; an active day is one with a charge,
     // active time, a run, a switch or a journal row.
-    // Runs and switches pruned before the counts existed (0097) left their spend but no count: an actor that existed at
+    // Runs and switches pruned before the counts existed (0098) left their spend but no count: an actor that existed at
     // that upgrade has `counts_from`, and a window starting before it reports `counts_complete: false` (its tasks and
     // switches are a lower bound), never zero counts passed off as complete beside the spend.
     async function scorecard(owner, days = 30) {
