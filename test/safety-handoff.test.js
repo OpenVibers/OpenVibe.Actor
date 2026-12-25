@@ -378,7 +378,11 @@ async function until(fn) {
                 await t.ctx.engine.resumeInterrupted();
                 const q = await pending(r, 'approve_action');
                 assert.equal(q.id, ask.id, 'the same Ask is shown, not a second one');
-                assert.ok(notices.slice(before).some((n) => String(n.url).endsWith('?ask=' + q.id)), 'the person is told once it is armed');
+                // The Ask is listed from the moment its wait is armed; the engine tells the person right after (on
+                // PostgreSQL the page can read it first), so wait for that notice rather than race it.
+                const told = await until(() => notices.slice(before).some((n) => String(n.url).endsWith('?ask=' + q.id))).then(() => true, () => false);
+                assert.ok(told, 'the person is told once it is armed');
+                assert.equal(notices.slice(before).filter((n) => String(n.url).endsWith('?ask=' + q.id)).length, 1, 'the person is told once, not again');
                 assert.deepStrictEqual(executed, [], 'nothing ran before the approval');
                 assert.equal((await choose(r, q, {})).status, 200);
                 await terminal(r);
