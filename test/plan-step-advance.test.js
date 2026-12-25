@@ -300,6 +300,28 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         await m.loop.close(out.state);
     });
 
+    await ok('a resumed turn the person\'s step edit came after moves none of the new steps (main\'s plan-edit rule)', async () => {
+        // Main (plan 247, #898) writes a step edit onto the last checkpoint at once (persistEdit), with the plan's revision
+        // and the note the model has not heard. Stopped inside that turn's action, the resume finishes a turn asked under
+        // the old steps: its result must not tick the person's first step, nor count as progress on it.
+        const cp = await stoppedMidAction();
+        const goals = ['Ask the operator', 'Read the timetable', 'Note the fares', 'Write it up'];
+        cp.plan.steps = goals.map((goal, i) => ({ goal, state: i === 0 ? 'active' : 'pending' }));
+        cp.planEdits = 1;
+        cp.planHeard = 0;
+        cp.planNote = `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n${goals.map((g, i) => `${i + 1}. ${g}`).join('\n')}`;
+        const heard = [];
+        const m = make([{ tools: [call('lookup', { q: 'operator' }, 'c2')] }, { text: 'The cheapest day is Tuesday.' }]);
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => 'It happened, go on', emit: async (e) => { m.events.push(e); if (e.step === 'plan') heard.push(e.text); } });
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['Now', '·', '·', '·'], `the resumed old-plan turn ticked the person's step: ${JSON.stringify(plans)}`);
+        assert.ok(/Ask the operator/.test(heard[0] || ''), 'the plan shown is the person\'s');
+        // The next turn hears the new steps, and its own result moves the person's first step.
+        assert.ok(plans.some((p) => p.join() === ['✓', 'Now', '·', '·'].join()), `the turn after the edit moves step 1: ${JSON.stringify(plans)}`);
+        assert.ok(out.state.messages.some((msg) => msg.role === 'user' && /The person edited the plan's remaining steps/.test(String(msg.content))), 'the next turn heard the edit');
+        await m.loop.close(out.state);
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })().catch((e) => { console.error(e); process.exit(1); });
