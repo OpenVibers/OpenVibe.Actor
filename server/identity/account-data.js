@@ -59,7 +59,8 @@ const TABLES = [
     // The tree of delegated work (plan §12 A-2): one row per hand-off, with the agent, task, level and budget
     // state. Before tasks, so the rows are counted before a task's cascade could take them.
     { table: 'actor_assignments', subject: 'owner', value: (usr) => `user:${usr}`, file: 'assignments.json',
-        columns: ['id', 'owner', 'root', 'parent', 'depth', 'origin', 'mode', 'reply', 'agent_id', 'task_id', 'level', 'effective_level', 'budget_usd', 'budget_spent_usd', 'state', 'created_at', 'updated_at', 'started_at', 'ended_at'] },
+        columns: ['id', 'owner', 'root', 'parent', 'depth', 'origin', 'mode', 'reply', 'agent_id', 'task_id', 'level', 'effective_level', 'budget_usd', 'budget_spent_usd', 'state', 'created_at', 'updated_at', 'started_at', 'ended_at',
+            'grant_tools', 'grant_files', 'grant_budget_usd'] },
     // The ladder's shared work log (item 84, migration 0091): one append-only log per team, owner-scoped.
     { table: 'actor_work_log', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-log.json', erase: 'delete',
         columns: ['id', 'owner', 'team_id', 'agent_id', 'author_kind', 'text', 'state', 'resolution', 'created_at', 'settled_at'] },
@@ -105,7 +106,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0100).
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0101).
             'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
