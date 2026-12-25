@@ -36,6 +36,7 @@ const { classify, heuristic } = require('../agents/classify');
 const { route, whyNone } = require('../agents/router');
 const { check } = require('../agents/check');
 const { check: checkClaims } = require('../runtime/check');
+const { queueEdit } = require('../runtime/loop');
 const approvals = require('../agents/approvals');
 const allows = require('../agents/allows');
 const contacts = require('../agents/contacts');
@@ -320,11 +321,27 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return true;
     }
 
+    /**
+     * A run that was stopped (Stop, a timeout, a shutdown) keeps its control until it has wound down, and its row stays
+     * open meanwhile: a plan edit then would be acknowledged, queued or applied for a run that will not take another
+     * turn. Refused instead, on both plan forms, whatever the run is doing when it arrives.
+     */
+    const stopping = (id) => Boolean(running.get(id) && running.get(id).signal.aborted);
+
     /** An assumption edit on a live task's page is a follow-up turn in the same run (stage V2-8). */
     async function assume(id, text) {
         const control = controls.get(id);
         if (!control || typeof control.assume !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
         return await control.assume(text);
+    }
+
+    /** A step edit on a live task's page (plan 247): the steps still to do become the person's, in the same run. */
+    async function editSteps(id, text) {
+        const control = controls.get(id);
+        if (!control || typeof control.editSteps !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
+        return await control.editSteps(text);
     }
 
     /** Words for a running task (the chat's composer while it works): the run hears them at its next turn. */
@@ -514,7 +531,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             assignment = await assignments.ensureForTask(s, config, row);
             if (assignment && assignment.effective_level) taskLevel = assignment.effective_level;
         } catch (err) {
+            // Unknown authority is the lowest: a run whose level or tree cannot be read asks before it acts.
+            taskLevel = 'ask';
             log.warn && log.warn('[Actor] task agent/level:', id, (err && err.message) || err);
+        }
+        // What an earlier attempt of this task left open below its root ends now: it holds no money for this run.
+        if (assignment) {
+            await assignments.endLeftOpen(s, assignment, id)
+                .catch((err) => log.warn && log.warn('[Actor] assignment left open:', id, (err && err.message) || err));
         }
         // HO7: what this agent may spend this week. The spending tool is offered only when the person set a
         // weekly allowance on the agent's page (0 = off: the tool is not there at all).
@@ -547,7 +571,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // a reviewer model of another family. Returns { asked: false } when the step may go ahead.
         // A standing permission the person gave for this exact kind and target (plan HO1) is read here: it lets the
         // step go on, and it never covers the floor.
-        const askForApproval = async ({ kind, summary, payload, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null }) => {
+        // `level` is a child's own node level (plan 246): it can only lower the run's, and one that cannot be read is 'ask'.
+        const askForApproval = async ({ kind, summary, payload, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null, level = null }) => {
+            const stepLevel = level == null ? taskLevel : levels.LEVELS.includes(level) ? levels.minLevel(taskLevel, level) : 'ask';
             const categories = levels.classify({ category, summary, payload, recipientKnown });
             // HO7: money is the person's own. Before a tip reaches them, its recipient is resolved (a person
             // usr_… or a creator's OpenVibe page) and the agent's weekly allowance is checked. An ask that
@@ -559,7 +585,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             const rules = taskAgent ? await allows.list(s, row.requester, taskAgent.id) : [];
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
-            const decision = await levels.decide({ level: taskLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
+            const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
             const ask = await approvals.request(s, { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget, categories });
             const url = `${config.baseUrl}/me/approvals/${ask.id}`;
@@ -640,17 +666,20 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         };
         // A child hand-off (a sub-agent's consult, a Codes task, a Space action) is one node below this task's.
-        // The root's budget decides whether it may start at all: when it is spent, nothing below it starts.
+        // The root's budget decides whether it may start at all: when it is spent, nothing below it starts. A person's
+        // task whose tree could not be read hands nothing on: no child runs on authority nobody issued.
         assign = assignment ? async (spec = {}) => {
             try {
-                return await assignments.openChild(s, { owner: row.requester, parent: assignment, taskId: id, agentId: taskAgent ? taskAgent.id : null, ...spec });
+                return await assignments.openChild(s, { agentId: taskAgent ? taskAgent.id : null, ...spec, owner: row.requester, parent: assignment, taskId: id });
             } catch (err) {
                 log.warn && log.warn('[Actor] assignment child:', id, (err && err.message) || err);
                 return { error: 'the assignment could not be recorded, so nothing ran', status: 500, code: 'actor.assignment.failed' };
             }
-        } : null;
-        closeAssignment = async (nodeId, state) => {
-            try { return await assignments.closeChild(s, row.requester, nodeId, state); }
+        } : String(row.requester || '').startsWith('user:')
+            ? async () => ({ error: 'the assignment tree of this task could not be read, so nothing is handed on', status: 503, code: 'actor.assignment.unavailable' })
+            : null;
+        closeAssignment = async (nodeId, state, extra = {}) => {
+            try { return await assignments.closeChild(s, row.requester, nodeId, state, extra); }
             catch (err) { log.warn && log.warn('[Actor] assignment close:', nodeId, (err && err.message) || err); return null; }
         };
         const explanation = [];
@@ -874,12 +903,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await store.updateTask(s, id, { explanation });
                 // The plan event makes the assumptions form visible. Install its control first so an edit sent
                 // immediately after the page appears is queued even while the loop is still being prepared.
+                // An empty edit is refused here too, and a newer edit replaces an older queued one of its kind
+                // (runtime/loop.js queueEdit), so the run applies the person's latest intent.
                 const control = { pending: [] };
-                control.assume = async (text) => {
-                    control.pending.push(String(text == null ? '' : text).slice(0, 2000));
-                    if (control.pending.length > 5) control.pending.shift();
-                    return { ok: true, queued: true };
-                };
+                control.assume = async (text) => queueEdit(control.pending, text);
+                control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -889,8 +917,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // A task that would start coding work on the person's machine asks through the same gate (levels.js):
                 // the level first, then the always-ask floor. Full access or auto-edits may let an edit through; a
                 // payment, password, deletion or a new recipient never does.
-                requestApproval = taskAgent ? async ({ kind, summary, payload, category = null, act = 'act', recipientKnown = null, target = null, spend = false, rule = null }) => {
-                    const out = await askForApproval({ kind, summary, payload, category, act, recipientKnown, target, spendStep: spend, rule });
+                requestApproval = taskAgent ? async ({ kind, summary, payload, category = null, act = 'act', recipientKnown = null, target = null, spend = false, rule = null, level = null }) => {
+                    const out = await askForApproval({ kind, summary, payload, category, act, recipientKnown, target, spendStep: spend, rule, level });
                     // A refusal (plan HO7): the step does not run and the model is told why.
                     if (out.refusal) return { refused: out.refusal };
                     if (!out.asked) return null;
@@ -1560,7 +1588,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
