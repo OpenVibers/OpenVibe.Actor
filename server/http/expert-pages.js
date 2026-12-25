@@ -12,6 +12,10 @@
  *
  * The documents come from the store (server/agents/blueprints.js): a private blueprint is 404 here, a link-only one
  * answers to its address and is not listed.
+ *
+ * One version, start to end (plan 254): ?version=N shows that published version with its own grade, and Try it, Install
+ * and Remix carry N, so a person tries, agrees to and copies the version they read, never one published since. With
+ * ACTOR_EXPERT_RUN_COMMAND=1 it also shows `openvibe-agent run bp_x@N`, the same version on the person's own computer.
  */
 const express = require('express');
 const { asyncRouter } = require('./router');
@@ -28,8 +32,13 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
+const { dollars, pricesOf, priceWire } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
+/** A version a form or a link names (a whole number from 1), else null: the latest published. */
+const pinOf = (v) => (/^[1-9][0-9]{0,5}$/.test(String(v == null ? '' : v)) ? Number(v) : null);
+/** PATH naming version V when V is one: a sign-in, a refusal or Back returns to the version the person was reading. */
+const pinned = (path, v) => (pinOf(v) == null ? path : `${path}?version=${pinOf(v)}`);
 const PUBLIC_CACHE = 'public, max-age=60';
 // The common tools and starts, said the way a person would (the SDK's own words are the fallback).
 const TOOL_WORDS = {
@@ -78,8 +87,37 @@ function authorLine(row, doc) {
     return `By ${who} · version ${doc.version}${doc.licence ? ` · ${doc.licence}, remix it` : ''}`;
 }
 
+/** A gallery card's price (expert-price.js priceWire): one short line, or nothing when no price is known. */
+function cardPrice(p) {
+    if (!p) return '';
+    const words = p.shown == null ? 'Free on your allowance' : `About ${p.shown} a run${p.free ? ', or free on your allowance' : ''}`;
+    return html`<span class="ex-card-price">${words}</span>`;
+}
+
+/** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
+function priceLine(doc, p) {
+    if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
+    const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
+    return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
+/**
+ * Run it on your computer: the copyable `openvibe-agent run bp_x@N` for the version on the page (the SDK reads exactly
+ * that version from GET /api/v1/gallery/:id?version=N). Only a published version takes a new run, so a retired one
+ * shows none.
+ */
+function runCommand(doc, state) {
+    if ((state || doc.state) !== 'published') return '';
+    const code = `openvibe-agent run ${bp.ref(doc)}`;
+    return html`<section class="ex-sec"><h2>${raw(glyphs.svg('terminal', { size: 18 }))}<span>Run it on your computer</span></h2>
+<p class="ex-note">Version ${String(doc.version)}, exactly, with the OpenVibe SDK and your developer key. Nothing is installed here. It asks you before each tool, file change or command, and spends at most 5¢ a run unless you allow more.</p>
+${raw(kit.snippet({ code, id: 'ex-run-cmd', label: 'Copy the command' }))}</section>`;
+}
+
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
+    // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
+    pricesOf(ctx);
     const r = asyncRouter();
     r.use('/experts', express.urlencoded({ extended: false, limit: '32kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
@@ -88,7 +126,8 @@ function createExpertPages(ctx) {
         viewer: req.viewer, config, path: req.originalUrl, styles: ['kit.css'], css: ['css/agents.css', 'css/experts.css'], ...o,
     });
     const notFound = (req, res) => page(req, res, { title: 'No such Expert', body: html`<h1>No such Expert</h1><p><a href="${here(req, '/experts')}">See all the Experts</a></p>` }, 404);
-    const load = async (id) => (ID.test(String(id || '')) ? blueprints.get(s, null, id) : null);
+    const load = async (id, version = null) => (ID.test(String(id || '')) ? blueprints.get(s, null, id, { version }) : null);
+    const pinField = (doc) => html`<input type="hidden" name="version" value="${String(doc.version)}">`;
 
     // openvibe.expert's crawler files (expert-host.js sends its /robots.txt, /sitemap.xml and /llms.txt here): the
     // gallery and every Expert in it, at openvibe.expert's own addresses. On any other host these are not pages.
@@ -121,12 +160,16 @@ function createExpertPages(ctx) {
     });
     r.get('/experts', async (req, res) => {
         const list = await blueprints.gallery(s).catch(() => null);
+        // Plan 254 (ACTOR_EXPERT_GRADES=1): each card says the grade of the version it shows, when that version has one.
+        const grades = await checks.galleryGrades(s, config, list || []);
         const tag = /^[a-z][a-z0-9-]{0,40}$/.test(String(req.query.tag || '')) ? String(req.query.tag) : '';
         const all = (list || []).map((x) => ({ row: x.row, doc: x.doc }));
         const shown = tag ? all.filter((x) => (x.doc.tags || []).includes(tag)) : all;
         const counts = new Map();
         for (const x of all) for (const t of x.doc.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
         const tags = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8).map(([t]) => t);
+        // Each card's price is of the version the card opens (its latest), the same one the API's card carries.
+        const prices = await Promise.all(shown.map((x) => priceWire(ctx, x.doc)));
         const body = html`<header class="ex-hero">
 <h1>Experts</h1>
 <p class="ex-lede">Agents with a personality and a job. Read who each one is and what it may do, then install it as your own agent, or remix it into your own.</p>
@@ -136,43 +179,51 @@ ${tags.length ? html`<nav class="ex-tags" aria-label="Show Experts about">
 </nav>` : ''}
 ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could not be read', text: 'Try again in a minute.' }))
     : !shown.length ? raw(kit.empty({ icon: 'robot', title: 'No Experts here yet', text: 'Make one on Actor and share it in public.' }))
-        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
+        : html`<ul class="ex-grid">${shown.map(({ row, doc }, i) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
+${grades.of(row) ? html`<span class="ex-card-grade">Checked on its examples: ${grades.of(row).mean.toFixed(1)} of 5</span>` : ''}
+${cardPrice(prices[i])}
 ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spark', { size: 14 }))}<span>${doc.starters[0].label}</span></span>` : ''}
 </a></li>`)}</ul>`}
 <p class="ex-foot"><a href="/experts/new">Make your own Expert</a>: say what it is for, give it a soul (or bring a SOUL.md), and share it here. <a href="/experts/mine">Yours</a>.</p>`;
         page(req, res, {
-            title: 'Experts: agents with a personality and a job', index: true, cache: PUBLIC_CACHE, crumbs: [{ label: 'Experts' }],
+            title: 'Experts: agents with a personality and a job', index: true, cache: checks.galleryCache(grades.state), crumbs: [{ label: 'Experts' }],
             description: 'OpenVibe\'s Experts: a purchase researcher, a stream producer, a security reviewer and more. Read who each is and what it may do, then install it as your own agent.',
             body,
         });
     });
 
     r.get('/experts/:id', async (req, res) => {
-        const got = await load(req.params.id);
+        const got = await load(req.params.id, pinOf(req.query.version));
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const { row, doc } = got;
+        const older = Number(doc.version) < Number(row.latest);
         const signedIn = Boolean(req.viewer && req.viewer.kind === 'user');
         const soul = doc.soul || {};
         const asks = bp.asks(doc);
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
+        // A retired version takes no new run (as runCommand), so it shows no price a run.
+        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
+        const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}
 <div class="ex-head-t"><h1>${doc.name}</h1>
 ${soul.who ? html`<p class="ex-who">${soul.who}</p>` : ''}
 <p class="ex-sum">${doc.summary}</p>
-<p class="ex-meta">${authorLine(row, doc)}</p></div>
-<div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0"><button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
-<a class="ex-btn" href="/experts/${row.id}/install">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
-${doc.licence ? html`<form method="post" action="/experts/${row.id}/remix"><button type="submit" class="ex-btn">${raw(glyphs.svg('copy', { size: 18 }))}<span>Remix</span></button></form>` : ''}${signedIn ? '' : html`<p class="ex-cta-note">Try it uses sample data and installs nothing. Install and Remix need an OpenVibe account; you sign in when you choose either, and Install shows every permission before it runs.</p>`}</div>
+<p class="ex-meta">${authorLine(row, doc)}</p>
+${price ? priceLine(doc, price) : ''}
+${older ? html`<p class="ex-note">An older version. Try it, Install and Remix use this one. <a href="${here(req, `/experts/${row.id}`)}">See version ${String(row.latest)}, the newest</a></p>` : ''}</div>
+<div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0">${pinField(doc)}<button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
+<a class="ex-btn" href="/experts/${row.id}/install?version=${String(doc.version)}">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
+${doc.licence ? html`<form method="post" action="/experts/${row.id}/remix">${pinField(doc)}<button type="submit" class="ex-btn">${raw(glyphs.svg('copy', { size: 18 }))}<span>Remix</span></button></form>` : ''}${signedIn ? '' : html`<p class="ex-cta-note">Try it uses sample data and installs nothing. Install and Remix need an OpenVibe account; you sign in when you choose either, and Install shows every permission before it runs.</p>`}</div>
 </header>
 ${(doc.starters || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('spark', { size: 18 }))}<span>Try it now</span></h2>
 <p class="ex-note">A chat with ${doc.name} that uses sample details instead of yours. It may not use your apps, computer or memory, and nothing is installed.</p>
-<div class="ex-starts">${doc.starters.slice(0, 4).map((st, i) => html`<form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="${String(i)}"><button type="submit" class="ex-start">${st.label}</button></form>`)}</div></section>` : ''}
+<div class="ex-starts">${doc.starters.slice(0, 4).map((st, i) => html`<form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="${String(i)}">${pinField(doc)}<button type="submit" class="ex-start">${st.label}</button></form>`)}</div></section>` : ''}
 <section class="ex-sec"><h2>${raw(glyphs.svg('chat', { size: 18 }))}<span>How it talks</span></h2>
 <p>${talks(soul)}${(soul.quirks || []).length ? html`. ${soul.quirks.join(' ')}` : '.'}</p>
 ${soul.pushback ? html`<p><b>When it disagrees:</b> ${soul.pushback}</p>` : ''}</section>
@@ -183,6 +234,7 @@ ${(soul.believes || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.s
 <p class="ex-note">Like every agent on OpenVibe, it always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may use</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul></section>
+${run}
 ${(doc.knows.examples || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('spark', { size: 18 }))}<span>Try it with</span></h2>
 ${check ? html`<p class="ex-check"><b>Checked on these: ${check.mean.toFixed(1)} of 5</b><small>Its answers from its instructions alone, graded against what a good answer does by the Decisions API, ${new Date(check.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}.</small></p>` : ''}
 <ul class="ex-tries">${doc.knows.examples.map((e, i) => html`<li><p class="ex-ask">“${e.ask}”</p><p class="ex-good">${e.good}</p>${graded.has(i) ? html`<details class="ex-graded"><summary>${graded.get(i).level}, ${graded.get(i).score.toFixed(1)} of 5: read its answer</summary><p>${graded.get(i).answer.slice(0, 1500)}</p></details>` : ''}</li>`)}</ul></section>` : ''}
@@ -190,18 +242,22 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
 <p>${doc.memory.remember} You can read and forget each thing it keeps.</p></section>` : ''}
 <p class="ex-back"><a href="${here(req, '/experts')}">All the Experts</a></p>`;
         page(req, res, {
-            title: `${doc.name}, an Expert`, index: row.visibility === 'public', cache: PUBLIC_CACHE,
+            title: `${doc.name}, an Expert`, index: row.visibility === 'public' && !older, cache: PUBLIC_CACHE,
             description: String(`${doc.name}: ${doc.summary}`).slice(0, 160),
             crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name }], body,
+            // The kit's copy button for the command (hidden where the clipboard does not work).
+            ...(run ? { sharedScripts: ['kit-web.js'] } : {}),
         });
     });
 
     function installForm(req, res, row, doc, { error = '', inputs = {} } = {}, status = 200) {
         const asks = bp.asks(doc);
         const body = html`<header class="ex-head ex-head--small">${face(doc, 56)}<div class="ex-head-t"><h1>Install ${doc.name}</h1>
-<p class="ex-sum">It becomes your own agent. You can change its rules, pause it or remove it any time.</p></div></header>
+<p class="ex-sum">It becomes your own agent. You can change its rules, pause it or remove it any time.</p>
+<p class="ex-meta">Version ${String(doc.version)}</p>
+${Number(doc.version) < Number(row.latest) ? html`<p class="ex-note">Version ${String(row.latest)} is newer. This installs version ${String(doc.version)} and only what it may do below; version ${String(row.latest)} waits on your agent as an update until you say yes to it.</p>` : ''}</div></header>
 ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
-<form class="ex-form" method="post" action="/experts/${row.id}/install">
+<form class="ex-form" method="post" action="/experts/${row.id}/install">${pinField(doc)}
 ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || i.id}${i.required ? '' : ' (optional)'}</span>
 <input name="input_${i.id}" value="${String(inputs[i.id] || '')}" autocomplete="off" spellcheck="false"${i.required ? raw(' required') : ''} maxlength="200"></label>`)}
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may do</span></h2>
@@ -209,14 +265,14 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
-<a class="ex-btn" href="${here(req, `/experts/${row.id}`)}">Back</a></p>
+<a class="ex-btn" href="${here(req, pinned(`/experts/${row.id}`, doc.version))}">Back</a></p>
 </form>`;
-        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name, href: here(req, `/experts/${row.id}`) }, { label: 'Install' }], body }, status);
+        page(req, res, { title: `Install ${doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name, href: here(req, pinned(`/experts/${row.id}`, doc.version)) }, { label: 'Install' }], body }, status);
     }
 
     r.get('/experts/:id/install', async (req, res) => {
         if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
-        const got = await load(req.params.id);
+        const got = await load(req.params.id, pinOf(req.query.version));
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         installForm(req, res, got.row, got.doc);
     });
@@ -224,19 +280,21 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     // Try it (plan §AD.28 item 9): a chat with a trial of this Expert (its persona, nothing it may do granted, sample
     // details for its inputs; blueprints.trial), its first message one of its starters. Nothing is installed.
     r.post('/experts/:id/try', async (req, res) => {
-        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/experts/${req.params.id}`)}`);
+        const version = pinOf(req.body && req.body.version);
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(pinned(`/experts/${req.params.id}`, version))}`);
         if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A try must come from openvibe.actor itself.');
-        const got = await load(req.params.id);
+        const got = await load(req.params.id, version);
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const starters = Array.isArray(got.doc.starters) ? got.doc.starters : [];
         const i = Number.parseInt(String((req.body && req.body.starter) || '0'), 10);
         const start = starters[Number.isInteger(i) && i >= 0 && i < starters.length ? i : 0];
         const text = (start && start.text) || 'Hello. What can you do for me?';
-        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: got.doc.name, href: here(req, `/experts/${got.row.id}`) }],
-            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="/experts/${got.row.id}/install">Install it</a> <a class="ex-btn" href="${here(req, `/experts/${got.row.id}`)}">Back</a></p>` }, status);
+        const back = here(req, pinned(`/experts/${got.row.id}`, got.doc.version));
+        const sorry = (message, status) => page(req, res, { title: `Try ${got.doc.name}`, crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: got.doc.name, href: back }],
+            body: html`<h1>Try ${got.doc.name}</h1><p>${message}</p><p><a class="ex-btn" href="${pinned(`/experts/${got.row.id}/install`, got.doc.version)}">Install it</a> <a class="ex-btn" href="${back}">Back</a></p>` }, status);
         let tried;
         try {
-            tried = await blueprints.trial(s, config, owner(req), got.row.id, { username: req.viewer.username || null });
+            tried = await blueprints.trial(s, config, owner(req), got.row.id, { username: req.viewer.username || null, version: got.doc.version });
         } catch (e) {
             if (e instanceof blueprints.BlueprintError) return sorry(e.message, e.status >= 400 && e.status < 500 ? e.status : 422);
             throw e;
@@ -250,9 +308,11 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     });
 
     r.post('/experts/:id/install', async (req, res) => {
-        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/experts/${req.params.id}/install`)}`);
+        const pin = pinOf(req.body && req.body.version);
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(pinned(`/experts/${req.params.id}/install`, pin))}`);
         if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('An install must come from openvibe.actor itself.');
-        const got = await load(req.params.id);
+        // The version the screen showed: its asks are the ones the person said yes to.
+        const got = await load(req.params.id, pin);
         if (!got || got.doc.state === 'draft') return notFound(req, res);
         const body = req.body || {};
         const inputs = {};
@@ -260,9 +320,17 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
             const v = String(body[`input_${i.id}`] || '').trim().slice(0, 200);
             if (v) inputs[i.id] = v;
         }
+        // A yes counts only for the version its screen named. A form that names none (a page from before versions were
+        // carried) or a version that takes no new installs agrees to nothing: the newest is shown for a fresh yes.
+        if (pin == null || got.state === 'retired') {
+            const fresh = pin == null ? got : await load(req.params.id);
+            if (!fresh || fresh.doc.state === 'draft') return notFound(req, res);
+            const why = pin == null ? 'Read what it may do, then say yes.' : `Version ${pin} takes no new installs. This is version ${fresh.doc.version}: read what it may do, then say yes.`;
+            return installForm(req, res, fresh.row, fresh.doc, { error: why, inputs }, 409);
+        }
         if (body.agreed !== 'all') return installForm(req, res, got.row, got.doc, { error: 'Say yes to what it may do first.', inputs }, 422);
         try {
-            const out = await blueprints.install(s, config, owner(req), got.row.id, { inputs, agreed: bp.asks(got.doc).map((a) => a.key) });
+            const out = await blueprints.install(s, config, owner(req), got.row.id, { version: got.doc.version, inputs, agreed: bp.asks(got.doc).map((a) => a.key) });
             if (!out) return notFound(req, res);
             return res.redirect(303, `/me/agents/${out.agent.id}?installed=1`);
         } catch (e) {
@@ -273,4 +341,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, runCommand };

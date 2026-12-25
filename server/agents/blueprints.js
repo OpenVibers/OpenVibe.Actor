@@ -124,7 +124,11 @@ async function get(s, viewer, id, { version = null, draft = false } = {}) {
     const n = version != null ? Number(version) : r.row.latest;
     if (!Number.isInteger(n) || n < 1) return null;
     const v = await versionOf(s, id, n);
-    return v ? { row: r.row, doc: v.doc, own: r.own, state: v.state } : null;
+    if (!v) return null;
+    // The version's own state (its row), not the one frozen in its document when it was published: a retired version
+    // says so to every reader (the gallery, the signed-in API, the pages), and `openvibe-agent run bp_…@N` refuses it.
+    const doc = v.state && v.doc && v.state !== v.doc.state ? { ...v.doc, state: v.state } : v.doc;
+    return { row: r.row, doc, own: r.own, state: v.state };
 }
 
 async function saveDraft(s, owner, id, input) {
@@ -257,6 +261,11 @@ async function install(s, config, owner, id, body = {}) {
     await s.db.query(`INSERT INTO agent_installs (agent_id, owner, blueprint_id, version, inputs, agreed, places, updates, pending, installed_at, updated_at)
         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, NULL, $9, $9)`,
     [made.row.id, owner, id, got.doc.version, JSON.stringify(inputs), JSON.stringify(keys), JSON.stringify(places), updates, now]);
+    // An install of an older version (plan 254: the one its screen showed) knows of the newer one, as an install made
+    // before it was published does: pending, never applied here, so no ask the person did not see is taken. Read after
+    // the row exists, so a publish on either side of this install leaves it pending.
+    await s.db.query(`UPDATE agent_installs SET pending = b.latest FROM agent_blueprints b
+        WHERE agent_installs.agent_id = $1 AND b.id = agent_installs.blueprint_id AND b.latest > agent_installs.version`, [made.row.id]);
     if (!got.own) await s.db.query('UPDATE agent_blueprints SET installs = installs + 1 WHERE id = $1', [id]);
     return { agent: made.row, install: await installOf(s, owner, made.row.id) };
 }
@@ -281,13 +290,16 @@ const TRIALS_A_DAY = 10;
 /**
  * Try an Expert before installing it: a trial agent with its persona and nothing it may do granted (no apps, no
  * computer, no memory, level ask), hidden from the person's agents (migration 0083), its inputs filled with sample data.
- * A trial of the same Expert less than a day old is reused. → { agent, reused } (BlueprintError when it cannot be tried).
+ * A trial of the same version (VERSION, default the latest) less than a day old is reused.
+ * → { agent, reused } (BlueprintError when it cannot be tried).
  */
-async function trial(s, config, owner, id, { username = null } = {}) {
-    const got = await get(s, owner, id);
+async function trial(s, config, owner, id, { username = null, version = null } = {}) {
+    const got = await get(s, owner, id, { version });
     if (!got || got.doc.state === 'draft') return null;
     if (got.state === 'retired') fail(409, 'actor.blueprint.retired', 'That version takes no new tries.');
-    const kept = await s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of = $2 AND trial_until > now() ORDER BY created_at DESC LIMIT 1', [owner, id]);
+    // A trial is of one version (plan 254): trial_of is `bp_x@N`, so a kept one is reused only for the same version.
+    const of = `${id}@${got.doc.version}`;
+    const kept = await s.db.maybe('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of = $2 AND trial_until > now() ORDER BY created_at DESC LIMIT 1', [owner, of]);
     if (kept) return { agent: kept, reused: true };
     const lately = Number(await s.db.value("SELECT count(*) FROM actor_agents WHERE owner = $1 AND trial_of IS NOT NULL AND created_at::timestamptz > now() - interval '1 day'", [owner]));
     if (lately >= TRIALS_A_DAY) fail(429, 'actor.blueprint.trials', `You have tried ${TRIALS_A_DAY} Experts today. Install the ones you like, or try more tomorrow.`);
@@ -298,7 +310,7 @@ async function trial(s, config, owner, id, { username = null } = {}) {
     const made = await contacts.create(s, config, owner, { ...fields, computer: null, apps: [], memory: null, level: 'ask' }, { fromBlueprint: true });
     if (!made.row) fail(made.limit ? 429 : 422, made.limit ? 'actor.agent.limit' : 'actor.agent.invalid', made.error || 'The trial could not be made.');
     await s.db.query(`UPDATE actor_agents SET trial_of = $3, trial_until = now() + interval '${TRIAL_HOURS} hours', apps = '[]'::jsonb, computer = NULL, memory_scope = NULL, level = 'ask'
-        WHERE id = $1 AND owner = $2`, [made.row.id, owner, id]);
+        WHERE id = $1 AND owner = $2`, [made.row.id, owner, of]);
     return { agent: await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1', [made.row.id]), reused: false };
 }
 
@@ -342,12 +354,17 @@ async function gallery(s, { limit = 100 } = {}) {
     return rows.map((row) => ({ row: rowOut(row), doc: parse(row.latest_doc) })).filter((x) => x.doc);
 }
 
-/** A gallery card: what a list shows of one Expert (its whole document is one more read). */
+/**
+ * A gallery card: what a list shows of one Expert (its whole document is one more read). `version` is the version DOC is,
+ * the one whose name, summary, starters and price the card carries (GET /api/v1/gallery/:id?version=1 names 1, not the
+ * newest); `latest` is the newest published, said apart, so a reader can tell an older version from the current one.
+ */
 function card(row, doc) {
     const soul = doc.soul || {};
+    const latest = row.latest == null ? null : Number(row.latest);
     return {
         id: row.id, name: doc.name, summary: doc.summary, tags: doc.tags || [], face: doc.face || null,
-        who: soul.who || null, author: doc.author, official: row.owner === 'service:actor', version: Number(row.latest),
+        who: soul.who || null, author: doc.author, official: row.owner === 'service:actor', version: Number(doc.version) || latest, latest,
         licence: doc.licence || null, starters: (doc.starters || []).slice(0, 6), inputs: (doc.inputs || []).map((i) => ({ id: i.id, label: i.label || i.id })),
         installs: Number(row.installs) || 0, remixes: Number(row.remixes) || 0, forked_from: row.forked_from || null, updated_at: row.updated_at,
     };

@@ -41,9 +41,12 @@ const trace = require('../runtime/trace');
 const personal = require('../agents/personal');
 const contacts = require('../agents/contacts');
 const blueprints = require('../agents/blueprints');
+const expertChecks = require('../agents/expert-checks');
 const voice = require('../agents/voice');
 const memoryStore = require('../memory');
 const approvals = require('../agents/approvals');
+const allows = require('../agents/allows');
+const kinds = require('../agents/kinds');
 const items = require('../actions/items');
 const timeline = require('../agents/timeline');
 const assignments = require('../agents/assignments');
@@ -57,6 +60,7 @@ const recorder = require('../teach/recorder');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
+const { priceWire } = require('../agents/expert-price');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const USER_ID = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -322,15 +326,35 @@ function createApi(ctx) {
     // to share. Anyone may read them; the list is kept a minute, so a busy gallery costs one query a minute. One Expert
     // is its latest published version (or ?version=) with the asks its install screen shows; a link-only one answers
     // to its address too, and a private one is 404.
+    // Each card carries the measured grade of the version it names (plan 254, ACTOR_EXPERT_GRADES=1), or null: a card's
+    // grade is never another version's. `grades` says 'ok', 'off' or 'unread'; a list whose grades could not be read is
+    // kept 15 s, not a minute, so the grades come back soon; its Cache-Control (and one Expert's, and the /experts
+    // page's) says 15 s at most, so no cache after Actor holds the miss for a minute either.
+    // Each card also carries `price`: one run of the version the card names, on OpenVibe.Exchange's credits (plan 254,
+    // expert-price.js), or null when none is known. It is worked out on each read from the kept documents, so a list
+    // kept from before the switch or a stale catalog never holds an old price.
     let galleryKept = null;
     r.get('/gallery', limits.reads('actor.gallery.read'), async (req, res) => {
+        // The moment the list served was taken: a fresh read's own time, else this request's. The list's age (and so its
+        // Cache-Control) is measured then, not after the prices below are awaited, which would cut a fresh 15 s to 14.
+        let takenAt = Date.now();
         try {
-            if (!galleryKept || Date.now() - galleryKept.at > 60_000) galleryKept = { at: Date.now(), cards: (await blueprints.gallery(s)).map((x) => blueprints.card(x.row, x.doc)) };
+            if (!galleryKept || takenAt - galleryKept.at > galleryKept.keep) {
+                const list = await blueprints.gallery(s);
+                const grades = await expertChecks.galleryGrades(s, config, list);
+                const items = list.map((x) => ({ card: { ...blueprints.card(x.row, x.doc), grade: grades.of(x.row) }, doc: x.doc }));
+                takenAt = Date.now();
+                galleryKept = { at: takenAt, keep: grades.state === 'unread' ? expertChecks.UNREAD_KEEP_MS : 60_000, grades: grades.state, items };
+            }
         } catch (err) {
             if (!galleryKept) return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
-        res.set('Cache-Control', 'public, max-age=60');
-        res.json({ experts: galleryKept.cards });
+        const kept = galleryKept;
+        // An 'unread' list is cached downstream no longer than Actor keeps it itself (at most 15 s), never a minute.
+        const cacheControl = expertChecks.galleryCache(kept.grades, kept.keep - (takenAt - kept.at));
+        const prices = await Promise.all(kept.items.map((x) => (Number(x.doc.version) === x.card.version ? priceWire(ctx, x.doc) : null)));
+        res.set('Cache-Control', cacheControl);
+        res.json({ experts: kept.items.map((x, i) => ({ ...x.card, price: prices[i] })), grades: kept.grades });
     });
     r.get('/gallery/:id', limits.reads('actor.gallery.read'), async (req, res) => {
         let got = null;
@@ -338,8 +362,13 @@ function createApi(ctx) {
             return problem(req, res, 503, 'actor.gallery.unavailable', 'The gallery could not be read just now.');
         }
         if (!got || got.doc.state === 'draft') return problem(req, res, 404, 'actor.blueprint.not_found', 'No such published Expert.');
-        res.set('Cache-Control', 'public, max-age=60');
-        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc) });
+        // The grade of the version answered (?version=N or the latest), the same way the list's cards carry theirs.
+        const grades = await expertChecks.galleryGrades(s, config, [{ row: { id: got.row.id, latest: Number(got.doc.version) } }]);
+        res.set('Cache-Control', expertChecks.galleryCache(grades.state));
+        // got.doc carries the version's own state (blueprints.get): a retired version says so, and
+        // `openvibe-agent run bp_…@N` (openvibe-sdk/agents/local) refuses it a new run.
+        // The price is of the version this answer is (?version=, else the latest), as the Expert's page shows it; so is the grade.
+        res.json({ ...blueprints.card(got.row, got.doc), blueprint: got.doc, asks: bpKit.asks(got.doc), grade: grades.of({ id: got.row.id, latest: Number(got.doc.version) }), grades: grades.state, price: await priceWire(ctx, got.doc) });
     });
 
     r.get('/blueprints', principal.requireCapability('actor.agent.manage'), personOnly, limits.reads('actor.agent.manage'), bpRoute(async (req, res) => {
@@ -533,12 +562,13 @@ function createApi(ctx) {
     });
     // One owner-scoped read for the agent sheet. Keep each section sourced from Actor's existing records.
     const agentSheet = async (req, res, agent) => {
-        const [tasks, asks, schedules, memory, timelineData] = await Promise.all([
+        const [tasks, asks, schedules, memory, timelineData, rules] = await Promise.all([
             store.listTasks(s, agent.owner, { limit: 100, via: `agent:${agent.id}` }),
             s.db.many("SELECT id, kind, summary, payload, state, created_at, expires_at FROM actor_approvals WHERE owner = $1 AND agent_id = $2 ORDER BY (state = 'pending') DESC, created_at DESC LIMIT 50", [agent.owner, agent.id]),
             s.db.many('SELECT id, task, kind, schedule, state, last_run_at, last_state FROM actor_triggers WHERE owner = $1 AND agent_id = $2 AND deleted_at IS NULL ORDER BY created_at DESC', [agent.owner, agent.id]),
             personal.memory(s, agent.owner, agent.id),
             timeline.list(s, agent.owner, { limit: 100 }),
+            allows.list(s, agent.owner, agent.id),
         ]);
         const runs = await Promise.all(tasks.rows.map(async (task) => ({ id: task.id, task: task.task, state: task.state,
             created_at: task.created_at, finished_at: task.finished_at, result: task.result || null, cost_usd: Number(task.cost_usd) || 0,
@@ -553,7 +583,11 @@ function createApi(ctx) {
         res.set('Cache-Control', 'no-store').json({
             agent: { id: agent.id, name: agent.name, face: agent.face || null,
                 state: agent.status === 'paused' ? 'paused' : (runs[0] && ['running', 'verifying'].includes(runs[0].state) ? 'working' : 'idle'),
-                instructions: agent.instructions, voice: agent.voice || null },
+                instructions: agent.instructions, voice: agent.voice || null,
+                // Its Access: each step the person said it may always take, so the sheet can take one back. Only display
+                // metadata leaves: the rule's id, the fixed plain label of its kind and when it was given. The exact
+                // target a rule matches on (a recipient, a host, a command) is matching data and stays in Actor.
+                access: rules.map((rule) => ({ id: rule.id, what: kinds.label(rule.kind), since: rule.created_at })) },
             now: runs.find((run) => ['running', 'verifying'].includes(run.state)) || null,
             work: runs, asks: approvalsForAgent,
             asks_empty: approvalsForAgent.some((ask) => ask.state === 'pending') ? null : 'Requests to approve or decline will appear here.',
@@ -570,6 +604,16 @@ function createApi(ctx) {
         const row = await loadAgent(req, res); if (!row) return;
         if (req.query.view === 'sheet') return agentSheet(req, res, row);
         res.json(row);
+    });
+    // The sheet's Access, changed where it is read (plan 57): take back one step this agent may always take (the next
+    // identical step asks again). Its Memory is changed through the released /me/agents/:id/memory routes below. One
+    // UPDATE scoped to the person, this agent and a rule still in force confirms the revoke, so another person's agent,
+    // another agent's rule, one already taken back and a second of two racing revokes are all the same 404.
+    r.delete('/me/agents/:id/access/:allowId', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const gone = await allows.revoke(s, row.owner, req.params.allowId, { agentId: row.id });
+        if (!gone) return problem(req, res, 404, 'actor.access.not_found', 'No such permission.');
+        res.status(204).end();
     });
     // The agent's voice as a file (actor.voice@1). Another person's agent is the same 404 as one that does not exist.
     r.get('/me/agents/:id/voice', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
