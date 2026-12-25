@@ -1360,8 +1360,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function resumeWithEvent(taskId, payload) {
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
-        const resumes = Number(row.resumes) || 0;
-        await store.updateTask(s, taskId, { state: 'queued', resumes: resumes + 1, finished_at: null });
+        // Not while the attempt it counts is writing its end (plan 18, AW-06): that end goes out whole, as if this
+        // wake came just after it. Else the end event and the notice went out, the row stayed open for a second run,
+        // and the task ended twice.
+        if (!(await store.requeue(s, taskId))) return null;
         wakes.set(taskId, payload || {});
         await emit(taskId, { kind: 'state', state: 'queued' });
         submit(taskId);

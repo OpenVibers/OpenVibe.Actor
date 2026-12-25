@@ -169,6 +169,26 @@ async function isAttempt(s, id, attempt) {
 }
 
 /**
+ * Count a newer attempt of an open task and queue it (a wait that ended, plan A2): the row's `resumes` goes up by one
+ * in the statement that writes it. Null when the task is not open, or when the attempt it counts has already written
+ * its end (plan 18, AW-06): that end goes out whole (its notice, trigger card, mail reply and row follow the event), so
+ * a wake that comes while it does finds the task ending, the same as one that comes just after. The row is locked
+ * first, so the end event (appendEvent, fenced on the attempt) and this either come one after the other.
+ */
+async function requeue(s, id) {
+    return s.tx(async () => {
+        const row = await s.db.maybe('SELECT state FROM tasks WHERE id = $1 FOR UPDATE', [id]);
+        if (!row || !OPEN.includes(row.state)) return null;
+        // The newest end, or the newest queueing of an attempt: an end after the last queueing is this attempt's own.
+        const last = await s.db.maybe(`SELECT body->>'kind' AS kind FROM task_events WHERE task_id = $1
+            AND (body->>'kind' = 'end' OR (body->>'kind' = 'state' AND body->>'state' = 'queued')) ORDER BY seq DESC LIMIT 1`, [id]);
+        if (last && last.kind === 'end') return null;
+        const hit = await s.db.maybe("UPDATE tasks SET state = 'queued', resumes = COALESCE(resumes, 0) + 1, finished_at = NULL WHERE id = $1 RETURNING id", [id]);
+        return hit ? getTask(s, id) : null;
+    });
+}
+
+/**
  * Append one event; returns it with its seq (the task's own counter). With `attempt` (plan 18, AW-06) it is written
  * only while the row still counts that attempt, in the same statement that takes the seq; else null, nothing written.
  */
@@ -470,4 +490,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, isAttempt, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, isAttempt, requeue, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

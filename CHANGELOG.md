@@ -10,7 +10,10 @@
   The newer attempt is the one that moves and ends the task. The end event and the row are fenced in the statement
   that writes them (`store.appendEvent` and `store.updateTask` take an optional `attempt`); the other steps check
   again right before they go out, and each refusal is logged. A row from before resumes were counted is attempt 0, as
-  before. No new setting, no migration. Test: `test/task-end-stale-attempt.test.js`.
+  before. A wait that ends while a run is writing its end no longer starts the task again: once the end event is out
+  under its attempt, the end goes out whole and the wake finds the task ending (`store.requeue`, under the row's lock),
+  where before the task ran a second time and ended twice. No new setting, no migration.
+  Test: `test/task-end-stale-attempt.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 

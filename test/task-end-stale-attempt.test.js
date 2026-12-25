@@ -25,7 +25,12 @@ const until = async (fn, ms = 10_000) => {
 
 (async () => {
     const ended = [];
-    const t = await boot({ notifier: { needsYou: async () => {}, taskEnded: async (n) => { ended.push(n); } } });
+    // Called once while the next "done"/"failed" notice goes out (a slow notifier): the test moves the task on there.
+    let duringNotice = null;
+    const t = await boot({ notifier: { needsYou: async () => {}, taskEnded: async (n) => {
+        ended.push(n);
+        if (duringNotice) { const f = duringNotice; duringNotice = null; await f(n); }
+    } } });
     let failures = false;
     try {
         t.config.loop.selfReflections = 0;
@@ -38,7 +43,12 @@ const until = async (fn, ms = 10_000) => {
         // The loop is held until the test lets it go; `fail` makes the held run throw instead of answering.
         const realRun = t.ctx.loop.run;
         let held = null;
+        // Off: every run is held at its start. On: a run goes straight through (the newer attempt of a check below).
+        let straight = false;
+        const runs = [];
         t.ctx.loop.run = async (args) => {
+            runs.push(args.taskId);
+            if (straight) return realRun(args);
             const gate = {};
             gate.open = new Promise((resolve) => { gate.go = resolve; });
             held = { taskId: args.taskId, gate };
@@ -159,6 +169,65 @@ const until = async (fn, ms = 10_000) => {
             assert.strictEqual(row.result, null);
             assert.strictEqual(row.finished_at, null);
             assert.ok(!hooks.some((h) => h.id === id), 'no webhook for an end that was not written');
+        });
+
+        // A wait that ends (engine.resumeWithEvent, the real wake) while the run is writing its end: the end event is
+        // out, the person is being told "done", the row is not written yet. Before, the wake counted a newer attempt,
+        // the old row was refused, and the task ran again and ended a second time (two end events; a reader of the
+        // stream stops at the first). The end goes out whole; the wake finds the task ending.
+        await check('a wake while the run writes its end does not start the task again: one end, one run', async () => {
+            const id = await start('What is the capital of Sweden?');
+            let woke;
+            duringNotice = async (n) => { if (n.taskId === id) woke = await t.ctx.engine.resumeWithEvent(id, { event: null, notice: 'The wait is over.' }); };
+            straight = true;
+            try {
+                held.gate.go('answer');
+                await until(async () => woke !== undefined && t.ctx.engine.status().running === 0 && t.ctx.engine.status().waiting === 0);
+            } finally { straight = false; duringNotice = null; }
+            const row = await store.getTask(s, id);
+            assert.strictEqual(woke, null, 'the wake finds the task ending');
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || '');
+            assert.strictEqual(row.resumes, null, 'no newer attempt was counted');
+            assert.ok(row.finished_at && row.result);
+            assert.strictEqual((await ends(id)).length, 1, 'one end event');
+            assert.strictEqual(runs.filter((r) => r === id).length, 1, 'the task ran once');
+            assert.strictEqual(ended.filter((n) => n.taskId === id).length, 1, 'told once');
+        });
+
+        // The other order: the wake comes before the end event. The newer attempt is counted, the old end writes
+        // nothing, and the newer attempt is the one run that ends the task.
+        await check('a wake before the end: the newer attempt runs and is the one that ends the task', async () => {
+            const id = await start('What is the capital of Finland?');
+            const woke = await t.ctx.engine.resumeWithEvent(id, { event: null, notice: 'The wait is over.' });
+            assert.ok(woke, 'the wake counts a newer attempt');
+            straight = true;
+            try {
+                held.gate.go('answer');
+                await until(async () => t.ctx.engine.status().running === 0 && t.ctx.engine.status().waiting === 0 && (await ends(id)).length > 0);
+            } finally { straight = false; }
+            const row = await store.getTask(s, id);
+            assert.strictEqual(Number(row.resumes), 1);
+            // Without a checkpoint key here the newer attempt ends at once ("the saved step could not be read").
+            const last = await ends(id);
+            assert.strictEqual(last.length, 1, 'one end event, the newer attempt\'s');
+            assert.strictEqual(last[0].state, row.state);
+            assert.strictEqual(row.error_code, 'actor.task.interrupted', 'the newer attempt\'s end, not the old run\'s answer');
+            assert.match(t.logs(), /stale attempt 0, (succeeded|verifying)/);
+        });
+
+        await check('the store: a task whose attempt wrote its end is not queued again; one queued after it is', async () => {
+            const id = await start('What is the capital of Denmark?');
+            await store.appendEvent(s, id, { at: s.iso(), kind: 'end', state: 'succeeded' }, { attempt: 0 });
+            assert.strictEqual(await store.requeue(s, id), null, 'ending: not queued');
+            assert.strictEqual((await store.getTask(s, id)).resumes, null);
+            await store.appendEvent(s, id, { at: s.iso(), kind: 'state', state: 'queued' });
+            const again = await store.requeue(s, id);
+            assert.ok(again && again.state === 'queued' && Number(again.resumes) === 1, 'an end from before the last queueing is not this attempt\'s');
+            assert.strictEqual(await store.requeue(s, 'tsk_not_there'), null);
+            await store.updateTask(s, id, { state: 'failed', finished_at: s.iso() });
+            assert.strictEqual(await store.requeue(s, id), null, 'an ended task');
+            held.gate.go('fail');
+            await idle();
         });
     } catch (err) {
         failures = true;
