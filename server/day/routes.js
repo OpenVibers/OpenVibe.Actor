@@ -2,6 +2,7 @@
 
 const { asyncRouter } = require('../http/router');
 const { http } = require('openvibe-contracts');
+const { ownNetworkToken } = require('../http/principal');
 function router(ctx) {
     const r = asyncRouter();
     const { day, principal } = ctx;
@@ -43,12 +44,9 @@ function router(ctx) {
     r.get('/computer-log', route(owner => day.computerLog(owner)));
     r.get('/sites', route(owner => day.sites(owner)));
     r.delete('/sites/:site', route((owner, req) => day.sites(owner, req.params.site)));
-    // The person's own Network sign-in (never a Dock token): Run takes a give back only from it.
-    const ownToken = (req) => {
-        if (req.principal.kind !== 'user') return null;
-        const h = String(req.headers.authorization || '');
-        return h.startsWith('Bearer ') ? h.slice(7).trim() : (req.token || (req.viewer && req.viewer.token) || null);
-    };
+    // The person's own Network sign-in (never a Dock token, nor a self-hosted owner's token): Run takes a give back only
+    // from it.
+    const ownToken = ownNetworkToken;
     r.post('/computer/:action', route((owner, req) => day.computerCall(owner, req.params.action, req.body, { token: ownToken(req) })));
     r.get('/computer/history', route(owner => day.computerCall(owner, 'history')));
     r.get('/computer/still', async (req, res) => {

@@ -29,6 +29,7 @@ const crypto = require('crypto');
 const express = require('express');
 const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
+const { ownNetworkToken } = require('./principal');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
 const tickets = require('../task-view/tickets');
@@ -1169,7 +1170,7 @@ function createApi(ctx) {
         const subject = row.requester.slice(5);
         if (target && target.where === 'run' && ctx.computers.personSession) {
             // Giving it back is the person's own act: it goes to Run with their own sign-in, never as Actor's service.
-            const token = take ? null : personToken(req);
+            const token = take ? null : ownNetworkToken(req);
             if (!take && !token) return problem(req, res, 401, 'actor.task.sign_in', 'Sign in again: your own sign-in is needed to give the desk back.');
             const lease = take
                 ? await ctx.computers.personSession(subject, target.session_id, 'take').catch((err) => ({ error: err.message }))

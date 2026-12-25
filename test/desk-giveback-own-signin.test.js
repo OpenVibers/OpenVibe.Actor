@@ -8,6 +8,8 @@ const store = require('../server/tasks/store');
 const driving = require('../server/agents/driving');
 const { createComputers } = require('../server/agents/computers');
 const { createPageData } = require('../server/day/page-data');
+const http = require('http');
+const { hashPassword } = require('../server/auth/local');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
 const SESSION = 'ses_01JZ0000000000000000000000';
@@ -142,6 +144,45 @@ const grants = (run) => run.calls.filter((c) => c.path.endsWith('/control/grant'
                 assert.strictEqual(subjectOf(grants(run).at(-1).auth.slice(7)), kim.subject, 'the older giveback route too');
                 assert.strictEqual(run.calls.length, before + 1);
             } finally { t.ctx.computers.personSession = original; }
+        });
+
+        await check('a self-hosted Actor never sends its owner token to Run as a sign-in', async () => {
+            // ACTOR_OWNER_TOKEN is a self-hosted Actor's own API secret, not a Network sign-in: a give back made with it
+            // is refused here (401) and nothing reaches Run, on the task's desk, on /you and on a sign-in Ask.
+            const OWNER = 'usr_01JZ0000000000000000000SH1';
+            const OWNER_TOKEN = `act_${'t'.repeat(43)}`;
+            const seen = [];
+            const run = http.createServer((req, res) => { seen.push({ path: req.url, auth: String(req.headers.authorization || '') }); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ lease: { holder: AI } })); });
+            await new Promise((r) => run.listen(0, '127.0.0.1', r));
+            const own = await boot({ env: { ACTOR_SELF_HOSTED: '1', ACTOR_OWNER_NAME: 'kai', ACTOR_OWNER_SUBJECT: OWNER, ACTOR_OWNER_PASSWORD_HASH: hashPassword('correct-horse-battery-staple'), ACTOR_OWNER_TOKEN: OWNER_TOKEN, ACTOR_SESSION_SECRET: 's'.repeat(43), ACTOR_RUN_URL: `http://127.0.0.1:${run.address().port}` } });
+            try {
+                assert.ok(own.ctx.computers.sessionsOn, 'this Actor reaches a Run');
+                const s = own.ctx.s;
+                const id = s.newId('tsk');
+                await store.insertTask(s, { id, requester: `user:${OWNER}`, task: 'Book a train', mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso() });
+                await store.updateTask(s, id, { state: 'running' });
+                const computer = { session_id: SESSION, machine: 'an OpenVibe desk host', where: 'network' };
+                await store.appendEvent(s, id, { kind: 'output', at: s.iso(), step: 'tool_result', tool: 'computer_desk', text: JSON.stringify({ machine: `run:${SESSION}`, running: true, kind: 'browser', computer }), computer });
+                driving.take(id, s.now());
+                const back = await own.get(`/api/v1/tasks/${id}/giveback`, { bearer: OWNER_TOKEN, method: 'POST', headers: { accept: 'application/json' } });
+                assert.deepStrictEqual([back.status, back.json().code], [401, 'actor.task.sign_in'], back.text);
+                assert.ok(driving.is(id), 'the owner keeps the desk');
+
+                const passed = [];
+                const { computerCall, answer } = own.ctx.day;
+                own.ctx.day.computerCall = async (owner, action, body, opts) => { passed.push(opts && opts.token); return { ok: true }; };
+                own.ctx.day.answer = async (owner, askId, body, decline, opts) => { passed.push(opts && opts.token); return { ok: true }; };
+                try {
+                    assert.strictEqual((await own.get('/api/v1/me/actor/computer/back', { bearer: OWNER_TOKEN, json: {} })).status, 200);
+                    assert.strictEqual((await own.get('/api/v1/me/actor/asks/ask_01JZ0000000000000000000000/answer', { bearer: OWNER_TOKEN, json: { text: 'Done' } })).status, 200);
+                } finally { Object.assign(own.ctx.day, { computerCall, answer }); }
+                assert.deepStrictEqual(passed, [null, null], 'no sign-in is passed on from the owner token');
+                assert.ok(!seen.some((c) => c.auth.includes(OWNER_TOKEN)), 'the owner token never reached Run');
+                assert.ok(!seen.some((c) => c.path.endsWith('/control/grant')), 'no give back was sent');
+            } finally {
+                await own.close();
+                await new Promise((r) => run.close(r));
+            }
         });
     } finally {
         await done(t);

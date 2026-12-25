@@ -8,7 +8,8 @@
   own Network sign-in, not Actor's `svc:actor` token, and without `X-OV-Subject`. Without that sign-in (a Dock token,
   a service acting for them, an expired session) nothing is sent: 401 `actor.task.sign_in` and the person keeps the
   desk. This is what lets Run turn on `RUN_SESSION_GRANT_OWNER_ONLY`. Opening a new desk still grants it to the agent
-  through the service token. Test: `test/desk-giveback-own-signin.test.js`.
+  through the service token. A self-hosted Actor's owner token (`ACTOR_OWNER_TOKEN`) is not a Network sign-in: a give
+  back made with it is refused the same way and the token never leaves the Actor. Test: `test/desk-giveback-own-signin.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
