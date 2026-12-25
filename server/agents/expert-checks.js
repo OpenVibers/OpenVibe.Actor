@@ -12,6 +12,7 @@
  *
  *   run(s, { models, log, limit })   checks up to `limit` versions that have none; → { checked: [ 'bp_x@2' ], skipped }
  *   scoreOf(s, id, version)          → { mean, count, at, rows: [{ example, ask, answer, score, level }] } | null
+ *   gradesOf(s, [{ id, version }])   → Map 'id@version' → { version, mean, of, count, at }: a gallery's cards in one read
  */
 const bp = require('openvibe-sdk/agents/blueprint');
 const blueprints = require('./blueprints');
@@ -79,26 +80,86 @@ async function run(s, { models, log = console, limit = 4, signal = null } = {}) 
         }
         // All of a version's examples, or none: a half-checked version is tried again later, never shown half.
         if (results.length !== examples.length) { skipped += 1; continue; }
-        for (const { i, ex, r } of results) {
-            await s.db.query(`INSERT INTO expert_checks (blueprint_id, version, example, ask, good, answer, score, level, model, cost_usd)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (blueprint_id, version, example) DO NOTHING`,
-            [row.id, row.latest, i, String(ex.ask).slice(0, 2000), String(ex.good).slice(0, 1000), r.answer, r.score, r.level, r.model, r.cost]);
-        }
+        // One write for all of them: a page or a gallery card read between two rows would show a half-made mean.
+        await s.tx(async () => {
+            for (const { i, ex, r } of results) {
+                await s.db.query(`INSERT INTO expert_checks (blueprint_id, version, example, ask, good, answer, score, level, model, cost_usd)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (blueprint_id, version, example) DO NOTHING`,
+                [row.id, row.latest, i, String(ex.ask).slice(0, 2000), String(ex.good).slice(0, 1000), r.answer, r.score, r.level, r.model, r.cost]);
+            }
+        });
         checked.push(`${row.id}@${row.latest}`);
     }
     if (checked.length && log.info) log.info(`[Actor] Experts checked on their examples: ${checked.join(', ')}`);
     return { checked, skipped };
 }
 
+/** The mean of a version's graded answers, to one decimal: the figure its page and its gallery card both show. */
+const meanOf = (rows) => Math.round((rows.reduce((n, r) => n + Number(r.score), 0) / rows.length) * 10) / 10;
+
+/**
+ * The grade of the version each gallery card shows (plan 254), in one read for the whole list: [{ id, version }] →
+ * Map 'id@version' → { version, mean, of: 5, count, at }. A card whose version has no check has no entry: an older
+ * version's grade never stands for a newer one. A failed read throws; it is never "no grades".
+ */
+async function gradesOf(s, cards) {
+    const want = new Set();
+    for (const c of cards || []) if (c && typeof c.id === 'string' && Number.isInteger(c.version) && c.version > 0) want.add(`${c.id}@${c.version}`);
+    const out = new Map();
+    if (!want.size) return out;
+    const pairs = [...want].map((k) => k.split('@'));
+    const rows = await s.db.many(`SELECT blueprint_id, version, score, created_at FROM expert_checks
+        WHERE blueprint_id = ANY($1::text[]) AND version = ANY($2::int[]) ORDER BY blueprint_id, version, example`,
+    [[...new Set(pairs.map((p) => p[0]))], [...new Set(pairs.map((p) => Number(p[1])))]]);
+    const by = new Map();
+    for (const r of rows) {
+        const k = `${r.blueprint_id}@${Number(r.version)}`;
+        if (!want.has(k)) continue;
+        if (!by.has(k)) by.set(k, []);
+        by.get(k).push(r);
+    }
+    for (const [k, rs] of by) out.set(k, { version: Number(rs[0].version), mean: meanOf(rs), of: 5, count: rs.length, at: rs[0].created_at });
+    return out;
+}
+
+/**
+ * The grades a gallery's cards carry: { state, of(row) }. state is 'off' (ACTOR_EXPERT_GRADES is not 1: nothing is
+ * read), 'ok', or 'unread' (the read failed: no card has a grade, and the caller says it could not be read). of(row)
+ * is the grade of the row's published version (row.latest), or null.
+ */
+async function galleryGrades(s, config, list) {
+    const none = (state) => ({ state, of: () => null });
+    if (!(config && config.expert && config.expert.grades === true)) return none('off');
+    const key = (row) => `${row.id}@${Number(row.latest)}`;
+    try {
+        const map = await gradesOf(s, (list || []).map((x) => ({ id: x.row.id, version: Number(x.row.latest) })));
+        return { state: 'ok', of: (row) => map.get(key(row)) || null };
+    } catch {
+        return none('unread');
+    }
+}
+
 async function scoreOf(s, id, version) {
     const rows = await s.db.many('SELECT example, ask, answer, score, level, created_at FROM expert_checks WHERE blueprint_id = $1 AND version = $2 ORDER BY example', [id, version]);
     if (!rows.length) return null;
-    const scores = rows.map((r) => Number(r.score));
     return {
-        mean: Math.round((scores.reduce((n, x) => n + x, 0) / scores.length) * 10) / 10,
-        count: rows.length, at: rows[0].created_at,
+        mean: meanOf(rows), count: rows.length, at: rows[0].created_at,
         rows: rows.map((r) => ({ example: r.example, ask: r.ask, answer: r.answer, score: Number(r.score), level: r.level })),
     };
 }
 
-module.exports = { run, scoreOf, checkOne, LEVELS };
+/** How long a gallery answer whose grades could not be read may be kept, by Actor and by any cache after it. */
+const UNREAD_KEEP_MS = 15_000;
+
+/**
+ * The Cache-Control of a public gallery answer (the list, one Expert, the /experts page) given its grades' state: a
+ * minute when they were read or are off; when they are 'unread', at most 15 s, and only what is left of Actor's own
+ * 15 s (`leftMs`, when the answer is a kept copy), so the grades come back soon and no cache holds the miss longer.
+ */
+function galleryCache(state, leftMs = UNREAD_KEEP_MS) {
+    if (state !== 'unread') return 'public, max-age=60';
+    const left = Math.min(UNREAD_KEEP_MS, Number.isFinite(leftMs) ? leftMs : 0);
+    return `public, max-age=${Math.max(0, Math.floor(left / 1000))}`;
+}
+
+module.exports = { run, scoreOf, gradesOf, galleryGrades, galleryCache, UNREAD_KEEP_MS, checkOne, LEVELS };

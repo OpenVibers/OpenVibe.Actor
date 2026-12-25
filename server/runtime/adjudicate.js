@@ -52,7 +52,7 @@ async function adjudicate({ claim, evidence = [], task = '', models, writerFamil
         if (trace) await trace.record({ kind: 'judge', name: 'judge', tier, family: null, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.judge.failed') });
         throw err;
     }
-    if (trace) await trace.record({ kind: 'judge', name: r.model || 'judge', tier: r.tier || tier, family: r.family || null, startedAt, ms: now() - startedAt, costUsd: r.cost_usd, tokensIn: (r.usage && r.usage.input) || null, tokensOut: (r.usage && r.usage.output) || null, ok: true });
+    if (trace) await trace.record({ kind: 'judge', name: r.model || 'judge', tier: r.tier || tier, family: r.family || null, startedAt, ms: now() - startedAt, costUsd: r.cost_usd, tokensIn: (r.usage && r.usage.input) || null, tokensOut: (r.usage && r.usage.output) || null, ok: true, answerRoom: r.answer_room });
     const m = String((r && r.text) || '').match(/\{[\s\S]*\}/);
     let parsed = null;
     try { parsed = m ? JSON.parse(m[0]) : null; } catch { parsed = null; }
