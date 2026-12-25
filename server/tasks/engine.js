@@ -354,7 +354,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         held.delete(id);
         // Shutting down: the row stays as the run left it, and the boot resumes it from its checkpoint.
         if (stopped) return;
-        resumeWithEvent(id, payload).catch((err) => log.warn && log.warn('[Actor] held wake not resumed:', id, (err && err.message) || err));
+        wakeHeld(id, payload).catch((err) => log.warn && log.warn('[Actor] held wake not resumed:', id, (err && err.message) || err));
+    }
+    /**
+     * A held wake, once its run has ended. The person may have cancelled the task meanwhile: that cancel aborted a run
+     * already saving its paused step, which ends without a state, so the task ends cancelled here and is not queued.
+     */
+    async function wakeHeld(id, payload) {
+        const row = await store.getTask(s, id);
+        if (row && store.OPEN.includes(row.state) && row.cancel_at) return setState(id, 'cancelled', { finished_at: iso() });
+        return resumeWithEvent(id, payload);
     }
 
     /**
