@@ -199,7 +199,7 @@ async function takeOver(ctx, owner, observeId, taskId) {
         if (!out || !out.stopped) return { error: `OpenVibe.Codes did not confirm that it stopped the job on your machine, so it may still be working.${where}`, status: 409 };
     }
     // Marked in place, in one statement: two take-overs of a request's tasks at once must both be kept (a list read
-    // before and written after would put back the other's copy without its mark). A row from before migration 0093
+    // before and written after would put back the other's copy without its mark). A row from before migration 0099
     // has only task_id.
     await s.db.query(`UPDATE actor_feed_approvals SET tasks = (
             SELECT jsonb_agg(CASE WHEN e->>'task_id' = $3 AND NOT (e ? 'taken_over_at') THEN e || jsonb_build_object('taken_over_at', $4::text) ELSE e END ORDER BY n)

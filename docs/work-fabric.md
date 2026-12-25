@@ -135,14 +135,14 @@ Account export/deletion includes the fabric aggregate, the task-to-Ticket bindin
 A request from a Feed Source is held as an observe record with `review: { source: "feed", links: [post] }` and never
 starts work on its own. `/me/feed-requests` (only while `ACTOR_WORK_FABRIC` is on) lists an owner's held requests,
 newest first, each with its words and its post link. **Approve and start it** starts the words as the owner's own
-coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0092, keyed by owner and record). A request
+coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0098, keyed by owner and record). A request
 the fabric removed (its Source turned off, or its review window ended) is not listed and cannot be approved.
 
 The approval names the repositories the work touches: one to three https addresses, filled in from the addresses in
 the request's words for the owner to check. Each gets its own Codes task, whose first line is that repository, so Codes
 works there and nowhere the stranger's words name. Each task carries `via: 'feed'`, so it goes straight to the Codes
 adapter and no model reads the stranger's words to choose the repository (the unified loop's `codes_task` would take
-the first address in the instruction it writes). The tasks are kept in `actor_feed_approvals.tasks` (migration 0093,
+the first address in the instruction it writes). The tasks are kept in `actor_feed_approvals.tasks` (migration 0099,
 `[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) as it is
 on the owner's machine, not only as Actor's task says it: a task Actor ended while Codes still works (an unfinished
 hand-off) shows as working, and one that ended by asking its owner first shows as "Needs your approval" with a link to

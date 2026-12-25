@@ -8,7 +8,16 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // The first promotion review needs a little history; a single run is not a basis for an estimate.
 const ESTIMATE_RUNS = 3;
 const { WORK_RETENTION_MS, readCutoff, recentReads, expireReadCopies } = require('./read-retention');
-function createFabric({ s, enabled = false, readMail, readFeed, validate = (name, value) => {
+// The drain's own failure text rides on the settle under this key: a JSON request body cannot carry a Symbol,
+// so a caller of the command API cannot put words into the operator's log.
+const FAILURE = Symbol('fabric.settle.failure');
+// Reading the text must never stop the failed settle: a thrown value with no string form (a null-prototype object)
+// is logged as the plain reason instead of rejecting the drain before the attempt is counted.
+const failureText = (err) => {
+    try { return String((err && err.message) || err || '').replace(/\s+/g, ' ').trim().slice(0, 160); }
+    catch { return ''; }
+};
+function createFabric({ s, enabled = false, readMail, readFeed, log = console, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
 } }) {
@@ -70,7 +79,9 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
 
     async function transact(owner, agent, command, options = {}) {
         enabledCheck();
-        return s.db.tx(async db => {
+        let lost = [];
+        const out = await s.db.tx(async db => {
+            lost = [];
             // Authorization is inside the transaction and is repeated for every command, including leases.
             const exists = await db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agent, owner]);
             if (!exists) throw Object.assign(new Error('Agent not found'), { status: 404 });
@@ -82,8 +93,14 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
             await mirror(db, agent, owner, engine.s);
             await trimReviewCopies(db, agent, owner, engine.droppedReview);
             await db.query('UPDATE actor_work_fabric SET state = $3::jsonb, revision = revision + 1, updated_at = $4 WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(engine.s), s.iso()]);
+            lost = engine.lost;
             return structuredClone(result ?? null);
         });
+        // Only after the drop committed: a rolled-back transaction lost nothing. The owner is not logged.
+        for (const l of lost) {
+            try { log.warn(`[Actor] fabric reply dropped (delivery_failed): agent ${agent}, work ${l.work_id}, after ${l.attempts} tries, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
+        }
+        return out;
     }
     return {
         enabled,
@@ -159,7 +176,7 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
                 // Only the internal executor may attach an assignment refusal to a claim settlement.
                 if (name === 'settle') {
                     const { id, claim, ok, permanent_reason } = args;
-                    return engine.settle({ id, claim, ok, permanent_reason });
+                    return engine.settle({ id, claim, ok, permanent_reason, error: args[FAILURE] });
                 }
                 if (name === 'configure' && args.sources) {
                     args = structuredClone(args);
@@ -304,7 +321,7 @@ function createFabric({ s, enabled = false, readMail, readFeed, validate = (name
                 const permanent_reason = work.kind === 'reply' && err && err.permanent
                     ? (['source_no_longer_listens', 'destination_cannot_receive'].includes(err.reason) ? err.reason : 'destination_cannot_receive')
                     : undefined;
-                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false, ...(permanent_reason ? { permanent_reason } : {}) });
+                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false, ...(permanent_reason ? { permanent_reason } : {}), [FAILURE]: failureText(err) });
             }
             return true;
         },
