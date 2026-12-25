@@ -102,7 +102,9 @@ function createPageData(ctx, day) {
         const entries = ctx.models.aiCatalog ? await ctx.models.aiCatalog() || [] : [];
         const activeRun = a.active_task ? await s.db.maybe(`SELECT r.model_override,r.model_switches,COALESCE(g.brain_override,a.brain) AS brain
             FROM actor_day_runs r JOIN actor_day_goals g ON g.id=r.goal_id JOIN actors a ON a.id=r.actor_id WHERE r.task_id=$1 AND r.owner=$2`, [a.active_task, owner]) : null;
-        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100), session_id: await session(owner),
+        return { avatar_url: a.avatar?.media_id ? await ctx.media.photoUrl(a.avatar.media_id) : null, actor: a, goals: items, messages, queue, queue_total: queueTotal, earnings, weekly, journal: await day.journalPage(owner, '', 100),
+            // Today (UTC) by the clock that stamps the journal, so a line written before midnight is not filed by another clock.
+            today: new Date(s.now()).toISOString().slice(0, 10), session_id: await session(owner),
             review: await day.review(owner),
             model_switch_enabled: Boolean(ctx.config.a4ModelSwitch), active_run: activeRun, run_share: a.active_task ? await runShare(a.active_task) : null, plan: await activePlan(owner, a.active_task),
             models: entries.filter(m => a.adult_opt_in || !/uncensored|18\+/i.test(JSON.stringify(m))) };
