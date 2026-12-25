@@ -141,13 +141,18 @@ async function update(s, config, owner, id, patch) {
         if (!row) return null;
         const invalid = validate(input, config, row);
         if (invalid) return { error: invalid };
-        const a = { ...row, ...input };
-        const at = ['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(input, k)) ? nextRun(a, s.iso()) : row.next_run_at;
+        const now = s.iso();
         // An absent soul (undefined) is no soul edit; a written one is the validated object, and only null clears.
-        const cols = Object.keys(input).filter((k) => !(k === 'soul' && input.soul === undefined));
-        const args = cols.map((k) => (k === 'soul' ? (input.soul === null ? null : JSON.stringify(soulForWrite(input.soul).soul)) : input[k]));
-        args.push(at, s.iso(), id, owner);
-        const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}${cols.length ? ', ' : ''}next_run_at = $${cols.length + 1}, updated_at = $${cols.length + 2} WHERE id = $${cols.length + 3} AND owner = $${cols.length + 4} RETURNING *`, args);
+        const values = Object.fromEntries(Object.entries(input).filter(([k, v]) => !(k === 'soul' && v === undefined)));
+        // A tick may have claimed the slot since the edit began. Never write the old slot back on a profile edit.
+        if (['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(input, k))) {
+            values.next_run_at = nextRun({ ...row, ...input }, now);
+        }
+        values.updated_at = now;
+        const cols = Object.keys(values);
+        const args = cols.map((k) => (k === 'soul' ? (values.soul === null ? null : JSON.stringify(soulForWrite(values.soul).soul)) : values[k]));
+        args.push(id, owner);
+        const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${cols.length + 1} AND owner = $${cols.length + 2} RETURNING *`, args);
         if (updated && updated.is_vibe && named) await contacts.renameActor(s, owner, updated.name);
         return { row: withSoulState(updated) };
     });
@@ -351,6 +356,15 @@ async function faces(s, config, owner) {
 
 const proposals = (s, owner, id) => s.db.many('SELECT * FROM actor_agent_proposals WHERE owner = $1 AND agent_id = $2 ORDER BY created_at DESC LIMIT 20', [owner, id]);
 
+/** Every pending suggestion across the person's agents, newest first (the console's Waiting queue). */
+const pendingProposals = (s, owner, limit = 20) => s.db.many(
+    `SELECT p.*, a.name AS agent_name FROM actor_agent_proposals p JOIN actor_agents a ON a.id = p.agent_id
+     WHERE p.owner = $1 AND p.state = 'pending' ORDER BY p.created_at DESC LIMIT $2`, [owner, limit]);
+
+/** Exact pending-suggestion count (the per-agent list caps at 20; a badge must not). */
+const pendingProposalCount = async (s, owner) =>
+    Number(await s.db.value("SELECT count(*) FROM actor_agent_proposals WHERE owner = $1 AND state = 'pending'", [owner]));
+
 /** apply | dismiss | undo one suggestion → { row, agent } or { error, status }. */
 async function decide(s, owner, id, pid, action, { person = true } = {}) {
     if (!PRP_ID.test(String(pid || '')) || !['apply', 'dismiss', 'undo'].includes(action)) return { status: 404, error: 'No such suggestion.' };
@@ -509,4 +523,4 @@ async function tick(ctx) {
     }
 }
 
-module.exports = { ID, MEM_ID, PRP_ID, MAX_PENDING, SCHEDULES, get, list, memory, create, update, addMemory, addProposal, addSkillProposal, keepSkillProposal, importSoul, addSoulProposal, faces, proposals, decide, prompt, promptLayers, personText, run, tick, nextRun, inQuiet, validate };
+module.exports = { ID, MEM_ID, PRP_ID, MAX_PENDING, SCHEDULES, get, list, memory, create, update, addMemory, addProposal, addSkillProposal, keepSkillProposal, importSoul, addSoulProposal, faces, proposals, pendingProposals, pendingProposalCount, decide, prompt, promptLayers, personText, run, tick, nextRun, inQuiet, validate };

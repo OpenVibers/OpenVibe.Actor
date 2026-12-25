@@ -22,13 +22,14 @@ function subjectRef(requester) {
 
 async function insertTask(s, t) {
     await s.db.query(
-        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, tier, run_settings, engine, comparison_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26::jsonb, $27::jsonb, $28)`,
+        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, model_source, model_name, tier, run_settings, engine, comparison_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26, $27, $28::jsonb, $29::jsonb, $30)`,
         [t.id, t.requester, t.project_id || null, t.task, t.mode, t.agent || null, t.budget_task, t.budget_day, t.idem_key || null, t.idem_hash || null, t.created_at, t.via || null,
             t.webhooks && t.webhooks.length ? JSON.stringify(t.webhooks) : null, t.webhook_secret || null, t.timeout_ms || null, t.parent_id || null,
             t.fork_of_step == null ? null : Number(t.fork_of_step), t.fork_change ? JSON.stringify(t.fork_change) : null,
             t.agent_id || null, t.level || 'ask', t.assignment_id || null,
-            t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null, t.tier || null,
+            t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null,
+            t.model_source || null, t.model_name || null, t.tier || null,
             t.run_settings ? JSON.stringify(t.run_settings) : null, t.engine ? JSON.stringify(t.engine) : null, t.comparison_id || null]);
     await addSpend(s, t.requester, 0, { tasks: 1 });
     // Carrying on a chat you removed puts it back on your lists.
@@ -117,6 +118,15 @@ async function listTasks(s, requester, { limit = 20, before = null, via = null, 
     return { rows: page, next: rows.length > limit ? page[page.length - 1].id : null };
 }
 
+/**
+ * Exact count of a requester's tasks in `states` (default OPEN). It counts what the Now strip lists: a running task
+ * stays in it even when its conversation was taken off the lists, because it still spends out of sight (listTasks
+ * caps its page at `limit` and skips hidden ones; a badge must not under-count either way).
+ */
+async function liveCount(s, requester, states = OPEN) {
+    return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND state = ANY($2)', [requester, states]));
+}
+
 /** Patch a task's columns (only the ones named). */
 async function updateTask(s, id, patch) {
     const cols = Object.keys(patch);
@@ -132,9 +142,11 @@ async function updateTask(s, id, patch) {
 async function appendEvent(s, taskId, body) {
     return s.tx(async () => {
         const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
+        // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
-        const { args, call_id, full_output, ui_sources, ui_approval, seen_by, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, seen_by };
+        // outcome (plan AW-06): what became of an action, for boot recovery; also kept beside the event.
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -231,13 +243,82 @@ async function eventsAfter(s, taskId, after = 0) {
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
  * the replay blanks typed text again. Only the task's own replay reads this.
  */
-async function eventsDetailed(s, taskId, after = 0) {
+async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}), ...(detail.seen_by ? { seen_by: detail.seen_by } : {}) };
+        // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
+        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+            ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
+            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
     });
+}
+
+/**
+ * What the task's own event log says became of these tool calls (plan AW-06). The loop writes every tool_result with
+ * its call id and its outcome (both kept in ui_detail) before the next checkpoint, so a pre-act checkpoint is checked
+ * against it. The newest result of a call decides:
+ *   'confirmed' it finished, or the person said it happened: settled, never run again;
+ *   'refused'   Actor refused it before the tool ran (a rule, a setting, an approval declined): nothing happened;
+ *   'unknown'   it ended in an error (a timeout, a failure inside the tool), or it waits for the person (a pending
+ *               approval card, a Day ask): it may or may not have happened.
+ * A call with no result is not in the map (missing: it may or may not have happened). A result written before outcomes
+ * were (no outcome) counts as confirmed only when it was not an error; an error is never taken to be a refusal.
+ *
+ * A call id is the model's, and a model may use one again in a later turn (or a hand-off's model the same ids), so a
+ * result counts only when it was written after the action started: `calls` are the checkpoint's intents, and each one's
+ * `after_seq` is where the log stood when it was written (loop.js act). An intent without it (the previous release, or
+ * a log position that could not be read) counts only a result after the newest tool_call of its id AND stamped later
+ * than the intent's own started_at: a call's tool_call event is written only after the call ran, so a process stopped
+ * inside a reused id's second call has only the first call's tool_call and result in the log, and that result is not
+ * the second's. An intent with neither a position nor a start time settles nothing. A bare id counts every result.
+ * → Map call_id → { outcome, text }.
+ */
+async function actionOutcomes(s, taskId, calls) {
+    const after = new Map();
+    for (const c of calls || []) {
+        const intent = c != null && typeof c === 'object' ? c : { call_id: c };
+        if (intent.call_id == null) continue;
+        const id = String(intent.call_id);
+        const seq = intent.after_seq != null && Number.isInteger(Number(intent.after_seq)) ? Number(intent.after_seq) : null;
+        const legacy = c != null && typeof c === 'object' && seq == null;
+        const started = legacy ? Date.parse(String(intent.started_at || '')) : NaN;
+        const was = after.get(id);
+        // An intent with no position: only a result stamped after it started can be its (Infinity: none can).
+        const since = legacy ? (Number.isFinite(started) ? started : Infinity) : -Infinity;
+        after.set(id, { seq: Math.max(seq == null ? -1 : seq, was ? was.seq : -1), legacy: legacy || Boolean(was && was.legacy), since: Math.max(since, was ? was.since : -Infinity) });
+    }
+    const out = new Map();
+    if (!taskId || !after.size) return out;
+    const rows = await s.db.many(
+        `SELECT seq, body->>'step' AS step, ui_detail->>'call_id' AS call_id, ui_detail->>'outcome' AS outcome, body->>'is_error' AS is_error, body->>'text' AS text, body->>'at' AS at
+           FROM task_events
+          WHERE task_id = $1 AND body->>'step' IN ('tool_call', 'tool_result') AND ui_detail->>'call_id' = ANY($2::text[])
+          ORDER BY seq`,
+        [taskId, [...after.keys()]],
+    );
+    for (const r of rows) {
+        const id = String(r.call_id);
+        const from = after.get(id);
+        if (r.step === 'tool_call') {
+            // The previous release's intent: its own tool_call is the newest one of its id; an older result is not its.
+            if (from.legacy) { out.delete(id); from.seq = Math.max(from.seq, Number(r.seq)); }
+            continue;
+        }
+        if (Number(r.seq) <= from.seq) continue;
+        if (from.legacy) {
+            const at = Date.parse(String(r.at || ''));
+            if (!(Number.isFinite(at) && at > from.since)) continue;
+        }
+        const failed = r.is_error === 'true';
+        const outcome = r.outcome === 'unknown' ? 'unknown'
+            : r.outcome === 'confirmed' && !failed ? 'confirmed'
+                : r.outcome === 'refused' && failed ? 'refused'
+                    : failed ? 'unknown' : 'confirmed';
+        out.set(id, { outcome, text: String(r.text || '') });
+    }
+    return out;
 }
 
 /** Add to a requester's and everyone's spend today (tasks counts only the requester's). */
@@ -398,7 +479,7 @@ function toWire(row, { baseUrl }) {
         state: row.state,
         created_at: row.created_at,
         finished_at: row.finished_at || null,
-        result: row.state === 'succeeded' ? parse(row.result) : null,
+        result: row.state === 'succeeded' || (row.state === 'cancelled' && row.result) ? parse(row.result) : null,
         cost: row.cost_usd == null ? null : { usd: Math.round(num(row.cost_usd) * 1e6) / 1e6, free_allowance_used: Math.round(num(row.free_usd || 0) * 1e6) / 1e6 },
         explanation: parse(row.explanation),
         progress: ended ? null : { stream_url: `${baseUrl}/api/v1/tasks/${row.id}/events`, last_seq: Number(row.last_seq || 0), events: ['output', 'state', 'end'] },
@@ -417,4 +498,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

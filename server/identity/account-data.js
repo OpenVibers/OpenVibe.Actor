@@ -20,6 +20,7 @@
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 const { readCutoff, recentReads, expireReadCopies } = require('../fabric/read-retention');
+const { expireReviewCopies } = require('../fabric/review-retention');
 
 /**
  * The tables that hold a person's rows, with the value the subject column really stores. Tasks and daily spend both
@@ -94,8 +95,9 @@ const TABLES = [
             // The catalogue skill a task was started from (migration 0057): its slug, name and the subject's title.
             'skill_slug', 'skill_name', 'skill_subject_title',
             // A product conversation turn (one-engine slice): which conversation it answers, the tools it may call and
-            // the model it asked for. The person's own export says which of their turns ran where.
-            'conversation', 'tools', 'model',
+            // the model it asked for, with who pays for it and its name. The person's own export says which of their
+            // turns ran where.
+            'conversation', 'tools', 'model', 'model_source', 'model_name',
             // The content tier the turn answered under: the person's own export says which of their turns were on
             // the adult tier.
             'tier',
@@ -135,8 +137,9 @@ const TABLES = [
     { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // The Actor runtime task behind a fabric Ticket (S4 executor adapters); the task row itself is exported above.
     { table: 'actor_fabric_tasks', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-tasks.json', erase: 'delete' },
-    // What a lane in observe would have done and every promotion/demotion with its reason (S5).
-    { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-observe.json', erase: 'delete' },
+    // What a lane in observe would have done and every promotion/demotion with its reason (S5). The observe rows are
+    // exported by exportFabric, after a held Feed request past its window is trimmed (fabric/review-retention.js).
+    { table: 'actor_fabric_observe', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
     // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
     { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
@@ -198,7 +201,9 @@ const CONTENT_BUDGET = 4 * 1024 * 1024;
 
 /**
  * The content of the person's artifacts (stage V2-4): every file they made, as base64, newest first, until the
- * budget is spent. The rows themselves are in artifacts.json; this is the part that carries the bytes.
+ * budget is spent. The rows themselves are in artifacts.json; this is the part that carries the bytes. A file whose
+ * bytes did not fit is left out and the file is marked truncated, so the export's README names it as cut (an empty
+ * list when none fitted, so there is a file to name).
  */
 async function exportFiles(db, subject) {
     const rows = await db.many(
@@ -208,15 +213,16 @@ async function exportFiles(db, subject) {
     );
     const out = [];
     let budget = CONTENT_BUDGET;
+    let cut = false;
     for (const r of rows || []) {
         const bytes = Buffer.isBuffer(r.bytes) ? r.bytes : Buffer.from(r.bytes || []);
         const content = bytes.toString('base64');
-        if (content.length > budget) continue;
+        if (content.length > budget) { cut = true; continue; }
         budget -= content.length;
         out.push({ id: r.id, name: r.name, mime: r.mime, size: Number(r.size) || bytes.length, content_base64: content });
     }
-    if (!out.length) return [];
-    return [{ name: 'artifacts-content.json', content: out }];
+    if (!out.length && !cut) return [];
+    return [{ name: 'artifacts-content.json', truncated: cut, content: out }];
 }
 
 /**
@@ -224,15 +230,16 @@ async function exportFiles(db, subject) {
  * no person column of its own (it is keyed by task_id and has no text), so it is exported by joining the task's
  * requester and is not a table-map entry. The rows go with the task on deletion (ON DELETE CASCADE).
  */
-async function exportSpans(db, subject) {
+async function exportSpans(db, subject, { rowLimit = 5000 } = {}) {
+    const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT s.id, s.task_id, s.parent_id, s.kind, s.name, s.tier, s.family, s.started_at, s.ms, s.cost_usd,
-                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step
+                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step, s.answer_room, s.room_tokens
            FROM actor_spans s JOIN tasks t ON t.id = s.task_id
-          WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT 5000`,
-        [[`user:${subject}`]],
+          WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT $2`,
+        [[`user:${subject}`], limit + 1],
     );
-    return rows.length ? [{ name: 'spans.json', content: rows }] : [];
+    return rows.length ? [{ name: 'spans.json', truncated: rows.length > limit, content: rows.slice(0, limit) }] : [];
 }
 
 /**
@@ -241,14 +248,15 @@ async function exportSpans(db, subject) {
  * checkpoint has no person column; it is exported by joining the task's requester and goes with the task on deletion
  * (ON DELETE CASCADE).
  */
-async function exportCheckpoints(db, subject) {
+async function exportCheckpoints(db, subject, { rowLimit = 5000 } = {}) {
+    const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT c.task_id, c.step, c.created_at
            FROM actor_checkpoints c JOIN tasks t ON t.id = c.task_id
-          WHERE t.requester = ANY($1::text[]) ORDER BY c.created_at DESC LIMIT 5000`,
-        [[`user:${subject}`]],
+          WHERE t.requester = ANY($1::text[]) ORDER BY c.created_at DESC LIMIT $2`,
+        [[`user:${subject}`], limit + 1],
     );
-    return rows.length ? [{ name: 'checkpoints.json', content: rows }] : [];
+    return rows.length ? [{ name: 'checkpoints.json', truncated: rows.length > limit, content: rows.slice(0, limit) }] : [];
 }
 
 /** The parts a table map cannot say: the bytes of the person's files, the trace of their tasks, their saved steps. */
@@ -268,34 +276,34 @@ async function exportConnectionTools(db, subject) {
 }
 
 // Fabric's inventory entries still erase the owner's rows. Export them here so both copies are
-// pruned before materializing the files, even with Fabric off and before any maintenance or snapshot.
-async function exportFabric(db, subject) {
+// pruned before materializing the files, even with Fabric off and before any maintenance or snapshot:
+// reads past 30 days, and a held Feed request past its review window.
+// A file cut at the SDK's row limit is marked truncated, so the export's README names it as cut.
+async function exportFabric(db, subject, { rowLimit = 5000 } = {}) {
     const owner = 'user:' + subject;
     const cutoff = readCutoff();
-    const limit = 5000;   // the SDK's normal per-file export bound
+    const limit = Number(rowLimit);
     await expireReadCopies(db, owner, null, cutoff);
+    // A Feed request held past its review window leaves no words, link or Thread in either copy before export.
+    await expireReviewCopies(db, owner);
     const snapshots = await db.many('SELECT * FROM actor_work_fabric WHERE owner = $1 ORDER BY agent_id DESC LIMIT $2',
         [owner, limit + 1]);
     const ledger = await db.many('SELECT * FROM actor_fabric_reads WHERE owner = $1 AND created_at >= $2 ORDER BY created_at DESC, agent_id, seq DESC LIMIT $3',
         [owner, cutoff, limit + 1]);
     const files = [];
-    const truncated = [];
     if (snapshots.length) {
-        files.push({ name: 'work-fabric.json', content: snapshots.slice(0, limit).map(row => row.state.reads ?
+        files.push({ name: 'work-fabric.json', truncated: snapshots.length > limit, content: snapshots.slice(0, limit).map(row => row.state.reads ?
             { ...row, state: { ...row.state, reads: recentReads(row.state.reads, cutoff) } } : row) });
-        if (snapshots.length > limit) truncated.push('work-fabric.json');
     }
-    if (ledger.length) {
-        files.push({ name: 'work-fabric-reads.json', content: ledger.slice(0, limit) });
-        if (ledger.length > limit) truncated.push('work-fabric-reads.json');
-    }
-    if (truncated.length) files.push({ name: 'work-fabric-export-limits.json', content: { truncated, max_rows_per_file: limit } });
+    if (ledger.length) files.push({ name: 'work-fabric-reads.json', truncated: ledger.length > limit, content: ledger.slice(0, limit) });
+    const observe = await db.many('SELECT * FROM actor_fabric_observe WHERE owner = $1 ORDER BY created_at DESC LIMIT $2', [owner, limit + 1]);
+    if (observe.length) files.push({ name: 'work-fabric-observe.json', truncated: observe.length > limit, content: observe.slice(0, limit) });
     return files;
 }
 
-async function exportExtra(db, subject) {
+async function exportExtra(db, subject, opts = {}) {
     const mentionFirings = await db.many('SELECT f.trigger_id, f.conversation, f.turn_task_id, f.task_id, f.fired_at FROM actor_mention_firings f JOIN actor_triggers t ON t.id = f.trigger_id WHERE t.owner = $1 ORDER BY f.fired_at DESC', [subject]);
-    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject)), ...(await exportCheckpoints(db, subject)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject)),
+    return [...(await exportFiles(db, subject)), ...(await exportSpans(db, subject, opts)), ...(await exportCheckpoints(db, subject, opts)), ...(await exportConnectionTools(db, subject)), ...(await exportFabric(db, subject, opts)),
         ...(mentionFirings.length ? [{ name: 'mention-firings.json', content: mentionFirings }] : [])];
 }
 
