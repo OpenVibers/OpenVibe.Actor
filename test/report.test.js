@@ -525,6 +525,45 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         });
     }
 
+    // Merged with main's AW-05 restart rule (#885): a run that had handed work to the person's machine is not failed at
+    // boot, it keeps its Codes link as not finished. Its report follows that rule: never "failed, interrupted", never
+    // "done", but stopped with the step still under way, with and without a checkpoint key.
+    for (const key of [null, require('crypto').randomBytes(32).toString('hex')]) {
+        await check(`boot recovery (${key ? 'checkpoints on' : 'checkpoints off'}): a run handed to the machine keeps its link and is reported not finished`, async () => {
+            const { boot } = require('./helpers/boot');
+            const store = require('../server/tasks/store');
+            const sent = [];
+            const client = { async send(payload) { sent.push(payload); return { id: REPORT }; }, withdraw: async () => true };
+            const t = await boot({ reportClient: client, env: key ? { ACTOR_CHECKPOINT_KEY: key } : {} });
+            const { s, engine } = t.ctx;
+            const owner = 'user:' + t.network.addUser(key ? 'aw05on' : 'aw05off').subject;
+            const codesTask = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const page = `https://openvibe.codes/run/tasks/${codesTask}`;
+            try {
+                engine.setSharing({ audienceOf: async () => 'public' });
+                const id = s.newId('tsk');
+                await store.insertTask(s, { id, requester: owner, task: 'Fix the README on my machine', mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso() });
+                await store.updateTask(s, id, { state: 'running' });
+                await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: ${page}` });
+                const recovered = await engine.resumeInterrupted();
+                assert.ok(recovered.linked.includes(id) && !recovered.failed.includes(id), 'main\'s rule: the linked run is kept, not failed');
+                const row = await store.getTask(s, id);
+                assert.equal(row.state, 'succeeded');
+                assert.equal(row.result.unfinished, true);
+                assert.ok(row.report_due_at, 'its report is marked due with the state');
+                await engine.flushReports();
+                const report = sent.find((p) => p.task && p.task.ref === id);
+                assert.ok(report, 'the kept run is reported');
+                assert.equal(report.outcome, 'stopped', 'not done: the work may still run on the machine');
+                assert.equal(report.timeline[0].status, 'started');
+                assert.match(report.stopped_because, /^Not finished\. It is not known right now whether your machine finished it\./);
+                assert.equal(await s.db.value('SELECT count(*)::int FROM tasks WHERE report_due_at IS NOT NULL'), 0, 'delivered and acknowledged');
+            } finally {
+                await t.close();
+            }
+        });
+    }
+
     await check('durable delivery: mid-drain arrivals and a 51-row batch do not strand', async () => {
         const { boot } = require('./helpers/boot');
         const store = require('../server/tasks/store');
