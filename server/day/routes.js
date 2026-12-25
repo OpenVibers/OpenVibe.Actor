@@ -35,7 +35,9 @@ function router(ctx) {
     r.get('/', route((owner) => day.now(owner)));
     r.patch('/', route((owner, req) => day.update(owner, req.body)));
     r.get('/page', route(owner => day.pageData(owner)));
+    r.get('/review', route((owner, req) => day.review(owner, req.query.day)));
     r.post('/runs/:id/model', route((owner, req) => day.switchRunModel(owner, req.params.id, req.body && req.body.model)));
+    r.post('/limits/today', route((owner, req) => day.answerLimit(owner, req.body)));
     r.post('/do-now', route((owner, req) => day.doNow(owner, req.body.goal)));
     r.post('/earnings', route((owner, req) => day.earn(owner, req.body), 201));
     r.get('/computer-log', route(owner => day.computerLog(owner)));
@@ -61,6 +63,11 @@ function router(ctx) {
     r.get('/asks', route((owner, req) => day.asks(owner, req.query.all === 'true')));
     r.post('/asks/:id/answer', route((owner, req) => day.answer(owner, req.params.id, req.body)));
     r.post('/asks/:id/decline', route((owner, req) => day.answer(owner, req.params.id, req.body, true)));
+    r.get('/receipts', route(async (owner, req) => {
+        const items = await day.receipts(owner, String(req.query.before || ''), req.query.limit);
+        return { items, next_cursor: items.length ? items[items.length - 1].id : null };
+    }));
+    r.get('/scorecard', route((owner, req) => day.scorecard(owner, req.query.days)));
     r.get('/journal', route(async (owner, req) => {
         const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };
