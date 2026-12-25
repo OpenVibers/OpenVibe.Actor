@@ -36,6 +36,7 @@ const { classify, heuristic } = require('../agents/classify');
 const { route, whyNone } = require('../agents/router');
 const { check } = require('../agents/check');
 const { check: checkClaims } = require('../runtime/check');
+const { queueEdit } = require('../runtime/loop');
 const approvals = require('../agents/approvals');
 const allows = require('../agents/allows');
 const contacts = require('../agents/contacts');
@@ -320,11 +321,27 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return true;
     }
 
+    /**
+     * A run that was stopped (Stop, a timeout, a shutdown) keeps its control until it has wound down, and its row stays
+     * open meanwhile: a plan edit then would be acknowledged, queued or applied for a run that will not take another
+     * turn. Refused instead, on both plan forms, whatever the run is doing when it arrives.
+     */
+    const stopping = (id) => Boolean(running.get(id) && running.get(id).signal.aborted);
+
     /** An assumption edit on a live task's page is a follow-up turn in the same run (stage V2-8). */
     async function assume(id, text) {
         const control = controls.get(id);
         if (!control || typeof control.assume !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
         return await control.assume(text);
+    }
+
+    /** A step edit on a live task's page (plan 247): the steps still to do become the person's, in the same run. */
+    async function editSteps(id, text) {
+        const control = controls.get(id);
+        if (!control || typeof control.editSteps !== 'function') return { ok: false, reason: 'this task is not running a plan you can edit' };
+        if (stopping(id)) return { ok: false, reason: 'the task is stopping' };
+        return await control.editSteps(text);
     }
 
     /** Words for a running task (the chat's composer while it works): the run hears them at its next turn. */
@@ -886,12 +903,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await store.updateTask(s, id, { explanation });
                 // The plan event makes the assumptions form visible. Install its control first so an edit sent
                 // immediately after the page appears is queued even while the loop is still being prepared.
+                // An empty edit is refused here too, and a newer edit replaces an older queued one of its kind
+                // (runtime/loop.js queueEdit), so the run applies the person's latest intent.
                 const control = { pending: [] };
-                control.assume = async (text) => {
-                    control.pending.push(String(text == null ? '' : text).slice(0, 2000));
-                    if (control.pending.length > 5) control.pending.shift();
-                    return { ok: true, queued: true };
-                };
+                control.assume = async (text) => queueEdit(control.pending, text);
+                control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -1572,7 +1588,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
