@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased — an old attempt no longer ends a task a newer one took over (plan 18, AW-06)
+
+- **Stale runs are fenced at their end:** a run now carries its attempt (the task row's `resumes` when it started) on
+  every state it writes. Once a newer attempt of the same task has started (a restart elsewhere, a wait that ended, a
+  Day answer), an older run that is still finishing writes no state and no end: no "done" or "failed", no end event,
+  no notice to the person, no trigger card or mail reply, no Day state, no webhook, no fabric report and no receipt.
+  The newer attempt is the one that moves and ends the task. The end event and the row are fenced in the statement
+  that writes them (`store.appendEvent` and `store.updateTask` take an optional `attempt`); the other steps check
+  again right before they go out, and each refusal is logged. A row from before resumes were counted is attempt 0, as
+  before. No new setting, no migration. Test: `test/task-end-stale-attempt.test.js`.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
