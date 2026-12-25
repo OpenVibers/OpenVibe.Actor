@@ -930,6 +930,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                             await waits.setRemaining(wait.id, left);
                             if (dayRun) await day.waitReady(id, wait.id).catch(() => log.warn('[Actor] an armed ask could not notify yet'));
                         }
+                        // A goal's ask answered before the run finished parking found no parked run to wake
+                        // (resumeAnswers needs remaining_ms): wake it now, past the checkpoint, not at the next tick.
+                        if (wait && dayRun) await day.resumeAnswers(id);
                         return undefined;
                     }
                     if (unifiedCode) {
