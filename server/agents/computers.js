@@ -141,6 +141,16 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (!r.ok) throw Object.assign(new Error('The saved sign-ins are unavailable right now.'), { status: 502 });
         return r.data;
     }
+    // One of the person's Run sessions as Run sees it now ({ id, state, task_id, … }), or null when Run has none of theirs
+    // by that id. Anything else Run answers throws, so a caller can say plainly that it may be retried: a reply that is
+    // not this session (no state, another id, a proxy's page) is not read as a closed screen.
+    async function sessionOf(subject, id) {
+        if (!sessionsOn || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(id || ''))) return null;
+        const r = await runCall('GET', `/sessions/${id}`, subject, {});
+        if (r.status === 404) return null;
+        if (!r.ok || !r.data || r.data.id !== id || typeof r.data.state !== 'string') throw Object.assign(new Error('The session could not be checked.'), { status: 502 });
+        return r.data;
+    }
     async function personSession(subject, id, action, body = {}) {
         const paths = { take: ['POST', '/control/take'], back: ['POST', '/control/grant'], input: ['POST', '/person-commands'], history: ['GET', '/timeline'], save: ['POST', '/profile/save'] };
         const spec = paths[action];
@@ -568,7 +578,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
 module.exports = { createComputers };

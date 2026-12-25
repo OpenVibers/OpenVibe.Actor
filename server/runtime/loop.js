@@ -29,6 +29,7 @@
 
 const turnShape = require('./turn-shape');
 const { block: inputBlock } = require('../tasks/inputs');
+const handoffs = require('../tasks/handoff');
 const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
@@ -614,7 +615,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             else if (fn.name === DELEGATE.function.name && ++delegated > MAX_SUB_AGENTS) planned.push({ call, name: fn.name, args, skipped: `at most ${MAX_SUB_AGENTS} sub-agents at once; hand the rest over in the next turn` });
             else if (state.downTools && state.downTools[fn.name]) planned.push({ call, name: fn.name, args, skipped: `${fn.name} failed twice the same way (${state.downTools[fn.name]}), so it is down for this task: use another tool, or answer without it and say what could not be fetched` });
             else if (n >= 3) { looping = true; planned.push({ call, name: fn.name, args, skipped: 'the same tool and input were already called twice' }); }
-            else planned.push({ call, name: fn.name, args });
+            else planned.push({ call, name: fn.name, args, key });
         }
         // Did this run read anything outside Actor (a page, a search, a file, another service)? Then an agent's own
         // memory of it is only a suggestion (stage V2-6): a page must not be able to write an active memory.
@@ -763,6 +764,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // A tool that parks the run (plan A2): the wait is written and the loop stops here.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
             if (out && out.park) state.parked = out.park;
+            // A call held for the person's approval did not run: the approved run offers it again, and that is its first.
+            if (out && out.park && out.park.held && p.key) state.counts.set(p.key, Math.max(0, (state.counts.get(p.key) || 1) - 1));
             const calledArgs = eventArgs(p.name, p.args);
             if (!p.shown) await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
             if (out && out.delegate) {
@@ -1484,6 +1487,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 for (const text of control.pending.splice(0)) await applyAssumptions(text);
             }
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1519,6 +1523,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1700,9 +1705,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
+    }
+
+    /**
+     * A Stop that lands between steps throws a fresh error, but a codes_task step may already have answered an open
+     * hand-off (running, or not known). The error carries that link (marked `unstopped`: nothing has passed the Stop on
+     * to the Codes task yet, so the engine does, and keeps the link in the state Codes answers, never as stopped before).
+     */
+    function keepLink(err, state) {
+        if (!err || typeof err !== 'object' || err.handoff || !state || !state.ledger) return;
+        const stopped = err.code === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
+        const open = stopped ? handoffs.unfinishedOf({ state: { ledger: state.ledger } }) : null;
+        // `unstopped`: the run's codes_task step ended earlier, so nothing passed this Stop on to the Codes task; the engine does.
+        if (open) err.handoff = { ...open, unstopped: true };
     }
 
     /** Stop the task's desks when the engine is finished with the run (however the check ended). */

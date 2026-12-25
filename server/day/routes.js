@@ -47,7 +47,8 @@ function router(ctx) {
     r.post('/computer/:action', route((owner, req) => day.computerCall(owner, req.params.action, req.body)));
     r.get('/computer/history', route(owner => day.computerCall(owner, 'history')));
     r.get('/computer/still', async (req, res) => {
-        const id = await day.session(req.principal.requester);
+        let id;
+        try { id = await day.session(req.principal.requester); } catch { return res.sendStatus(502); }
         if (!id) return res.sendStatus(404);
         const shot = await ctx.computers.still(req.principal.requester.slice(5), id);
         if (!shot || shot.error) return res.sendStatus(502);
