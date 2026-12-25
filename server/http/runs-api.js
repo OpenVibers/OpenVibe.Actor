@@ -460,10 +460,11 @@ function stepOf(runId, seq, body) {
     const b = body && typeof body === 'object' ? body : {};
     // 2026-11-16: the plan a person reads is the plan. Actor's own bookkeeping (the task's class, how the agent starts,
     // the run settings: BOOKKEEPING) and the task and progress ledgers inside a plan are the model's and Actor's own task
-    // page's, never a session's Thought ("Task ledger: given … Progress: not done; not looping …"). A plan that was only
+    // page's, never a session's Thought ("Task ledger: given … Progress: not done; not looping …", and plan 247's
+    // "Step 2 found: E3", which only the plan card draws). A plan that was only
     // bookkeeping is no step at all (null). The events stay as they are: agents.task-event@1 has no field for this.
     if (b.step === 'plan' && typeof b.text === 'string') {
-        const text = b.text.split('\n').filter((l) => !/^(Task ledger|Progress):/.test(l.trim())).join('\n').trim();
+        const text = b.text.split('\n').filter((l) => !/^(Task ledger|Progress|Step \d+ found):/.test(l.trim())).join('\n').trim();
         if (!text || BOOKKEEPING.some((re) => re.test(text))) return null;
         b.text = text;
     }

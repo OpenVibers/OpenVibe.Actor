@@ -24,6 +24,7 @@ const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
+const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -31,6 +32,15 @@ const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
+const { MAX_EDITED_STEPS } = require('../runtime/loop');
+
+/** What a step edit did (plan 247), said in the steps form after the form's own POST. */
+const STEPS_NOTICE = {
+    done: { text: 'Your steps are in the plan: the agent works through them from its next step.', tone: 'ok' },
+    queued: { text: 'Your steps are waiting for the agent to finish getting ready; the plan shows them once it takes them. If the task restarts before then, send them again.', tone: 'info' },
+    empty: { text: 'Those steps could not be changed: write at least one step.', tone: 'warn' },
+    gone: { text: 'Those steps could not be changed: the task is no longer working through its plan.', tone: 'warn' },
+};
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
@@ -861,6 +871,22 @@ ${raw(foldBlock({
         return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?assume=gone'}#plan-card`);
     });
 
+    // The plan's steps still to do are the person's too (plan 247): done steps stay; the run hears the new list.
+    r.post('/tasks/:id/steps', require('express').urlencoded({ extended: false, limit: '32kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A step edit must come from openvibe.actor itself.');
+        const row = await store.getTask(s, req.params.id);
+        if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        if (!OPEN_STATES.includes(row.state)) return res.redirect(303, `/tasks/${row.id}`);
+        const raw = req.body && req.body.steps;
+        const text = String(Array.isArray(raw) ? raw[0] : raw || '').slice(0, 2000);
+        const out = await engine.editSteps(row.id, text);
+        // Back to the steps form, open, with what happened in it: taken, waiting for the run, or refused and why.
+        const said = out && out.ok ? (out.queued ? 'queued' : 'done') : (out && out.reason === 'no steps were given' ? 'empty' : 'gone');
+        return res.redirect(303, `/tasks/${row.id}?steps=${said}#steps-edit`);
+    });
+
     /** The evidence item and the claim a Challenge would re-check, from a finished task's result. */
     function challengeTarget(result, ev) {
         const evidence = Array.isArray(result && result.evidence) ? result.evidence : [];
@@ -1131,6 +1157,11 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
+        // A turn that asked before a coding task is never Done: its pill says where the yes stands, to its owner only; a
+        // reader it was shared with sees that it asked its owner (tasks/approval-follow.js).
+        const asking = await approvalFollow.followOf(s, row, mine ? requesterOf(req) : null);
+        const pill = asking ? approvalFollow.view(asking).pill
+            : handoffs.isUnfinished(t.result) ? { cls: 'unfinished', text: 'Not finished' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1148,6 +1179,9 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const actingCard = Boolean(question && question.kind === 'acting');
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
         const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
+        // A step edit's outcome (plan 247), said inside the open steps form the person sent it from.
+        const stepsNotice = !shared && Object.prototype.hasOwnProperty.call(STEPS_NOTICE, req.query.steps) ? STEPS_NOTICE[req.query.steps] : null;
+        const stepsEditable = !shared && (live || (waiting && !(question && question.kind === 'acting')));
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
         const kind = cls ? CLASS_TEXT[cls[1]] || cls[1] : null;
         const desk = !shared && open ? store.deskFrom(events) : null;
@@ -1185,7 +1219,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
@@ -1203,7 +1237,8 @@ ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
-${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}
+${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
+${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice, live: true }) : ''}
 ${!shared && open ? html`<section class="desk-card" id="desk-card" aria-live="polite"${desk ? '' : raw(' hidden')}>
 <p><strong>Your agent is working on a desk of its own</strong><span id="desk-kind">${desk && desk.kind === 'browser' ? ' (a browser)' : ''}</span>. Watch it live, and take it over whenever you like: while you use it, the agent waits; when you stop, it goes on.</p>
 <a class="sc-btn sc-primary" id="desk-link" href="${desk ? desk.url : linkPages}" rel="noopener" target="_blank">Watch and take over</a>
@@ -1283,14 +1318,29 @@ ${acting ? html`<p class="muted small">Check what happened before choosing. <b>I
         const assumptions = plan ? plan.assumptions : [];
         const ledger = plan && plan.ledger ? plan.ledger : null;
         const progress = plan && plan.progress ? plan.progress : null;
+        // What each step found so far (plan 247), as js/task.js draws it live: marks, since a running task has no
+        // Evidence fold to open yet.
+        const liveFound = (st) => {
+            const ids = opts.live && Array.isArray(st.evidence) ? [...new Set(st.evidence.map(String))].filter((id) => /^E\d{1,3}$/.test(id)) : [];
+            return ids.length ? html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => html`<span class="ev" title="Evidence ${id.slice(1)}">${id.slice(1)}</span>`)}</span>` : '';
+        };
         return html`<section class="plan-card" id="plan-card" aria-labelledby="h-plan"${steps.length ? '' : raw(' hidden')}>
 <h2 id="h-plan">The plan</h2>
-<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span></li>`)}</ol>
+<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span>${liveFound(st)}</li>`)}</ol>
 ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumptions" class="assume-form">
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
 <button class="sc-btn" type="submit">Update assumptions</button>
-</form>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
+</form>
+<details class="steps-edit" id="steps-edit"${opts.stepsNotice ? raw(' open') : ''}>
+<summary>Change the steps</summary>
+${opts.stepsNotice ? notice(opts.stepsNotice.text, opts.stepsNotice.tone) : ''}
+<form method="post" action="/tasks/${opts.taskId}/steps" class="assume-form">
+<label for="steps-text">Steps still to do, one per line (up to ${MAX_EDITED_STEPS}). Done steps stay.</label>
+<textarea id="steps-text" name="steps" rows="4" maxlength="2000">${steps.filter((st) => st.state !== 'done').map((st) => st.goal).join('\n')}</textarea>
+<button class="sc-btn" type="submit">Update steps</button>
+</form>
+</details>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
 <div class="plan-ledger" id="plan-ledger"${ledger || progress ? '' : raw(' hidden')}>
 ${ledger ? html`<p><b>Given:</b> ${ledger.given.length ? ledger.given.join('; ') : 'none'}</p>
 <p><b>To find:</b> ${ledger.lookup.length ? ledger.lookup.join('; ') : 'none'}</p>

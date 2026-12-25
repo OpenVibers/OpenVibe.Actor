@@ -179,8 +179,9 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    // One yes is one coding task: the approval's own idempotency key makes a second yes that read the request as still
-    // pending (a double click, the conversation and the approvals page at once) follow the same task, never start another.
+    // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
+    // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
+    // the person's machine, and the task the approval links is the only one that runs.
     // The yes is written in the transaction that inserts the task, and only over a request still pending: a decline (or
     // an expiry) that landed while the task was being made wins, the insert rolls back and nothing starts. Before, the
     // yes overwrote a decline given in the meantime and the coding task ran anyway.
@@ -194,7 +195,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     };
     let out;
     try {
-        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval.${row.id}` }, ownMachine: true, afterInsert: claim });
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, afterInsert: claim });
     } catch (err) {
         if (!(err instanceof Refused)) throw err;
         if (err.status === 409 && idempotent) return { row: await get(s, owner, id) };
