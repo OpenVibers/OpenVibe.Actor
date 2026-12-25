@@ -22,10 +22,12 @@
  * model's draft. Once the run has read anything private or acted, the model's own words that could repeat it stay
  * with Actor too: the plan's goals, the next step, and the query and sources of every read after the first private
  * result (a page's address is the model's words; a search's results answer its query). An input no ledger entry names
- * counts as private from the first step: an attached file, the conversation a follow-up continues, a wait's event and
- * a Day run's messages.
+ * counts as private from the first step: an attached file, the conversation a follow-up continues, a wait's event,
+ * a Day run's messages, and what the person said to the run while it worked (steering, the answer to its question,
+ * their edits of its plan).
  *
- * Actions keep their explicit confirmation: an action that started and never confirmed is named as not known, never
+ * Actions keep their explicit confirmation: an action that started and never confirmed (it never returned, or it
+ * answered with an error, which does not say it did not happen) is named as not known, never
  * to be done by the next engine (only the person decides, on Actor, as the resume card asks them); an action that ran
  * or that the person confirmed is named as done, never to be repeated.
  *
@@ -62,8 +64,17 @@ const count = (n) => Math.max(0, Math.floor(Number(n) || 0));
 
 // What reached the model without a tool call, so no ledger entry names it, and may be private: the person's attached
 // files (tasks/inputs.js block), the turns of the conversation a follow-up continues (an earlier answer may repeat a
-// private read), the event that ended a wait (runtime/loop.js: a mail, a message) and the person's messages on a Day
-// run. A run that had any of them counts as having read private things from its first step.
+// private read), the event that ended a wait (runtime/loop.js: a mail, a message), the person's messages on a Day
+// run, and what the person said to the run while it worked (PERSON_SAID). A run that had any of them counts as having
+// read private things from its first step.
+// The person's own words said to a run while it works, as the loop writes them (runtime/loop.js uses these very
+// prefixes): what they say to a running task, their answer to the run's question, and their edits of its plan.
+const PERSON_SAID = {
+    steer: 'While you work, the person says: ',
+    answer: 'I answered your question: ',
+    assumptions: 'The person edited the plan\'s assumptions: ',
+    step: 'The person edited step ',
+};
 const textOf = (c) => (typeof c === 'string' ? c : JSON.stringify(c == null ? '' : c));
 function privateInputsOf(snap) {
     const said = (Array.isArray(snap.messages) ? snap.messages : []).filter((m) => m && m.role === 'user').map((m) => textOf(m.content));
@@ -72,6 +83,10 @@ function privateInputsOf(snap) {
     if (Array.isArray(snap.context) && snap.context.length) out.push('the earlier conversation');
     if (said.some((c) => c.includes('<untrusted_event '))) out.push('the event that ended a wait');
     if ((Array.isArray(snap.dayMessageIds) && snap.dayMessageIds.length) || said.some((c) => c.startsWith('New messages from your person'))) out.push('the person\'s later messages');
+    if (said.some((c) => c.startsWith(PERSON_SAID.steer))) out.push('what the person said while it worked');
+    const answered = snap.brain && typeof snap.brain.personAnswer === 'string' && snap.brain.personAnswer.trim();
+    if (answered || said.some((c) => c.startsWith(PERSON_SAID.answer))) out.push('the person\'s answer to its question');
+    if (said.some((c) => c.startsWith(PERSON_SAID.assumptions) || c.startsWith(PERSON_SAID.step))) out.push('the person\'s edits of its plan');
     return out;
 }
 
@@ -99,6 +114,7 @@ function fromCheckpoint(snap, { because = '' } = {}) {
     const held = [];
     const actions = [];
     const confirmed = [];
+    const failedActions = [];
     const inputs = privateInputsOf(snap);
     let privateSeen = inputs.length > 0;
     let queriesWithheld = 0;
@@ -111,7 +127,9 @@ function fromCheckpoint(snap, { because = '' } = {}) {
             privateSeen = true;
             if (rec.outcome === 'confirmed') confirmed.push({ id: e.id, tool });
             else if (rec.outcome === 'done') actions.push({ id: e.id, tool });
-            else unverified.push({ id: e.id, tool });
+            // An action that answered with an error may still have happened (a payment sent, then its reply lost): like
+            // one that never returned, it is not known, and only the person decides whether it runs again.
+            else failedActions.push(`${e.id} (${tool})`);
             continue;
         }
         const isPublic = PUBLIC_TOOLS.has(tool) && !secret && (!rec || PUBLIC_TOOLS.has(String(rec.tool)));
@@ -136,7 +154,7 @@ function fromCheckpoint(snap, { because = '' } = {}) {
             .slice(0, 4).map((u) => safe(u, 300));
         proof.push({ id: e.id, tool, input: safe(inputOf(e.input), 160), sources });
     }
-    const unresolved = [...new Set((Array.isArray(snap.acting) ? snap.acting : []).filter((a) => a && a.tool).map((a) => clip(a.tool, 60)))];
+    const unresolved = [...new Set([...(Array.isArray(snap.acting) ? snap.acting : []).filter((a) => a && a.tool).map((a) => clip(a.tool, 60)), ...failedActions])];
     if (unresolved.length) privateSeen = true;
     const progress = snap.brain && snap.brain.progress;
     const active = steps.find((s) => s.state === 'active') || steps.find((s) => s.state === 'pending');
@@ -185,7 +203,7 @@ function render(note, take) {
     if (note.heldTotal) lines.push(`- Private results Actor keeps and does not pass on: ${handles(note.held, note.heldTotal)}.`);
     if (note.actionsTotal) lines.push(`- Actions that already ran (do not do them again): ${handles(note.actions, note.actionsTotal)}.`);
     if (note.confirmedTotal) lines.push(`- Actions the person confirmed happened (do not do them again): ${handles(note.confirmed, note.confirmedTotal)}.`);
-    if (note.unresolvedTotal) lines.push(`- Started but never confirmed: ${note.unresolved.join(', ')}${note.unresolvedTotal > note.unresolved.length ? ` and ${note.unresolvedTotal - note.unresolved.length} more` : ''}. Whether they happened is not known. Do not do them: only the person decides, on OpenVibe.Actor.`);
+    if (note.unresolvedTotal) lines.push(`- Started but never confirmed (stopped mid-way or answered with an error): ${note.unresolved.join(', ')}${note.unresolvedTotal > note.unresolved.length ? ` and ${note.unresolvedTotal - note.unresolved.length} more` : ''}. Whether they happened is not known. Do not do them: only the person decides, on OpenVibe.Actor.`);
     const kept = [];
     if (note.planWithheld) kept.push('its plan');
     if (note.nextWithheld) kept.push('its next step');
@@ -341,4 +359,4 @@ function frozen(value) {
     };
 }
 
-module.exports = { fromCheckpoint, fit, text, summary, settle, reason, frozen, PUBLIC_TOOLS, MAX_TEXT };
+module.exports = { fromCheckpoint, fit, text, summary, settle, reason, frozen, PUBLIC_TOOLS, MAX_TEXT, PERSON_SAID };

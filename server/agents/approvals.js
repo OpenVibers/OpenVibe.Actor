@@ -192,13 +192,34 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
     // checks its shape again), and only while hand-off notes are on; nothing is read again from the stopped run.
     const note = config.handoffNotes === true ? require('../runtime/handoff').frozen(payload && payload.handoff_note) : null;
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true, ...(note ? { handoffNote: note } : {}) });
-    if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
-    const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
-    if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };
-    const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",
-    [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, out.task.id]);
-    return { row: done, task: out.task, allow: allow.row ? allow.row.id : null };
+    // The yes is taken once: the request is claimed, its standing permission made and the task inserted in one
+    // transaction (tasks/create.js beforeInsert/afterInsert), so a second click, a second tab or a decline that came
+    // first finds the request no longer pending and starts nothing; a task that cannot start leaves it pending.
+    let allowRow = null;
+    let done = null;
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
+        beforeInsert: async () => {
+            const open = await s.db.maybe("SELECT id FROM actor_approvals WHERE id = $1 AND owner = $2 AND state = 'pending' AND expires_at >= $3 FOR UPDATE", [id, owner, s.iso()]);
+            if (!open) return { status: 409, code: 'actor.approval.decided', detail: 'This request was already answered.' };
+            if (!always) return null;
+            const allow = await allows.grant(s, owner, row.agent_id, row.kind, row.target);
+            if (!allow.row) return { status: 422, detail: allow.error || 'This step could not be allowed.' };
+            allowRow = allow.row;
+            return null;
+        },
+        afterInsert: async (task) => {
+            done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND state = 'pending' RETURNING *",
+                [id, s.iso(), owner, always ? 'always' : 'once', allowRow ? allowRow.id : null, task.id]);
+        } });
+    if (!out.task) {
+        if (out.code === 'actor.approval.decided') {
+            const now = await get(s, owner, id);
+            if (idempotent && now) return { row: now };
+            return { error: now && now.state !== 'pending' ? `This request is already ${now.state}.` : out.detail, status: 409 };
+        }
+        return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    }
+    return { row: done, task: out.task, allow: allowRow ? allowRow.id : null };
 }
 
 /** Keep the exact draft pending until Mail acknowledges it. One row lock serializes clicks and decline;

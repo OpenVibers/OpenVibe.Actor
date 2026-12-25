@@ -24,6 +24,12 @@
  *   private-inputs       what reached the run with no ledger entry (an attached file, the conversation a follow-up
  *                        continues, a wait's event, a Day run's messages) counts as private from the first step: the
  *                        plan, the next step and every query stay with Actor
+ *   errored-action       an action that answered with an error may still have happened (a payment sent, its reply
+ *                        lost): it is named as never confirmed, not to be done again, and the summary tells the person
+ *   approve-once         two approvals of one coding request at once (a double click, two tabs, the JSON route) start
+ *                        one task with one note; the other answers that the request is already approved
+ *   person-words         what the person said while the run worked (steering, the answer to its question, an edit
+ *                        of its plan) counts as private: the plan, the next step and later queries stay with Actor
  *
  * Every Codes here is a stand-in: nothing runs anywhere.
  *   node test/handoff-notes.test.js
@@ -181,7 +187,7 @@ function fakeCodes(start) {
             assert.match(t, /Private results Actor keeps and does not pass on: E4 \(computer_read\), E5 \(email_read\), E6 \(search_web\)\./);
             assert.match(t, /Actions that already ran \(do not do them again\): E8 \(send_mail\)\./);
             assert.match(t, /Actions the person confirmed happened \(do not do them again\): E9 \(computer_write\)\./);
-            assert.match(t, /Started but never confirmed: pay_invoice\. Whether they happened is not known\. Do not do them: only the person decides, on OpenVibe\.Actor\./);
+            assert.match(t, /Started but never confirmed \(stopped mid-way or answered with an error\): pay_invoice\. Whether they happened is not known\. Do not do them: only the person decides, on OpenVibe\.Actor\./);
             assert.match(t, /Kept with Actor because the run read private things or acted: its plan, its next step, the query and sources of 1 later result\./);
             assert.ok(!/Its plan:|Next step:/.test(t), 'the model\'s own words after a private read never pass');
             assert.ok(!/check before doing it again/.test(t), 'an unconfirmed action is never handed on to be redone');
@@ -257,6 +263,95 @@ function fakeCodes(start) {
             assert.strictEqual(handoff.frozen({ text: frozen.text, receipt: { ...frozen.receipt, state: 'delivered' } }), null);
         });
 
+        await check('errored-action', async () => {
+            // A payment that answered with an error (a timeout after the money left, say): not known, never "not checked".
+            const run = publicRun('Pay the GPU rental invoice', {
+                ledger: [...publicRun('x').ledger, { id: 'E3', tool: 'pay_invoice', input: { amount: 40, to: 'rentals' }, text: 'upstream timeout', sources: [] }],
+                seen: [...publicRun('x').seen, seen('E3', 'pay_invoice', 'error', 'action')],
+            });
+            const out = handoff.fit(handoff.fromCheckpoint(run, { because: 'the free AI was used up' }));
+            assert.match(out.text, /Not checked[^:]*: E2 \(search_web\)\./);
+            assert.ok(!/Not checked[^\n]*pay_invoice/.test(out.text), out.text);
+            assert.match(out.text, /Started but never confirmed \(stopped mid-way or answered with an error\): E3 \(pay_invoice\)\. Whether they happened is not known\. Do not do them: only the person decides, on OpenVibe\.Actor\./);
+            assert.ok(!/Its plan:|Next step:/.test(out.text), 'a run that acted keeps its own words');
+            assert.deepStrictEqual([out.receipt.not_checked, out.receipt.unresolved, out.receipt.actions], [1, 1, 0]);
+            assert.match(handoff.summary(out.receipt), /1 action never confirmed: it is not done again without you\.$/);
+            assert.match(handoff.reason(out.receipt), /1 unconfirmed action not to be done again/);
+            // Read back from an approval, the count survives.
+            assert.strictEqual(handoff.frozen({ text: out.text, receipt: out.receipt }).receipt.unresolved, 1);
+            // The same tool both stopped mid-way and errored: each is named once.
+            const both = handoff.fromCheckpoint({ ...run, acting: [{ call_id: 'c9', tool: 'pay_invoice', input: {}, step: 3 }] });
+            assert.deepStrictEqual([both.unresolved, both.unresolvedTotal], [['pay_invoice', 'E3 (pay_invoice)'], 2]);
+        });
+
+        await check('approve-once', async () => {
+            const task = (n) => `Compare the GPU rentals listed at https://rentals.example/ada/twice${n}`;
+            const pending = async (n) => {
+                const { row, result } = await story(await start(task(n)));
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                return result.approval.id;
+            };
+            const tasksOf = async (n) => (await t.ctx.s.db.many("SELECT id FROM tasks WHERE requester = $1 AND task = $2 AND agent = 'codes'", [owner, task(n)])).map((r) => r.id);
+            // A double click on the page: two posts of the same approval at once.
+            const one = await pending(1);
+            const before = asked.length;
+            const post = () => t.get(`/me/approvals/${one}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            const answers = await Promise.all([post(), post()]);
+            assert.deepStrictEqual(answers.map((r) => r.status === 303).filter(Boolean).length, 1, answers.map((r) => r.status).join(','));
+            const started = await tasksOf(1);
+            assert.strictEqual(started.length, 1, `one task, not ${started.length}`);
+            await t.waitFor(started[0]);
+            assert.strictEqual(asked.length, before + 1, 'Codes is asked once, with one note');
+            const decided = await approvals.get(t.ctx.s, owner, one);
+            assert.deepStrictEqual([decided.state, decided.result_task_id], ['approved', started[0]]);
+            // The JSON route (idempotent) at once with the page: one task; the other answers the request as it now is.
+            const two = await pending(2);
+            const ctx = { ...t.ctx, config: t.config };
+            const both = await Promise.all([approvals.decide(ctx, owner, two, 'approve', { idempotent: true }), approvals.decide(ctx, owner, two, 'approve')]);
+            const made = await tasksOf(2);
+            assert.strictEqual(made.length, 1, `one task, not ${made.length}`);
+            assert.strictEqual(both.filter((o) => o.task).length, 1, JSON.stringify(both.map((o) => o.error || o.row && o.row.state)));
+            const other = both.find((o) => !o.task);
+            assert.ok(other.status === 409 || (other.row && other.row.state === 'approved'), JSON.stringify(other));
+            await t.waitFor(made[0]);
+            // Declined while the yes was on its way: nothing starts.
+            const three = await pending(3);
+            const race = await Promise.all([approvals.decide(ctx, owner, three, 'decline'), approvals.decide(ctx, owner, three, 'approve')]);
+            const after = await tasksOf(3);
+            const final = await approvals.get(t.ctx.s, owner, three);
+            assert.strictEqual(after.length, final.state === 'approved' ? 1 : 0, `${final.state}: ${after.length} tasks`);
+            assert.strictEqual(race.filter((o) => !o.error).length, 1, JSON.stringify(race.map((o) => o.error || o.row && o.row.state)));
+            if (after.length) await t.waitFor(after[0]);
+        });
+
+        await check('person-words', async () => {
+            // A public-only run the person spoke to while it worked: the model's words may repeat theirs.
+            const WORDS = 'my landlord Bob Smith owes me 900';
+            const spoken = {
+                'what the person said while it worked': { messages: [{ role: 'user', content: 'Find rentals' }, { role: 'user', content: `While you work, the person says: ${WORDS}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` }] },
+                'the person\'s answer to its question': { brain: { personAnswer: WORDS, progress: { next: `Ask about ${WORDS}` } } },
+                'the person\'s edits of its plan': { messages: [{ role: 'user', content: `The person edited the plan's assumptions: ${WORDS}. Use these from now on; do not restate them in the answer.` }] },
+            };
+            spoken['the person\'s answer to its question (as the loop writes it)'] = { messages: [{ role: 'user', content: `I answered your question: ${WORDS}` }] };
+            spoken['the person\'s edits of its plan (a step)'] = { messages: [{ role: 'user', content: `The person edited step 2's instruction for this run: ${WORDS}\nContinue from here with that change.` }] };
+            for (const [said, extra] of Object.entries(spoken)) {
+                const run = publicRun('Find rentals', {
+                    plan: { assumptions: [], steps: [{ goal: `Find rentals near ${WORDS}`, state: 'active' }] },
+                    brain: { progress: { next: `Search for ${WORDS}` } },
+                    ledger: [{ id: 'E1', tool: 'search_web', input: { query: WORDS }, sources: [{ url: 'https://rentals.example/bob-smith' }] }],
+                    seen: [seen('E1', 'search_web')],
+                    ...extra,
+                });
+                const note = handoff.fit(handoff.fromCheckpoint(run));
+                for (const banned of ['Bob', '900', 'bob-smith']) assert.ok(!note.text.includes(banned), `${said}: ${note.text}`);
+                assert.match(note.text, new RegExp(`Private inputs Actor keeps and does not pass on: ${said.replace(/ \(.*\)$/, '').replace(/'/g, '\'')}\\.`), said);
+                assert.deepStrictEqual(note.receipt.withheld, { plan: true, next: true, queries: 1 }, said);
+            }
+            // The loop writes these words with the very prefixes the note recognises.
+            const loopSrc = require('fs').readFileSync(require.resolve('../server/runtime/loop'), 'utf8');
+            for (const k of ['steer', 'answer', 'assumptions', 'step']) assert.ok(loopSrc.includes(`\${PERSON_SAID.${k}}`), k);
+        });
+
         await check('cap-and-omission', async () => {
             // A 7,800-character task: the prompt has 198 characters left, too few for the note's own lines.
             const long = `Find me three cheap GPU rentals. ${'x'.repeat(7800 - 33)}`;
@@ -280,7 +375,7 @@ function fakeCodes(start) {
             assert.ok(fitted.text.endsWith('Do not redo what is done; check anything you rely on.'), 'the note is whole, never cut off');
             assert.ok(!fitted.text.includes('…'));
             assert.match(fitted.text, /Not checked[^:]*: E13 \(search_web\)\./, 'what is not known always goes');
-            assert.match(fitted.text, /Started but never confirmed: computer_write\./);
+            assert.match(fitted.text, /Started but never confirmed \(stopped mid-way or answered with an error\): computer_write\./);
             const shown = [...fitted.text.matchAll(/^ {2}- (E\d+) /gm)].map((m) => m[1]);
             const r = fitted.receipt;
             assert.strictEqual(shown.length, r.admitted.checked);

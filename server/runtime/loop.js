@@ -41,6 +41,8 @@ const { createEscalations } = require('./brain/escalate');
 const { snapshot: snapshotState, restore: restoreState, noteSeen, seenAccount, ownerOf } = require('./checkpoint-state');
 const { stripSecrets, redactText } = require('./checkpoints');
 const learn = require('./brain/learn');
+// What the person says to a run as it works, in the words the hand-off note recognises as theirs (runtime/handoff.js).
+const { PERSON_SAID } = require('./handoff');
 const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
@@ -953,7 +955,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (state.steers && state.steers.length) {
                 const said = state.steers.splice(0);
-                state.messages.push({ role: 'user', content: `While you work, the person says: ${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
+                state.messages.push({ role: 'user', content: `${PERSON_SAID.steer}${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
             }
             if (ctx.budgetLeft && ctx.budgetLeft() <= 0) {
                 await answered('the task reached its budget');
@@ -1374,7 +1376,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 if (change.kind === 'tool' && change.tool) {
                     state.messages.push({ role: 'user', content: `The person took ${change.tool} off the tools you may use from this step on. Continue without it, and do not ask for it.` });
                 } else if (change.kind === 'instruction') {
-                    state.messages.push({ role: 'user', content: `The person edited step ${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
+                    state.messages.push({ role: 'user', content: `${PERSON_SAID.step}${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
                 }
                 await ctx.emit({ step: 'fork', text: forkText(fork) });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
@@ -1403,7 +1405,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     const list = String(text == null ? '' : text).split(/[\n;]+/).map((a) => clip(a, 200)).filter(Boolean).slice(0, 5);
                     if (!list.length) return { ok: false, reason: 'no assumptions were given' };
                     state.plan.assumptions = list;
-                    state.messages.push({ role: 'user', content: `The person edited the plan's assumptions: ${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
+                    state.messages.push({ role: 'user', content: `${PERSON_SAID.assumptions}${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
                     await emitPlan(state, ctx);
                     return { ok: true, assumptions: state.plan.assumptions };
                 };
@@ -1588,7 +1590,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             for (const c of state.context) state.messages.push({ role: 'user', content: c.task }, { role: 'assistant', content: c.answer });
             const withFiles = state.attachments.length ? `${state.task}\n\n${inputBlock(state.attachments)}` : state.task;
             state.messages.push({ role: 'user', content: state.context.length ? `${FOLLOW_NOTE}\n\n${withFiles}` : withFiles });
-            if (state.brain.personAnswer) state.messages.push({ role: 'user', content: `I answered your question: ${state.brain.personAnswer}` });
+            if (state.brain.personAnswer) state.messages.push({ role: 'user', content: `${PERSON_SAID.answer}${state.brain.personAnswer}` });
             state.brain.prior = await loadPrior({ store, kind: state.brain.kind, tiers: allowedTiers(mode), stepKinds: STEP_KINDS, log });
             // An assumption edit on the live page is a follow-up turn in this same run: the person's words reach the
             // model at its next turn and the plan's assumptions become theirs. Only the engine's route calls this.
@@ -1597,7 +1599,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     const list = String(text == null ? '' : text).split(/[\n;]+/).map((a) => clip(a, 200)).filter(Boolean).slice(0, 5);
                     if (!list.length) return { ok: false, reason: 'no assumptions were given' };
                     state.plan.assumptions = list;
-                    state.messages.push({ role: 'user', content: `The person edited the plan's assumptions: ${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
+                    state.messages.push({ role: 'user', content: `${PERSON_SAID.assumptions}${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
                     await emitPlan(state, ctx);
                     return { ok: true, assumptions: state.plan.assumptions };
                 };
