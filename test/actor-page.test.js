@@ -165,6 +165,8 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         assert.equal(await t.ctx.day.retainDesk(ids[0]),true);
         const answer=await api('/asks/'+q.id+'/answer',{text:'Done'});assert.equal(answer.status,200,answer.text);
         assert.deepEqual(calls.slice(0,2).map(c=>c[2]),['save','back']);
+        // The give back is the person's own act: it carries their own sign-in to Run, never only Actor's service token.
+        assert.equal(JSON.parse(Buffer.from(String(calls[1][4]&&calls[1][4].token).split('.')[1]||'','base64url').toString()||'{}').subject_id,user.subject,'the give back carries the person\'s own token');
         assert.equal(await t.ctx.day.retainDesk(ids[0]),false);
         await api('/pause',{});
     }finally{await t.close();}

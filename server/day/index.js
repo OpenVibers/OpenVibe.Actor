@@ -511,7 +511,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (claimed) await journal(await run(q.task_id), q.text);
         if (claimed && notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: q.text, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
     }
-    async function answer(owner, id, body, decline = false) {
+    async function answer(owner, id, body, decline = false, { token = null } = {}) {
         const q = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
         if (!q) fail('Ask not found.', 404);
         if (q.answered) return askView(q);
@@ -519,7 +519,9 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const text = plain(body && body.text, 4000);
         if (!decline && q.kind === 'answer_question' && !text) fail('Write your answer.');
         const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}) };
-        if (q.session_id && !decline) { await ctx.computers.personSession(owner.slice(5), q.session_id, 'save'); await ctx.computers.personSession(owner.slice(5), q.session_id, 'back'); }
+        // Handing the screen back is the person's own act at Run: without their own sign-in nothing is saved or sent.
+        if (q.session_id && !decline && !token) fail('Sign in again: your own sign-in is needed to give the screen back.', 401);
+        if (q.session_id && !decline) { await ctx.computers.personSession(owner.slice(5), q.session_id, 'save'); await ctx.computers.personSession(owner.slice(5), q.session_id, 'back', {}, { token }); }
         const row = await s.db.maybe('UPDATE actor_day_asks SET answered=$3::jsonb WHERE id=$1 AND owner=$2 AND answered IS NULL RETURNING *', [id, owner, JSON.stringify(answered)]);
         await resumeAnswers();
         return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));

@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — giving a desk back is the person's own act (plan 21, DESK-01)
+
+- **Give it back as yourself:** Give it back on a task's desk (`…/giveback`, `…/desks/:desk/hand-back`), Give back on
+  /you (`POST /api/v1/me/actor/computer/back`) and answering a sign-in Ask now reach OpenVibe.Run with the person's
+  own Network sign-in, not Actor's `svc:actor` token, and without `X-OV-Subject`. Without that sign-in (a Dock token,
+  a service acting for them, an expired session) nothing is sent: 401 `actor.task.sign_in` and the person keeps the
+  desk. This is what lets Run turn on `RUN_SESSION_GRANT_OWNER_ONLY`. Opening a new desk still grants it to the agent
+  through the service token. Test: `test/desk-giveback-own-signin.test.js`.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
