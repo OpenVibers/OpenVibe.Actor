@@ -8,6 +8,7 @@
 
 const PUBLIC_ORIGIN = 'https://openvibe.actor';
 const kinds = require('../agents/kinds');
+const { recoveryUnsure } = require('../runtime/checkpoint-state');
 const OPEN = ['queued', 'running', 'verifying'];
 
 // Actor's own word → the Action Center bucket. A task whose newest event is a "Needs you:" line is waiting, though
@@ -100,7 +101,10 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
     const waiting = waitLineOf(wait, now);
     // The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; the
     // words below are what Actor answers with until the Contracts release that carries the manifest is pinned here.
-    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: 'Open the task to review it, then retry.', action: 'open' } : null;
+    // A stop after an action that may or may not have happened (plan AW-06) is never retried from here: the task's own
+    // page asks the person to say they checked it first, and the Action Center's Retry would skip that.
+    const unsure = row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail });
+    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: unsure ? 'Open the task and check what its last action did before you try again.' : 'Open the task to review it, then retry.', action: 'open' } : null;
     const summary = waiting || (needs ? needs.what : (failure ? failure.words : (answerOf(row.result) || last)));
     const duration = row.started_at && row.finished_at ? Math.max(0, Date.parse(row.finished_at) - Date.parse(row.started_at)) : null;
     return {
@@ -124,7 +128,7 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
         created_at: row.created_at,
         updated_at: updated,
         href: `${PUBLIC_ORIGIN}/tasks/${row.id}`,
-        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: row.state === 'failed' || row.state === 'cancelled' }),
+        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: (row.state === 'failed' && !unsure) || row.state === 'cancelled' }),
     };
 }
 

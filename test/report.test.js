@@ -489,6 +489,42 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         }
     });
 
+    // Merged with main's AW-06 boot recovery (#886): a task failed at boot keeps the words that say why it was not
+    // continued, and its report is still marked due in that same statement and carries those words, with and without
+    // a checkpoint key.
+    for (const key of [null, require('crypto').randomBytes(32).toString('hex')]) {
+        await check(`boot recovery (${key ? 'checkpoints on' : 'checkpoints off'}): the AW-06 reason is saved and reported`, async () => {
+            const { boot } = require('./helpers/boot');
+            const store = require('../server/tasks/store');
+            const { RECOVERY } = require('../server/runtime/checkpoint-state');
+            const sent = [];
+            const client = { async send(payload) { sent.push(payload); return { id: REPORT }; }, withdraw: async () => true };
+            const t = await boot({ reportClient: client, env: key ? { ACTOR_CHECKPOINT_KEY: key } : {} });
+            const { s, engine } = t.ctx;
+            const owner = 'user:' + t.network.addUser(key ? 'aw06on' : 'aw06off').subject;
+            try {
+                engine.setSharing({ audienceOf: async () => 'public' });
+                const id = s.newId('tsk');
+                await store.insertTask(s, { id, requester: owner, task: 'Left mid-run', mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso() });
+                await store.updateTask(s, id, { state: 'running' });
+                const recovered = await engine.resumeInterrupted();
+                assert.ok(recovered.failed.includes(id), 'boot recovery fails the started task with no saved step');
+                const row = await store.getTask(s, id);
+                assert.equal(row.state, 'failed');
+                assert.equal(row.error_detail, RECOVERY.absent, 'main\'s reason, not the old generic restart words');
+                assert.ok(row.report_due_at, 'its report is marked due with the failure');
+                await engine.flushReports();
+                const report = sent.find((p) => p.task && p.task.ref === id);
+                assert.ok(report, 'the recovered task is reported');
+                assert.equal(report.outcome, 'failed');
+                assert.equal(report.stopped_because, RECOVERY.absent, 'the report says why it was not continued');
+                assert.equal(await s.db.value('SELECT count(*)::int FROM tasks WHERE report_due_at IS NOT NULL'), 0, 'delivered and acknowledged');
+            } finally {
+                await t.close();
+            }
+        });
+    }
+
     await check('durable delivery: mid-drain arrivals and a 51-row batch do not strand', async () => {
         const { boot } = require('./helpers/boot');
         const store = require('../server/tasks/store');

@@ -104,7 +104,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0096).
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0099).
             'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
@@ -234,7 +234,7 @@ async function exportSpans(db, subject, { rowLimit = 5000 } = {}) {
     const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT s.id, s.task_id, s.parent_id, s.kind, s.name, s.tier, s.family, s.started_at, s.ms, s.cost_usd,
-                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step
+                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step, s.answer_room, s.room_tokens
            FROM actor_spans s JOIN tasks t ON t.id = s.task_id
           WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT $2`,
         [[`user:${subject}`], limit + 1],
