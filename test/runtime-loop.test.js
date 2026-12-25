@@ -162,6 +162,26 @@ const runArgs = (m, extra = {}) => ({
         assert.strictEqual(m.registry.calls.length, 1, 'no queued action starts after cancellation');
     });
 
+    await ok('a Stop between steps keeps the link of a Codes hand-off an earlier step already answered', async () => {
+        const url = 'https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+        const stop = async (handoff) => {
+            const controller = new AbortController();
+            const m = make({
+                smart: [{ tools: [call('lookup', { q: 'codes' })] }, { text: 'Done.' }],
+                run: async () => { controller.abort(); return { text: 'Your machine is working on it.', data: { handoff }, sources: [{ url }] }; },
+                config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' },
+            });
+            return m.loop.run(runArgs(m, { signal: controller.signal })).then(() => null, (err) => err);
+        };
+        const running = await stop({ state: 'running', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url });
+        assert.strictEqual(running.code, 'actor.task.cancelled');
+        assert.deepStrictEqual(running.handoff, { to: 'codes', state: 'running', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url, unstopped: true }, 'the stopped run keeps the link, still running and marked as not yet stopped: never said stopped');
+        const unknown = await stop({ state: 'unknown', task_id: null, url: 'https://openvibe.codes/run' });
+        assert.deepStrictEqual([unknown.handoff.state, unknown.handoff.url], ['unknown', 'https://openvibe.codes/run']);
+        const ended = await stop({ state: 'succeeded', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url });
+        assert.strictEqual(ended.handoff, undefined, 'a hand-off that ended is no link to keep');
+    });
+
     await ok('plan first, then independent tool calls in parallel, then an answer citing each result', async () => {
         const m = make({
             smart: [

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
+
+## Unreleased — the trace marks a call whose token limit was raised (plan 258)
+
+- A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
+  task's Trace fold now marks that call in words: it answered, it still gave nothing, it was not asked again, or the
+  second call failed, with the raised limit ("asked again with 9,096 tokens"). A call with no answer is in the
+  fold's count ("4 calls, 1 with no answer") and uses the warning colour. The trace API and the account export carry
+  the same two fields, `answer_room` and `room_tokens`.
+- Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
+  and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
@@ -87,6 +104,15 @@
   only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a long run's first model stays on its receipt (plan 249)
+
+- **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a
+  long run lost the model it started on and its receipt undercounted tokens, dollars and seconds. Now the oldest call is
+  folded into a running total for its rung, provider and model (`server/runtime/receipt-calls.js`), kept first in the
+  order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
+  The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
+  Nothing is switched on. Test: `test/receipt-fold.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

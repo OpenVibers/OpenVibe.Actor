@@ -153,6 +153,11 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         workHeld: clone(state.workHeld || null),
         context: clone(Array.isArray(state.context) ? state.context : []),
         plan: clone(state.plan || { assumptions: [], steps: [] }),
+        // A step edit the run acknowledged but has not said to the model yet (plan 247): a resume says it first.
+        planNote: typeof state.planNote === 'string' && state.planNote ? state.planNote : null,
+        // The plan's revision (each step edit) and the one the model has heard: a resumed run binds results the same way.
+        planEdits: Number(state.planEdits) || 0,
+        planHeard: Number(state.planHeard) || 0,
         messages: (() => {
             const all = Array.isArray(state.messages) ? state.messages : [];
             // Keep the system prompt at the head even on a very long run; the newest messages are what continue.
@@ -212,6 +217,9 @@ function restore(snap) {
         calls: Number(snap.calls) || 0,
         ledger: createLedger(),
         plan: clone(snap.plan || { assumptions: [], steps: [] }),
+        ...(typeof snap.planNote === 'string' && snap.planNote ? { planNote: snap.planNote } : {}),
+        planEdits: Number(snap.planEdits) || 0,
+        planHeard: Number(snap.planHeard) || 0,
         counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
@@ -270,4 +278,125 @@ function restore(snap) {
     return state;
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, VERSION, MAX_MESSAGES, MAX_SEEN };
+/**
+ * Why a stopped task was not continued, in the person's words (plan AW-06). `reason` is 'absent' (no step was saved),
+ * 'unreadable' (a saved step exists but does not open), 'fork' (the parent's step a fork that never started would start
+ * from is gone), 'forkAbsent' (a fork that had started was stopped before it saved a step of its own) or 'capped' (the
+ * resume cap: `resumes` already made, `max` allowed).
+ *
+ * `state` is the newest readable checkpoint, when there is one, and `outcomes` what the task's own event log says became
+ * of its acting calls (store.actionOutcomes: call id → { outcome }). Each action the checkpoint had started is then
+ * confirmed (it finished, or the person said it happened), refused (Actor refused it before the tool ran: it did not
+ * happen), unknown (it ended in an error or a timeout) or missing (no result was recorded). Confirmed and refused are
+ * settled and said so; unknown and missing may or may not have happened: they are named, never run again, and "ask
+ * again" is never offered bare. A checkpoint with no open action was cleared: only the reason is said. At most
+ * NAMES_SHOWN tool names are written in all, the unsure ones first, so the whole warning always fits where it is shown
+ * (RECOVERY_MAX). The loop's resume (below the cap) settles and asks by the same split (loop.js resolveActing).
+ */
+const REASONS = {
+    // A task that had started and saved no step is not known to be clear either: a coding run on the person's machine or
+    // any other agent the task was handed to saves no step, and a step that could not be written does not stop an action.
+    absent: ['Actor restarted before this task saved a step, so it was not started over on its own. Nothing was charged after the restart, but what it did before the restart may have happened: a run handed to another agent, or a step that could not be saved, leaves no saved step.', 'Check that before you ask again.'],
+    unreadable: ['Actor restarted and the saved step of this task could not be opened, so it was not started over on its own. What it did before the restart may have happened.', 'Check that before you ask again.'],
+    fork: ['The step this fork starts from is no longer saved, so it was not started.', 'Fork it again.'],
+    // A fork that started and saved no step of its own is not known to be clear: a checkpoint that could not be written
+    // does not stop an action (loop.js saveCheckpoint), and a sub-agent's actions save none. So it asks for a check.
+    forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from. What it did after it started may have happened.', 'Check that before you fork it again.'],
+};
+const NAMES_SHOWN = 4;
+const RECOVERY_MAX = 1000;
+const times = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`);
+
+/** The resume cap in its real numbers: a cap of 0 never resumed anything, so it does not say "twice". */
+function cappedWhy(resumes, max) {
+    const cap = Math.max(0, Math.floor(Number(max)) || 0);
+    if (!cap) return 'Actor restarted while this task ran, and resuming a task after a restart is turned off here (a resume limit of 0), so it was not resumed.';
+    const made = Math.max(cap, Math.floor(Number(resumes)) || 0);
+    return `This task was interrupted ${times(made)} before and resumed ${made === 1 ? 'that time' : made === 2 ? 'both times' : 'each time'}; Actor resumes a task at most ${times(cap)}, so after this restart it was not resumed again.`;
+}
+
+const toolName = (a) => String(a.tool).replace(/[^\w.-]/g, '').slice(0, 60);
+function namesOf(list, shownMax = NAMES_SHOWN) {
+    const names = [...new Set(list.map(toolName).filter(Boolean))];
+    if (!names.length) return 'an unnamed tool';
+    const k = Math.max(1, shownMax);
+    const shown = names.slice(0, k).join(', ');
+    return names.length > k ? `${shown} and ${names.length - k} more` : shown;
+}
+
+const OUTCOMES = ['confirmed', 'refused', 'unknown'];
+/**
+ * The checkpoint's started actions, split by what the task's event log says became of them: { cleared, confirmed,
+ * refused, unknown, missing }. `outcomes` is a Map (or object) of call id → { outcome } or the outcome itself; a call
+ * it does not name, or names with anything else, is missing.
+ */
+function reconcileActing(state, outcomes = null) {
+    const open = state && Array.isArray(state.acting) ? state.acting.filter((a) => a && a.tool) : [];
+    const get = (id) => (outcomes instanceof Map ? outcomes.get(id) : outcomes && typeof outcomes === 'object' ? outcomes[id] : undefined);
+    const out = { cleared: open.length === 0, confirmed: [], refused: [], unknown: [], missing: [] };
+    for (const a of open) {
+        const v = a.call_id != null ? get(String(a.call_id)) : undefined;
+        const outcome = v && typeof v === 'object' ? v.outcome : v;
+        out[OUTCOMES.includes(outcome) ? outcome : 'missing'].push(a);
+    }
+    return out;
+}
+
+/** How many names each group may show, NAMES_SHOWN in all: one for each group first, then the unsure ones. */
+function allot(groups) {
+    const left = groups.map(() => 0);
+    let free = NAMES_SHOWN;
+    groups.forEach((g, i) => { if (g.length && free > 0) { left[i] = 1; free -= 1; } });
+    groups.forEach((g, i) => { const more = Math.min(free, Math.max(0, g.length - left[i])); left[i] += more; free -= more; });
+    return left;
+}
+
+function recoveryDetail(reason, { state = null, outcomes = null, resumes = null, max = 2 } = {}) {
+    const [why, next] = reason === 'capped' ? [cappedWhy(resumes, max), 'Ask again.'] : (REASONS[reason] || REASONS.absent);
+    const { confirmed, refused, unknown, missing } = reconcileActing(state, outcomes);
+    const [nMissing, nUnknown, nRefused, nConfirmed] = allot([missing, unknown, refused, confirmed]);
+    const parts = [why];
+    if (confirmed.length) {
+        parts.push(confirmed.length === 1
+            ? `The action it had started (${namesOf(confirmed, nConfirmed)}) finished and its result is recorded on this task, so it is not in doubt.`
+            : `The ${confirmed.length} actions it had started (${namesOf(confirmed, nConfirmed)}) finished and their results are recorded on this task, so they are not in doubt.`);
+    }
+    if (refused.length) {
+        parts.push(refused.length === 1
+            ? `The action it had started (${namesOf(refused, nRefused)}) was refused before it ran, so it did not happen.`
+            : `The ${refused.length} actions it had started (${namesOf(refused, nRefused)}) were refused before they ran, so they did not happen.`);
+    }
+    const unsure = missing.length + unknown.length;
+    const tail = unsure === 1
+        ? 'It may or may not have happened, so it was not run again; check it before you ask again.'
+        : 'They may or may not have happened, so they were not run again; check them before you ask again.';
+    if (missing.length && unknown.length) {
+        parts.push(`${unsure} actions had started without a clear result (${namesOf(missing, nMissing)}: never recorded; ${namesOf(unknown, nUnknown)}: ended in an error or a timeout). ${tail}`);
+    } else if (missing.length) {
+        parts.push(missing.length === 1
+            ? `An action had started and its result was never recorded (${namesOf(missing, nMissing)}). ${tail}`
+            : `${missing.length} actions had started and their results were never recorded (${namesOf(missing, nMissing)}). ${tail}`);
+    } else if (unknown.length) {
+        parts.push(unknown.length === 1
+            ? `An action had started and ended in an error or a timeout (${namesOf(unknown, nUnknown)}), so its result is not clear. ${tail}`
+            : `${unknown.length} actions had started and ended in an error or a timeout (${namesOf(unknown, nUnknown)}), so their results are not clear. ${tail}`);
+    } else {
+        parts.push(next);
+    }
+    return parts.join(' ');
+}
+
+const RECOVERY = Object.fromEntries([...Object.keys(REASONS), 'capped'].map((r) => [r, recoveryDetail(r)]));
+
+/**
+ * Whether a failed task's own words say something may have happened that nobody recorded (plan AW-06): its retry then
+ * asks the person to check first, never one tap. A task whose stop is known to be clear keeps the plain retry.
+ */
+const UNSURE = /\bmay (?:or may not )?have happened\b/;
+function recoveryUnsure(err) {
+    if (!err) return false;
+    if (err.code === 'actor.acting.unresolved' || err.code === 'actor.checkpoint.invalid') return true;
+    return err.code === 'actor.task.interrupted' && UNSURE.test(String(err.detail || ''));
+}
+
+module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };

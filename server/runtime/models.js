@@ -43,6 +43,7 @@ let meterLib = null;
 const meterLibOf = () => (meterLib || (meterLib = require('openvibe-sdk/ai-meter')));
 const aiCatalogLib = require('./ai-catalog');
 const { allowanceSpent, autoRoute } = require('./allowance');
+const { noteCall } = require('./receipt-calls');
 
 class ModelError extends Error {
     constructor(message, { code = 'actor.model.unavailable' } = {}) { super(message); this.code = code; }
@@ -415,11 +416,11 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             const u = r.usage || {};
             const tokens = Math.max(0, Math.round(Number(u.input) || 0)) + Math.max(0, Math.round(Number(u.output) || 0));
             const p = String(provider || '').toLowerCase();
-            m.receipt.push({
+            // Past 500 calls the oldest is folded into its model's running total, not dropped (receipt-calls.js).
+            noteCall(m.receipt, {
                 rung, provider: PROVIDER_RE.test(p) ? p : null, model: String(r.resolved_model || r.model || '').slice(0, 200),
                 tokens, usd: Math.max(0, Number(r.cost_usd) || 0), ms: Math.max(0, now() - at),
             });
-            if (m.receipt.length > 500) m.receipt.shift();
         } catch { /* a receipt never fails a call */ }
     }
 
