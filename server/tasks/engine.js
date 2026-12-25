@@ -918,6 +918,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         await loop.close(out && out.state).catch(() => {});
                         await emit(id, { kind: 'output', step: 'text', agent: agentId, text: 'Waiting: ' + (wait ? wait.line : 'for something') + '. Nothing runs until it arrives or the deadline passes.' });
                         if (wait) await waits.setRemaining(wait.id, left);
+                        // A goal's ask answered before the run finished parking found no parked run to wake
+                        // (resumeAnswers needs remaining_ms): wake it now, past the checkpoint, not at the next tick.
+                        if (wait && dayRun) await day.resumeAnswers(id);
                         return undefined;
                     }
                     if (unifiedCode) {
