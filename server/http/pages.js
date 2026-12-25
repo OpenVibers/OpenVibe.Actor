@@ -128,6 +128,23 @@ const toolLabel = (name) => TOOL_LABEL[name] || String(name || 'tool').replace(/
 // The trace fold (stage V2-10): one line per span, at most this many on the page (a phone screen); the API has all.
 const TRACE_ROWS = 12;
 const TRACE_KIND = { model: 'model', tool: 'tool', check: 'check', judge: 'judge', delegate: 'sub-agent' };
+/**
+ * A model call whose reasoning used its whole token limit with no answer (plan 258): what came of raising the limit, in
+ * the words the task's steps use. `empty` and `not_asked` are calls that gave no answer.
+ */
+const ROOM_TEXT = {
+    answered: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, it answered.`,
+    empty: (n) => `No answer: its thinking used the whole limit, and asked again with ${n} tokens it still gave nothing.`,
+    not_asked: () => 'No answer: its thinking used the whole limit, and it was not asked again.',
+    failed: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, that call failed.`,
+};
+const NO_ANSWER = new Set(['empty', 'not_asked']);
+function roomLine(s) {
+    const say = ROOM_TEXT[s.answer_room];
+    if (!say) return '';
+    const n = Number(s.room_tokens) > 0 ? Number(s.room_tokens).toLocaleString('en-US') : 'more';
+    return html`<span class="tr-room${NO_ANSWER.has(s.answer_room) ? ' is-empty' : ''}">${say(n)}</span>`;
+}
 const msText = (n) => {
     const ms = Math.max(0, Number(n) || 0);
     if (ms < 1000) return `${Math.round(ms)} ms`;
@@ -223,11 +240,12 @@ function traceBlock(spans, taskId, id = 'trace') {
     };
     const shown = spans.slice(0, TRACE_ROWS);
     const failed = spans.filter((s) => s.ok === false).length;
+    const empty = spans.filter((s) => NO_ANSWER.has(s.answer_room)).length;
     const nameOf = (s) => (s.kind === 'model' || s.kind === 'check' || s.kind === 'judge' ? modelName(s.name) : toolLabel(s.name));
     return html`<details class="trace" id="${id}">
-<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}</span></summary>
+<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}${empty ? `, ${empty} with no answer` : ''}</span></summary>
 <ol class="trace-list">${shown.map((s) => html`<li class="tr tr-${s.kind} tr-d${depthOf(s)}${s.ok === false ? ' is-bad' : ''}"${s.error_code ? raw(` title="${String(s.error_code).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}"`) : ''}>
-<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}
+<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}${roomLine(s)}
 </li>`)}</ol>
 ${spans.length > shown.length ? html`<p class="trace-more muted">And ${spans.length - shown.length} more call${spans.length - shown.length === 1 ? '' : 's'} in <a href="/api/v1/tasks/${taskId}/trace">the full trace</a>.</p>` : ''}
 <p class="trace-tot"><span>Model ${usd(totals.model_cost_usd)}</span><span>Tools ${usd(totals.tool_cost_usd)}</span><span>Time ${msText(totals.ms)}</span></p>
