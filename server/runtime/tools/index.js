@@ -296,7 +296,10 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         } catch (err) {
             if (signal && signal.aborted) throw err;
             const why = timeout.aborted ? `timed out after ${timeoutMs} ms` : ((err && err.message) || String(err));
-            return { text: JSON.stringify({ error: why.slice(0, 300) }), data: null, sources: [], isError: true };
+            // A Codes hand-off the tool stopped on its own time limit (codes_task: the error carries where the Codes task
+            // stands): the step keeps that link, so the run never reads it as work that never started.
+            const handoff = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff : null;
+            return { text: JSON.stringify({ error: why.slice(0, 300), ...(handoff ? { handoff } : {}) }), data: handoff ? { handoff } : null, sources: [], isError: true };
         }
     }
 
