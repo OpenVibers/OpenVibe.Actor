@@ -11,7 +11,9 @@
  *   • a Stop between steps: the next step never starts;
  *   • typed text never reaches an event inside a batch;
  *   • a restart inside a batch asks about that one step; "Run it again" runs only it, through the gate again;
- *   • a fork that takes the batch off, or the switch turned off since, keeps it off on a resume.
+ *   • a fork that takes the batch off, or the switch turned off since, keeps it off on a resume;
+ *   • boot recovery (plan AW-06) reads a step's own recorded result: a step whose result the task's log holds is
+ *     settled without asking, below the cap and at it; a step with no result is still asked about and named.
  *   node test/computer-batch.test.js
  */
 const assert = require('assert');
@@ -20,6 +22,8 @@ const os = require('os');
 const path = require('path');
 const { createRegistry } = require('../server/runtime/tools');
 const { createLoop } = require('../server/runtime/loop');
+const store = require('../server/tasks/store');
+const { recoveryDetail } = require('../server/runtime/checkpoint-state');
 const configLib = require('../server/config');
 
 const results = [];
@@ -60,7 +64,28 @@ function fakeModels(firstTurn) {
     };
 }
 
-function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = null, gate = () => ({}), reg = registry, onRun = null } = {}) {
+/**
+ * The task's event log in memory, read the way the engine's store reads it (store.actionOutcomes, the loop's eventSeq):
+ * each event's call id and outcome as the engine keeps them beside the event. `upTo` drops what came after a restart.
+ */
+function eventLog() {
+    const rows = [];
+    const db = {
+        async value(sql) { return /last_seq/.test(sql) ? rows.length : null; },
+        async many(sql, params) {
+            if (!/FROM task_events/.test(sql)) return [];
+            const ids = new Set(params[1]);
+            return rows.filter((r) => (r.step === 'tool_call' || r.step === 'tool_result') && ids.has(r.call_id));
+        },
+        async one() { return null; },
+        async query() { return { rows: [] }; },
+    };
+    const add = (e) => rows.push({ seq: rows.length + 1, step: e.step, call_id: e.call_id == null ? null : String(e.call_id), outcome: e.outcome == null ? null : e.outcome, is_error: e.is_error ? 'true' : null, text: e.text == null ? null : String(e.text), at: new Date().toISOString() });
+    const upTo = (seq) => { const kept = eventLog(); for (const r of rows.slice(0, seq)) kept.rows.push({ ...r }); return kept; };
+    return { rows, db, add, upTo };
+}
+
+function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = null, gate = () => ({}), reg = registry, onRun = null, log = null } = {}) {
     const ran = [];
     const asked = [];
     const saves = [];
@@ -74,9 +99,9 @@ function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = nu
     };
     const models = fakeModels(tools || (steps ? [call('c1', 'computer_batch', { steps })] : null));
     const checkpoints = { enabled: true, save: async ({ state }) => { saves.push(JSON.parse(JSON.stringify(state))); return { ok: true }; } };
-    const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ...env }), models, registry: reg, checkpoints, log: { warn() {}, log() {} } });
+    const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ...env }), models, registry: reg, checkpoints, log: { warn() {}, log() {} }, ...(log ? { store: { db: log.db } } : {}) });
     const requestApproval = async (step) => { asked.push(step); return gate(step); };
-    const base = { requester: USER, taskId: TASK, mode: 'balanced', emit: async (e) => events.push(e), meter: async () => {}, budgetLeft: () => 1, requestApproval };
+    const base = { requester: USER, taskId: TASK, mode: 'balanced', emit: async (e) => { events.push(e); if (log) log.add(e); }, meter: async () => {}, budgetLeft: () => 1, requestApproval };
     return { loop, models, ran, asked, saves, events, base };
 }
 
@@ -229,6 +254,52 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         const taken = await offeredOn(undefined, { kind: 'tool', tool: 'computer_batch' });
         assert.ok(!taken.includes('computer_batch') && taken.includes('computer_browser'), 'a fork that took it off: gone, the computer tools stay');
         assert.ok(!(await offeredOn({}, null)).includes('computer_batch'), 'switched off since: a resume does not offer it');
+    });
+
+    await ok('a restart after a batch step\'s result was recorded: settled from the log, not asked, not run again (plan AW-06)', async () => {
+        const log = eventLog();
+        const first = harness({ steps: [read, open, list], log });
+        await first.loop.run({ ...first.base, task: 'Open the page on my computer.' });
+        const saved = first.ran[1].lastSave;   // the checkpoint written just before step 2 started
+        const mark = saved.acting.find((a) => a.call_id === 'c1');
+        assert.deepStrictEqual([mark.batch_step, mark.step_call_id], [2, 'c1.2'], 'the mark names the step\'s own call id');
+        assert.ok(Number.isInteger(mark.after_seq), 'and where the log stood before the step started');
+        const stepResults = first.events.filter((e) => e.step === 'tool_result' && /^c1\./.test(String(e.call_id)));
+        assert.deepStrictEqual(stepResults.map((e) => [e.call_id, e.outcome]), [['c1.1', 'done'], ['c1.2', 'done'], ['c1.3', 'done']], 'each step\'s result carries its outcome');
+        // Stopped after step 2's result was written and before the next checkpoint: step 2 is known to have happened.
+        const at = log.rows.findIndex((r) => r.step === 'tool_result' && r.call_id === 'c1.2') + 1;
+        const h = harness({ log: log.upTo(at) });
+        const cards = [];
+        await h.loop.run({ ...h.base, task: 'Open the page on my computer.', resume: { state: saved }, askPerson: async (card) => { cards.push(card); return 'Run it again'; } });
+        assert.strictEqual(cards.length, 0, 'the person is not asked about a step whose result is recorded');
+        assert.deepStrictEqual(h.ran, [], 'nothing runs again');
+        const said = toolMessage(h.models, 'c1');
+        assert.match(said.result, /Step 2 of the batch \(computer_browser\) finished before the restart/);
+        assert.match(said.result, /Step 1 had run before it\. Step 3 of the batch did not run\./, 'the batch is not taken as done');
+        const settled = h.events.find((e) => e.step === 'tool_result' && e.outcome === 'confirmed');
+        assert.deepStrictEqual(settled && [settled.tool, settled.call_id], ['computer_browser', 'c1.2'], 'settled under the step\'s own id');
+        // At the cap, boot recovery says the same: the step finished, nothing is in doubt.
+        const capped = recoveryDetail('capped', { state: saved, outcomes: await store.actionOutcomes({ db: log.upTo(at).db }, TASK, saved.acting), resumes: 2, max: 2 });
+        assert.match(capped, /The action it had started \(computer_browser\) finished and its result is recorded/, capped);
+        assert.ok(!/may or may not have happened/.test(capped), capped);
+    });
+
+    await ok('a restart inside a batch step with no result: only an earlier step\'s result does not settle it; asked and named', async () => {
+        const log = eventLog();
+        const first = harness({ steps: [read, open, list], log });
+        await first.loop.run({ ...first.base, task: 'Open the page on my computer.' });
+        const saved = first.ran[1].lastSave;
+        // Stopped while step 2 ran: the log holds step 1's result and nothing of step 2's.
+        const at = log.rows.findIndex((r) => r.step === 'tool_result' && r.call_id === 'c1.1') + 1;
+        const h = harness({ log: log.upTo(at) });
+        const cards = [];
+        await h.loop.run({ ...h.base, task: 'Open the page on my computer.', resume: { state: saved }, askPerson: async (card) => { cards.push(card); return 'It happened, go on'; } });
+        assert.strictEqual(cards.length, 1, 'asked about step 2');
+        assert.match(cards[0].text, /step 2 of a batch/);
+        const confirmed = h.events.find((e) => e.step === 'tool_result' && e.outcome === 'confirmed');
+        assert.deepStrictEqual(confirmed && confirmed.call_id, 'c1.2', 'the person\'s answer is recorded under the step\'s id, so a later restart sees it settled');
+        const capped = recoveryDetail('capped', { state: saved, outcomes: await store.actionOutcomes({ db: log.upTo(at).db }, TASK, saved.acting), resumes: 2, max: 2 });
+        assert.match(capped, /An action had started and its result was never recorded \(computer_browser\)/, capped);
     });
 
     fs.rmSync(dir, { recursive: true, force: true });
