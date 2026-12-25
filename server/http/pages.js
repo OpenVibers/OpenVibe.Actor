@@ -34,6 +34,7 @@ const trace = require('../runtime/trace');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -128,6 +129,23 @@ const toolLabel = (name) => TOOL_LABEL[name] || String(name || 'tool').replace(/
 // The trace fold (stage V2-10): one line per span, at most this many on the page (a phone screen); the API has all.
 const TRACE_ROWS = 12;
 const TRACE_KIND = { model: 'model', tool: 'tool', check: 'check', judge: 'judge', delegate: 'sub-agent' };
+/**
+ * A model call whose reasoning used its whole token limit with no answer (plan 258): what came of raising the limit, in
+ * the words the task's steps use. `empty` and `not_asked` are calls that gave no answer.
+ */
+const ROOM_TEXT = {
+    answered: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, it answered.`,
+    empty: (n) => `No answer: its thinking used the whole limit, and asked again with ${n} tokens it still gave nothing.`,
+    not_asked: () => 'No answer: its thinking used the whole limit, and it was not asked again.',
+    failed: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, that call failed.`,
+};
+const NO_ANSWER = new Set(['empty', 'not_asked']);
+function roomLine(s) {
+    const say = ROOM_TEXT[s.answer_room];
+    if (!say) return '';
+    const n = Number(s.room_tokens) > 0 ? Number(s.room_tokens).toLocaleString('en-US') : 'more';
+    return html`<span class="tr-room${NO_ANSWER.has(s.answer_room) ? ' is-empty' : ''}">${say(n)}</span>`;
+}
 const msText = (n) => {
     const ms = Math.max(0, Number(n) || 0);
     if (ms < 1000) return `${Math.round(ms)} ms`;
@@ -223,11 +241,12 @@ function traceBlock(spans, taskId, id = 'trace') {
     };
     const shown = spans.slice(0, TRACE_ROWS);
     const failed = spans.filter((s) => s.ok === false).length;
+    const empty = spans.filter((s) => NO_ANSWER.has(s.answer_room)).length;
     const nameOf = (s) => (s.kind === 'model' || s.kind === 'check' || s.kind === 'judge' ? modelName(s.name) : toolLabel(s.name));
     return html`<details class="trace" id="${id}">
-<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}</span></summary>
+<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}${empty ? `, ${empty} with no answer` : ''}</span></summary>
 <ol class="trace-list">${shown.map((s) => html`<li class="tr tr-${s.kind} tr-d${depthOf(s)}${s.ok === false ? ' is-bad' : ''}"${s.error_code ? raw(` title="${String(s.error_code).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}"`) : ''}>
-<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}
+<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}${roomLine(s)}
 </li>`)}</ol>
 ${spans.length > shown.length ? html`<p class="trace-more muted">And ${spans.length - shown.length} more call${spans.length - shown.length === 1 ? '' : 's'} in <a href="/api/v1/tasks/${taskId}/trace">the full trace</a>.</p>` : ''}
 <p class="trace-tot"><span>Model ${usd(totals.model_cost_usd)}</span><span>Tools ${usd(totals.tool_cost_usd)}</span><span>Time ${msText(totals.ms)}</span></p>
@@ -827,7 +846,9 @@ ${raw(foldBlock({
         const text = String(Array.isArray(raw) ? raw[0] : raw || '').trim().slice(0, 2000);
         if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
         if (!text) return res.redirect(303, `/tasks/${row.id}#question`);
-        const ok = await engine.answer(row.id, text);
+        // The question the form answers (plan AW-06): a late or repeated post never answers the next one.
+        const asked = req.body && req.body.question;
+        const ok = await engine.answer(row.id, text, { question: String(Array.isArray(asked) ? asked[0] : asked || '').trim().slice(0, 20) });
         return res.redirect(303, `/tasks/${row.id}${ok ? '' : '?answer=gone'}`);
     });
 
@@ -1123,6 +1144,8 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             options: Array.isArray(questionEvent.options) ? questionEvent.options : [],
             // The resume card (stage V2-9): the run was stopped inside an action, not before it started.
             kind: questionEvent.question_kind === 'acting' ? 'acting' : 'question',
+            // Which question this is (plan AW-06): the form names it, so a late post never answers the next one.
+            seq: questionEvent.seq,
         } : null;
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
@@ -1163,7 +1186,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             css: ['css/task.css'],
             noReferrer: true,
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
-<article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
+<article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
 <p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
@@ -1171,6 +1194,7 @@ ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
+${open ? runBar(t, row, { stop: !shared }) : ''}
 ${shared ? html`<p class="muted">${shareButton(row, false)} <span class="small">This run was shared with you. Only its owner can change it.</span></p>` : html`<p>${shareButton(row, true)}</p>`}
 ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
@@ -1207,6 +1231,20 @@ ${deliveries.length ? deliveriesBlock(deliveries) : ''}
         });
     });
 
+    /**
+     * The run header on a phone (plan 247): the state, what it has cost and Stop stay in reach while the person reads
+     * the plan and its evidence. It sits in the page's flow and sticks under the site bar, one line high (task.css);
+     * the content below keeps a scroll margin of its height, so a step or evidence item jumped to lands below it.
+     * Wider screens have the task head and the outcome card's Cancel. Only the task's person gets Stop.
+     */
+    function runBar(t, row, { stop }) {
+        return html`<div class="run-bar" id="run-bar" role="group" aria-label="This run">
+<span class="pill pill-${t.state}" id="run-bar-state">${STATE_TEXT[t.state]}</span>
+<span class="run-bar-cost" id="run-bar-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>
+${stop ? html`<form method="post" action="/tasks/${row.id}/cancel" class="run-bar-stop"><button class="sc-btn" type="submit">Stop</button></form>` : ''}
+</div>`;
+    }
+
     /** The task's webhook deliveries: where, which state, and how it went (the receiver's answer code only). */
     const DELIVERY_TEXT = { pending: 'Waiting to retry', sending: 'Sending', delivered: 'Delivered', failed: 'Not delivered' };
     function deliveriesBlock(rows) {
@@ -1226,10 +1264,10 @@ ${table(['State', 'Endpoint', 'Delivery', 'Attempts'], rows.map((d) => [
         return html`<section class="question-card${acting ? ' question-act' : ''}" id="question" aria-labelledby="h-question">
 <h2 id="h-question">${acting ? 'Actor was stopped mid-action' : 'Before Actor starts, one question'}</h2>
 <p class="q-text">${question.text}</p>
-<form method="post" action="/tasks/${row.id}/answer" class="q-options">
+<form method="post" action="/tasks/${row.id}/answer" class="q-options"><input type="hidden" name="question" value="${question.seq}">
 ${question.options.map((o) => html`<button class="sc-btn q-option" type="submit" name="answer" value="${o}">${o}</button>`)}
 </form>
-${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own">
+${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own"><input type="hidden" name="question" value="${question.seq}">
 <label for="q-own-text">Or answer in your own words</label>
 <div class="q-own-row"><input id="q-own-text" name="answer" type="text" maxlength="2000" required placeholder="Your answer…"><button class="sc-btn" type="submit">Answer</button></div>
 </form>
@@ -1293,7 +1331,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
-            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${again}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
+            // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
+            // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
+            const retry = recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;
         // The acting card above already says what was stopped; this box keeps only what the person can do here.
@@ -1305,8 +1346,9 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     /** What went wrong, for a person; the code stays visible underneath for anyone who needs it. */
     function friendlyError(err) {
         if (!err) return 'It stopped without saying why.';
-        // The resume cap has its own words (stage V2-9): a generic "Actor restarted" would hide why it stopped.
-        if (err.code === 'actor.task.interrupted' && /interrupted twice/.test(String(err.detail || ''))) return err.detail;
+        // A stopped task says why it was not continued (stage V2-9, plan AW-06): no saved step, one that does not open,
+        // the resume cap, or an action whose result was never recorded. Actor writes these words itself (engine.js).
+        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, RECOVERY_MAX);
         // An agent that stopped before answering is named with its reason (engine.js): the check sentence would be untrue.
         if (err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail))) return String(err.detail).slice(0, 600);
         const plain = {
