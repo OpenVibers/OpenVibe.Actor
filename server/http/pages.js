@@ -24,6 +24,7 @@ const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
+const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -1156,6 +1157,11 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
+        // A turn that asked before a coding task is never Done: its pill says where the yes stands, to its owner only; a
+        // reader it was shared with sees that it asked its owner (tasks/approval-follow.js).
+        const asking = await approvalFollow.followOf(s, row, mine ? requesterOf(req) : null);
+        const pill = asking ? approvalFollow.view(asking).pill
+            : handoffs.isUnfinished(t.result) ? { cls: 'unfinished', text: 'Not finished' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1213,7 +1219,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
@@ -1232,7 +1238,7 @@ ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) 
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
 ${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
-${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice }) : ''}
+${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice, live: true }) : ''}
 ${!shared && open ? html`<section class="desk-card" id="desk-card" aria-live="polite"${desk ? '' : raw(' hidden')}>
 <p><strong>Your agent is working on a desk of its own</strong><span id="desk-kind">${desk && desk.kind === 'browser' ? ' (a browser)' : ''}</span>. Watch it live, and take it over whenever you like: while you use it, the agent waits; when you stop, it goes on.</p>
 <a class="sc-btn sc-primary" id="desk-link" href="${desk ? desk.url : linkPages}" rel="noopener" target="_blank">Watch and take over</a>
@@ -1312,9 +1318,15 @@ ${acting ? html`<p class="muted small">Check what happened before choosing. <b>I
         const assumptions = plan ? plan.assumptions : [];
         const ledger = plan && plan.ledger ? plan.ledger : null;
         const progress = plan && plan.progress ? plan.progress : null;
+        // What each step found so far (plan 247), as js/task.js draws it live: marks, since a running task has no
+        // Evidence fold to open yet.
+        const liveFound = (st) => {
+            const ids = opts.live && Array.isArray(st.evidence) ? [...new Set(st.evidence.map(String))].filter((id) => /^E\d{1,3}$/.test(id)) : [];
+            return ids.length ? html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => html`<span class="ev" title="Evidence ${id.slice(1)}">${id.slice(1)}</span>`)}</span>` : '';
+        };
         return html`<section class="plan-card" id="plan-card" aria-labelledby="h-plan"${steps.length ? '' : raw(' hidden')}>
 <h2 id="h-plan">The plan</h2>
-<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span></li>`)}</ol>
+<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span>${liveFound(st)}</li>`)}</ol>
 ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumptions" class="assume-form">
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>

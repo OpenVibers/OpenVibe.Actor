@@ -10,6 +10,7 @@ const { boot, check, done } = require('./helpers/boot');
 const personal = require('../server/agents/personal');
 const { initial } = require('../server/fabric/engine');
 const { repoIn } = require('../server/agents/codes');
+const approvals = require('../server/agents/approvals');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const POST = 'https://openvibe.community/p/post_01';
@@ -93,6 +94,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
         state.triggers.trigger_f = trigger('trigger_f', 'Fix the slow start by deleting the old cache file', 'https://openvibe.community/p/post_08');
         state.triggers.trigger_g = trigger('trigger_g', 'Rewrite the build script', 'https://openvibe.community/p/post_09');
         state.triggers.trigger_h = trigger('trigger_h', 'Rename the main branch', 'https://openvibe.community/p/post_10');
+        state.triggers.trigger_i = trigger('trigger_i', 'Fix the stuck build by deleting the old lock file', 'https://openvibe.community/p/post_11');
         await t.ctx.s.db.query('INSERT INTO actor_work_fabric (agent_id, owner, state) VALUES ($1, $2, $3::jsonb)', [agent.id, owner, JSON.stringify(state)]);
         const held = (seq, ids, links, extra = {}) => ({ id: `obs_${seq}`, seq, at: `2026-12-22T10:0${seq}:00.000Z`, thread: `thread_${ids[0] || 'gone'}`, mode: 'observe', trigger_ids: ids, rule_ids: [],
             gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false,
@@ -108,6 +110,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             held(8, ['trigger_f'], ['https://openvibe.community/p/post_08']),
             held(9, ['trigger_g'], ['https://openvibe.community/p/post_09']),
             { ...held(9, ['trigger_h'], ['https://openvibe.community/p/post_10']), id: 'obs_ten', seq: 10, at: '2026-12-22T10:10:00.000Z' },
+            { ...held(9, ['trigger_i'], ['https://openvibe.community/p/post_11']), id: 'obs_eleven', seq: 11, at: '2026-12-22T10:11:00.000Z' },
         ];
         for (const r of records) {
             await t.ctx.s.db.query(`INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, thread, rule_ids, record, created_at)
@@ -370,6 +373,28 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.strictEqual((await t.ctx.s.db.maybe('SELECT task_id FROM actor_feed_approvals WHERE owner = $1 AND observe_id = $2', [owner, 'obs_8'])).task_id, next);
             assert.ok((await page()).includes(`href="/tasks/${next}"`));
             assert.strictEqual(loopCalls.length, 0, 'no model read the stranger\'s words');
+        });
+
+        // Main's one-yes-one-task rule (approval:<id> as the idempotency key) holds for a Feed task's approval too: two
+        // yeses at once (a double click, the page and the Action Center) start one coding task, it stays a Feed task,
+        // and the request follows that one task.
+        await check('two yeses at once on a Feed task\'s approval start one task, and the request follows it', async () => {
+            const res = await t.get('/me/feed-requests/obs_eleven/approve', { as: ada, form: { repos: 'https://github.com/ada/lock' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const first = await taskOf('obs_eleven');
+            const ask = resultOf(await t.waitFor(first)).approval;
+            assert.ok(ask && ask.id, 'it asked first');
+            const before = codesCalls.length;
+            const outs = await Promise.all([1, 2].map(() => approvals.decide(t.ctx, owner, ask.id, 'approve')));
+            const ids = outs.map((o) => o.task && o.task.id);
+            assert.ok(ids[0] && ids[0] === ids[1], `both yeses answer the same task: ${JSON.stringify(outs.map((o) => o.error || o.task.id))}`);
+            const started = await t.ctx.s.db.many("SELECT id, via FROM tasks WHERE requester = $1 AND agent = 'codes' AND id <> $2 AND created_at >= (SELECT created_at FROM tasks WHERE id = $2)", [owner, first]);
+            assert.deepStrictEqual(started.map((r) => [r.id, r.via]), [[ids[0], 'feed']], 'one coding task, still a Feed task');
+            await t.waitFor(ids[0]);
+            // A deletion is on the always-ask floor, so the approved task may ask again; it never starts twice.
+            assert.ok(codesCalls.length - before <= 1, `at most one start on the machine: ${codesCalls.length - before}`);
+            const runs = await runsOf('obs_eleven');
+            assert.deepStrictEqual(runs.map((r) => r.task_id), [ids[0]], 'the request follows the one task');
         });
 
         // A real Feed post, as the fabric takes it in, reaches the same page: no record is written by hand.
