@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
+
 ## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
 
 - **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
@@ -10,9 +18,9 @@
   Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
   worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
   routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
-- **Migration renumbered** from `0092_actor_routines` to `0098_actor_routines`: main already has a `0092`
-  (`task_model_source`) and a `0097` (`actor_spans_answer_room`), and the migration runner refuses two migrations with
-  one number.
+- **Migration renumbered** from `0092_actor_routines` to `0099_actor_routines`: main already has a `0092`
+  (`task_model_source`), a `0097` (`actor_spans_answer_room`) and a `0098` (`actor_day_usage_counts`), and the migration
+  runner refuses two migrations with one number.
 - **Only the version in use is repaired:** a repair form (or API call) sent after a later version was approved is
   refused (`409`, "look again") instead of making a version out of the replaced one's steps, and a late stop of a
   replaced version offers no repair. A routine named `.` or `..` is refused (its address would lose that segment, so it
@@ -29,7 +37,7 @@
 - **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
   repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
   only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
-  itself. Migration `0098_actor_routines`; the rows go with the person's export and deletion.
+  itself. Migration `0099_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
