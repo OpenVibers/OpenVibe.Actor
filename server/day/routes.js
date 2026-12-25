@@ -68,6 +68,11 @@ function router(ctx) {
     r.get('/teams/:id/members', route(async (owner, req) => ({ items: await day.teams.members(owner, req.params.id) })));
     r.post('/teams/:id/members', route((owner, req) => day.teams.addMember(owner, req.params.id, req.body && req.body.subject).then((items) => ({ items }))));
     r.delete('/teams/:id/members', route((owner, req) => day.teams.removeMember(owner, req.params.id, String((req.query && req.query.subject) || '')).then((items) => ({ items }))));
+    r.get('/receipts', route(async (owner, req) => {
+        const items = await day.receipts(owner, String(req.query.before || ''), req.query.limit);
+        return { items, next_cursor: items.length ? items[items.length - 1].id : null };
+    }));
+    r.get('/scorecard', route((owner, req) => day.scorecard(owner, req.query.days)));
     r.get('/journal', route(async (owner, req) => {
         const items = await day.journalPage(owner, String(req.query.before || ''), req.query.limit);
         return { items, next_cursor: items.length ? items[items.length - 1].id : null };
