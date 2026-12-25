@@ -325,8 +325,9 @@ const READ = { acts: false, description: 'Read only.' };
                     assert.deepEqual([balance.usd, balance.reserved], [0.0625, other ? 0.125 : 0]);
                     try {
                         const next = await api(user, '/do-now', { goal: target });
-                        assert.equal(next.status, 200, next.text);
-                        const active = next.json().active_task;
+                        // With no limit left, "Do it now" says so (409) and starts nothing (review of #899, point 4).
+                        assert.equal(next.status, c.expected ? 200 : 409, next.text);
+                        const active = c.expected ? next.json().active_task : (await day.get(owner)).active_task;
                         if (c.expected) {
                             assert.ok(active && active !== prior, c.name + ': a newly capped run starts');
                             const row = await day.run(active);

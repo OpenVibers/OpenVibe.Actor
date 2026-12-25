@@ -66,6 +66,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
     try {
         const models = t.ctx.models;
         let decided = 0;
+        const decideModels = [];
         // The one model and the grader, stood in on the real models layer (the engines and comparisons hold the same object).
         models.chat = async (a) => {
             if (a.json) return { text: JSON.stringify({ type: 'noul', question: 'Is 17 a prime number?', options: [], input: '17' }), cost_usd: 0 };
@@ -74,6 +75,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         };
         models.decide = async (body) => {
             decided += 1;
+            decideModels.push(body.model);
             if (body.kind === 'grading') {
                 const answers = {};
                 for (const k of Object.keys(body.questions)) answers[k] = { type: 'score', score: /Answer A:\nMaybe/.test(body.input) && k === 'a0' ? 1.1 : k === 'a0' ? 3.6 : k === 'a1' ? 1.2 : 3.3, probabilities: {}, confidence: 0.8 };
@@ -112,7 +114,11 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
                 return typeof row.engine === 'string' ? JSON.parse(row.engine) : row.engine;
             };
             assert.deepStrictEqual(await turn({ text: 'And 19?' }), { kind: 'model', model: 'openai/gpt-5.2' }, 'kept from the turn before');
-            assert.deepStrictEqual(await turn({ text: 'Is 21 prime?', engine: 'decisions' }), { kind: 'decisions' }, 'swapped mid-conversation');
+            // PR #891: a change of the way alone keeps the model the conversation runs on (docs/agent-runs.md), so the
+            // Decisions API is asked with it rather than its own Auto.
+            const before = decideModels.length;
+            assert.deepStrictEqual(await turn({ text: 'Is 21 prime?', engine: 'decisions' }), { kind: 'decisions', model: 'openai/gpt-5.2' }, 'swapped mid-conversation, the model kept');
+            assert.deepStrictEqual(decideModels.slice(before), ['openai/gpt-5.2'], 'the Decisions API ran the kept model');
             assert.strictEqual(await turn({ text: 'Thanks', engine: 'auto' }), null, 'auto gives it back to Actor');
             const bad = await t.get(`/api/v1/runs/${runId}/messages`, { as: ada, headers: SAME, json: { text: 'x', engine: { kind: 'warp' } } });
             assert.strictEqual(bad.status, 422, 'refused in words');
