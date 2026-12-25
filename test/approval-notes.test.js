@@ -219,10 +219,11 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
                 const ask = await approvals.request(t.ctx.s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
                 state.asked = [];
                 const both = await Promise.all([approvals.decide(t.ctx, owner, ask.id, 'approve'), approvals.decide(t.ctx, owner, ask.id, 'approve')]);
-                const started = both.filter((o) => o.task);
-                assert.strictEqual(started.length, 1, JSON.stringify(both));
-                assert.strictEqual(both.find((o) => !o.task).status, 409);
-                await t.waitFor(started[0].task.id);
+                // main's rule (#911): the request's own key gives the second yes the same task back, never a second one.
+                const ids = both.map((o) => o.task && o.task.id);
+                assert.ok(ids[0] && ids[0] === ids[1], JSON.stringify(both));
+                await t.waitFor(ids[0]);
+                assert.strictEqual((await approvals.get(t.ctx.s, owner, ask.id)).result_task_id, ids[0], 'the approval links the one task');
                 const calls = state.asked.filter((a) => a.task === work);
                 assert.strictEqual(calls.length, 1, JSON.stringify(state.asked));
                 assert.ok(calls[0].note && calls[0].note.includes(waitingId), String(calls[0].note));
@@ -248,6 +249,39 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
                 assert.deepStrictEqual(state.asked, [], 'Codes is never told nothing while approvals may wait');
                 assert.strictEqual(row.state, 'failed');
                 assert.match(String(row.error_detail), /could not be read/);
+            } finally {
+                openApprovals.openFor = real;
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('a coding task the boot follows again is followed even when the approvals behind it cannot be read', async () => {
+            // main's rule (#911): Actor restarting is not a Stop; the machine goes on and the boot follows the same Codes
+            // task. Codes already has it under that key, so a failed read of the approvals behind it must not end it.
+            t.config.handoffNotes = true;
+            state.asked = [];
+            const s = t.ctx.s;
+            const owner = `user:${ada.subject}`;
+            const src = await t.waitFor(await create('Bill the client for November'));
+            const work = 'In https://github.com/octocat/Hello-World, fix the footer in the README.';
+            const ask = await approvals.request(s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
+            const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9F1';
+            const at = new Date().toISOString();
+            await s.db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at, agent, level)
+                VALUES ($1, $2, $3, 'balanced', 0, 1, 'running', $4, 'codes', 'full')`, [id, owner, work, at]);
+            await s.db.query("UPDATE actor_approvals SET state = 'approved', decided_at = $2, result_task_id = $3 WHERE id = $1", [ask.id, at, id]);
+            await s.db.query('INSERT INTO task_events (task_id, seq, body) VALUES ($1, 1, $2::jsonb)', [id,
+                JSON.stringify({ kind: 'output', step: 'tool_result', tool: 'codes.task.start', agent: 'codes', text: 'Your machine is working on it: https://openvibe.codes/run/tasks/x', at })]);
+            await s.db.query('UPDATE tasks SET last_seq = 1 WHERE id = $1', [id]);
+            state.asked = [];
+            const real = openApprovals.openFor;
+            openApprovals.openFor = async () => { throw new Error('connection terminated'); };
+            try {
+                const back = await t.ctx.engine.resumeInterrupted();
+                assert.ok(back.resumed.includes(id), JSON.stringify(back));
+                const row = await t.waitFor(id);
+                assert.strictEqual(row.state, 'succeeded', `${row.error_code}: ${row.error_detail}`);
+                assert.deepStrictEqual(state.asked, [{ task: work, note: undefined }], 'followed under the same key, with nothing added');
             } finally {
                 openApprovals.openFor = real;
                 t.config.handoffNotes = false;

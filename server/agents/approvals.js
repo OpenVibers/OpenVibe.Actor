@@ -179,10 +179,13 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    // With hand-off notes on (plan 249), the task is linked to this request in its own insert, before the engine can start
-    // it: the engine reads the asking task's approvals still waiting through that link and tells Codes about them. The
-    // link is claimed once: a second yes sent at the same time (a double click) starts nothing, so no task ever runs
-    // with its link taken by another.
+    // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
+    // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
+    // the person's machine, and the task the approval links is the only one that runs.
+    // With hand-off notes on (plan 249), the task is also linked to this request in its own insert, before the engine can
+    // start it: the engine reads the asking task's approvals still waiting through that link and tells Codes about them.
+    // A yes that finds the task by its key inserts nothing and links nothing again; one whose request was answered
+    // another way meanwhile (declined, or linked to another task) starts nothing.
     const TAKEN = 'actor.approval.taken';
     const linkFirst = config.handoffNotes === true && row.task_id
         ? async (task) => {
@@ -192,7 +195,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
         : null;
     let out;
     try {
-        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), ...(linkFirst ? { afterInsert: linkFirst } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), ...(linkFirst ? { afterInsert: linkFirst } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
     } catch (err) {
         if (!err || err.code !== TAKEN) throw err;
         const now = await get(s, owner, id);
