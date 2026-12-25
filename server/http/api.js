@@ -52,6 +52,7 @@ const items = require('../actions/items');
 const timeline = require('../agents/timeline');
 const assignments = require('../agents/assignments');
 const modelPrefs = require('../runtime/model-prefs');
+const { recoveryUnsure } = require('../runtime/checkpoint-state');
 const driving = require('../agents/driving');
 const stills = require('../tasks/stills');
 const replay = require('../tasks/replay');
@@ -1327,6 +1328,11 @@ function createApi(ctx) {
         const row = await load(req, res, { delegated });
         if (!row) return;
         if (!['failed', 'cancelled', 'succeeded'].includes(row.state)) return problem(req, res, 409, 'actor.task.not_retryable', 'This task has not stopped.');
+        // A task that stopped after an action that may or may not have happened (plan AW-06) is asked again only once the
+        // person says they checked it, as the task page and Chat ask: a second payment or message is never one POST away.
+        if (row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail }) && !(req.body && req.body.checked === true)) {
+            return problem(req, res, 409, 'actor.task.check_first', 'This task stopped after an action that may or may not have happened. Check what it did on the task, then retry with "checked": true.');
+        }
         const mode = req.body && req.body.mode || row.mode || 'balanced';
         if (!['cheapest', 'balanced', 'best', 'fastest', 'private'].includes(mode)) return problem(req, res, 422, 'actor.task.mode', 'Choose a task mode.');
         const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode }, personToken: watchToken(req) });

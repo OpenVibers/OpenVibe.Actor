@@ -213,6 +213,8 @@ async function resume(t, registry, models) {
                 const evidence = (result && result.evidence) || [];
                 assert.ok(evidence.some((e) => e.tool === 'robot_steps' && /person said it happened/.test(String(e.text))), 'the person-confirmed result is evidence');
                 assert.ok((await store.eventsAfter(t.ctx.s, id, 0)).some((e) => e.step === 'tool_result' && /person said it happened/.test(String(e.text))));
+                // The settled result carries its call id: a restart before the next checkpoint knows it was cleared (plan AW-06).
+                assert.strictEqual(((await store.actionOutcomes(t.ctx.s, id, ['r1'])).get('r1') || {}).outcome, 'confirmed', 'the person-confirmed result is recorded against its call');
             } finally { await stopProcess(built); }
         });
 

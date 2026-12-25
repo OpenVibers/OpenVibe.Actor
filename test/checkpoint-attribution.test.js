@@ -271,6 +271,17 @@ const waitFor = async (fn, ms = 5000) => {
         const both = (await store.eventsDetailed(s, id, 0, { childSteps: true, observations: true }))[0];
         assert.deepStrictEqual([both.call_id, both.sub_steps, both.full_output, both.trajectory], ['d1', steps, 'the whole report', { role: 'draft' }]);
     });
+
+    await ok('a result keeps boot recovery\'s outcome and the ATIF detail together, neither on the public event', async () => {
+        const s = createStore(d.db, { now: () => Date.now() });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: 'user:usr_01JAB2C3D4E5F6G7H8J9K0MNPT', task: 'x', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const saved = await store.appendEvent(s, id, { at: s.iso(), kind: 'output', step: 'tool_result', tool: 'send_note', text: 'not sent', is_error: true, call_id: 'r1', outcome: 'refused', full_output: 'not sent: declined', trajectory: { role: 'draft' } });
+        assert.deepStrictEqual([saved.outcome, saved.full_output, saved.trajectory], [undefined, undefined, undefined], 'none of it is on the public event');
+        assert.deepStrictEqual([...(await store.actionOutcomes(s, id, ['r1'])).entries()], [['r1', { outcome: 'refused', text: 'not sent' }]], 'boot recovery reads the outcome');
+        const atif = (await store.eventsDetailed(s, id, 0, { observations: true }))[0];
+        assert.deepStrictEqual([atif.call_id, atif.full_output, atif.trajectory], ['r1', 'not sent: declined', { role: 'draft' }], 'the ATIF export reads its detail');
+    });
     await d.close();
 
     process.stdout.write(failures.length ? `\n${failures.length} failed\n` : '\nall passed\n');
