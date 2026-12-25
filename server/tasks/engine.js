@@ -115,6 +115,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // The waits (plan A2): the notice and the event of a wait that ended, waiting for the run it
     // resumes. One per task: the task is queued again and the payload is taken when it starts.
     const wakes = new Map();
+    // Approved coding tasks the boot follows again on the person's machine (resumeInterrupted), until each runs.
+    const refollows = new Set();
+    // How many times the boot resumes (or follows again) one task; a coding task past it keeps its Codes link instead.
+    const maxResumes = () => (config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2);
     let waits = waitsArg;
     // Triggers are created after the engine (they need it to run now); the app sets them once.
     let triggers = triggersArg;
@@ -566,7 +570,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // A resumed task keeps what it already spent; a fork has its own budget from zero (the parent's spend is not its).
         const budget = Number(row.budget_task);
         let spent = resume && resume.state ? Math.max(Number(row.cost_usd) || 0, Number(resume.state.spent) || 0) : (Number(row.cost_usd) || 0);
-        const unrecoverable = (Number(row.resumes) > 0 && !resume) || (row.fork_of_step != null && !resume && !fork);
+        // A coding task the boot follows again has no checkpoint to read: the same Codes task key is its resume.
+        const refollow = refollows.delete(id);
+        const unrecoverable = (Number(row.resumes) > 0 && !resume && !refollow) || (row.fork_of_step != null && !resume && !fork);
+        // Following it again: the repository the first run sent to Codes (a private one it made has a name that exists).
+        let sentRepo = null;
         const meter = async (usd) => {
             const v = Number(usd) || 0;
             if (!v) return;
@@ -818,6 +826,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const why = recoveryDetail(await checkpointGap(row));
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
             }
+            if (refollow) {
+                const sent = await s.db.maybe(`SELECT body->>'input' AS repo FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
+                    AND body->>'step' = 'tool_call' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' ORDER BY seq DESC LIMIT 1`, [id]);
+                sentRepo = (sent && sent.repo) || null;
+            }
             // A task with no budget spends nothing: not even a classification call. A resumed task whose saved step is
             // already an answer is still delivered (it owes nothing more).
             // A task pinned to Codes (an approved coding task, tasks/create.js ownMachine) runs on the person's machine and
@@ -913,7 +926,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const standaloneRun = !resume && !fork && ['model', 'decisions', 'a2a'].includes(chosenEngine?.kind);
             const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || chosenEngine?.kind === 'harness'));
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
-            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun
+            const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun && !refollow
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
                 && !(ownWork && budget <= 1e-9) && !explicitModel;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
@@ -1213,7 +1226,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         if (!brain || !brain.progressLedger || !out.plan) return;
                         const progress = brain.progressLedger.finish({ done: false, stopped });
                         brain.progress = progress;
-                        await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: loop.planText(out.plan, { ledger: brain.ledger, progress }) });
+                        await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: loop.planText(out.plan, { ledger: brain.ledger, progress }, { evidence: true }) });
                     };
                     // A live claim with no evidence never reaches the person: the loop gets one turn to fetch it or
                     // drop it, then the check runs again (at most config.loop.checkReflections passes by another family).
@@ -1385,7 +1398,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
                     out = await adapters.run[agentId]({ task: row.task, requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
-                        ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}) });
+                        ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}),
+                        ...(agentId === 'codes' && sentRepo ? { repo: sentRepo } : {}) });
                 } catch (err) {
                     if (signal.aborted) throw err;
                     // Codes may have the task (its start was never confirmed): keep it open and linked, never try another agent.
@@ -1564,25 +1578,46 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * Returns { resumed, failed, requeued } for the boot log.
      */
     async function resumeInterrupted() {
-        const rows = await store.openTasks(s);
+        const all = await store.openTasks(s);
+        const max = maxResumes();
+        const resumed = [];
+        const failed = [];
+        const rows = [];
+        for (const row of all) {
+            if (!(await codesStarted(row))) { rows.push(row); continue; }
+            // Queued: an earlier boot queued the follow and Actor stopped before it ran. It was not interrupted again
+            // (nothing ran), so it neither counts as a resume nor meets the cap: Codes still has the task.
+            const resumes = Number(row.resumes) || 0;
+            const waited = row.state === 'queued';
+            if (!waited && resumes >= max) { failed.push({ id: row.id, detail: recoveryDetail('capped', { resumes, max }) }); continue; }
+            await store.updateTask(s, row.id, { state: 'queued', resumes: waited ? resumes : resumes + 1, finished_at: null });
+            await emit(row.id, { kind: 'state', state: 'queued' });
+            await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text: 'Actor restarted. Your machine went on with the coding task, and Actor follows the same task again.' });
+            refollows.add(row.id);
+            resumed.push(row.id);
+            submit(row.id);
+        }
         if (!checkpoints || !checkpoints.enabled) {
             // A run that had handed work to the person's machine keeps its Codes link (the restart is not a Stop).
-            const linked = await keepHandedOff(rows.map((row) => row.id));
+            const linked = await keepHandedOff([...failed.map((f) => f.id), ...rows.map((row) => row.id)]);
             // A fork keeps its own words (plan AW-06), and any task that had started says it saved no step: either may
             // have acted, so its retry asks for a check. A task only ever queued keeps the old words: nothing of it ran.
-            const failed = [];
-            for (const row of rows.filter((r) => !linked.includes(r.id) && (r.fork_of_step != null || forkStarted(r)))) {
-                failed.push(...await failInterrupted({ ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
+            // A coding task followed again above is not among the rows, so it is neither linked nor failed here; one past
+            // the cap is linked like any other run that had handed work to the machine (a restart is not a Stop).
+            const lost = [];
+            for (const f of failed) {
+                if (linked.includes(f.id)) continue;
+                lost.push(...await failInterrupted({ ids: [f.id], detail: f.detail }));
             }
-            failed.push(...await failInterrupted());
-            for (const id of failed) await interrupted(id);
+            for (const row of rows.filter((r) => !linked.includes(r.id) && (r.fork_of_step != null || forkStarted(r)))) {
+                lost.push(...await failInterrupted({ ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
+            }
+            lost.push(...await failInterrupted({ ids: rows.filter((r) => !linked.includes(r.id)).map((r) => r.id) }));
+            for (const id of lost) await interrupted(id);
             kickReports();
-            return { resumed: [], failed, requeued: [], linked };
+            return { resumed, failed: lost, requeued: [], linked };
         }
-        const max = config.checkpoints && config.checkpoints.maxResumes != null ? config.checkpoints.maxResumes : 2;
-        const resumed = [];
         const requeued = [];
-        const failed = [];
         for (const row of rows) {
             // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
             if (waits && await waits.hasOpenWait(row.id)) continue;
@@ -1645,6 +1680,22 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             kept.push(id);
         }
         return kept;
+    }
+
+    /**
+     * An approved coding task that Codes confirmed (its codes.task.start result is in the task's events) is not lost when
+     * Actor restarts: the person's machine goes on. The boot follows it again with the same task key (the Actor task
+     * id), and Codes answers with the task it already has, so nothing starts twice. A task that never reached Codes is
+     * failed as before: a restart never sends work the machine did not already have.
+     * Only the engine's own Codes run counts (events by 'codes'; queued is a follow an earlier boot queued): the loop's
+     * codes_task is not followed again, so its row ends with its Codes link instead (keepHandedOff).
+     */
+    async function codesStarted(row) {
+        if (row.agent !== 'codes' || !['queued', 'running', 'verifying'].includes(row.state)) return false;
+        if (waits && await waits.hasOpenWait(row.id)) return false;
+        const seen = await s.db.maybe(`SELECT 1 AS ok FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
+            AND body->>'step' = 'tool_result' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' LIMIT 1`, [row.id]);
+        return Boolean(seen);
     }
 
     /**
