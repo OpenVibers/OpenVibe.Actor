@@ -65,6 +65,10 @@ const WINDOW = 'Payroll — owner desk';
         const stored = await t.ctx.s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id=$1', [id]);
         assert.ok(stored.some((e) => e.body.step === 'tool_result' && e.body.tool === 'computer_screen'), 'the look ran in the task');
         assert.ok(!JSON.stringify(stored).includes(art), 'no stored event names the picture');
+        const looked = stored.find((e) => e.body.step === 'tool_result' && e.body.tool === 'computer_screen');
+        assert.equal(looked.ui_detail.outcome, 'done', 'the look\'s detail keeps what became of the call, for boot recovery (AW-06)');
+        assert.ok(!('outcome' in looked.body) && !('watching' in looked.body) && !('watching' in looked.ui_detail), 'outcome stays off the wire; no watching field is stored');
+        assert.ok(!JSON.stringify(stored).includes(WINDOW), 'no stored event names the window');
         assert.ok(!(await t.get('/api/v1/tasks/' + id + '/events', { as: bea })).text.includes(art), 'nor does the stream');
 
         // Shared with anyone who has the link: the page shows no picture of the owner's desk, and its file is refused.

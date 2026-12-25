@@ -51,6 +51,7 @@ const DETAIL = '/home/me/hr/private.xlsx';
         assert.ok(result, 'the result is a step');
         assert.deepStrictEqual(result[WATCHING], { surface: 'file', label: LABEL, detail: DETAIL }, 'the journal gets the name through the run');
         assert.strictEqual(result.watching, undefined, 'no plain field on the event');
+        assert.strictEqual(result.outcome, 'done', 'a named result still says what became of the call, for boot recovery (AW-06)');
         assert.ok(!JSON.stringify(events).includes(LABEL), 'no stored, streamed or shared event carries the label');
         assert.ok(!JSON.stringify(chats).includes(LABEL), 'nor the result the model reads');
     });
