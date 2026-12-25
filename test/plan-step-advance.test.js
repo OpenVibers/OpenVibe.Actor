@@ -19,7 +19,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 
 const PLAN = { assumptions: [], steps: [{ goal: 'Find the prices' }, { goal: 'Compare them' }, { goal: 'Check the dates' }, { goal: 'Write the answer' }] };
 
-function make(smart, run = null, { checkpoints = null } = {}) {
+function make(smart, run = null, { checkpoints = null, store = null, offered = ['lookup', 'search', 'book'] } = {}) {
     let n = 0;
     const models = {
         resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
@@ -34,13 +34,13 @@ function make(smart, run = null, { checkpoints = null } = {}) {
     const acts = { book: { name: 'book', scope: 'person', acts: true } };
     const registry = {
         get: (name) => acts[name] || null,
-        definitions: () => ['lookup', 'search', 'book'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
+        definitions: () => offered.map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
         // As the real registry: a loop tool (work_list) is not one of its tools, so running it there is an error.
         run: run || (async (name, input) => (name === 'work_list' ? { text: JSON.stringify({ error: `unknown tool ${name}` }), data: null, sources: [], isError: true }
             : { text: JSON.stringify({ name, input }), data: { name, input }, sources: [{ url: `https://example.org/${input.q}`, title: name }] })),
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' });
-    const loop = createLoop({ config: cfg, models, registry, checkpoints, log: { warn() {}, log() {} } });
+    const loop = createLoop({ config: cfg, models, registry, checkpoints, store, log: { warn() {}, log() {} } });
     const events = [];
     const args = {
         task: 'Compare the train prices from Lisbon to Porto for next week, check the dates and tell me the cheapest day',
@@ -271,6 +271,32 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         assert.match(res.text, /already called twice/);
         const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
         assert.deepStrictEqual(plans[0], ['✓', '✓', 'Now', '·'], `a refused repeat and a failed action moved a step: ${JSON.stringify(plans)}`);
+        await m.loop.close(out.state);
+    });
+
+    await ok('an action the task\'s record settled before the restart is not refused when its tool is no longer offered', async () => {
+        // Main's resume (plan AW-06) settles an action from the task's own event log: its result was written before the
+        // restart, so it happened and the person is not asked. If its tool has been taken off since, the resume's check
+        // of the tools offered now must not answer it "not offered": that would say a finished action did not happen.
+        const cp = await stoppedMidAction();
+        cp.acting = cp.acting.map((a) => ({ ...a, after_seq: 1 }));
+        const store = { db: {
+            value: async () => 1,
+            many: async () => [{ seq: 2, step: 'tool_result', call_id: 'c1', outcome: 'done', is_error: null, text: 'Booked the 08:00 train' }],
+        } };
+        const ran = [];
+        let asked = 0;
+        const m = make([{ text: 'Booked.' }], async (name) => { ran.push(name); return { text: 'ok', sources: [] }; }, { store, offered: ['lookup', 'search'] });
+        const out = await m.loop.run({ ...m.args, resume: { state: cp }, askPerson: async () => { asked += 1; return 'Run it again'; } });
+        assert.strictEqual(asked, 0, 'the person is not asked about an action the record settled');
+        assert.deepStrictEqual(ran, [], `the settled action ran again: ${JSON.stringify(ran)}`);
+        const res = m.events.find((e) => e.step === 'tool_result' && e.call_id === 'c1');
+        assert.ok(res, 'the action is answered');
+        assert.ok(!res.is_error, `the finished action was refused: ${res.text}`);
+        assert.strictEqual(res.outcome, 'confirmed');
+        assert.match(res.text, /finished before the restart/);
+        const plans = m.events.filter((e) => e.step === 'plan').map((e) => marks(e.text)).filter((x) => x.length === 4);
+        assert.deepStrictEqual(plans[0], ['✓', 'Now', '·', '·'], `the settled action is step 1's progress: ${JSON.stringify(plans)}`);
         await m.loop.close(out.state);
     });
 
