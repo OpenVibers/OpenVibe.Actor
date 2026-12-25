@@ -14,6 +14,8 @@ const { createStore } = require('../server/db');
 const { createWaits } = require('../server/waits');
 const { TABLES } = require('../server/identity/account-data');
 const sdkWaits = require('../server/waits/sdk');
+const approvals = require('../server/agents/approvals');
+const device = require('../server/runtime/tools/_device');
 
 const A = 'user:usr_01JZ0000000000000000000AAA';
 const quiet = { warn() {}, log() {}, error() {} };
@@ -24,7 +26,7 @@ const quiet = { warn() {}, log() {}, error() {} };
     const s = createStore(d.db, { now: () => clock });
     const calls = [];
     const engine = {
-        resumeWithEvent: async (taskId, p) => { calls.push({ taskId, how: 'event', notice: p.notice }); },
+        resumeWithEvent: async (taskId, p) => { calls.push({ taskId, how: 'event', notice: p.notice, event: p.event }); },
         resumeWithNotice: async (taskId, notice) => { calls.push({ taskId, how: 'notice', notice }); },
         failTask: async (taskId, code) => { calls.push({ taskId, how: 'fail', code }); },
         notifyWaitTimeout: async (w) => { calls.push({ taskId: w.task_id, how: 'told' }); },
@@ -162,6 +164,75 @@ const quiet = { warn() {}, log() {}, error() {} };
         await assert.rejects(on.create({ taskId: 'tsk_01JZ00000000000000000NOTASK', requester: A, source: 'time', seconds: 600 }));
         const open = await s.db.many("SELECT * FROM actor_sdk_waits WHERE ref = 'tsk_01JZ00000000000000000NOTASK' AND status = 'waiting'");
         assert.strictEqual(open.length, 0);
+    });
+
+    await ok('on: a device answer wakes the SDK wait once, resumes only its run with the answer as data; a second answer is refused', async () => {
+        const taskId = await mkTask();
+        const run = { store: s, waits: on, config: { baseUrl: 'https://openvibe.actor' }, requester: A, agentId: s.newId('agt'), taskId };
+        const asked = await device.ask(run, 'device.location', { why: 'Find nearby help' });
+        const waitId = asked.park.wait_id;
+        assert.ok(await held(waitId), 'the SDK holds the device wait');
+        await on.setRemaining(waitId, 60_000);
+        const row = await approvals.get(s, A, asked.data.approval_id);
+        const loc = { lat: 37.77, lng: -122.42, accuracy_m: 250, precise: false };
+        // The same answer twice at once (a double tap): one is taken, the task resumes once.
+        const [a, b] = await Promise.all([
+            approvals.answer({ s, waits: on }, A, row.id, { decision: 'answer', location: loc }),
+            approvals.answer({ s, waits: make(true) }, A, row.id, { decision: 'answer', location: loc }),
+        ]);
+        assert.strictEqual([a, b].filter((r) => r.row).length, 1);
+        assert.strictEqual((await held(waitId)).status, 'woken');
+        assert.strictEqual(JSON.parse(JSON.stringify((await held(waitId)).woken_by)).by, 'person');
+        assert.strictEqual((await actor(waitId)).status, 'woken');
+        const got = callsFor(taskId);
+        assert.deepStrictEqual(got.map((c) => c.how), ['event']);
+        assert.strictEqual(got[0].event.event_type, 'actor.device.answered');
+        assert.strictEqual(got[0].event.payload.approval_id, row.id);
+        assert.deepStrictEqual(got[0].event.payload.result.location, { lat: 37.77, lng: -122.42, accuracy_m: 1000, precise: false });
+        assert.strictEqual((await approvals.answer({ s, waits: on }, A, row.id, { decision: 'answer', location: loc })).status, 409);
+        assert.strictEqual(callsFor(taskId).length, 1, 'the same approval cannot resume twice');
+    });
+
+    await ok('on: a device answer for another person\'s run, or after the wait ended, wakes nothing', async () => {
+        const taskId = await mkTask();
+        const run = { store: s, waits: on, config: { baseUrl: 'https://openvibe.actor' }, requester: A, agentId: s.newId('agt'), taskId };
+        const asked = await device.ask(run, 'device.camera', { why: 'Show the meter' });
+        await on.setRemaining(asked.park.wait_id, 60_000);
+        const row = await approvals.get(s, A, asked.data.approval_id);
+        assert.strictEqual(await on.wakeDevice({ ...row, owner: 'user:usr_01JZ0000000000000000000BBB' }, { declined: true }), null);
+        assert.strictEqual(await on.wakeDevice({ ...row, task_id: await mkTask() }, { declined: true }), null);
+        assert.strictEqual((await held(asked.park.wait_id)).status, 'waiting');
+        await on.cancel(asked.park.wait_id);
+        assert.strictEqual(await on.wakeDevice(row, { declined: true }), null, 'a stopped wait is not woken by a late answer');
+        assert.deepStrictEqual(callsFor(taskId).map((c) => c.how), ['notice']);
+    });
+
+    await ok('on: a device answer that lands past the deadline ends the wait as the deadline (on_timeout fail), once', async () => {
+        const taskId = await mkTask();
+        const run = { store: s, waits: on, config: { baseUrl: 'https://openvibe.actor' }, requester: A, agentId: s.newId('agt'), taskId };
+        const asked = await device.ask(run, 'device.location', { why: 'Find nearby help' });
+        await on.setRemaining(asked.park.wait_id, 60_000);
+        const row = await approvals.get(s, A, asked.data.approval_id);
+        clock += 6 * 3600_000 + 1000;
+        assert.strictEqual(await on.wakeDevice(row, { declined: true }), null, 'the person did not wake it');
+        assert.strictEqual((await actor(asked.park.wait_id)).status, 'timed_out');
+        await on.runDeadlines();
+        assert.deepStrictEqual(callsFor(taskId).map((c) => c.how), ['fail']);
+    });
+
+    await ok('on_timeout retry tries the step once more when the deadline ends the wait (the switch on and off)', async () => {
+        for (const waits of [on, off]) {
+            const w = await timeWait(waits, 'retry');
+            clock += 601_000;
+            await waits.runDeadlines();
+            assert.strictEqual((await actor(w.id)).status, 'timed_out');
+            assert.strictEqual(Number((await actor(w.id)).retries), 1);
+            const got = callsFor(w.task_id);
+            assert.deepStrictEqual(got.map((c) => c.how), ['notice'], waits === on ? 'on' : 'off');
+            assert.match(got[0].notice, /Try that step again/);
+            await waits.runDeadlines();
+            assert.strictEqual(callsFor(w.task_id).length, 1, 'the retry is one shot');
+        }
     });
 
     await ok('exported and erased with the person; ended rows pruned with their tasks, open ones kept', async () => {

@@ -77,9 +77,12 @@ const failWait = (s, id) => s.db.maybe(
     [id, nowIso(s.now)],
 );
 
-/** One retry of the step that waited (on_timeout: 'retry' has one shot). */
+/**
+ * One retry of the step that waited (on_timeout: 'retry' has one shot). It runs after the deadline ended the wait
+ * (markTimedOut, or the SDK's onEnd), so it counts on the timed-out row: a row still waiting was never timed out.
+ */
 const bumpRetry = (s, id) => s.db.maybe(
-    "UPDATE actor_waits SET retries = retries + 1, updated_at = $2 WHERE id = $1 AND status = 'waiting' RETURNING *",
+    "UPDATE actor_waits SET retries = retries + 1, updated_at = $2 WHERE id = $1 AND status = 'timed_out' RETURNING *",
     [id, nowIso(s.now)],
 );
 

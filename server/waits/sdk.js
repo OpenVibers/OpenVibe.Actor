@@ -3,7 +3,7 @@
 /**
  * Time waits on openvibe-sdk/events createPgWaits (plan 377), behind ACTOR_WAITS_SDK=1 (config.waits.sdk; off).
  *
- * The SDK's row (actor_sdk_waits, migration 0093) decides how a time wait ends, once: Wake now, Stop waiting, or its
+ * The SDK's row (actor_sdk_waits, migration 0097) decides how a time wait ends, once: Wake now, Stop waiting, or its
  * deadline. At or past the deadline only the deadline ends it, whoever asks first. Its continuation (onEnd) keeps the
  * Actor row (actor_waits, same id) in step inside the same transaction, so every reader of actor_waits (the task page,
  * the day, the export) sees the same ending. Event waits stay on the Actor store for now.
