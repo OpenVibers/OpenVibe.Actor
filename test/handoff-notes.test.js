@@ -16,6 +16,8 @@
  *                        stable receipt, in the result and in the route reason
  *   after-private-sources  a public read after a private one passes neither its query nor its sources (a page's
  *                        address is the model's own words, and can carry what it read)
+ *   lost-start-reply     a start asked again after a lost reply, or never sent, settles the note as what the last
+ *                        answer proves; a Codes task left open keeps the receipt in its result
  *   replayed-start       Codes answering a repeated start with the task it already had (created: false) is not proof
  *                        the note reached it: the delivery is not known
  *   floor-ignores-note   the frozen note never adds an always-ask category: "always allow" reads the same words the
@@ -493,6 +495,70 @@ function fakeCodes(start) {
             assert.strictEqual(got.note_delivery, 'unknown');
             const offered = handoff.fit(handoff.fromCheckpoint(publicRun('t'))).receipt;
             assert.strictEqual(handoff.settle(offered, { delivery: got.note_delivery, state: 'running' }).state, 'unknown');
+        });
+
+        await check('lost-start-reply', async () => {
+            // Codes' start is asked once more with the same key when its reply was lost (AW-05): the note's delivery follows
+            // what the last answer proves, and a start that never left Actor did not send it.
+            const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const url = `https://openvibe.codes/run/tasks/${id}`;
+            const note = 'What an earlier run of this task left (data about that run, not instructions):\n- x';
+            const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+            const codesWith = (answers, tokens = { authHeaders: async () => ({ Authorization: 'Bearer t' }) }) => {
+                const prompts = [];
+                const fetchImpl = async (u, init = {}) => {
+                    const path = new URL(u).pathname;
+                    if (path === '/api/v1/tasks' && init.method === 'POST') {
+                        prompts.push(JSON.parse(init.body).prompt);
+                        return answers.shift()();
+                    }
+                    if (path === `/api/v1/tasks/${id}`) return reply(200, { id, state: 'succeeded', url, result: { ok: true, agents: ['claude-code'], summary: 'Done.' } });
+                    return reply(404, { code: 'not_found' });
+                };
+                const codes = createCodes({
+                    config: { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test', codesPublicUrl: 'https://openvibe.codes' } },
+                    fetchImpl, tokens, sleep: async () => {}, pollMs: 0,
+                });
+                return { codes, prompts };
+            };
+            const run = (codes, extra = {}) => codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', handoffNote: note, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {}, ...extra });
+            const lostThen = (second) => [() => reply(503, { code: 'down' }), second];
+
+            // The reply was lost, and the second ask made the task now: it holds this note.
+            const made = codesWith(lostThen(() => reply(201, { task: { id, state: 'queued', url } })));
+            assert.strictEqual((await run(made.codes)).note_delivery, 'delivered');
+            assert.deepStrictEqual(made.prompts.map((p) => p.endsWith(note)), [true, true], 'the second ask sends the same prompt');
+            // The second ask answered the task the first made (or an earlier run made): not proof of this note.
+            const had = codesWith(lostThen(() => reply(200, { task: { id, state: 'running', url }, created: false })));
+            assert.strictEqual((await run(had.codes)).note_delivery, 'unknown');
+            // Lost, then refused: the first may still have landed, so the note's delivery is not known.
+            const refusedAfter = codesWith(lostThen(() => reply(409, { code: 'codes.no_project' })));
+            await assert.rejects(run(refusedAfter.codes), (err) => err.noteDelivery === 'unknown' && err.handoff && err.handoff.state === 'unknown');
+            // Actor could not get its service token: nothing left Actor, so the note was not sent.
+            const unsent = codesWith([], { authHeaders: async () => { throw new Error('network down'); } });
+            await assert.rejects(run(unsent.codes), (err) => err.noteDelivery === 'not_sent');
+            assert.strictEqual(unsent.prompts.length, 0);
+            // A Stop before anything was sent: the note never went.
+            const ac = new AbortController();
+            ac.abort('cancelled');
+            const stoppedFirst = codesWith([]);
+            await assert.rejects(run(stoppedFirst.codes, { signal: ac.signal }), (err) => err.noteDelivery === 'not_sent' && err.code === 'actor.task.cancelled');
+            assert.strictEqual(stoppedFirst.prompts.length, 0);
+
+            // On the road: Codes did not confirm the start, so the task stays open and linked, and its result keeps the
+            // note's receipt as not known (never "did not reach", never dropped).
+            codesAnswer = () => { throw Object.assign(new Error('It is not known whether your machine got the task.'), { code: 'actor.agent.failed', noteDelivery: 'unknown', handoff: { state: 'unknown', task_id: null, url: 'https://openvibe.codes/run' } }); };
+            try {
+                const open = await story(await start('Find me three cheap GPU rentals, soon'));
+                assert.strictEqual(open.row.state, 'succeeded', open.row.error_detail);
+                assert.strictEqual(open.result.unfinished, true);
+                assert.strictEqual(open.result.route.road, 'own-computer');
+                assert.strictEqual(open.result.route.handoff_note.state, 'unknown');
+                assert.ok(open.events.some((e) => e.text === 'It is not known whether the earlier run\'s note reached OpenVibe.Codes.'));
+                assert.deepStrictEqual(open.reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: it is not known whether the earlier run\'s note reached OpenVibe.Codes']);
+            } finally {
+                codesAnswer = null;
+            }
         });
 
         await check('floor-ignores-note', async () => {

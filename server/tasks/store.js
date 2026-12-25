@@ -480,7 +480,7 @@ function toWire(row, { baseUrl }) {
         state: row.state,
         created_at: row.created_at,
         finished_at: row.finished_at || null,
-        result: row.state === 'succeeded' ? parse(row.result) : null,
+        result: row.state === 'succeeded' || (row.state === 'cancelled' && row.result) ? parse(row.result) : null,
         cost: row.cost_usd == null ? null : { usd: Math.round(num(row.cost_usd) * 1e6) / 1e6, free_allowance_used: Math.round(num(row.free_usd || 0) * 1e6) / 1e6 },
         explanation: parse(row.explanation),
         progress: ended ? null : { stream_url: `${baseUrl}/api/v1/tasks/${row.id}/events`, last_seq: Number(row.last_seq || 0), events: ['output', 'state', 'end'] },
