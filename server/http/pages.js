@@ -1189,7 +1189,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             css: ['css/task.css'],
             noReferrer: true,
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
-<article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
+<article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
 <p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
@@ -1197,6 +1197,7 @@ ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
+${open ? runBar(t, row, { stop: !shared }) : ''}
 ${shared ? html`<p class="muted">${shareButton(row, false)} <span class="small">This run was shared with you. Only its owner can change it.</span></p>` : html`<p>${shareButton(row, true)}</p>`}
 ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
@@ -1232,6 +1233,20 @@ ${deliveries.length ? deliveriesBlock(deliveries) : ''}
 </article>`,
         });
     });
+
+    /**
+     * The run header on a phone (plan 247): the state, what it has cost and Stop stay in reach while the person reads
+     * the plan and its evidence. It sits in the page's flow and sticks under the site bar, one line high (task.css);
+     * the content below keeps a scroll margin of its height, so a step or evidence item jumped to lands below it.
+     * Wider screens have the task head and the outcome card's Cancel. Only the task's person gets Stop.
+     */
+    function runBar(t, row, { stop }) {
+        return html`<div class="run-bar" id="run-bar" role="group" aria-label="This run">
+<span class="pill pill-${t.state}" id="run-bar-state">${STATE_TEXT[t.state]}</span>
+<span class="run-bar-cost" id="run-bar-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>
+${stop ? html`<form method="post" action="/tasks/${row.id}/cancel" class="run-bar-stop"><button class="sc-btn" type="submit">Stop</button></form>` : ''}
+</div>`;
+    }
 
     /** The task's webhook deliveries: where, which state, and how it went (the receiver's answer code only). */
     const DELIVERY_TEXT = { pending: 'Waiting to retry', sending: 'Sending', delivered: 'Delivered', failed: 'Not delivered' };

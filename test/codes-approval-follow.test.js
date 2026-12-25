@@ -47,19 +47,18 @@ function fakeCodes() {
 }
 
 (async () => {
-    await check('Actor restarting does not cancel a task the boot follows again; any other restart or cancel still does', async () => {
+    await check('Actor restarting cancels no coding task on the machine; a Stop still does', async () => {
         const config = { networkInternalUrl: 'http://network.test', oauth: { clientId: 'actor', clientSecret: 's' }, taskTimeoutMs: 180_000, services: { codesUrl: 'http://codes.test' } };
         const tokens = { authHeaders: async () => ({ Authorization: 'Bearer svc' }) };
-        // followsOnRestart: only the engine's own Codes run of a task pinned to Codes, under the resume cap, is followed
-        // again at boot. Every other run (the loop's codes_task, a run past the cap) is failed at boot, so its
-        // machine work must stop with it, as before: otherwise the person is told "ask again" while the first one runs.
-        for (const [reason, follows, expected] of [['shutdown', true, 0], ['shutdown', false, 1], ['shutdown', undefined, 1], ['cancelled', true, 1]]) {
+        // A restart is not a Stop (main's rule, #885): the boot follows the engine's own run again, and any other run
+        // (the loop's codes_task, a run past the resume cap) ends with its Codes link, so nothing is cancelled on shutdown.
+        for (const [reason, expected] of [['shutdown', 0], ['cancelled', 1]]) {
             const fake = fakeCodes();
             const ac = new AbortController();
             const codes = createCodes({ config, tokens, fetchImpl: fake.fetchImpl, pollMs: 1, sleep: async () => { ac.abort(reason); } });
-            await assert.rejects(codes.adapter({ task: 'In https://github.com/ada/site fix the bug.', requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_01M4XENCR31NXDJQYDCCW2J9AA', signal: ac.signal, emit: async () => {}, ...(follows === undefined ? {} : { followsOnRestart: follows }) }), /cancelled/);
+            await assert.rejects(codes.adapter({ task: 'In https://github.com/ada/site fix the bug.', requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_01M4XENCR31NXDJQYDCCW2J9AA', signal: ac.signal, emit: async () => {} }), /cancelled/);
             const cancels = fake.calls.filter((c) => c.path.endsWith('/cancel')).length;
-            assert.strictEqual(cancels, expected, `${reason}, followed again: ${follows}`);
+            assert.strictEqual(cancels, expected, reason);
         }
     });
 
@@ -229,12 +228,18 @@ function fakeCodes() {
             assert.deepStrictEqual(startsOf().map((c) => c.body.idempotency_key), [id]);
         });
 
-        await check('a coding step of the loop is not followed at boot: its shutdown stopped it on the machine', async () => {
+        await check('a coding step of the loop is not followed at boot: it ends with its Codes link, never "ask again"', async () => {
             const id = 'tsk_01M4XENCR31NXDJQYDCCW2J9D3';
             await leftOpen(id, { task: 'In https://github.com/ada/site fix the failing bug.', repo: 'https://github.com/ada/site', by: 'openvibe-runtime' });
             const boot = await t.ctx.engine.resumeInterrupted();
-            assert.ok(boot.failed.includes(id), JSON.stringify(boot));
+            assert.ok(!boot.resumed.includes(id) && !boot.failed.includes(id), JSON.stringify(boot));
+            assert.ok(boot.linked.includes(id), JSON.stringify(boot));
             assert.strictEqual(startsOf().length, 0, 'nothing is sent to Codes');
+            const row = await t.ctx.s.db.maybe('SELECT state, result FROM tasks WHERE id = $1', [id]);
+            const result = typeof row.result === 'string' ? JSON.parse(row.result) : row.result;
+            assert.strictEqual(row.state, 'succeeded');
+            assert.strictEqual(result.unfinished, true);
+            assert.strictEqual(result.handoff.url, `https://openvibe.codes/run/tasks/${CODES_TASK}`);
         });
 
         // The task page's pill and the chat's card for one turn, as its owner (or as `as`) sees them.
@@ -365,9 +370,9 @@ function fakeCodes() {
         });
 
         // Last: it stops this engine.
-        await check('shutdown: a task the boot follows keeps running on the machine; one past the resume cap is stopped there', async () => {
-            // Before, every shutdown left the machine working, but the boot fails a task past the cap ("interrupted
-            // twice … Ask again"): the person asked again while the first coding task still ran on their machine.
+        await check('shutdown: both keep running on the machine; the boot follows one, and one past the resume cap keeps its link', async () => {
+            // Before, the boot failed a task past the cap ("interrupted twice … Ask again") while the first coding task
+            // still ran on the person's machine. A restart is not a Stop: past the cap it ends with its Codes link.
             const db = t.ctx.s.db;
             const ids = { kept: 'tsk_01M4XENCR31NXDJQYDCCW2J9E1', capped: 'tsk_01M4XENCR31NXDJQYDCCW2J9E2' };
             const codesId = { [ids.kept]: 'tsk_01M4XENCR31NXDJQYDCCW2J9F1', [ids.capped]: 'tsk_01M4XENCR31NXDJQYDCCW2J9F2' };
@@ -399,13 +404,16 @@ function fakeCodes() {
             await t.ctx.engine.stop();
             await Promise.all(ended);
             const cancelled = calls.filter((c) => c.path.endsWith('/cancel')).map((c) => c.path);
-            assert.deepStrictEqual(cancelled, [`/api/v1/tasks/${codesId[ids.capped]}/cancel`], 'only the task the boot will not follow is stopped on the machine');
+            assert.deepStrictEqual(cancelled, [], 'a restart stops nothing on the machine');
             const boot = await t.ctx.engine.resumeInterrupted();
             assert.ok(boot.resumed.includes(ids.kept), JSON.stringify(boot));
-            assert.ok(boot.failed.includes(ids.capped), JSON.stringify(boot));
-            // Past the cap it says so in the boot's own words for a capped task (plan AW-06 recoveryDetail('capped')).
-            const capped = await t.ctx.s.db.maybe('SELECT error_detail FROM tasks WHERE id = $1', [ids.capped]);
-            assert.match(String(capped.error_detail), /resumes a task at most twice/, capped.error_detail);
+            assert.ok(boot.linked.includes(ids.capped) && !boot.failed.includes(ids.capped), JSON.stringify(boot));
+            // Past the cap it is not followed again: it ends not finished, with the Codes task it still has.
+            const capped = await t.ctx.s.db.maybe('SELECT state, result FROM tasks WHERE id = $1', [ids.capped]);
+            const result = typeof capped.result === 'string' ? JSON.parse(capped.result) : capped.result;
+            assert.strictEqual(capped.state, 'succeeded');
+            assert.strictEqual(result.unfinished, true);
+            assert.strictEqual(result.handoff.task_id, codesId[ids.capped]);
         });
     } finally { await t.close(); }
     done();
