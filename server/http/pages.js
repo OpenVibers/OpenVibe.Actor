@@ -31,9 +31,19 @@ const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
+const { MAX_EDITED_STEPS } = require('../runtime/loop');
+
+/** What a step edit did (plan 247), said in the steps form after the form's own POST. */
+const STEPS_NOTICE = {
+    done: { text: 'Your steps are in the plan: the agent works through them from its next step.', tone: 'ok' },
+    queued: { text: 'Your steps are waiting for the agent to finish getting ready; the plan shows them once it takes them. If the task restarts before then, send them again.', tone: 'info' },
+    empty: { text: 'Those steps could not be changed: write at least one step.', tone: 'warn' },
+    gone: { text: 'Those steps could not be changed: the task is no longer working through its plan.', tone: 'warn' },
+};
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -842,7 +852,9 @@ ${raw(foldBlock({
         const text = String(Array.isArray(raw) ? raw[0] : raw || '').trim().slice(0, 2000);
         if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
         if (!text) return res.redirect(303, `/tasks/${row.id}#question`);
-        const ok = await engine.answer(row.id, text);
+        // The question the form answers (plan AW-06): a late or repeated post never answers the next one.
+        const asked = req.body && req.body.question;
+        const ok = await engine.answer(row.id, text, { question: String(Array.isArray(asked) ? asked[0] : asked || '').trim().slice(0, 20) });
         return res.redirect(303, `/tasks/${row.id}${ok ? '' : '?answer=gone'}`);
     });
 
@@ -856,6 +868,22 @@ ${raw(foldBlock({
         const text = String((req.body && req.body.assumptions) || '').slice(0, 2000);
         const out = await engine.assume(row.id, text);
         return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?assume=gone'}#plan-card`);
+    });
+
+    // The plan's steps still to do are the person's too (plan 247): done steps stay; the run hears the new list.
+    r.post('/tasks/:id/steps', require('express').urlencoded({ extended: false, limit: '32kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A step edit must come from openvibe.actor itself.');
+        const row = await store.getTask(s, req.params.id);
+        if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        if (!OPEN_STATES.includes(row.state)) return res.redirect(303, `/tasks/${row.id}`);
+        const raw = req.body && req.body.steps;
+        const text = String(Array.isArray(raw) ? raw[0] : raw || '').slice(0, 2000);
+        const out = await engine.editSteps(row.id, text);
+        // Back to the steps form, open, with what happened in it: taken, waiting for the run, or refused and why.
+        const said = out && out.ok ? (out.queued ? 'queued' : 'done') : (out && out.reason === 'no steps were given' ? 'empty' : 'gone');
+        return res.redirect(303, `/tasks/${row.id}?steps=${said}#steps-edit`);
     });
 
     /** The evidence item and the claim a Challenge would re-check, from a finished task's result. */
@@ -1138,11 +1166,16 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             options: Array.isArray(questionEvent.options) ? questionEvent.options : [],
             // The resume card (stage V2-9): the run was stopped inside an action, not before it started.
             kind: questionEvent.question_kind === 'acting' ? 'acting' : 'question',
+            // Which question this is (plan AW-06): the form names it, so a late post never answers the next one.
+            seq: questionEvent.seq,
         } : null;
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
         const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
+        // A step edit's outcome (plan 247), said inside the open steps form the person sent it from.
+        const stepsNotice = !shared && Object.prototype.hasOwnProperty.call(STEPS_NOTICE, req.query.steps) ? STEPS_NOTICE[req.query.steps] : null;
+        const stepsEditable = !shared && (live || (waiting && !(question && question.kind === 'acting')));
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
         const kind = cls ? CLASS_TEXT[cls[1]] || cls[1] : null;
         const desk = !shared && open ? store.deskFrom(events) : null;
@@ -1178,7 +1211,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             css: ['css/task.css'],
             noReferrer: true,
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
-<article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
+<article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
 <p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
@@ -1186,6 +1219,7 @@ ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
+${open ? runBar(t, row, { stop: !shared }) : ''}
 ${shared ? html`<p class="muted">${shareButton(row, false)} <span class="small">This run was shared with you. Only its owner can change it.</span></p>` : html`<p>${shareButton(row, true)}</p>`}
 ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
@@ -1197,7 +1231,8 @@ ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
-${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}
+${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
+${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice }) : ''}
 ${!shared && open ? html`<section class="desk-card" id="desk-card" aria-live="polite"${desk ? '' : raw(' hidden')}>
 <p><strong>Your agent is working on a desk of its own</strong><span id="desk-kind">${desk && desk.kind === 'browser' ? ' (a browser)' : ''}</span>. Watch it live, and take it over whenever you like: while you use it, the agent waits; when you stop, it goes on.</p>
 <a class="sc-btn sc-primary" id="desk-link" href="${desk ? desk.url : linkPages}" rel="noopener" target="_blank">Watch and take over</a>
@@ -1222,6 +1257,20 @@ ${deliveries.length ? deliveriesBlock(deliveries) : ''}
         });
     });
 
+    /**
+     * The run header on a phone (plan 247): the state, what it has cost and Stop stay in reach while the person reads
+     * the plan and its evidence. It sits in the page's flow and sticks under the site bar, one line high (task.css);
+     * the content below keeps a scroll margin of its height, so a step or evidence item jumped to lands below it.
+     * Wider screens have the task head and the outcome card's Cancel. Only the task's person gets Stop.
+     */
+    function runBar(t, row, { stop }) {
+        return html`<div class="run-bar" id="run-bar" role="group" aria-label="This run">
+<span class="pill pill-${t.state}" id="run-bar-state">${STATE_TEXT[t.state]}</span>
+<span class="run-bar-cost" id="run-bar-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>
+${stop ? html`<form method="post" action="/tasks/${row.id}/cancel" class="run-bar-stop"><button class="sc-btn" type="submit">Stop</button></form>` : ''}
+</div>`;
+    }
+
     /** The task's webhook deliveries: where, which state, and how it went (the receiver's answer code only). */
     const DELIVERY_TEXT = { pending: 'Waiting to retry', sending: 'Sending', delivered: 'Delivered', failed: 'Not delivered' };
     function deliveriesBlock(rows) {
@@ -1241,10 +1290,10 @@ ${table(['State', 'Endpoint', 'Delivery', 'Attempts'], rows.map((d) => [
         return html`<section class="question-card${acting ? ' question-act' : ''}" id="question" aria-labelledby="h-question">
 <h2 id="h-question">${acting ? 'Actor was stopped mid-action' : 'Before Actor starts, one question'}</h2>
 <p class="q-text">${question.text}</p>
-<form method="post" action="/tasks/${row.id}/answer" class="q-options">
+<form method="post" action="/tasks/${row.id}/answer" class="q-options"><input type="hidden" name="question" value="${question.seq}">
 ${question.options.map((o) => html`<button class="sc-btn q-option" type="submit" name="answer" value="${o}">${o}</button>`)}
 </form>
-${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own">
+${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own"><input type="hidden" name="question" value="${question.seq}">
 <label for="q-own-text">Or answer in your own words</label>
 <div class="q-own-row"><input id="q-own-text" name="answer" type="text" maxlength="2000" required placeholder="Your answer…"><button class="sc-btn" type="submit">Answer</button></div>
 </form>
@@ -1270,7 +1319,16 @@ ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumpt
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
 <button class="sc-btn" type="submit">Update assumptions</button>
-</form>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
+</form>
+<details class="steps-edit" id="steps-edit"${opts.stepsNotice ? raw(' open') : ''}>
+<summary>Change the steps</summary>
+${opts.stepsNotice ? notice(opts.stepsNotice.text, opts.stepsNotice.tone) : ''}
+<form method="post" action="/tasks/${opts.taskId}/steps" class="assume-form">
+<label for="steps-text">Steps still to do, one per line (up to ${MAX_EDITED_STEPS}). Done steps stay.</label>
+<textarea id="steps-text" name="steps" rows="4" maxlength="2000">${steps.filter((st) => st.state !== 'done').map((st) => st.goal).join('\n')}</textarea>
+<button class="sc-btn" type="submit">Update steps</button>
+</form>
+</details>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
 <div class="plan-ledger" id="plan-ledger"${ledger || progress ? '' : raw(' hidden')}>
 ${ledger ? html`<p><b>Given:</b> ${ledger.given.length ? ledger.given.join('; ') : 'none'}</p>
 <p><b>To find:</b> ${ledger.lookup.length ? ledger.lookup.join('; ') : 'none'}</p>
@@ -1308,7 +1366,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
-            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${again}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
+            // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
+            // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
+            const retry = recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;
         // The acting card above already says what was stopped; this box keeps only what the person can do here.
@@ -1320,8 +1381,9 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     /** What went wrong, for a person; the code stays visible underneath for anyone who needs it. */
     function friendlyError(err) {
         if (!err) return 'It stopped without saying why.';
-        // The resume cap has its own words (stage V2-9): a generic "Actor restarted" would hide why it stopped.
-        if (err.code === 'actor.task.interrupted' && /interrupted twice/.test(String(err.detail || ''))) return err.detail;
+        // A stopped task says why it was not continued (stage V2-9, plan AW-06): no saved step, one that does not open,
+        // the resume cap, or an action whose result was never recorded. Actor writes these words itself (engine.js).
+        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, RECOVERY_MAX);
         // An agent that stopped before answering is named with its reason (engine.js): the check sentence would be untrue.
         if (err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail))) return String(err.detail).slice(0, 600);
         const plain = {

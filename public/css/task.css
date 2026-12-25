@@ -155,6 +155,11 @@
 .assume-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 54px; max-height: 30vh; padding: 8px 10px; resize: vertical; border-radius: 10px; border: 1px solid var(--border-light, #2c3d5c);
   background: var(--bg-secondary, #101828); color: var(--text-primary, #e6edf7); font: inherit; line-height: 1.45; overflow-wrap: anywhere; }
 .assume-form .sc-btn { justify-self: start; min-height: 38px; }
+/* Change the steps (plan 247): folded under the assumptions; the summary is a full touch target. */
+.steps-edit { margin: .4rem 0 0 32px; }
+.steps-edit > summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-size: .85rem; font-weight: 700; color: var(--accent); }
+.steps-edit .assume-form { margin-left: 0; }
+.steps-edit .assume-form .sc-btn { min-height: 44px; }
 .plan-ledger { margin: .7rem 0 0 32px; padding-top: .55rem; border-top: 1px solid var(--border, #1f2d47); font-size: .8rem; line-height: 1.5; color: var(--text-secondary, #96a7c2); overflow-wrap: anywhere; }
 .plan-ledger p { margin: 0; }
 .plan-ledger p + p { margin-top: .2rem; }
@@ -238,7 +243,7 @@
   .fork-row { padding-left: 0; }
   .fork-row select { width: 100%; }
   .cmp-grid { grid-template-columns: minmax(0, 1fr); }
-  .plan-ledger, .assume-form { margin-left: 0; }
+  .plan-ledger, .assume-form, .steps-edit { margin-left: 0; }
   .q-options .q-option { flex-basis: 100%; }
   .assume-form .sc-btn { width: 100%; }
   .plan-ledger b { display: block; }
@@ -277,3 +282,26 @@
 .rel-what b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .rel-cmp { min-height: 36px; }
 html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="off"] .rel-fold > summary::after { transition: none; }
+/* A retry after an action whose result is unsure waits for the person's check (plan AW-06); only this page draws it. */
+.retry-check { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.retry-check label { display: flex; gap: 10px; flex-basis: 100%; min-height: 44px; }
+
+/* The run header on a phone (plan 247): state, cost and Stop, one line that sticks under the site bar (or at the top
+   while the bar is tucked away). It is in the page's flow, so it covers nothing at rest; a plan step, its evidence or
+   anything else jumped to keeps a scroll margin of the header's height, so it lands below it. Wider screens use the
+   task head and the outcome card. */
+.run-bar { display: none; }
+@media (max-width: 760px) {
+  .task.has-run-bar { --run-top: var(--ovnav-real-h, 52px); --run-bar-h: 56px; }
+  html.ov-nav-hidden .task.has-run-bar { --run-top: 0px; }
+  .run-bar { position: sticky; top: var(--run-top); z-index: 9; display: flex; align-items: center; gap: 10px; box-sizing: border-box; height: var(--run-bar-h); min-width: 0;
+    margin: 0 0 1rem; padding: 6px 6px 6px 12px; border-radius: 14px; border: 1px solid var(--border, #1f2d47); background: var(--bg-card, #131c2e);
+    box-shadow: 0 8px 20px -14px color-mix(in srgb, var(--text-primary, #e6edf7) 30%, transparent); transition: top .32s cubic-bezier(.2, .7, .2, 1); }
+  .run-bar .pill { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-bar-cost { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .88rem; font-variant-numeric: tabular-nums; color: var(--text-secondary, #96a7c2); }
+  .run-bar-stop { flex: none; margin: 0; }
+  .run-bar-stop .sc-btn { min-width: 64px; min-height: 44px; }
+  .task.has-run-bar :is([id], .ps, .ev-item) { scroll-margin-top: calc(var(--run-bar-h) + 16px); }
+  /* Motion Off: the header jumps with the site bar instead of sliding after it. */
+  html[data-ov-motion="off"] .run-bar { transition: none; }
+}

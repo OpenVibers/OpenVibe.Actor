@@ -108,6 +108,45 @@ function models(script) {
         assert.ok(Math.max(...kept) < Math.max(...all));
     });
 
+    await ok('a step edit on a run that is no longer the newest attempt is not written into the checkpoint', async () => {
+        const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+        const script = [{ tools: [call('lookup', { q: 'a' }, 'p1')] }, { tools: [call('lookup', { q: 'b' }, 'p2')] }, { text: 'It is 1 Main St [E1].' }];
+        // The person edits the steps during the second lookup, after the first step's checkpoint was written; in the
+        // raced run a newer attempt of the task was counted just before.
+        const runWith = async (id, bump) => {
+            let lookups = 0;
+            const control = { pending: [] };
+            const edits = [];
+            const registry = {
+                get: (name) => (name === 'lookup' ? { name: 'lookup', scope: 'public' } : null),
+                definitions: () => [{ type: 'function', function: { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } } }],
+                run: async () => {
+                    lookups += 1;
+                    if (lookups === 2) {
+                        if (bump) await store.updateTask(s, id, { resumes: 1 });
+                        edits.push(await control.editSteps('Check the map\nAnswer'));
+                    }
+                    return { text: 'the address is 1 Main St', sources: [] };
+                },
+            };
+            const loop = createLoop({ config, models: models(script), registry, checkpoints: cp, log: { warn() {}, log() {} } });
+            await loop.run({ task: 'Find the address', requester: SELF, taskId: id, mode: 'balanced', emit: async () => {}, meter: async () => {}, budgetLeft: () => 1, attempt: 0, control });
+            const states = [];
+            for (const r of await cp.list(id)) states.push((await cp.at(id, r.step)).state);
+            return { edits, states };
+        };
+        // The newest attempt's edit is in the checkpoint a restart resumes from.
+        const steady = await runWith(await newTask(), false);
+        assert.strictEqual(steady.edits.length, 1);
+        assert.strictEqual(steady.edits[0].ok, true);
+        assert.ok(steady.states.some((st) => Number(st.planEdits) === 1), 'the steady run wrote the edit');
+        // The stale run's edit write is refused like its own steps: the newer attempt's checkpoint is left as it was.
+        const raced = await runWith(await newTask(), true);
+        assert.strictEqual(raced.edits.length, 1);
+        assert.ok(raced.states.length >= 1, 'the step written before the newer attempt is kept');
+        assert.ok(raced.states.every((st) => !Number(st.planEdits) && !st.planNote), 'no checkpoint holds the stale run\'s edit');
+    });
+
     await d.close();
     process.stdout.write(failures.length ? `\n${failures.length} failed\n` : '\nall passed\n');
     process.exit(failures.length ? 1 : 0);

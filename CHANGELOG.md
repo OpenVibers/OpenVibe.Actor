@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
@@ -15,10 +22,10 @@
 
 - **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
   started). Once a newer attempt of the same task has started (a restart, a wait that ended, a person's answer), an
-  older run that is still finishing writes nothing, so it can no longer replace the step the newer attempt resumed
-  from or hide an action it started. The task row is read `FOR SHARE` in the same statement as the write, and the
-  refusal is logged. A caller that names no attempt writes as before. No new setting. Test:
-  `test/checkpoint-stale-attempt.test.js`.
+  older run that is still finishing writes nothing (neither its own step nor a step edit made on it), so it can no
+  longer replace the step the newer attempt resumed from or hide an action it started. The task row is read
+  `FOR SHARE` in the same statement as the write, and the refusal is logged. A caller that names no attempt writes as
+  before. No new setting. Test: `test/checkpoint-stale-attempt.test.js`.
 - **A wait that ends while its run parks:** an event, a "Wake now" or a deadline that ends a wait before its run has saved
   the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
   failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
