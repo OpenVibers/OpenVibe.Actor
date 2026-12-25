@@ -11,6 +11,8 @@ const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { createCodes } = require('../server/agents/codes');
 const handoffs = require('../server/tasks/handoff');
+const crypto = require('crypto');
+const { RECOVERY, recoveryUnsure } = require('../server/runtime/checkpoint-state');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const CODES_TASK = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
@@ -506,10 +508,45 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
                 assert.ok(out.failed.includes(id));
                 const row = await store.getTask(rs.ctx.s, id);
                 assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.task.interrupted']);
+                // Main's boot recovery (plan AW-06): a task that had started may have acted, so it asks for a check.
+                assert.strictEqual(row.error_detail, RECOVERY.absent);
+                assert.ok(recoveryUnsure({ code: row.error_code, detail: row.error_detail }));
             }
         });
     } finally {
         await rs.close();
+    }
+
+    // With saved steps on, the boot gives each task it cannot continue its own reason (plan AW-06); a run whose Codes task
+    // is named keeps that link instead, at no checkpoint and at the resume cap alike.
+    const cp = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_UNIFIED_CODE_RUNS: '0' } });
+    try {
+        const store = require('../server/tasks/store');
+        const person = cp.network.addUser('checkpoint-coder');
+        await check('with saved steps on, a restart keeps a named Codes link; any other started task fails with its reason and asks for a check', async () => {
+            const open = async (fields) => {
+                const id = cp.ctx.s.newId('tsk');
+                await store.insertTask(cp.ctx.s, { id, requester: `user:${person.subject}`, task: 'Fix the README in https://github.com/octocat/Hello-World', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: cp.ctx.s.iso() });
+                await store.updateTask(cp.ctx.s, id, { state: 'running', ...fields });
+                return id;
+            };
+            const sent = (id) => store.appendEvent(cp.ctx.s, id, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: ${PAGE}` });
+            const linked = await open({ resumes: 0 });
+            await sent(linked);
+            const plain = await open({ resumes: 0 });
+            const out = await cp.ctx.engine.resumeInterrupted();
+            assert.ok(out.linked.includes(linked) && !out.failed.includes(linked), 'the linked run is kept, not failed');
+            const kept = await store.getTask(cp.ctx.s, linked);
+            assert.strictEqual(kept.state, 'succeeded', kept.error_detail || kept.error_code);
+            assert.strictEqual(kept.result.unfinished, true);
+            assert.deepStrictEqual(kept.result.handoff, { to: 'codes', state: 'unknown', task_id: CODES_TASK, url: PAGE });
+            assert.ok(out.failed.includes(plain));
+            const lost = await store.getTask(cp.ctx.s, plain);
+            assert.deepStrictEqual([lost.state, lost.error_code, lost.error_detail], ['failed', 'actor.task.interrupted', RECOVERY.absent]);
+            assert.ok(recoveryUnsure({ code: lost.error_code, detail: lost.error_detail }));
+        });
+    } finally {
+        await cp.close();
     }
     done();
 })();
