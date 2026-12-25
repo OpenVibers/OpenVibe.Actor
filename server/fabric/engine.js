@@ -10,6 +10,7 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // Stored-work delivery retries stop here and drop honestly (the same bound vibe-deliver uses):
 // a destination that never takes a reply must not be retried on the doubling schedule forever.
 const MAX_DELIVERY_ATTEMPTS = 8;
+const REPLY_RETRY_MAX_MS = 3600_000;
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 function initial() {
     return { policy: policy(), sources: {}, triggers: {}, threads: {}, tickets: {}, meta: {}, decisions: [], work: [], schedules: {}, accepted: {}, seq: 0,
@@ -27,6 +28,11 @@ class Engine {
         // Rows written before S5 have no observe state; they gain it on their next command.
         this.s.observe ||= []; this.s.observe_seq ||= 0; this.s.lane_changes ||= []; this.s.lane_seq ||= 0;
         this.s.reads ||= []; this.s.read_seq ||= 0;
+        // Replies this command dropped as delivery_failed, for the service's warning after commit. Never stored.
+        this.lost = [];
+    }
+    noteLost(w, lastError) {
+        this.lost.push({ work_id: w.id, kind: w.kind, attempts: w.attempts || 0, last_error: clip(lastError, 160) || 'delivery_failed' });
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
     iso() { return new Date(this.now).toISOString(); }
@@ -550,9 +556,13 @@ class Engine {
                 // the older counting (settled failures only) carry their in-flight attempt uncounted,
                 // so an expired legacy eighth attempt lands on the cap here and drops below instead
                 // of being dispatched a ninth time.
-                if (w.state === 'running') w.attempts = (w.attempts || 0) + 1;
+                const expired = w.state === 'running';
+                if (expired) w.attempts = (w.attempts || 0) + 1;
                 // Already-exhausted work (stored at or past the cap) is dropped here, never dispatched again.
-                if ((w.attempts || 0) >= MAX_DELIVERY_ATTEMPTS) { w.state = 'dropped'; w.reason = 'delivery_failed'; w.finished_at = this.now; delete w.last_error; continue; }
+                if ((w.attempts || 0) >= MAX_DELIVERY_ATTEMPTS) {
+                    this.noteLost(w, expired ? 'the last send did not settle before its lease expired' : w.last_error);
+                    w.state = 'dropped'; w.reason = 'delivery_failed'; w.finished_at = this.now; delete w.last_error; continue;
+                }
                 // Persist the exact capped text before the first external send. The next claim can be on
                 // another process or under different settings; Chat compares body bytes for the same key.
                 if (prepareReply && !w.reply_delivery) w.reply_delivery = { kind: source.kind, text: prepareReply(source.kind, w.payload.text) };
@@ -562,7 +572,7 @@ class Engine {
         }
         return null;
     }
-    settle({ id, claim, ok, permanent_reason, assignment_failure }) {
+    settle({ id, claim, ok, permanent_reason, assignment_failure, error }) {
         const w = this.s.work.find(x => x.id === id);
         assert(w && w.claim === claim, 'Stale work claim');
         if (w.state === 'dropped') return w;
@@ -593,6 +603,7 @@ class Engine {
             // retained for recovery instead: dropping it would strand its Ticket open forever,
             // and permanent launch failures already end the Ticket via a failed report.
             if (w.kind === 'reply' && w.attempts >= MAX_DELIVERY_ATTEMPTS) {
+                this.noteLost(w, error);
                 w.state = 'dropped'; w.reason = 'delivery_failed'; delete w.last_error; w.finished_at = this.now;
             } else {
                 w.state = 'pending'; w.last_error = 'delivery_failed';
@@ -600,7 +611,11 @@ class Engine {
                     const k = this.s.tickets[w.payload.ticket_id];
                     if (k?.state === 'open' && this.assignmentInput(k.id, w) && this.inCurrentRound(this.s.meta[k.id], w)) k.stage = 'person/delivery';
                 }
-                w.due = this.now + Math.min(w.kind === 'reply' ? 300000 : 60000, (w.kind === 'reply' ? 5000 : 2000) * 2 ** Math.min(w.attempts - 1, 20));
+                // A reply waits 5 s, then four times longer each try, up to an hour: the capped tries
+                // span about 2.5 h (vibe-deliver's span), so an outage of Chat or Mail does not drop it.
+                w.due = this.now + (w.kind === 'reply'
+                    ? Math.min(REPLY_RETRY_MAX_MS, 5000 * 4 ** Math.min(w.attempts - 1, 10))
+                    : Math.min(60000, 2000 * 2 ** Math.min(w.attempts - 1, 20)));
             }
         }
         return w;

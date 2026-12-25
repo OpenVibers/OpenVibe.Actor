@@ -60,7 +60,7 @@ async function taskFor(t, user, text = 'What is 2 + 2?', extra = {}) {
             for (const forbidden of ['prompt', 'input', 'output', 'text', 'body', 'content', 'message', 'tool_input', 'tool_output']) {
                 assert.ok(!names.includes(forbidden), `no ${forbidden} column on a span`);
             }
-            assert.deepStrictEqual(names.sort(), ['cost_usd', 'error_code', 'family', 'id', 'kind', 'ms', 'name', 'ok', 'parent_id', 'started_at', 'step', 'task_id', 'tier', 'tokens_in', 'tokens_out'].sort());
+            assert.deepStrictEqual(names.sort(), ['cost_usd', 'error_code', 'family', 'id', 'kind', 'ms', 'name', 'ok', 'parent_id', 'started_at', 'step', 'task_id', 'tier', 'tokens_in', 'tokens_out', 'answer_room', 'room_tokens'].sort());
         });
 
         await check('a sub-agent\'s spans hang under its delegate span', async () => {
