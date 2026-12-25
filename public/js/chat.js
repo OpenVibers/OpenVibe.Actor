@@ -520,6 +520,14 @@
                             list.innerHTML = fresh.innerHTML;
                             sending.forEach(function (r) { list.appendChild(r); });
                         } else if (fresh) turn.querySelector('.ovt-reply').innerHTML = next.querySelector('.ovt-reply').innerHTML;
+                        // The card's own "a sub-agent is at work" mark (plan 126) is the server's of the moment, like its
+                        // work list: kept from the first load, it would have the card read every two seconds after the
+                        // sub-agent ended.
+                        var cardNow = turn.querySelector('[data-ct-run]'), cardFresh = next.querySelector('[data-ct-run]');
+                        if (cardNow && cardFresh) {
+                            if (cardFresh.hasAttribute('data-ct-sub-live')) cardNow.setAttribute('data-ct-sub-live', '');
+                            else cardNow.removeAttribute('data-ct-sub-live');
+                        }
                         // The card's state (Starting → Working → Checking) updates in place too.
                         var stateNow = turn.querySelector('[data-ct-run-state]'), stateFresh = next.querySelector('[data-ct-run-state]');
                         if (stateNow && stateFresh && stateNow.outerHTML !== stateFresh.outerHTML) stateNow.replaceWith(stateFresh);
@@ -662,6 +670,11 @@
             streams.push(src);
             var timer = 0;
             function soon() { if (timer) return; timer = setTimeout(function () { timer = 0; refresh(turn); }, 450); }
+            // A sub-agent at work writes no event until it ends (plan 126): while its rows show, the card is read again.
+            var subPoll = setInterval(function () {
+                if (!turn.isConnected || !turn.hasAttribute('data-open')) { clearInterval(subPoll); return; }
+                if (!document.hidden && turn.querySelector('[data-ct-sub-live]')) soon();
+            }, 2000);
             src.addEventListener('output', function (m) {
                 try {
                     var e = JSON.parse(m.data);
