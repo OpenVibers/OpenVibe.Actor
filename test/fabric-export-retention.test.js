@@ -88,3 +88,74 @@ test('direct and delivered account exports prune 30-day Fabric read copies witho
         assert.deepEqual(await ledger(agent), ['alice_recent']);
     } finally { await fixture.close(); }
 });
+
+test('a Fabric read ledger cut at the export row limit is named in the part truncated list', async () => {
+    const fixture = await createTestDb({ migrations: path.join(__dirname, '..', 'migrations'), service: 'actor',
+        store: process.env.ACTOR_TEST_STORE || 'pglite', max: 2 });
+    try {
+        const { db } = fixture;
+        const owner = 'user:' + alice;
+        const fabric = createFabric({ s: { db, now: () => now, iso: () => iso() }, enabled: true });
+        await db.query("INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, status, created_at, updated_at) VALUES ($1,$2,'Fixture','Keep labels tidy','balanced',1,1,'off','active',$3,$3)", [agent, owner, iso()]);
+        await fabric.command(owner, agent, 'configure', { sources: {} });
+        for (const [i, days] of [[1, 3], [2, 2], [3, 1]]) {
+            await db.query('INSERT INTO actor_fabric_reads (id, agent_id, owner, seq, ticket_id, trigger_ids, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+                ['read_' + i, agent, owner, i, 'tk_' + i, ['label_' + i], iso(days)]);
+        }
+        const { createAccountData } = require('openvibe-sdk/account-data');
+        const exporter = (rowLimit) => createAccountData({ db, service: 'actor', tables: accountData.TABLES, extraExport: accountData.exportExtra, rowLimit, log: { warn() {}, error() {}, info() {} } });
+        const cut = await exporter(2).exportPart(alice);
+        assert.deepEqual(cut.files.find(f => f.name === 'work-fabric-reads.json').content.map(r => r.id), ['read_3', 'read_2'], 'the newest rows, up to the limit');
+        assert.ok(cut.truncated.includes('work-fabric-reads.json'), 'the cut read ledger is named as cut');
+        assert.ok(!cut.truncated.includes('work-fabric.json'), 'one snapshot is complete');
+        assert.ok(!cut.files.some(f => f.name === 'work-fabric-export-limits.json'), 'no side file instead of the marker');
+        const whole = await exporter(3).exportPart(alice);
+        assert.equal(whole.files.find(f => f.name === 'work-fabric-reads.json').content.length, 3);
+        assert.ok(!whole.truncated.includes('work-fabric-reads.json'), 'exactly the limit is complete');
+    } finally { await fixture.close(); }
+});
+
+test('the other cut extra files (spans, checkpoints, file contents) are named in the part truncated list', async () => {
+    const fixture = await createTestDb({ migrations: path.join(__dirname, '..', 'migrations'), service: 'actor',
+        store: process.env.ACTOR_TEST_STORE || 'pglite', max: 2 });
+    try {
+        const { db } = fixture;
+        const { createAccountData } = require('openvibe-sdk/account-data');
+        const exporter = (rowLimit) => createAccountData({ db, service: 'actor', tables: accountData.TABLES, extraExport: accountData.exportExtra, rowLimit, log: { warn() {}, error() {}, info() {} } });
+        const file = (part, name) => part.files.find(f => f.name === name);
+        await db.query("INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at) VALUES ('tsk_a', $1, 'x', 'balanced', 1, 1, 'done', $2), ('tsk_b', 'user:' || $3, 'x', 'balanced', 1, 1, 'done', $2)",
+            ['user:' + alice, iso(), bob]);
+        for (const i of [1, 2, 3]) {
+            await db.query("INSERT INTO actor_spans (id, task_id, kind, name, started_at) VALUES ($1, 'tsk_a', 'model', 'm', $2)", ['spn_' + i, iso(4 - i)]);
+            await db.query("INSERT INTO actor_checkpoints (task_id, step, created_at, state_enc) VALUES ('tsk_a', $1, $2, 'sealed')", [i, iso(4 - i)]);
+        }
+        // Somebody else's rows never count toward Alice's limit.
+        await db.query("INSERT INTO actor_spans (id, task_id, kind, name, started_at) VALUES ('spn_b', 'tsk_b', 'model', 'm', $1)", [iso()]);
+        await db.query("INSERT INTO actor_checkpoints (task_id, step, created_at, state_enc) VALUES ('tsk_b', 1, $1, 'sealed')", [iso()]);
+        const cut = await exporter(2).exportPart(alice);
+        assert.deepEqual(file(cut, 'spans.json').content.map(r => r.id), ['spn_3', 'spn_2'], 'the newest spans, up to the limit');
+        assert.deepEqual(file(cut, 'checkpoints.json').content.map(r => r.step), [3, 2], 'the newest checkpoints, up to the limit');
+        assert.ok(cut.truncated.includes('spans.json'), 'the cut spans are named as cut');
+        assert.ok(cut.truncated.includes('checkpoints.json'), 'the cut checkpoints are named as cut');
+        const whole = await exporter(3).exportPart(alice);
+        assert.equal(file(whole, 'spans.json').content.length, 3);
+        assert.equal(file(whole, 'checkpoints.json').content.length, 3);
+        assert.ok(!whole.truncated.includes('spans.json') && !whole.truncated.includes('checkpoints.json'), 'exactly the limit is complete');
+
+        // File contents share a 4 MiB base64 budget: one that does not fit is left out, and the file says so.
+        const put = (id, bytes, days) => db.query("INSERT INTO actor_artifacts (id, task_id, owner, name, mime, size, bytes, created_at) VALUES ($1, 'tsk_a', $2, $1, 'application/octet-stream', $3, $4, $5)",
+            [id, 'user:' + alice, bytes.length, bytes, iso(days)]);
+        await put('art_small', Buffer.from('hello'), 2);
+        const fits = await exporter(5000).exportPart(alice);
+        assert.deepEqual(file(fits, 'artifacts-content.json').content.map(a => a.id), ['art_small']);
+        assert.ok(!fits.truncated.includes('artifacts-content.json'), 'every file fitted: complete');
+        await put('art_big', Buffer.alloc(3.5 * 1024 * 1024, 1), 1);
+        const over = await exporter(5000).exportPart(alice);
+        assert.deepEqual(file(over, 'artifacts-content.json').content.map(a => a.id), ['art_small'], 'the file that did not fit is left out');
+        assert.ok(over.truncated.includes('artifacts-content.json'), 'a left-out file content is named as cut');
+        await db.query("DELETE FROM actor_artifacts WHERE id = 'art_small'");
+        const none = await exporter(5000).exportPart(alice);
+        assert.deepEqual(file(none, 'artifacts-content.json')?.content, [], 'nothing fitted: an empty file to name');
+        assert.ok(none.truncated.includes('artifacts-content.json'), 'nothing fitted is still cut, not "no files"');
+    } finally { await fixture.close(); }
+});

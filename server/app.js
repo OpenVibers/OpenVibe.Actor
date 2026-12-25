@@ -187,7 +187,7 @@ async function createApp(opts = {}) {
     // reports each run's end back here, and the approvals decide() asks it to send an approved draft.
     const ctx = { config, s, keys, aiCatalogConfig, sso, stream, adapters, engine, webhooks, principal, projects, log, chatAsks, vibeDelivery, models, aiMeter, registry, loop, notifier, stats, checkpoints, connectors, waits, sharing, computers, live, triggers, skillRun, media, tips };
     const fabricMail = require('./mail/client').createMailClient({ config, fetchImpl: opts.mailFetch || fetchImpl, tokens: opts.mailTokens || null });
-    ctx.fabric = require('./fabric/service').createFabric({ s, enabled: !!config.fabric?.enabled, readMail: async (args) => {
+    ctx.fabric = require('./fabric/service').createFabric({ s, log, enabled: !!config.fabric?.enabled, readMail: async (args) => {
         const out = await fabricMail.getMessage(args);
         if (!out.ok) throw new Error('Fabric Mail Source read unavailable');
         return out.data;
@@ -220,6 +220,17 @@ async function createApp(opts = {}) {
     ctx.accountSend = accountSend;
 
     const app = express();
+    // The client's address is the trusted one (the proxy in front of us says who the client is), so a visitor is
+    // the visitor and not the proxy. Set before anything reads it.
+    app.set('trust proxy', config.trustProxy);
+    // Server request analytics to Network's P1 ingest (server/analytics.js, plan-analytics-1219 P1): created once at
+    // boot from ANALYTICS_INGEST_URL. Unset (tests, drills, not yet turned on) -> null, nothing mounted, nothing sent.
+    // It is mounted before the routes on purpose: every request this service answers is counted, /openapi.json
+    // included. openvibe.expert is served from this process too, and its pages are not Actor's traffic: they are
+    // not counted.
+    const analytics = opts.analytics !== undefined ? opts.analytics : require('./analytics').createAnalyticsCollector({ config, fetchImpl, log, env: opts.env || process.env });
+    if (analytics) app.use((req, res, next) => (onExpert(req) ? next() : analytics(req, res, next)));
+    ctx.analytics = analytics;
     aiCatalogConfig.mount(app);
     // GET /openapi.json (SEO-3): this service's public API as OpenAPI 3.1, generated from the contracts
     // (openvibe-contracts); the operations they mark internal-only are left out.
@@ -241,7 +252,6 @@ async function createApp(opts = {}) {
         res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths });
     });
     app.disable('x-powered-by');
-    app.set('trust proxy', config.trustProxy);
     const release = require('openvibe-shared/release').createRelease({ service: 'actor', root: path.join(__dirname, '..') });
     require('./render/layout').setRelease(release.release);
     const metrics = require('openvibe-shared/metrics').instrument(app, { service: 'actor', release: release.release });

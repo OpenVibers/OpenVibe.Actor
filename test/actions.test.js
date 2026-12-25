@@ -191,6 +191,28 @@ const DAY = 86_400_000;
             assert.deepStrictEqual([parked.state, parked.bucket, parked.summary], ['needs_you', 'waiting', 'sign in to GitHub']);
         });
 
+        await check('interrupted-unsure: an interrupted task whose action may have happened keeps its state and reason, without a one-tap Retry', async () => {
+            // Boot recovery (plan AW-06) writes why it did not continue; when what the task did may have happened, the
+            // queue still calls it interrupted and shows that reason, but its next step asks for a check, never Retry.
+            const { RECOVERY } = require('../server/runtime/checkpoint-state');
+            const dee = t.network.addUser('dee');
+            const unsure = ids.newId('task');
+            const clear = ids.newId('task');
+            await addTask({ id: unsure, requester: `user:${dee.subject}`, state: 'failed', text: 'Pay the invoice', created: now - 3 * 3600_000, finished: now - 3600_000, errorCode: 'actor.task.interrupted', error: RECOVERY.absent });
+            await addTask({ id: clear, requester: `user:${dee.subject}`, state: 'failed', text: 'Fork the plan', created: now - 4 * 3600_000, finished: now - 2 * 3600_000, errorCode: 'actor.task.interrupted', error: RECOVERY.fork });
+            const res = await t.get(`/api/v1/actions?subject=${dee.subject}`, { bearer: reader });
+            assert.strictEqual(res.status, 200, res.text);
+            const byId = new Map(res.json().items.map((i) => [i.id, i]));
+            const held = byId.get(unsure);
+            assert.deepStrictEqual([held.bucket, held.state, held.actions], ['failed', 'interrupted', ['open']]);
+            assert.deepStrictEqual(held.run_error, { code: 'run.interrupted', words: require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes['run.interrupted'].words, next: 'Open the task and check what its last action did before you try again.', action: 'open' });
+            assert.ok(validate('ai.run-error@1', held.run_error).valid, 'run_error is an ai.run-error@1');
+            assert.strictEqual(held.summary, RECOVERY.absent, 'Actor\'s recorded reason');
+            const kept = byId.get(clear);
+            assert.deepStrictEqual([kept.state, kept.actions, kept.run_error.action], ['interrupted', ['open', 'retry'], 'retry'], 'a clear stop keeps Retry');
+            assert.strictEqual(kept.summary, RECOVERY.fork);
+        });
+
         await check('at most 50 items, newest first', async () => {
             const mara = t.network.addUser('mara');
             const first = ids.newId('task');
