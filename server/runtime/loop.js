@@ -1014,8 +1014,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      */
     function unpricedStop(state) {
         // A sub-agent stops and hands back what it has; the run it works for decides.
-        if (!state.unpriced || state.depth > 0 || (state.lastText && state.lastText.trim())) return;
+        if (!state.unpriced || state.depth > 0 || hasWrittenAnswer(state)) return;
         throw Object.assign(new Error(`This task was not run: ${UNPRICED}.`), { code: 'actor.budget.exceeded', unpriced: true });
+    }
+
+    /**
+     * Whether the run holds an answer it wrote: text, with no tool call or tool result after the model turn that wrote
+     * it. A line said before a tool call ("Let me look that up", or a question asked with ask_person and answered since,
+     * kept across a restart in the checkpoint) is not an answer, so it is never delivered as one.
+     */
+    function hasWrittenAnswer(state) {
+        if (!state.lastText || !state.lastText.trim()) return false;
+        const messages = Array.isArray(state.messages) ? state.messages : [];
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+            const m = messages[i];
+            if (!m) continue;
+            if (m.role === 'tool') return false;
+            if (m.role === 'assistant') return !(Array.isArray(m.tool_calls) && m.tool_calls.length);
+        }
+        return true;
     }
 
     /** The answer the evidence supports, when the budget or the clock says stop. */

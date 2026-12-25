@@ -21,6 +21,7 @@ const { createLoop } = require('../server/runtime/loop');
 const { createRegistry } = require('../server/runtime/tools');
 const { stripSecrets } = require('../server/runtime/checkpoints');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 const items = require('../server/actions/items');
 
 const KEY = crypto.randomBytes(32).toString('hex');
@@ -47,10 +48,11 @@ const reply = ({ text = '', tools = [] } = {}) => ({
     message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) },
     text, toolCalls: tools, cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake',
 });
+// A typed card per tier: a capped run sends a call only on a stated price (Actor #859).
 function fakeModels(script) {
     let n = 0;
     return {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: [], derive: [] }, assumptions: [], steps: [{ goal: 'Send the notes' }] }) });
             return reply(script[Math.min(n++, script.length - 1)]);

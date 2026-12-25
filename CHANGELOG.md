@@ -41,7 +41,8 @@
   budget: a call OpenVibe.AI prices only after it (its router, a person's own key) is unknown here until AI states a
   bounded price for it, and a runtime or compatible endpoint is unknown until both its prices are typed. A run refused
   this way with nothing written fails with `actor.budget.exceeded` and says the price is unknown; with an answer already
-  written, that answer is delivered. A route this server cannot send at all (OpenVibe.AI not configured, no model for
+  written, that answer is delivered. A line said before a tool call ("Let me look that up", or a question the person has
+  answered since, kept across a restart) is not an answer: it is never delivered as one. A route this server cannot send at all (OpenVibe.AI not configured, no model for
   the tier) is not a price question: it fails as `actor.model.unavailable` in its own words, and nothing is sent. An
   answer-room retry is admitted on its own price. Self-hosted: set both
   `ACTOR_RUNTIME_INPUT_USD_PER_MTOK` and `…_OUTPUT_…` (`selfhost-init` writes 0 for both).

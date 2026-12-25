@@ -419,6 +419,27 @@ const runArgs = (m, extra = {}) => ({
         assert.deepStrictEqual(written.sent, []);
         assert.strictEqual(out5.text, 'What I found so far.');
         assert.match(out5.stopped, /no known price/);
+        // Review of 727c693e: a line said before a tool call is not an answer. Fresh, the run says "Let me look that up."
+        // with a lookup, and the next turn has no stated price; resumed, the saved text is a question the person
+        // answered through ask_person. Neither is delivered as the task's answer: the task fails for its price.
+        let pricedNow = true;
+        const preamble = routedModels({ price: (tier, choice) => (pricedNow ? priceOf({ paid: 0.0001 })(tier, choice) : priceOf({ unknown: true })(tier, choice)),
+            turns: [{ text: 'Let me look that up.', tools: [call('lookup', { q: 'facts' })] }, { text: 'never sent' }] });
+        const m6 = make({ models: preamble, config: NOREFLECT, run: (name, input) => { pricedNow = false; return { text: JSON.stringify({ ok: true, name, input }), data: { name, input }, sources: [] }; } });
+        await assert.rejects(m6.loop.run(runArgs(m6, { budgetLeft: () => 1 })),
+            (e) => e.code === 'actor.budget.exceeded' && e.unpriced === true && /no known price/.test(e.message), 'a preamble before a tool call is not delivered');
+        assert.ok(!preamble.sent.some((c) => c.route.estimate == null), 'nothing went out on the unpriced route');
+        const asked = routedModels({ price: priceOf({ unknown: true }) });
+        const m7 = make({ models: asked, config: NOREFLECT });
+        const askedState = { ...savedAt('smart', false), lastText: 'I need your preferred city.', messages: [
+            { role: 'user', content: 'Find the facts' },
+            { role: 'assistant', content: 'I need your preferred city.', tool_calls: [call('ask_person', { text: 'Which city?' }, 'ask_1')] },
+            { role: 'tool', tool_call_id: 'ask_1', content: '{"waiting":true}' },
+            { role: 'user', content: 'The person answered: Berlin' },
+        ] };
+        await assert.rejects(m7.loop.run(runArgs(m7, { resume: { state: askedState }, budgetLeft: () => 1 })),
+            (e) => e.code === 'actor.budget.exceeded' && e.unpriced === true, 'a question already answered is not delivered as the answer');
+        assert.deepStrictEqual(asked.sent, []);
         // Uncapped, the same unpriced route runs: the rule is the cap's, not a ban on the route.
         const open = routedModels({ price: priceOf({ unknown: true }), turns: [{ text: 'uncapped answer' }] });
         const m4 = make({ models: open, config: NOREFLECT });
