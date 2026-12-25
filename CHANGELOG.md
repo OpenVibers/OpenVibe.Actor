@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,

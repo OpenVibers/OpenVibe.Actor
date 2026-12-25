@@ -261,7 +261,8 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
             if (!taken || taken.ok !== true) {
                 if (taken && taken.off) return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true });
                 const cap = taken && taken.cap != null ? taken.cap : (sw.connectors && sw.connectors[tool.connector] ? sw.connectors[tool.connector].cap : null);
-                return normalize({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
+                // With the calls left today (plan 380), so the agent's reply can tell the person.
+                return normalize({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap, taken ? taken.left : null) }), isError: true });
             }
         }
         const signal = ctx.signal;
