@@ -160,6 +160,418 @@ const run = (codes, extra = {}) => {
         assert.ok(codes.calls.some((c) => c.method === 'POST' && c.path === `/api/v1/tasks/${TASK}/cancel` && c.subject === ME));
     });
 
+    await check('a stop is said only when Codes confirms it; an Actor restart cancels nothing', async () => {
+        const stopOn = async (cancelState, reason) => {
+            const codes = fakeCodes({ states: ['running'] });
+            const fetchImpl = async (url, init = {}) => {
+                if (new URL(url).pathname.endsWith('/cancel')) {
+                    codes.calls.push({ method: 'POST', path: new URL(url).pathname });
+                    const t = await (await codes.fetchImpl(`http://codes.test/api/v1/tasks/${TASK}`, {})).json();
+                    return Response.json({ ...t, state: cancelState });
+                }
+                return codes.fetchImpl(url, init);
+            };
+            const ac = new AbortController();
+            const events = [];
+            await assert.rejects(createCodes({ config, fetchImpl, tokens, sleep: async () => { ac.abort(reason); }, pollMs: 0 })
+                .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) }), (e) => e.code === 'actor.task.cancelled');
+            return { codes, said: events.filter((e) => e.step === 'text').map((e) => e.text).join(' | ') };
+        };
+        const confirmed = await stopOn('cancelled', 'cancelled');
+        assert.match(confirmed.said, /Stopped on your machine\./);
+        const unconfirmed = await stopOn('running', 'cancelled');
+        assert.match(unconfirmed.said, /has not confirmed it stopped yet: https:\/\/openvibe\.codes\/run\/tasks\//);
+        assert.doesNotMatch(unconfirmed.said, /Stopped on your machine/);
+        const restart = await stopOn('cancelled', 'shutdown');
+        assert.ok(!restart.codes.calls.some((c) => c.path.endsWith('/cancel')), 'a restart leaves the machine working');
+    });
+
+    await check('a start reply lost after Codes took it is asked again with the same key, never a second task', async () => {
+        const codes = fakeCodes();
+        let posts = 0;
+        const fetchImpl = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST' && ++posts === 1) {
+                await codes.fetchImpl(url, init);   // Codes took it, and the reply was lost on the way back
+                throw new TypeError('fetch failed');
+            }
+            return codes.fetchImpl(url, init);
+        };
+        const { out, events } = await run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }));
+        const starts = codes.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks');
+        assert.deepStrictEqual(starts.map((c) => c.body.idempotency_key), ['act_task_01', 'act_task_01']);
+        assert.ok(out.text.includes('Done on your machine'), out.text);
+        assert.ok(events.some((e) => /never starts a second one/.test(e.text || '')));
+        // Lost twice: not known, not "failed", and no third try; without a key there is no second try at all.
+        for (const [taskId, tries] of [['act_task_01', 2], [null, 1]]) {
+            const down = fakeCodes({ start: 503, startBody: { title: 'upstream unavailable' } });
+            await assert.rejects(run(createCodes({ config, fetchImpl: down.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { taskId }),
+                /not known whether your machine got the task.*openvibe\.codes\/run/);
+            assert.strictEqual(down.calls.filter((c) => c.path === '/api/v1/tasks').length, tries);
+        }
+    });
+
+    await check('Actor\'s own sign-in to Codes failing sends nothing, so it is never "not known whether your machine got the task"', async () => {
+        // The service token could not be had (Network down): no request left Actor, so nothing can have reached Codes.
+        const down = { authHeaders: async () => { throw new Error('token endpoint answered 503'); } };
+        for (const taskId of ['act_task_01', null]) {
+            const codes = fakeCodes();
+            const err = await run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens: down, sleep: async () => {}, pollMs: 0 }), { taskId }).then(() => null, (e) => e);
+            assert.ok(err, 'it fails');
+            assert.strictEqual(codes.calls.length, 0, 'nothing was sent');
+            assert.strictEqual(err.handoff, undefined, 'no hand-off: a failure the router may hand on, not an open link');
+            assert.strictEqual(err.code, 'actor.agent.failed');
+            assert.doesNotMatch(err.message, /not known/);
+            assert.match(err.message, /nothing was sent to your machine/);
+        }
+        // The first ask lost on the way back, the second one never sent: the first may have landed, so it stays not known.
+        const took = fakeCodes();
+        let asks = 0;
+        const flaky = { authHeaders: async () => { if (++asks === 2) throw new Error('token endpoint answered 503'); return {}; } };
+        const lostThenUnsent = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST') { await took.fetchImpl(url, init); throw new TypeError('fetch failed'); }
+            return took.fetchImpl(url, init);
+        };
+        const err = await run(createCodes({ config, fetchImpl: lostThenUnsent, tokens: flaky, sleep: async () => {}, pollMs: 0 })).then(() => null, (e) => e);
+        assert.ok(err && /not known whether your machine got the task/.test(err.message), err && err.message);
+        assert.strictEqual(err.handoff.state, 'unknown');
+    });
+
+    await check('a start never confirmed does not say that sending it again is safe: asking again is a new task, with a new key', async () => {
+        const keys = [];
+        for (const taskId of ['act_task_01', 'act_task_02']) {
+            const down = fakeCodes({ start: 503, startBody: { title: 'upstream unavailable' } });
+            const err = await run(createCodes({ config, fetchImpl: down.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { taskId }).then(() => null, (e) => e);
+            assert.ok(err && /not known whether your machine got the task/.test(err.message), err && err.message);
+            assert.doesNotMatch(err.message, /never starts a second one/);
+            assert.match(err.message, /before you ask again/);
+            keys.push(...down.calls.filter((c) => c.path === '/api/v1/tasks').map((c) => c.body.idempotency_key));
+        }
+        assert.deepStrictEqual([...new Set(keys)], ['act_task_01', 'act_task_02'], 'each Actor task is its own key, so asking again can start a second Codes task');
+    });
+
+    await check('a dropped read does not end the follow; Codes silent at the deadline is "not known", not "working"', async () => {
+        const blip = fakeCodes({ states: ['running', 'succeeded'] });
+        let gets = 0;
+        const flaky = async (url, init = {}) => {
+            if (new URL(url).pathname === `/api/v1/tasks/${TASK}` && ++gets === 1) throw new TypeError('fetch failed');
+            return blip.fetchImpl(url, init);
+        };
+        const { out } = await run(createCodes({ config, fetchImpl: flaky, tokens, sleep: async () => {}, pollMs: 0 }));
+        assert.ok(out.text.includes('Done on your machine'), out.text);
+        let clock = 0;
+        const gone = fakeCodes({ states: ['running'] });
+        const silent = async (url, init = {}) => {
+            if (new URL(url).pathname === `/api/v1/tasks/${TASK}`) return new Response('bad gateway', { status: 502 });
+            return gone.fetchImpl(url, init);
+        };
+        const late = await run(createCodes({ config, fetchImpl: silent, tokens, sleep: async () => { clock += 10_000; }, pollMs: 0, now: () => clock }));
+        assert.match(late.out.text, /^Not known right now: OpenVibe\.Codes has not answered for the last \d+ checks\. It last said: Waiting for your machine\./);
+        assert.ok(late.out.text.includes(`/run/tasks/${TASK}`) && !late.out.text.includes('working on it'), late.out.text);
+    });
+
+    await check('a lost 201 body is asked again with the same key; a throttled second ask, or no key, stays not known', async () => {
+        // Codes took the task and answered 201, but the body never arrived whole: asked again with the key, it is the same task.
+        const codes = fakeCodes();
+        let posts = 0;
+        const brokenBody = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST' && ++posts === 1) {
+                await codes.fetchImpl(url, init);
+                return new Response('{"task":{"id":"tsk_', { status: 201, headers: { 'content-type': 'application/json' } });
+            }
+            return codes.fetchImpl(url, init);
+        };
+        const { out } = await run(createCodes({ config, fetchImpl: brokenBody, tokens, sleep: async () => {}, pollMs: 0 }));
+        assert.deepStrictEqual(codes.calls.filter((c) => c.path === '/api/v1/tasks').map((c) => c.body.idempotency_key), ['act_task_01', 'act_task_01']);
+        assert.ok(out.text.includes('Done on your machine'), out.text);
+        assert.deepStrictEqual(out.handoff, { state: 'succeeded', task_id: TASK, url: `https://openvibe.codes/run/tasks/${TASK}` });
+        // Without a key the same lost body is never asked again: it stays not known, never "OpenVibe.Codes answered 201".
+        const once = fakeCodes();
+        const unkeyed = async (url, init = {}) => (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST'
+            ? (await once.fetchImpl(url, init), new Response('', { status: 201 }))
+            : once.fetchImpl(url, init));
+        await assert.rejects(run(createCodes({ config, fetchImpl: unkeyed, tokens, sleep: async () => {}, pollMs: 0 }), { taskId: null }),
+            (e) => /not known whether your machine got the task/.test(e.message) && !/answered 201/.test(e.message) && e.handoff.state === 'unknown');
+        assert.strictEqual(once.calls.filter((c) => c.path === '/api/v1/tasks').length, 1);
+        // The first reply lost, the second ask throttled: a 429 does not prove the first never landed.
+        const busy = fakeCodes();
+        let tries = 0;
+        const throttled = async (url, init = {}) => {
+            if (new URL(url).pathname === '/api/v1/tasks' && init.method === 'POST') {
+                busy.calls.push({ path: '/api/v1/tasks', body: JSON.parse(init.body) });
+                return ++tries === 1 ? new Response('bad gateway', { status: 502 }) : Response.json({ code: 'codes.rate_limited', detail: 'Too many requests' }, { status: 429 });
+            }
+            return busy.fetchImpl(url, init);
+        };
+        await assert.rejects(run(createCodes({ config, fetchImpl: throttled, tokens, sleep: async () => {}, pollMs: 0 })),
+            (e) => /not known whether your machine got the task/.test(e.message) && !/Too many requests|429/.test(e.message) && e.handoff.state === 'unknown');
+        assert.deepStrictEqual(busy.calls.filter((c) => c.path === '/api/v1/tasks').map((c) => c.body.idempotency_key), ['act_task_01', 'act_task_01']);
+    });
+
+    await check('a Stop accepted while the start is in flight reaches the task Codes took: confirmed, unconfirmed or already ended', async () => {
+        // A fetch that honours its signal, as the real one does: Codes takes the task, the person stops, the reply comes back.
+        const stopDuringStart = async ({ answer = null, cancelState = 'cancelled', fail = null } = {}) => {
+            const codes = fakeCodes({ states: ['running'] });
+            const ac = new AbortController();
+            const fetchImpl = async (url, init = {}) => {
+                const path = new URL(url).pathname;
+                if (path === '/api/v1/tasks' && init.method === 'POST') {
+                    const res = fail ? (codes.calls.push({ path, body: JSON.parse(init.body) }), fail()) : await codes.fetchImpl(url, init);
+                    ac.abort('cancelled');
+                    if (init.signal && init.signal.aborted) throw new DOMException('This operation was aborted', 'AbortError');
+                    if (answer) return Response.json({ task: { ...(await res.json()).task, state: answer }, created: false }, { status: 200 });
+                    return res;
+                }
+                if (path.endsWith('/cancel')) {
+                    codes.calls.push({ method: 'POST', path });
+                    return Response.json({ id: TASK, state: cancelState, url: `https://openvibe.codes/run/tasks/${TASK}` });
+                }
+                return codes.fetchImpl(url, init);
+            };
+            const events = [];
+            let err = null;
+            await createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+                .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) })
+                .catch((e) => { err = e; });
+            assert.ok(err && err.code === 'actor.task.cancelled', String(err && err.stack));
+            const said = events.filter((e) => e.step === 'text').map((e) => e.text).join(' | ');
+            return { codes, err, said, cancels: codes.calls.filter((c) => c.path === `/api/v1/tasks/${TASK}/cancel`).length };
+        };
+        const confirmed = await stopDuringStart();
+        assert.strictEqual(confirmed.cancels, 1, 'the Stop reached the task Codes took');
+        assert.match(confirmed.said, /Stopped on your machine\./);
+        assert.strictEqual(confirmed.err.handoff.state, 'cancelled');
+        const unconfirmed = await stopDuringStart({ cancelState: 'running' });
+        assert.match(unconfirmed.said, /has not confirmed it stopped yet: https:\/\/openvibe\.codes\/run\/tasks\//);
+        assert.doesNotMatch(unconfirmed.said, /Stopped on your machine/);
+        assert.strictEqual(unconfirmed.err.handoff.state, 'unknown');
+        // A keyed replay of a task that had already ended: nothing to stop, and it is not called stopped.
+        const ended = await stopDuringStart({ answer: 'succeeded' });
+        assert.strictEqual(ended.cancels, 0);
+        assert.match(ended.said, /already ended before the stop reached it: Finished\./);
+        assert.doesNotMatch(ended.said, /Stopped on your machine/);
+        // Codes refused the start: proof nothing ran. Lost twice: not known, and the stop could not be passed on.
+        const refused = await stopDuringStart({ fail: () => Response.json({ code: 'codes.no_project' }, { status: 409 }) });
+        assert.match(refused.said, /did not take the task, so nothing ran/);
+        const lost = await stopDuringStart({ fail: () => new Response('', { status: 503 }) });
+        // Codes cannot find a task by its key to stop it, so a second ask after the Stop could only start new work.
+        assert.strictEqual(lost.codes.calls.filter((c) => c.path === '/api/v1/tasks').length, 1, 'after an accepted Stop the start is never asked again');
+        assert.strictEqual(lost.cancels, 0);
+        assert.match(lost.said, /not known whether your machine got the task, so the stop could not be passed on/);
+        assert.strictEqual(lost.err.handoff.state, 'unknown');
+        // A Stop before anything was sent: nothing reaches Codes.
+        const early = fakeCodes();
+        const ac = new AbortController();
+        ac.abort('cancelled');
+        const events = [];
+        await assert.rejects(createCodes({ config, fetchImpl: early.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) }),
+        (e) => e.code === 'actor.task.cancelled' && e.handoff.state === 'cancelled');
+        assert.ok(!early.calls.some((c) => c.path === '/api/v1/tasks'));
+        assert.ok(events.some((e) => e.text === 'Stopped before anything was sent to your machine.'));
+    });
+
+    await check('a Stop accepted during the second ask of a lost start still reaches the task Codes answers', async () => {
+        const codes = fakeCodes({ states: ['running'] });
+        const ac = new AbortController();
+        let starts = 0;
+        const fetchImpl = async (url, init = {}) => {
+            const path = new URL(url).pathname;
+            if (path === '/api/v1/tasks' && init.method === 'POST') {
+                starts += 1;
+                if (starts === 1) { codes.calls.push({ path, body: JSON.parse(init.body) }); return new Response('', { status: 503 }); }
+                ac.abort('cancelled');
+                return codes.fetchImpl(url, init);
+            }
+            return codes.fetchImpl(url, init);
+        };
+        const events = [];
+        const err = await createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) })
+            .catch((e) => e);
+        assert.strictEqual(err.code, 'actor.task.cancelled');
+        assert.strictEqual(starts, 2);
+        assert.ok(codes.calls.some((c) => c.path === `/api/v1/tasks/${TASK}/cancel`), 'the Stop reached the task');
+        assert.strictEqual(err.handoff.task_id, TASK);
+    });
+
+    await check('a Stop given while the first progress step is written sends no start; during the second ask\'s step, no second start', async () => {
+        const adapterFor = (codes, ac, onEmit) => createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => onEmit(e) });
+        const startsOf = (codes) => codes.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/tasks').length;
+        // The Stop lands while "codes.task.start" is being written: the first POST must not be sent at all.
+        const first = fakeCodes();
+        const ac1 = new AbortController();
+        const err1 = await adapterFor(first, ac1, (e) => { if (e.step === 'tool_call') ac1.abort('cancelled'); }).catch((e) => e);
+        assert.strictEqual(err1.code, 'actor.task.cancelled');
+        assert.strictEqual(startsOf(first), 0, 'no machine job can be made after the Stop');
+        assert.deepStrictEqual(err1.handoff, { state: 'cancelled', task_id: null, url: 'https://openvibe.codes/run' });
+        // The first POST answers 503 (took no work); the Stop lands while "asking again" is written: no second POST.
+        const second = fakeCodes({ start: 503 });
+        const ac2 = new AbortController();
+        const err2 = await adapterFor(second, ac2, (e) => { if (/Asking again/.test(e.text || '')) ac2.abort('cancelled'); }).catch((e) => e);
+        assert.strictEqual(err2.code, 'actor.task.cancelled');
+        assert.strictEqual(startsOf(second), 1, 'the retry is not sent after the Stop');
+        assert.strictEqual(err2.handoff.state, 'unknown', 'the first ask may have landed: not known, never said stopped');
+        assert.ok(!second.calls.some((c) => c.path.endsWith('/cancel')), 'no task id to stop');
+    });
+
+    await check('a Stop answered "queued" by a task Codes has only reserved (no job yet) is asked again, and the end is said only when confirmed', async () => {
+        const ask = async (answers) => {
+            const codes = fakeCodes({ states: ['running'] });
+            const ac = new AbortController();
+            let cancels = 0;
+            const fetchImpl = async (url, init = {}) => {
+                if (new URL(url).pathname.endsWith('/cancel')) {
+                    const state = answers[Math.min(cancels++, answers.length - 1)];
+                    return Response.json({ id: TASK, state, url: `https://openvibe.codes/run/tasks/${TASK}` });
+                }
+                return codes.fetchImpl(url, init);
+            };
+            const events = [];
+            const err = await createCodes({ config, fetchImpl, tokens, sleep: async () => { ac.abort('cancelled'); }, pollMs: 0 })
+                .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async (e) => events.push(e) })
+                .catch((e) => e);
+            return { err, cancels, said: events.filter((e) => e.step === 'text').map((e) => e.text).join(' | ') };
+        };
+        // Codes answers queued (it skips a cancel while the task has no job), then, with its job, cancelled.
+        const settled = await ask(['queued', 'cancelled']);
+        assert.strictEqual(settled.cancels, 2);
+        assert.strictEqual(settled.err.handoff.state, 'cancelled');
+        assert.match(settled.said, /Stopped on your machine\./);
+        // Still queued after every ask: not confirmed, said so, kept open.
+        const stuck = await ask(['queued']);
+        assert.strictEqual(stuck.cancels, 3, 'asked a few times, then given up');
+        assert.strictEqual(stuck.err.handoff.state, 'unknown');
+        assert.doesNotMatch(stuck.said, /Stopped on your machine/);
+        // The same Stop passed on later (a repeat Stop): `stop` asks again and answers the state.
+        const codes = fakeCodes();
+        let n = 0;
+        const later = createCodes({ config, tokens, sleep: async () => {}, pollMs: 0, fetchImpl: async (url) => (new URL(url).pathname.endsWith('/cancel')
+            ? Response.json({ id: TASK, state: ++n < 2 ? 'queued' : 'cancelled' }) : codes.fetchImpl(url)) });
+        assert.deepStrictEqual(await later.stop({ requester: `user:${ME}`, taskId: TASK }), { state: 'cancelled' });
+        assert.strictEqual(await later.stop({ requester: 'service:x', taskId: TASK }), null, 'only a person');
+        assert.strictEqual(await later.stop({ requester: `user:${ME}`, taskId: 'nope' }), null, 'only a Codes task id');
+    });
+
+    await check('static trace: every call the adapter makes is a route of the Codes contract, and the key and cancel are its own', async () => {
+        const api = require('openvibe-contracts/generated/openapi/codes.json');
+        const request = require('openvibe-contracts/contracts/codes/task-start-request.v1.json');
+        assert.ok(api.paths['/api/v1/tasks'].post, 'POST /api/v1/tasks starts a task');
+        assert.ok(api.paths['/api/v1/tasks/{id}'].get, 'GET /api/v1/tasks/:id reads it');
+        assert.ok(api.paths['/api/v1/tasks/{id}/cancel'].post, 'POST /api/v1/tasks/:id/cancel stops it');
+        assert.ok(request.properties.idempotency_key, 'the start takes the key a retry replays');
+        // And the adapter only ever asks those: a Stop plus a lost start makes one start and no cancel (no task to name).
+        const codes = fakeCodes({ start: 503 });
+        const ac = new AbortController();
+        ac.abort('cancelled');
+        await createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 })
+            .adapter({ task: 'In https://github.com/octocat/Hello-World, fix it.', requester: `user:${ME}`, taskId: 'act_task_01', signal: ac.signal, emit: async () => {} }).catch(() => null);
+        assert.deepStrictEqual(codes.calls.filter((c) => c.path.startsWith('/api/v1/')), [], 'a Stop before the start sends nothing');
+    });
+
+    await check('codes_task keeps a hand-off Codes never confirmed open and linked, never closed as succeeded or failed', async () => {
+        // The tool builds its own adapter; this one has a test clock instead of real waits.
+        const withClock = (opts) => {
+            const agents = require('../server/agents/codes');
+            const real = agents.createCodes;
+            const file = require.resolve('../server/runtime/tools/codes_task');
+            delete require.cache[file];
+            agents.createCodes = (o) => real({ ...o, tokens, pollMs: 0, ...opts });
+            try { return require(file); } finally { agents.createCodes = real; delete require.cache[file]; }
+        };
+        const runTool = async (codesTask, fetchImpl) => {
+            const closed = [];
+            const ctx = {
+                config: { ...config }, fetch: fetchImpl, requester: `user:${ME}`, taskId: TASK, emit: async () => {},
+                assign: async () => ({ id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' }), closeAssignment: async (id, state) => { closed.push([id, state]); },
+            };
+            return { out: await codesTask.run({ instruction: 'Add a line to the README.', repo: 'https://github.com/octocat/Hello-World' }, ctx), closed };
+        };
+        // Codes stops answering while the machine works: "Not known", and the node stays open (waiting), linked.
+        let clock = 0;
+        const gone = fakeCodes({ states: ['running'] });
+        const outage = async (url, init = {}) => (new URL(url).pathname === `/api/v1/tasks/${TASK}` ? new Response('bad gateway', { status: 502 }) : gone.fetchImpl(url, init));
+        const a = await runTool(withClock({ sleep: async () => { clock += 10_000; }, now: () => clock }), outage);
+        assert.match(a.out.text, /^Not known right now/);
+        assert.deepStrictEqual(a.closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', 'waiting']]);
+        assert.deepStrictEqual(a.out.data.handoff, { state: 'unknown', task_id: TASK, url: `https://openvibe.codes/run/tasks/${TASK}`, assignment_id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' });
+        // A start Codes never confirmed: the step answers the open hand-off with its link, not a bare failure.
+        const down = fakeCodes({ start: 503 });
+        const b = await runTool(withClock({ sleep: async () => {} }), down.fetchImpl);
+        assert.strictEqual(b.out.isError, true);
+        assert.deepStrictEqual(b.closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', 'waiting']]);
+        assert.deepStrictEqual(b.out.data.handoff, { state: 'unknown', task_id: null, url: 'https://openvibe.codes/run', assignment_id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' });
+        assert.match(JSON.parse(b.out.text).error, /not known whether your machine got the task/);
+        // A task that ended still ends its node.
+        const c = await runTool(withClock({ sleep: async () => {} }), fakeCodes().fetchImpl);
+        assert.deepStrictEqual(c.closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', 'succeeded']]);
+    });
+
+    await check('a task that ended without its work carries its end: cancelled, failed, expired and unfinished all link the Codes task', async () => {
+        const page = `https://openvibe.codes/run/tasks/${TASK}`;
+        const endOf = async (fetchImpl, extra = {}) => {
+            const err = await run(createCodes({ config, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), extra).then(() => null, (e) => e);
+            assert.ok(err, 'it throws');
+            assert.strictEqual(err.code === 'actor.agent.failed' || err.code === 'actor.agent.unavailable', true, err.code);
+            return err.handoff;
+        };
+        for (const state of ['cancelled', 'failed', 'expired']) {
+            assert.deepStrictEqual(await endOf(fakeCodes({ states: [{ state, error: 'stopped on the machine' }] }).fetchImpl), { state, task_id: TASK, url: page }, state);
+        }
+        // Codes said succeeded, but the agents did not finish the work: a failed hand-off, never a finished one.
+        const unfinished = fakeCodes();
+        const notOk = async (url, init = {}) => (new URL(url).pathname === `/api/v1/tasks/${TASK}`
+            ? Response.json({ id: TASK, state: 'succeeded', url: page, result: { ok: false, error: 'tests still fail' } })
+            : unfinished.fetchImpl(url, init));
+        assert.deepStrictEqual(await endOf(notOk), { state: 'failed', task_id: TASK, url: page });
+        // The harness the machine cannot run says how to set it up, and still links the task that ended.
+        assert.deepStrictEqual(await endOf(fakeCodes({ states: [{ state: 'failed', error: 'muse is not available here' }] }).fetchImpl, { agent: 'muse' }), { state: 'failed', task_id: TASK, url: page });
+    });
+
+    await check('a Stop given before anything was sent makes nothing: no scratch repository, no start', async () => {
+        const f = fakeCodes();
+        const made = [];
+        const fetchImpl = async (url, init = {}) => {
+            if (new URL(url).hostname === 'git.test') { made.push(url); return Response.json({}, { status: 500 }); }
+            return f.fetchImpl(url, init);
+        };
+        const codes = createCodes({ config: { ...config, services: { ...config.services, gitUrl: 'http://git.test' } }, fetchImpl, tokens, sleep: async () => {}, pollMs: 0 });
+        const ac = new AbortController();
+        ac.abort('cancelled');
+        const err = await codes.adapter({ task: 'Write a small unittest example in Python', requester: `user:${ME}`, taskId: TASK, signal: ac.signal, emit: async () => {} }).then(() => null, (e) => e);
+        assert.strictEqual(err && err.code, 'actor.task.cancelled');
+        assert.deepStrictEqual(err.handoff, { state: 'cancelled', task_id: null, url: 'https://openvibe.codes/run' });
+        assert.deepStrictEqual(made, [], 'no repository is made for work the person already stopped');
+        assert.deepStrictEqual(f.calls.filter((c) => c.path.startsWith('/api/v1/')), [], 'nothing reaches Codes');
+    });
+
+    await check('codes_task: a task cancelled on the machine closes its node cancelled and answers its link; a failed one, failed', async () => {
+        // The tool builds its own adapter; this one waits on nothing (no real poll interval).
+        const codesTask = (() => {
+            const agents = require('../server/agents/codes');
+            const real = agents.createCodes;
+            const file = require.resolve('../server/runtime/tools/codes_task');
+            delete require.cache[file];
+            agents.createCodes = (o) => real({ ...o, tokens, pollMs: 0, sleep: async () => {} });
+            try { return require(file); } finally { agents.createCodes = real; delete require.cache[file]; }
+        })();
+        const page = `https://openvibe.codes/run/tasks/${TASK}`;
+        const runTool = async (state) => {
+            const closed = [];
+            const ctx = {
+                config: { ...config }, fetch: fakeCodes({ states: [{ state, error: `${state} on the machine` }] }).fetchImpl, requester: `user:${ME}`, taskId: TASK, emit: async () => {},
+                assign: async () => ({ id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' }), closeAssignment: async (id, s) => { closed.push([id, s]); },
+            };
+            return { out: await codesTask.run({ instruction: 'Add a line to the README.', repo: 'https://github.com/octocat/Hello-World' }, ctx), closed };
+        };
+        for (const [state, node] of [['cancelled', 'cancelled'], ['failed', 'failed'], ['expired', 'failed']]) {
+            const { out, closed } = await runTool(state);
+            assert.strictEqual(out.isError, true, state);
+            assert.deepStrictEqual(closed, [['asg_01M4XENCR31NXDJQYDCCW2J9R9', node]], state);
+            assert.deepStrictEqual(out.data.handoff, { state, task_id: TASK, url: page, assignment_id: 'asg_01M4XENCR31NXDJQYDCCW2J9R9' }, state);
+        }
+    });
+
     await check('a named harness rides to Codes; a bad name is refused here', async () => {
         const codes = fakeCodes();
         await run(createCodes({ config, fetchImpl: codes.fetchImpl, tokens, sleep: async () => {}, pollMs: 0 }), { agent: 'muse' });
