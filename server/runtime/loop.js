@@ -575,7 +575,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
         state.planEdits = (state.planEdits || 0) + 1;
         // Heard at the start of the next turn (like steering words), never between a tool call and its result.
-        state.planNote = `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n${todo.join('\n')}`;
+        state.planNote = `${PERSON_SAID.steps}Work through these from now on, in this order, and skip any step they removed:\n${todo.join('\n')}`;
         // Durable before it is acknowledged: the checkpoint a restart would resume from gets these steps and the note.
         await persistEdit(state, ctx);
         await emitPlan(state, ctx);

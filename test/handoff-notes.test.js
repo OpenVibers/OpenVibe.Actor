@@ -31,7 +31,8 @@
  *   approve-once         two approvals of one coding request at once (a double click, two tabs, the JSON route) start
  *                        one task with one note; the other answers that the request is already approved
  *   person-words         what the person said while the run worked (steering, the answer to its question, an edit
- *                        of its plan) counts as private: the plan, the next step and later queries stay with Actor
+ *                        of its plan's assumptions, a step or its remaining steps, heard or not yet) counts as private:
+ *                        the plan, the next step and later queries stay with Actor
  *
  * Every Codes here is a stand-in: nothing runs anywhere.
  *   node test/handoff-notes.test.js
@@ -336,6 +337,11 @@ function fakeCodes(start) {
             };
             spoken['the person\'s answer to its question (as the loop writes it)'] = { messages: [{ role: 'user', content: `I answered your question: ${WORDS}` }] };
             spoken['the person\'s edits of its plan (a step)'] = { messages: [{ role: 'user', content: `The person edited step 2's instruction for this run: ${WORDS}\nContinue from here with that change.` }] };
+            // A step edit on the live page (plan 247): heard as the loop writes it, or acknowledged and not heard yet (the
+            // checkpoint keeps the note), or heard and gone from the kept messages (the plan's revision still says so).
+            spoken['the person\'s edits of its plan (the steps)'] = { messages: [{ role: 'user', content: `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n1. ${WORDS}` }] };
+            spoken['the person\'s edits of its plan (steps not heard yet)'] = { planNote: `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n1. ${WORDS}`, planEdits: 1 };
+            spoken['the person\'s edits of its plan (steps heard earlier)'] = { planEdits: 1, planHeard: 1 };
             for (const [said, extra] of Object.entries(spoken)) {
                 const run = publicRun('Find rentals', {
                     plan: { assumptions: [], steps: [{ goal: `Find rentals near ${WORDS}`, state: 'active' }] },
@@ -351,7 +357,7 @@ function fakeCodes(start) {
             }
             // The loop writes these words with the very prefixes the note recognises.
             const loopSrc = require('fs').readFileSync(require.resolve('../server/runtime/loop'), 'utf8');
-            for (const k of ['steer', 'answer', 'assumptions', 'step']) assert.ok(loopSrc.includes(`\${PERSON_SAID.${k}}`), k);
+            for (const k of ['steer', 'answer', 'assumptions', 'step', 'steps']) assert.ok(loopSrc.includes(`\${PERSON_SAID.${k}}`), k);
         });
 
         await check('cap-and-omission', async () => {

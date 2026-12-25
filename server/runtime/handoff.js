@@ -68,12 +68,15 @@ const count = (n) => Math.max(0, Math.floor(Number(n) || 0));
 // run, and what the person said to the run while it worked (PERSON_SAID). A run that had any of them counts as having
 // read private things from its first step.
 // The person's own words said to a run while it works, as the loop writes them (runtime/loop.js uses these very
-// prefixes): what they say to a running task, their answer to the run's question, and their edits of its plan.
+// prefixes): what they say to a running task, their answer to the run's question, and their edits of its plan (its
+// assumptions, one step's instruction, the remaining steps).
 const PERSON_SAID = {
     steer: 'While you work, the person says: ',
     answer: 'I answered your question: ',
     assumptions: 'The person edited the plan\'s assumptions: ',
     step: 'The person edited step ',
+    // A step edit on the live page (plan 247, runtime/loop.js applySteps): the remaining steps in the person's words.
+    steps: 'The person edited the plan\'s remaining steps. ',
 };
 const textOf = (c) => (typeof c === 'string' ? c : JSON.stringify(c == null ? '' : c));
 function privateInputsOf(snap) {
@@ -86,7 +89,10 @@ function privateInputsOf(snap) {
     if (said.some((c) => c.startsWith(PERSON_SAID.steer))) out.push('what the person said while it worked');
     const answered = snap.brain && typeof snap.brain.personAnswer === 'string' && snap.brain.personAnswer.trim();
     if (answered || said.some((c) => c.startsWith(PERSON_SAID.answer))) out.push('the person\'s answer to its question');
-    if (said.some((c) => c.startsWith(PERSON_SAID.assumptions) || c.startsWith(PERSON_SAID.step))) out.push('the person\'s edits of its plan');
+    // A step edit counts whether the model heard it (its message), not yet (the checkpoint keeps the note) or long ago
+    // (a long run's kept messages may have dropped it; the plan's revision still says the person edited its steps).
+    const stepsEdited = (typeof snap.planNote === 'string' && snap.planNote.trim() !== '') || count(snap.planEdits) > 0;
+    if (stepsEdited || said.some((c) => c.startsWith(PERSON_SAID.assumptions) || c.startsWith(PERSON_SAID.step) || c.startsWith(PERSON_SAID.steps))) out.push('the person\'s edits of its plan');
     return out;
 }
 
