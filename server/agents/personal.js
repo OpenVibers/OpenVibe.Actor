@@ -341,6 +341,15 @@ async function faces(s, config, owner) {
 
 const proposals = (s, owner, id) => s.db.many('SELECT * FROM actor_agent_proposals WHERE owner = $1 AND agent_id = $2 ORDER BY created_at DESC LIMIT 20', [owner, id]);
 
+/** Every pending suggestion across the person's agents, newest first (the console's Waiting queue). */
+const pendingProposals = (s, owner, limit = 20) => s.db.many(
+    `SELECT p.*, a.name AS agent_name FROM actor_agent_proposals p JOIN actor_agents a ON a.id = p.agent_id
+     WHERE p.owner = $1 AND p.state = 'pending' ORDER BY p.created_at DESC LIMIT $2`, [owner, limit]);
+
+/** Exact pending-suggestion count (the per-agent list caps at 20; a badge must not). */
+const pendingProposalCount = async (s, owner) =>
+    Number(await s.db.value("SELECT count(*) FROM actor_agent_proposals WHERE owner = $1 AND state = 'pending'", [owner]));
+
 /** apply | dismiss | undo one suggestion → { row, agent } or { error, status }. */
 async function decide(s, owner, id, pid, action, { person = true } = {}) {
     if (!PRP_ID.test(String(pid || '')) || !['apply', 'dismiss', 'undo'].includes(action)) return { status: 404, error: 'No such suggestion.' };
@@ -499,4 +508,4 @@ async function tick(ctx) {
     }
 }
 
-module.exports = { ID, MEM_ID, PRP_ID, MAX_PENDING, SCHEDULES, get, list, memory, create, update, addMemory, addProposal, addSkillProposal, keepSkillProposal, importSoul, addSoulProposal, faces, proposals, decide, prompt, promptLayers, personText, run, tick, nextRun, inQuiet, validate };
+module.exports = { ID, MEM_ID, PRP_ID, MAX_PENDING, SCHEDULES, get, list, memory, create, update, addMemory, addProposal, addSkillProposal, keepSkillProposal, importSoul, addSoulProposal, faces, proposals, pendingProposals, pendingProposalCount, decide, prompt, promptLayers, personText, run, tick, nextRun, inQuiet, validate };
