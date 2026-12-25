@@ -127,7 +127,7 @@ const runMock = http.createServer(async (req, res) => {
         assert.equal((await t.get('/api/v1/me/actor/page',{as:other})).json().earnings.length,0);
         const schedule=require('../server/day/schedule');assert.equal(schedule.open(g.schedule,Date.parse('2026-11-09T18:00:00Z')),true);assert.equal(schedule.open(g.schedule,Date.parse('2026-11-08T18:00:00Z')),false);
         const calls=[];
-        t.ctx.computers.personSession=async(...args)=>{calls.push(args);return{saved:true};};
+        t.ctx.computers.personSession=async(...args)=>{calls.push(args);return args[2]==='back'?{lease:{holder:{kind:'ai',subject:'svc:actor'}}}:{saved:true};};
         const r=await t.ctx.s.db.maybe('SELECT id FROM actors WHERE owner=$1',['user:'+user.subject]);
         // The ordinary day test covers full park/resume; sign-in also carries the screen and saves before answering.
         await api('',{computer:{kind:'openvibe'}},'PATCH');
@@ -202,6 +202,7 @@ const runMock = http.createServer(async (req, res) => {
         while(Date.now()<parkedUntil){parked=await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1',[q.id]);if(parked?.remaining_ms!=null)break;await new Promise(r=>setTimeout(r,20));}
         assert.ok(parked.remaining_ms>0,'sign-in parks the task and stops its clock');
         assert.equal(await t.ctx.day.retainDesk(ids[0]),true);
+        t.ctx.computers.sessionOf=async(sub,id)=>({id,state:'running',task_id:ids[0]});
         const answer=await api('/asks/'+q.id+'/answer',{text:'Done'});assert.equal(answer.status,200,answer.text);
         assert.deepEqual(calls.slice(0,2).map(c=>c[2]),['save','back']);
         assert.equal(await t.ctx.day.retainDesk(ids[0]),false);

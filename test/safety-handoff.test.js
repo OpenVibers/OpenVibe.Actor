@@ -62,6 +62,9 @@ const mockRun = http.createServer(async (req, res) => {
     if (!action || req.method !== 'POST') return send({},404);
     runActions.push({ subject, id: session.id, action });
     if (action === 'end') session.state = 'ended';
+    // Run's own replies (AW-02): a save says it saved, a hand-back names the Actor as the screen's holder.
+    if (action === 'save') return send({ saved: true });
+    if (action === 'back') return send({ lease: { holder: { kind: 'ai', subject: 'svc:actor' } } });
     return send({ ok: true });
 });
 
@@ -313,8 +316,13 @@ async function until(fn) {
                 const ownerOps = () => runActions.filter(a => a.subject === r.owner.slice(5) && a.id === selected.id && ['save','back'].includes(a.action)).map(a => a.action);
                 const prior = ownerOps().length;
                 if (mode === 'stale-before-answer') {
+                    // A screen that closed before the answer: the answer is kept and says so (AW-02), and nothing on that
+                    // screen is saved or taken back.
                     selected.state = 'ended';
-                    assert.equal((await choose(r,q,{text:typedFixture})).status,409);
+                    const kept = await choose(r,q,{text:typedFixture});
+                    assert.equal(kept.status,200);
+                    assert.equal(kept.json().answered.screen,'closed');
+                    assert.ok(!JSON.stringify(kept.json()).includes(typedFixture), 'a sign-in answer keeps no typed words');
                     assert.deepStrictEqual(ownerOps().slice(prior),[]);
                 }
                 const decline = mode !== 'answer';
@@ -324,7 +332,8 @@ async function until(fn) {
                 const wake = await t.ctx.day.wakePayload(r.id);
                 assert.ok(!JSON.stringify(wake).includes(typedFixture));
                 assert.ok(!JSON.stringify(t.providers.requests).includes(promptFixture), 'the resumed model never reads the handoff prompt back');
-                assert.equal(wake.event.payload.answers.find(a => a.kind === 'sign_in').answered.decision, decline ? 'decline' : 'answer');
+                const told = [wake.event.payload.latest, ...wake.event.payload.earlier].find(a => a.kind === 'sign_in');
+                assert.equal(told.decision, mode === 'decline' ? 'decline' : 'answer', 'the first answer kept is the one the task reads');
             });
         }
 
