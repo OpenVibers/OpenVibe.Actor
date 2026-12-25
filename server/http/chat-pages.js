@@ -23,6 +23,9 @@ const { html, raw, esc } = require('../render/html');
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
+const approvals = require('../agents/approvals');
+const spend = require('../agents/spend');
+const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
 const { MODES } = require('../agents/router');
@@ -36,6 +39,7 @@ const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
 const replay = require('../tasks/replay');
+const { subSteps, stepStatus } = require('../runtime/subagent');
 // The connectors of a person (plan §Z.6): what their agent may reach, and what they may switch off.
 const connectors = require('../runtime/connectors');
 // Run settings and permission rules (plan 11c): the presets, the files and network defaults, the rule list.
@@ -51,6 +55,7 @@ const modelLabel = (m) => (m && m.provider === 'link' ? 'Your computer' : m && m
 const glyphs = require('openvibe-shared/glyphs');
 // One conversation UI for the network (plan L55 C4): the sidebar, the turns, the work, the answer and the composer.
 const thread = require('openvibe-shared/thread');
+const kit = require('openvibe-shared/kit');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TRIGGER_ID = /^trg_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -60,6 +65,13 @@ const MODE_LABEL = { cheapest: 'Cheapest', balanced: 'Balanced', best: 'Best', f
 const LIVE_TEXT = { queued: 'Starting', running: 'Working', verifying: 'Checking the answer' };
 // The Now strip is what is running (a queued task is not yet; it has no steps).
 const NOW_STATES = ['running', 'verifying'];
+const LIVE_CAP = 20;   // rows the Now strip lists; the rest is counted exactly ("+N more running")
+// What a strip row says instead of a one-tap Approve (the detail page's own cautions, agent-pages.js CAUTION).
+const REVIEW_FIRST = {
+    delete: 'This deletes something.',
+    password: 'This types a password or a secret.',
+    new_recipient: 'This sends to someone your agent has not written to before.',
+};
 // Composer v2's mode chip: the same modes as the router, in the owner's words (11-12: "Fast/Balanced/Best").
 const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'Best'], ['cheapest', 'Cheapest'], ['private', 'Private']];
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
@@ -68,6 +80,19 @@ const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const isFollow = (row) => row && row.parent_id && row.fork_of_step == null;
+
+/**
+ * Ask your agent about a chat shared with you (plan item 122): the one chip on this object's page (openvibe-shared's
+ * kit.askAgent). A tap puts the words in the reader's own Vibe box in the Dock, unsent, and leaves the agent they chose
+ * there as it is: the words name the chat and its address, never an agent. Only what the reader already sees on the
+ * page's head goes in: the title and the link, not an answer, a step or an attached file. The title is the page's own
+ * clipped heading; the link is the turn being read, the one whose share let this reader in (each turn is shared on its
+ * own, so the chat's first turn may be Only me and would be a dead link that names a private run). js/ask-keep-draft.js
+ * keeps an unsent draft already in that box: the context goes after it, never over it.
+ */
+const askAboutShared = (title, viewedId, baseUrl) => kit.askAgent({
+    text: `About this chat shared with me, "${title}" (${baseUrl || 'https://openvibe.actor'}/chat/${viewedId}): `,
+});
 
 /** The chats in a person's newest tasks: [{ id (the first turn), title, last (ISO), turns, open, unfinished }], newest
  *  first. unfinished: the newest turn handed work to the person's machine that Actor did not see end (tasks/handoff.js). */
@@ -225,8 +250,9 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
     }
 
     /** The work fold's rows (thread.work), in order: a plan step, a note the agent wrote, what the person said while it
-     *  worked, or a tool call with what it returned. */
-    function workRows(lines) {
+     *  worked, or a tool call with what it returned. A sub-agent's own steps are the task owner's only (owner: true);
+     *  `working` (call id → its newest steps) adds those of a sub-agent still at work under its running row. */
+    function workRows(lines, { owner = false, working = null } = {}) {
         const { toolLabel } = pageKit();
         const results = new Map(lines.filter((l) => l.t === 'tool_result').map((l) => [l.id, l]));
         const rows = [];
@@ -238,18 +264,40 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
             else if (l.t === 'handoff') rows.push({ kind: 'step', text: `Handed to ${l.to || 'another agent'}${l.reason ? `: ${clip(l.reason, 160)}` : ''}` });
             else if (l.t === 'tool') {
                 const res = results.get(l.id);
-                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res ? Boolean(res.ok) : null, running: !res });
+                // An unanswered delegate row is live for its owner (plan 126) from the start, also before its sub-agent's
+                // first step: the sub-agent writes no event until it ends, so this mark is what keeps the card read again.
+                // Only while the loop holds it (`working`): a row with no result that the loop does not hold was left by a
+                // process that died while it worked, and is not drawn as at work (a resumed run goes on without it).
+                const subOpen = owner && !res && l.name === 'delegate' && Boolean(working && l.call_id && working.has(l.call_id));
+                const gone = owner && !res && l.name === 'delegate' && Boolean(working) && !subOpen;
+                // A call the ended task never answered (ok: null) has no mark: neither a success nor a failure.
+                rows.push({ kind: 'tool', name: toolLabel(l.name), input: l.what || null, output: res ? res.output : null, ok: res && res.ok != null ? Boolean(res.ok) : null, running: !res && !gone, ...(subOpen ? { live: true } : {}) });
+                // A sub-agent's own steps (plan 126) follow its row, one each, in words, from the structured list its
+                // result carries (never read out of text). Each opens to its full description and how it ended; a step
+                // with no result recorded says so and has no mark, never a success.
+                const sub = owner && l.name === 'delegate' && res ? subSteps(res.sub_steps) : null;
+                for (const st of (sub ? sub.list : [])) {
+                    rows.push({ kind: 'tool', icon: 'sub', name: 'Sub-agent', input: st.title, full: st.full, status: stepStatus(st.ok), output: `${stepStatus(st.ok)} ${st.full}`, ok: st.ok, running: false });
+                }
+                if (sub && sub.more) rows.push({ kind: 'step', icon: 'sub', text: `And ${sub.more} more step${sub.more === 1 ? '' : 's'} by the sub-agent` });
+                // Still at work (plan 126, live): its newest steps as they happen; the newest one without a result is running.
+                const atWork = owner && !res && working && l.name === 'delegate' && l.call_id ? working.get(l.call_id) : null;
+                if (atWork && atWork.before) rows.push({ kind: 'step', icon: 'sub', live: true, text: `${atWork.before} earlier step${atWork.before === 1 ? '' : 's'} by the sub-agent` });
+                for (const st of (atWork ? atWork.list : [])) {
+                    const status = st.ok === null ? 'Working on it.' : stepStatus(st.ok);
+                    rows.push({ kind: 'tool', icon: 'sub', live: true, name: 'Sub-agent', input: st.title, full: st.full, status, output: `${status} ${st.full}`, ok: st.ok, running: st.ok === null });
+                }
             }
         }
         return rows;
     }
 
-    function workBlock(row, events, open) {
+    function workBlock(row, events, open, owner = false) {
         const lines = taskEvents.lines(events.slice(-EVENTS_MAX), { final: !open, state: row.state });
         // UI note #278 (12-08): a failed task's fold said "Worked" right above "no answer was generated". The fold says how the
         // task ended (Shared 4.376.0 thread.work ended): Didn't finish, or Stopped.
         const ended = row.state === 'failed' ? 'failed' : row.state === 'cancelled' ? 'stopped' : null;
-        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines), ended }));
+        return raw(thread.work({ open, live: LIVE_TEXT[row.state] || 'Working', took: tookOf(row) || null, rows: workRows(lines, { owner }), ended }));
     }
 
     /**
@@ -387,21 +435,33 @@ ${ask && !ask.teach ? html`<div class="ct-desk-ask" data-ct-desk-ask><p><b>Actor
      * the ordinary work fold and answer.
      */
     function runCard(row, events, readOnly = false) {
-        const rows = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state })).slice(-5);
+        // A sub-agent writes no event until it ends: what it does meanwhile is read from the loop (the owner's card only).
+        const busy = !readOnly && ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 3) : [];
+        const working = new Map(busy.map((w) => [w.call_id, w.steps]));
+        const all = workRows(taskEvents.lines(events.slice(-EVENTS_MAX), { final: false, state: row.state }), { owner: !readOnly, working });
+        const rows = all.slice(-5);
+        // The card itself says a sub-agent is at work (js/chat.js reads it again), also when its row is out of the last five.
+        const subLive = all.some((r) => r.live);
         const last = [...rows].reverse().find((r) => r.kind === 'tool' || r.kind === 'step' || r.kind === 'note');
         const live = !last ? `${LIVE_TEXT[row.state] || 'Working'}…`
             : last.kind === 'tool' ? `Using ${last.name}${last.input ? `: ${clip(last.input, 90)}` : ''}…`
                 : clip(last.text, 120);
         const item = (r) => {
             if (r.kind === 'tool') {
-                const st = r.running ? 'is-run' : r.ok === false ? 'is-bad' : 'is-ok';
-                return `<li class="ovt-w-tool ${st}"><div class="ovt-w-row"><b>${esc(r.name)}</b>${r.input ? `<span class="ovt-w-in">${esc(clip(r.input, 90))}</span>` : ''}<span class="ovt-w-st">${r.running ? '<span class="ovt-dot" aria-hidden="true"></span>' : ''}</span></div></li>`;
+                // A step that ended with no result recorded is not a success: no mark, and its state in words.
+                const st = r.running ? 'is-run' : r.ok == null ? 'is-done' : r.ok === false ? 'is-bad' : 'is-ok';
+                // A sub-agent step shows its title cut short; a screen reader gets the whole description and how it ended.
+                const said = r.full
+                    ? `<span class="ovt-w-in" aria-hidden="true">${esc(clip(r.input, 90))}</span><span class="ovt-sr">${esc(r.status || '')} ${esc(r.full)}</span>`
+                    : r.input ? `<span class="ovt-w-in">${esc(clip(r.input, 90))}</span>` : '';
+                // data-ct-sub-live: js/chat.js reads the card again while a sub-agent's rows show (it writes no event).
+                return `<li class="ovt-w-tool ${st}"${r.live ? ' data-ct-sub-live' : ''}><div class="ovt-w-row"><b>${esc(r.name)}</b>${said}<span class="ovt-w-st">${r.running ? '<span class="ovt-dot" aria-hidden="true"></span>' : ''}</span></div></li>`;
             }
             if (r.kind === 'you') return `<li class="ovt-w-you"><p>${esc(clip(r.text, 300))}</p></li>`;
             if (r.kind === 'note') return `<li class="ovt-w-note"><p>${esc(clip(r.text, 300))}</p></li>`;
-            return `<li class="ovt-w-step"><span>${esc(clip(r.text, 200))}</span></li>`;
+            return `<li class="ovt-w-step"${r.live ? ' data-ct-sub-live' : ''}><span>${esc(clip(r.text, 200))}</span></li>`;
         };
-        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}">
+        return html`<article class="ovt-card ct-run" data-ct-run="${row.id}"${raw(subLive ? ' data-ct-sub-live' : '')}>
 ${deskTile(row, events, readOnly)}
 <p class="ovt-card-h"><span class="ct-run-title">${clip(row.task, 160)}</span><span class="ct-run-state" data-ct-run-state>${LIVE_TEXT[row.state] || 'Working'}…</span></p>
 <p class="ct-run-live" data-ovt-live>${live}</p>
@@ -415,7 +475,7 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
      * this person, with the last thing it did, what it has cost and Stop. Hidden when nothing runs; js/chat.js refreshes it from
      * GET /chat/now while a turn is open.
      */
-    function nowStrip(live) {
+    function nowStrip(live, total = live.length) {   // total null: the exact count could not be read
         if (!live.length) return html`<section class="ct-now" data-ct-now hidden></section>`;
         // What the run has cost so far of its own budget (plan 247), as the task page's head says it. A row from before
         // the run was first metered has no cost yet: it has spent nothing.
@@ -428,15 +488,107 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             if (!r) return '';
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
+        // A sub-agent writes no event until it ends (plan 126): while one works, the strip names the step it is on, read
+        // from the loop like the owner's run card, not the parent's last step ("Using Sub-agent: …"). The strip is its
+        // owner's only (liveFor), and only a task still running has a row, so an entry the loop has not let go of yet
+        // never brings back a stopped task. If the loop cannot say, the parent's own last step shows, as before.
+        const subOf = (row) => {
+            let busy = [];
+            try { busy = ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 1) || [] : []; } catch { busy = []; }
+            if (!Array.isArray(busy) || !busy.length) return '';
+            const stepIn = (w) => { const l = w && w.steps && Array.isArray(w.steps.list) ? w.steps.list : []; return l.length ? l[l.length - 1].title : ''; };
+            // The newest to start that has taken a step; else the newest to start, by its goal.
+            const on = [...busy].reverse().find((w) => stepIn(w)) || busy[busy.length - 1];
+            const who = busy.length === 1 ? 'Sub-agent' : `${busy.length} sub-agents`;
+            const step = stepIn(on);
+            return step ? `${who}: ${clip(step, 100)}` : `${who} starting: ${clip(on && on.goal, 100)}`;
+        };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
-<ul class="ct-now-list">${live.map(({ row, event }) => html`<li class="ct-now-item">
+<ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
-<span class="ct-now-step">${stepOf(row, event)}</span>
+<span class="ct-now-step">${subOf(row) || stepOf(row, event)}</span>
 ${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
-</li>`)}</ul></section>`;
+</li>`)}${total == null ? (live.length >= LIVE_CAP ? html`<li class="ct-now-more">More may be running</li>` : '') : (total > live.length ? html`<li class="ct-now-more">+${String(total - live.length)} more running</li>` : '')}</ul></section>`;
+    }
+
+    /**
+     * What waits for the person while they chat (plan item 82, W9 — the panel the old Console's Waiting card
+     * folded away with it): pending approvals and pending agent suggestions, exact counts (pendingCount /
+     * pendingProposalCount, never a capped list's length), the newest few of each, and one-tap
+     * Approve/Decline on approvals (the same POST /me/approvals/:id the inbox page uses). Hidden when
+     * nothing waits. Machine approvals stay on the machine/Bot (the console said so too) — linking there
+     * is the cross-service remainder, still open.
+     */
+    async function waitingFor(requester) {
+        // A failed read is not an empty queue: it throws, and the callers say "could not load" (the page) or
+        // answer 503 (the fragment, so the open page keeps the strip it has) instead of hiding what waits.
+        const [nApprovals, asked, nProposals, props] = await Promise.all([
+            approvals.pendingCount(s, requester),
+            approvals.list(s, requester),
+            personal.pendingProposalCount(s, requester),
+            personal.pendingProposals(s, requester, 4),
+        ]);
+        const approvalRows = asked.filter((a) => a.state === 'pending').slice(0, 4);
+        // A tip row carries what paying it takes from the agent's weekly allowance (the detail page shows the
+        // same), so the strip can say the amount, the recipient and what is left before anyone taps Pay.
+        for (const a of approvalRows) {
+            try { a._payload = typeof a.payload === 'string' ? JSON.parse(a.payload || '{}') : (a.payload || {}); } catch { a._payload = {}; }
+            if (a.kind === 'money' && a._payload?.spend === 'tip' && a.agent_id) {
+                a._allowance = await spend.check(s, { owner: requester, agentId: a.agent_id, amount: a._payload.amount }).catch(() => null);
+            }
+        }
+        return { nApprovals, nProposals, approvalRows, proposalRows: props };
+    }
+    /**
+     * One approval's strip row, with the controls its kind can actually honour (the detail page's rules):
+     * device.camera/location are answered only with a photo or a location, never a bare Approve (422);
+     * a tip names its amount, recipient and remaining allowance and its button says Pay; any other money
+     * step approves for a retry and pays nothing here; ordinary steps keep one-tap Approve/Decline.
+     */
+    function waitingApprovalItem(a) {
+        const link = html`<a href="/me/approvals/${a.id}">${clip(a.summary, 80)}</a>`;
+        const form = (inner) => html`<form method="post" action="/me/approvals/${a.id}" class="ct-waiting-acts">${inner}</form>`;
+        const decline = html`<button type="submit" name="decision" value="decline">Decline</button>`;
+        if (a.kind === 'device.camera' || a.kind === 'device.location') {
+            const answer = a.kind === 'device.camera' ? 'Answer with a photo' : 'Share location';
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta">${answer}</span>${form(decline)}</li>`;
+        }
+        if (a.kind === 'money' && a._payload && a._payload?.spend === 'tip') {
+            const amount = Number(a._payload.amount);
+            const amountKnown = Number.isInteger(amount) && amount > 0;
+            const to = clip(a._payload.to_label || a._payload.to || '', 60);
+            const recipientKnown = typeof a._payload.to === 'string' && Boolean(a._payload.to.trim());
+            const allowance = a._allowance;
+            const pay = amountKnown && recipientKnown && allowance?.ok;
+            const details = amountKnown && recipientKnown ? html`<span>Pay ${String(amount)} Vibes to ${to}</span>` : html`<span>Tip details are unavailable.</span>`;
+            const left = allowance
+                ? html`<span>${String(allowance.left)} of ${String(allowance.weekly)} Vibes left this week</span>${amountKnown && recipientKnown && !allowance.ok ? html`<span>Not enough allowance to pay this tip.</span>` : ''}`
+                : html`<span>Allowance unavailable. Pay is not available.</span>`;
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-tip">${details}${left}</span>${form(html`${pay ? html`<button type="submit" name="decision" value="approve">Pay</button>` : ''}${decline}`)}</li>`;
+        }
+        // A step the detail page cautions about (a deletion, a password, a new recipient) or a mail reply whose exact
+        // words only that page shows is never approved from a clipped summary: the strip says so and offers Decline.
+        const caution = a.kind === 'money' ? [] : approvals.floorOf(a).map((c) => REVIEW_FIRST[c]).filter(Boolean);
+        if (a.kind === 'send' && a.fabric_reply_key) caution.push('This sends a reply.');
+        if (caution.length) {
+            return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}<span class="ct-waiting-meta ct-waiting-review">${caution.join(' ')} Open it to read the whole request before you approve.</span>${form(decline)}</li>`;
+        }
+        const label = a.kind === 'money' ? 'Approve for a retry' : 'Approve';
+        return html`<li class="ct-waiting-item" data-ct-panel-row="${a.id}">${link}${form(html`<button type="submit" name="decision" value="approve">${label}</button>${decline}`)}</li>`;
+    }
+    function waitingStrip(w) {
+        if (w.failed) return html`<section class="ct-waiting" data-ct-queue><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you</h2><p class="ct-waiting-meta" role="status">What is waiting could not be loaded. Reload to try again; your approvals are in <a href="/me/approvals">Approvals</a>.</p></section>`;
+        const total = w.nApprovals + w.nProposals;
+        if (!total) return html`<section class="ct-waiting" data-ct-queue hidden></section>`;
+        const parts = [];
+        if (w.nApprovals) parts.push(`${String(w.nApprovals)} approval${w.nApprovals === 1 ? '' : 's'}`);
+        if (w.nProposals) parts.push(`${String(w.nProposals)} suggestion${w.nProposals === 1 ? '' : 's'}`);
+        return html`<section class="ct-waiting" data-ct-queue aria-labelledby="ct-waiting-h"><h2 id="ct-waiting-h" tabindex="-1" data-ct-panel-fallback>Waiting for you <span class="ct-count">${String(total)}</span> <span class="ct-waiting-sub">(${parts.join(' · ')})</span></h2>
+<ul class="ct-waiting-list">${w.approvalRows.map(waitingApprovalItem)}${w.proposalRows.map((p) => html`<li class="ct-waiting-item" data-ct-panel-row="${p.id}"><a href="/me/agents/${p.agent_id}">${clip(p.text, 80)}</a><span class="ct-waiting-meta">${clip(p.agent_name || '', 40)} · suggestion</span></li>`)}</ul>
+${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href="/me/approvals">All approvals</a></p>` : ''}</section>`;
     }
 
     function answerBlock(row, t) {
@@ -694,13 +846,15 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
     async function turnHtml(row, { events = null, files = null, readOnly = false } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
-        const evs = events || await store.eventsDetailed(s, row.id, 0);
+        // A sub-agent's own steps are private detail: loaded for the task's owner only, never for a shared reader.
+        const evs = events || await store.eventsDetailed(s, row.id, 0, { childSteps: !readOnly });
+        const owner = !readOnly;
         const open = OPEN.includes(row.state);
         let reply;
-        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
-        else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false)}${questionBlock(row, evs, readOnly)}`;
-        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false)}${failedBlock(row, t, readOnly)}`;
-        else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
+        if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
+        else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false, owner)}${questionBlock(row, evs, readOnly)}`;
+        else if (row.state === 'failed') reply = html`${workBlock(row, evs, false, owner)}${failedBlock(row, t, readOnly)}`;
+        else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false, owner)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
         else {
             // A running turn is a card in the conversation (one-agent system, stage 1). A turn parked on a wait still
             // says what it waits for (plan A2).
@@ -821,7 +975,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
 
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
     async function liveFor(requester) {
-        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT 20', [requester, NOW_STATES]);
+        const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT $3', [requester, NOW_STATES, LIVE_CAP]);
         const events = await Promise.all(rows.map((row) => store.lastEvent(s, row.id).catch(() => null)));
         return rows.map((row, i) => ({ row, event: events[i] }));
     }
@@ -832,11 +986,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      */
     async function render(req, res, { row = null, problem = null, text = '', status = 200, shared = false } = {}) {
         const requester = requesterOf(req);
-        const [chats, turns, today, live] = await Promise.all([
+        const [chats, turns, today, live, nLive, waiting] = await Promise.all([
             shared ? Promise.resolve([]) : chatsFor(requester),
             row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
+            shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => null),
+            shared ? Promise.resolve(null) : waitingFor(requester).catch(() => ({ failed: true })),
         ]);
         const first = turns[0] || null;
         const lastTurn = turns[turns.length - 1] || null;
@@ -856,19 +1012,19 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
             // v2 draws the box (ov-composer.js, 4.215.0).
             // 4.250.0 (plan §AB.8/47): a new chat is the network's messenger full-page once the site's Shared has it
             // (public/js/messenger.js swaps it in with the person's token); a turn, a shared chat and no Shared yet keep this page.
-            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
+            css: ['css/chat.css', 'css/skill-draft.css'], scripts: ['js/desks.js', ...(!shared ? ['js/chat-panels.js'] : []), 'js/chat.js', ...(!first && !shared ? ['js/messenger.js'] : []), ...(shared && first && row ? ['js/ask-keep-draft.js'] : [])], styles: ['kit.css', 'thread.css', 'ov-share.css', 'ov-upload.css', 'ov-scroll.css'],
             sharedScripts: ['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-share.js', 'ov-canvas.js', 'ov-upload.js', 'ov-scroll.js'],
             body: html`${busy && !shared ? raw('<noscript><meta http-equiv="refresh" content="5"></noscript>') : ''}
 ${shared ? '' : raw('<a class="ct-skip-composer" href="#cc-composer">Skip to prompt</a>')}<div class="chat" data-chat="${first ? first.id : ''}">${raw(thread.page({
                 sidebar: shared ? '' : String(sidebar(chats, first ? first.id : null)),
-                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(nowStrip(live))),
+                head: String(thread.head({ title, newHref: shared ? null : (first ? '/chat' : null), actions })) + (shared ? '' : String(html`<div class="ct-panels" data-ct-panels tabindex="0" role="region" aria-label="Current work and approvals">${nowStrip(live, nLive)}${waitingStrip(waiting || { nApprovals: 0, nProposals: 0 })}</div>`)),
                 turns: turnHtmls.map(String),
                 empty: first ? '' : String(html`<div class="ct-hello"><span class="ct-hello-mark" aria-hidden="true"></span><h2>What should Actor do?</h2><p>It browses, clicks and types for you. Watch it work, steer it, or go do something else.</p>
 <ul class="ct-suggest">${STARTERS.slice(0, 4).map(([icon, k, v]) => html`<li><button type="button" class="ct-suggest-chip" data-ovt-starter="${v}">${raw(glyphs.svg(icon, { size: 16 }))}<span>${k}</span></button></li>`)}</ul></div>`),
                 composer: shared ? '' : String(html`${canvasDoc ? canvasPhone(canvasDoc) : ''}${composer({ parent: lastTurn ? lastTurn.id : null, mode: lastTurn ? lastTurn.mode : 'balanced', busy, working: lastTurn && OPEN.includes(lastTurn.state) ? lastTurn.id : null, problem, text, allowance: leftLine(config.allowance, today) })}`),
                 panel: canvasDoc ? String(canvasWide(canvasDoc)) : '',
                 label: first ? 'Conversation' : 'New chat',
-            }))}${shared ? html`<p class="ct-shared-note">This run was shared with you. Only its owner can carry it on.</p>` : ''}</div>`,
+            }))}${shared ? html`<div class="ct-shared-note"><p>This run was shared with you. Only its owner can carry it on.</p>${first && row ? raw(askAboutShared(title, row.id, config.baseUrl)) : ''}</div>` : ''}</div>`,
         });
     }
 
@@ -1043,11 +1199,24 @@ ${raw(await runPolicyHtml(requester, req.query.saved === 'run-policy'))}
         return res.redirect(303, '/chat/settings?saved=run-policy#ct-set-asks');
     });
 
+    // The "Waiting for you" strip, refreshed in place by js/chat.js (and by the messenger after it mounts)
+    // whenever new asks may have landed. Owner only; hidden-empty when nothing waits.
+    r.get('/chat/waiting', async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (!signedIn(req)) return res.status(401).type('text/html').send('');
+        // 503, not an empty strip, when the queue cannot be read: the page keeps what it shows (js/chat-panels.js).
+        const waiting = await waitingFor(requesterOf(req)).catch(() => null);
+        if (!waiting) return res.status(503).type('text/html').send('');
+        return res.type('text/html').send(String(waitingStrip(waiting)));
+    });
+
     // The "Now" strip, refreshed in place by js/chat.js while a turn is open. Its owner only; empty when nothing runs.
     r.get('/chat/now', async (req, res) => {
         res.set('Cache-Control', 'private, no-store');
         if (!signedIn(req)) return res.status(401).type('text/html').send('');
-        return res.type('text/html').send(String(nowStrip(await liveFor(requesterOf(req)))));
+        const live = await liveFor(requesterOf(req));
+        const total = await store.liveCount(s, requesterOf(req), NOW_STATES).catch(() => null);
+        return res.type('text/html').send(String(nowStrip(live, total)));
     });
 
     r.get('/chat/model', async (req, res) => {
