@@ -104,6 +104,18 @@
       li.appendChild(mark);
       li.appendChild(el('span', 'ps-goal', st.goal));
       li.appendChild(el('span', 'sr-only', ' (' + (PLAN_STATE[st.state] || 'next') + ')'));
+      // What the step found so far (plan 247): numbered chips, the numbers the answer will cite. While it runs there is
+      // no Evidence fold yet, so they are marks, not links; the finished page makes them open the evidence.
+      if (st.evidence && st.evidence.length) {
+        var found = el('span', 'ps-ev');
+        found.appendChild(el('span', 'ps-ev-k', 'Found'));
+        st.evidence.forEach(function (id) {
+          var chip = el('span', 'ev', id.slice(1));
+          chip.setAttribute('title', 'Evidence ' + id.slice(1));
+          found.appendChild(chip);
+        });
+        li.appendChild(found);
+      }
       list.appendChild(li);
     });
     var assume = document.getElementById('plan-assume');
