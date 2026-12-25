@@ -226,7 +226,14 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         let dayApproved = false;
         if (ctx.day) {
             const gate = await ctx.day.guardTool(ctx.taskId, name, input, tool);
-            if (gate && !gate.approved) return gate.park ? awaiting(gate) : notRun(gate);
+            // A call held for the person's approval did not run (held): once they approve, the run offers this exact call
+            // again, so the loop does not count the held one toward its repeat limit. A parked one waits (awaiting), any
+            // other refusal did not run (notRun).
+            if (gate && !gate.approved) {
+                if (!gate.park) return notRun(gate);
+                const out = awaiting(gate);
+                return out.park ? { ...out, park: { ...out.park, held: true } } : out;
+            }
             dayApproved = Boolean(gate && gate.approved);
         }
         if (ctx.chatPolicy && tool.acts === true) {
