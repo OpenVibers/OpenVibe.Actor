@@ -336,13 +336,18 @@ async function load(s, { requester = null, now = null } = {}) {
         return out;
     }
 
-    /** callsLeft() of this person on one UTC day, from the owner's switches and the counts as they are now. */
+    /**
+     * callsLeft() of this person on one UTC day, from the owner's switches and the counts as they are now. A connector
+     * this run refuses before any count (`off`: the person's own switch, a connector off until they turn it on, or one
+     * the owner had off when the run began) is left out: the agent can make none of its calls, so it is no call left.
+     */
     async function leftToday(today) {
         const owners = await s.db.many('SELECT connector_id, enabled, daily_cap FROM actor_connector_settings');
         const calls = await s.db.many('SELECT connector_id, calls FROM actor_connector_calls WHERE requester = $1 AND day = $2', [requester, today]);
         const used = new Map(calls.map((r) => [r.connector_id, Number(r.calls) || 0]));
         const now = {};
         for (const r of owners) {
+            if (off.has(r.connector_id)) continue;
             const stored = r.daily_cap != null ? Number(r.daily_cap) : null;
             const cap = stored == null ? null : (Number.isInteger(stored) && stored > 0 ? stored : 0);
             now[r.connector_id] = { cap, offForEveryone: r.enabled === false || cap === 0, calls: used.get(r.connector_id) || 0 };

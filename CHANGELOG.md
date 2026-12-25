@@ -7,7 +7,8 @@
   the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
   ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
   reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
-  a connector off for everyone is left out. When the counts cannot be read, it says so and never says "none left".
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
   A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
 
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)

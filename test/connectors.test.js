@@ -527,6 +527,31 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual(JSON.parse(unread.text).error, 'OpenVibe search has had all 2 calls of today. Ask the owner to raise the limit, or wait for tomorrow. The calls left today could not be read just now.');
     });
 
+    await check('plan 380: the calls left today leave out a connector this run cannot call (the person\'s own switch, or off until they turn it on)', async () => {
+        const cid = t.network.addUser('cid');
+        const cidReq = `user:${cid.subject}`;
+        const put = async (list) => {
+            const r = await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', json: { connectors: list }, headers: SAME_SITE });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        };
+        // The owner caps search, Files, Email (off until the person turns it on) and robots (cid turned them off).
+        await put([{ id: 'openvibe', enabled: true, daily_cap: 1 }, { id: 'files', enabled: true, daily_cap: 5 }, { id: 'email', enabled: true, daily_cap: 5 }, { id: 'robots', enabled: true, daily_cap: 3 }]);
+        await connectors.setPersonSwitch(s, cidReq, 'robots', false);
+        const tool = (name, connector) => ({ name, description: 'x', input: { type: 'object' }, scope: 'public', connector, run: async () => ({ text: 'ok' }) });
+        const dyn = new Map([['look', tool('look', 'openvibe')], ['send_mail', tool('send_mail', 'email')], ['move_robot', tool('move_robot', 'robots')]]);
+        const st = await connectors.load(s, { requester: cidReq });
+        const call = (name) => registry.run(name, {}, { config: t.config, requester: cidReq, connectorSwitches: st, dynamicTools: dyn });
+        assert.ok(!(await call('look')).isError, 'the first search of the day runs');
+        const error = JSON.parse((await call('look')).text).error;
+        // Only what this run can still call: Email and the robots are refused whatever their counts, so they are not offered.
+        assert.match(error, /Calls left today: OpenVibe search none of 1; Files 5 of 5\. Counts start again at midnight UTC\.$/);
+        assert.ok(!/Email|Your robots/.test(error), error);
+        assert.match(note(await call('send_mail')), /Email is off for your agent/);
+        assert.match(note(await call('move_robot')), /Your robots is off for your agent/);
+        await put([{ id: 'openvibe', enabled: true, daily_cap: null }, { id: 'files', enabled: true, daily_cap: null }, { id: 'email', enabled: true, daily_cap: null }, { id: 'robots', enabled: true, daily_cap: null }]);
+        await connectors.setPersonSwitch(s, cidReq, 'robots', null);
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
