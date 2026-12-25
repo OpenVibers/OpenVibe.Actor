@@ -193,6 +193,7 @@
                 var input = inputOf(e.input);
                 var asked = callKey(e);
                 var callLine = withAgent({ t: 'tool', id: 't' + (++n), name: tool, what: input, input: { description: input } }, e);
+                if (e.call_id) callLine.call_id = String(e.call_id);   // the owner's page only: the public stream has none
                 out.push(callLine);
                 var c = { tool: tool, input: input, key: asked.key, proven: asked.proven, line: callLine, resultLine: null, result: null, at: at(e),
                     callId: e.call_id ? String(e.call_id) : null, run: prev && prev.tool === tool && prev.key === asked.key ? prev.run : ++runs };
