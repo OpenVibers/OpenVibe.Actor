@@ -403,6 +403,9 @@ function fakeCodes() {
             const boot = await t.ctx.engine.resumeInterrupted();
             assert.ok(boot.resumed.includes(ids.kept), JSON.stringify(boot));
             assert.ok(boot.failed.includes(ids.capped), JSON.stringify(boot));
+            // Past the cap it says so in the boot's own words for a capped task (plan AW-06 recoveryDetail('capped')).
+            const capped = await t.ctx.s.db.maybe('SELECT error_detail FROM tasks WHERE id = $1', [ids.capped]);
+            assert.match(String(capped.error_detail), /resumes a task at most twice/, capped.error_detail);
         });
     } finally { await t.close(); }
     done();
