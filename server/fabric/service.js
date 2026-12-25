@@ -1,6 +1,7 @@
 'use strict';
 const contracts = require('openvibe-contracts');
 const { Engine, initial } = require('./engine');
+const { trimReviewCopies } = require('./review-retention');
 const sources = require('./sources');
 const { assert } = require('./policy');
 const COMMANDS = new Set(['configure', 'start', 'decide', 'subscribe', 'attach', 'unsubscribe', 'handBack', 'read', 'end', 'stop', 'reply', 'claim', 'settle', 'delivered', 'bind', 'report', 'promote', 'demote']);
@@ -8,7 +9,16 @@ const round = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 // The first promotion review needs a little history; a single run is not a basis for an estimate.
 const ESTIMATE_RUNS = 3;
 const { WORK_RETENTION_MS, readCutoff, recentReads, expireReadCopies } = require('./read-retention');
-function createFabric({ s, enabled = false, readMail, validate = (name, value) => {
+// The drain's own failure text rides on the settle under this key: a JSON request body cannot carry a Symbol,
+// so a caller of the command API cannot put words into the operator's log.
+const FAILURE = Symbol('fabric.settle.failure');
+// Reading the text must never stop the failed settle: a thrown value with no string form (a null-prototype object)
+// is logged as the plain reason instead of rejecting the drain before the attempt is counted.
+const failureText = (err) => {
+    try { return String((err && err.message) || err || '').replace(/\s+/g, ' ').trim().slice(0, 160); }
+    catch { return ''; }
+};
+function createFabric({ s, enabled = false, readMail, readFeed, log = console, validate = (name, value) => {
     try { return contracts.assertValid(`${name}@1`, value); }
     catch (err) { if (err.code === 'contract.invalid') err.status = 422; throw err; }
 } }) {
@@ -53,7 +63,9 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
 
     async function transact(owner, agent, command, options = {}) {
         enabledCheck();
-        return s.db.tx(async db => {
+        let lost = [];
+        const out = await s.db.tx(async db => {
+            lost = [];
             // Authorization is inside the transaction and is repeated for every command, including leases.
             const exists = await db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agent, owner]);
             if (!exists) throw Object.assign(new Error('Agent not found'), { status: 404 });
@@ -63,9 +75,17 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             const result = command(engine);
             assert(!result || typeof result.then !== 'function', 'Engine commands must be synchronous');
             await mirror(db, agent, owner, engine.s);
+            // The stored observe rows of the Feed requests this command removed keep only the minimal audit row.
+            await trimReviewCopies(db, agent, owner, engine.droppedReview, s.iso());
             await db.query('UPDATE actor_work_fabric SET state = $3::jsonb, revision = revision + 1, updated_at = $4 WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(engine.s), s.iso()]);
+            lost = engine.lost;
             return structuredClone(result ?? null);
         });
+        // Only after the drop committed: a rolled-back transaction lost nothing. The owner is not logged.
+        for (const l of lost) {
+            try { log.warn(`[Actor] fabric reply dropped (delivery_failed): agent ${agent}, work ${l.work_id}, after ${l.attempts} tries, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
+        }
+        return out;
     }
     return {
         enabled,
@@ -141,15 +161,19 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 // Only the internal executor may attach an assignment refusal to a claim settlement.
                 if (name === 'settle') {
                     const { id, claim, ok, permanent_reason } = args;
-                    return engine.settle({ id, claim, ok, permanent_reason });
+                    return engine.settle({ id, claim, ok, permanent_reason, error: args[FAILURE] });
                 }
                 if (name === 'configure' && args.sources) {
                     args = structuredClone(args);
                     for (const [id, source] of Object.entries(args.sources)) {
                         source.owner_subject = owner.replace(/^user:/, '');
-                        delete source.cursor; delete source.message_threads;
+                        delete source.cursor; delete source.message_threads; delete source.since;
                         const old = engine.s.sources[id];
-                        if (old?.kind === source.kind) { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source carries no cursor over (sources.js receiveEvent): no post id stays after opt-out.
+                        if (old?.kind === source.kind && source.kind !== 'feed') { source.cursor = old.cursor; source.message_threads = old.message_threads; }
+                        // A Feed Source takes in only what is posted while it is on: each site's time restarts whenever
+                        // the owner turns it on again, so a post from a time it was off is never taken in.
+                        if (source.kind === 'feed') source.since = sources.feedSince(old, source, s.iso());
                     }
                 }
                 return engine[name](args);
@@ -232,6 +256,34 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
             }
             return out;
         },
+        /**
+         * Feed cards (feed.item@1) into every owner's enabled Feed Source. A card that is not a valid feed.item@1 is
+         * skipped; the rest are stored as Triggers and wait for review (sources.js feed, engine.js decide).
+         */
+        async onFeedItems(items) {
+            if (!enabled || !Array.isArray(items)) return [];
+            const cards = items.filter(c => { try { contracts.assertValid('feed.item@1', c); return true; } catch { return false; } });
+            const rows = (await s.db.many('SELECT agent_id, owner, state FROM actor_work_fabric ORDER BY agent_id'))
+                .filter(r => Object.values(r.state.sources || {}).some(x => x.kind === 'feed' && x.enabled));
+            const out = [];
+            for (const row of rows) {
+                // A card no Trigger can carry (agent.trigger@1 refuses it before anything is stored) is skipped alone:
+                // it stays in the newest 50 for a while, and must not stop every owner's read each minute.
+                out.push(...await transact(row.owner, row.agent_id, e => cards.flatMap(c => {
+                    try { return sources.receiveEvent(e, { event_type: 'feed.item', event_id: c.id, occurred_at: c.at, payload: c }); }
+                    catch (err) { if (err.status === 422) return [{ status: 'invalid' }]; throw err; }
+                })));
+            }
+            return out;
+        },
+        /** One read of the public Feed, only when some owner has a Feed Source on; nobody's Feed Source: no request. */
+        async pullFeed() {
+            if (!enabled || typeof readFeed !== 'function') return [];
+            const on = Number(await s.db.value(`SELECT count(*) FROM actor_work_fabric f, jsonb_each(f.state->'sources') x
+                WHERE x.value->>'kind' = 'feed' AND x.value->>'enabled' = 'true'`)) || 0;
+            if (!on) return [];
+            return this.onFeedItems(await readFeed());
+        },
         async tick() {
             if (!enabled) return;
             const rows = await s.db.many('SELECT agent_id, owner FROM actor_work_fabric ORDER BY agent_id');
@@ -260,7 +312,7 @@ function createFabric({ s, enabled = false, readMail, validate = (name, value) =
                 const permanent_reason = work.kind === 'reply' && err && err.permanent
                     ? (['source_no_longer_listens', 'destination_cannot_receive'].includes(err.reason) ? err.reason : 'destination_cannot_receive')
                     : undefined;
-                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false, ...(permanent_reason ? { permanent_reason } : {}) });
+                await this.command(owner, agent, 'settle', { id: work.id, claim: work.claim, ok: false, ...(permanent_reason ? { permanent_reason } : {}), [FAILURE]: failureText(err) });
             }
             return true;
         },

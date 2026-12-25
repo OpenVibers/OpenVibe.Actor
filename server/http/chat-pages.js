@@ -31,6 +31,7 @@ const { createTask } = require('../tasks/create');
 const { MODES } = require('../agents/router');
 const catalog = require('../agents/catalog');
 const taskEvents = require('../../public/js/task-events');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const { sameOrigin } = require('./principal');
 const looks = require('../agents/looks');
 const inputs = require('../tasks/inputs');
@@ -488,11 +489,26 @@ ${readOnly ? '' : html`<form class="ct-run-stop" method="post" action="/chat/${r
             if (!r) return '';
             return r.kind === 'tool' ? `Using ${r.name}${r.input ? `: ${clip(r.input, 80)}` : ''}` : clip(r.text, 100);
         };
+        // A sub-agent writes no event until it ends (plan 126): while one works, the strip names the step it is on, read
+        // from the loop like the owner's run card, not the parent's last step ("Using Sub-agent: …"). The strip is its
+        // owner's only (liveFor), and only a task still running has a row, so an entry the loop has not let go of yet
+        // never brings back a stopped task. If the loop cannot say, the parent's own last step shows, as before.
+        const subOf = (row) => {
+            let busy = [];
+            try { busy = ctx.loop && typeof ctx.loop.workingSubAgents === 'function' ? ctx.loop.workingSubAgents(row.id, 1) || [] : []; } catch { busy = []; }
+            if (!Array.isArray(busy) || !busy.length) return '';
+            const stepIn = (w) => { const l = w && w.steps && Array.isArray(w.steps.list) ? w.steps.list : []; return l.length ? l[l.length - 1].title : ''; };
+            // The newest to start that has taken a step; else the newest to start, by its goal.
+            const on = [...busy].reverse().find((w) => stepIn(w)) || busy[busy.length - 1];
+            const who = busy.length === 1 ? 'Sub-agent' : `${busy.length} sub-agents`;
+            const step = stepIn(on);
+            return step ? `${who}: ${clip(step, 100)}` : `${who} starting: ${clip(on && on.goal, 100)}`;
+        };
         return html`<section class="ct-now" data-ct-now aria-label="Now">
 <ul class="ct-now-list" tabindex="0" aria-label="Running tasks">${live.map(({ row, event }) => html`<li class="ct-now-item" data-ct-panel-row="${row.id}">
 <span class="ct-now-dot" aria-hidden="true"></span>
 <a class="ct-now-task" href="/chat/${row.id}"><b>${clip(row.task, 120)}</b></a>
-<span class="ct-now-step">${stepOf(row, event)}</span>
+<span class="ct-now-step">${subOf(row) || stepOf(row, event)}</span>
 ${costOf(row)}
 <span class="ct-now-state">${LIVE_TEXT[row.state] || 'Working'}…</span>
 <form class="ct-now-stop" method="post" action="/chat/${row.id}/cancel"><button type="submit">Stop</button></form>
@@ -621,8 +637,8 @@ ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href
 ${options.length ? html`<p class="ct-opts">${options.map((o) => html`<span class="ct-opt">${o}</span>`)}</p>` : ''}</div>`;
         }
         return html`<div class="ovt-card is-wait"><p><b>${acting ? 'Actor was stopped mid-action' : 'One question first'}</b></p><p>${String(q.text || '')}</p>
-<form method="post" action="/tasks/${row.id}/answer" class="ct-opts">${options.map((o) => html`<button class="ct-opt" type="submit" name="answer" value="${o}">${o}</button>`)}</form>
-${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class="ct-own"><input name="answer" type="text" maxlength="2000" required placeholder="Or answer in your own words" aria-label="Your answer"><button class="ct-opt" type="submit">Answer</button></form>`}</div>`;
+<form method="post" action="/tasks/${row.id}/answer" class="ct-opts"><input type="hidden" name="question" value="${q.seq}">${options.map((o) => html`<button class="ct-opt" type="submit" name="answer" value="${o}">${o}</button>`)}</form>
+${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class="ct-own"><input type="hidden" name="question" value="${q.seq}"><input name="answer" type="text" maxlength="2000" required placeholder="Or answer in your own words" aria-label="Your answer"><button class="ct-opt" type="submit">Answer</button></form>`}</div>`;
     }
 
     // A spent free allowance, however it was said (the router's ai.allowance_spent, Exchange's 402).
@@ -645,13 +661,17 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
         const err = t.error || {};
         if (SPENT_RE.test(String(err.detail || '')) || err.code === 'ai.allowance_spent') return waysBlock(row, readOnly);
         const stopped = err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail));
-        const why = stopped ? String(err.detail).slice(0, 400) : {
+        // Actor's own recovery words are kept whole (plan AW-06): a cut would drop the warning at their end.
+        const recovery = err.code === 'actor.task.interrupted' && err.detail;
+        const why = recovery ? String(err.detail).slice(0, RECOVERY_MAX) : stopped ? String(err.detail).slice(0, 400) : {
             'actor.agents.exhausted': 'No answer passed its check, so nothing unchecked was shown.',
             'actor.check.unavailable': 'The answer could not be checked, so it was not shown.',
             'actor.task.timeout': 'It ran too long and was stopped.',
             'actor.task.interrupted': 'Actor restarted while this was running. Nothing more was charged.',
         }[err.code] || err.detail || 'It stopped without saying why.';
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
+        // An action that may or may not have happened: the retry waits for the person to say they checked it.
+        const unsure = recoveryUnsure(err);
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
         return html`<div class="ovt-card is-bad"><p><b>Actor couldn't finish this.</b> ${why}</p>${retry}${readOnly ? html`<a class="ct-act" href="/tasks/${row.id}?view=details">Details</a>` : ''}</div>`;
     }
 
