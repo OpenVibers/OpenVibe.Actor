@@ -27,7 +27,7 @@ async function startProviders() {
     let loopCalls = 0;
 
     const usage = (inp, out) => ({ prompt_tokens: inp, completion_tokens: out, prompt_cache_hit_tokens: 0 });
-    const chatReply = (res, message, u = usage(1000, 100)) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ model: 'stand-in', choices: [{ message: { role: 'assistant', ...message }, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }], usage: u })); };
+    const chatReply = (res, message, u = usage(1000, 100), finish = null) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ model: 'stand-in', choices: [{ message: { role: 'assistant', ...message }, finish_reason: finish || (message.tool_calls ? 'tool_calls' : 'stop') }], usage: u })); };
     const systemOf = (body) => String(((body.messages || [])[0] || {}).content || '');
     const userText = (body) => { const m = [...(body.messages || [])].reverse().find((x) => x.role === 'user'); return m ? String(m.content) : ''; };
 
@@ -47,8 +47,9 @@ async function startProviders() {
         if (state.hangAfterCalls != null && loopCalls > state.hangAfterCalls) { hanging.add(res); return undefined; }
         if (state.runtime === 'hang') { hanging.add(res); return undefined; }
         if (Array.isArray(state.script) && state.script.length) {
-            const next = state.script.shift();
-            return chatReply(res, next, usage(next.usage ? next.usage.input : 1200, next.usage ? next.usage.output : 200));
+            // A scripted reply may name its finish ("length": the call stopped at its token limit, plan 258).
+            const { finish = null, ...next } = state.script.shift();
+            return chatReply(res, next, usage(next.usage ? next.usage.input : 1200, next.usage ? next.usage.output : 200), finish);
         }
         const tools = (body.messages || []).filter((m) => m.role === 'tool');
         if (!tools.length && state.smart !== 'answer') {

@@ -234,7 +234,7 @@ async function exportSpans(db, subject, { rowLimit = 5000 } = {}) {
     const limit = Number(rowLimit);
     const rows = await db.many(
         `SELECT s.id, s.task_id, s.parent_id, s.kind, s.name, s.tier, s.family, s.started_at, s.ms, s.cost_usd,
-                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step
+                s.tokens_in, s.tokens_out, s.ok, s.error_code, s.step, s.answer_room, s.room_tokens
            FROM actor_spans s JOIN tasks t ON t.id = s.task_id
           WHERE t.requester = ANY($1::text[]) ORDER BY s.started_at DESC LIMIT $2`,
         [[`user:${subject}`], limit + 1],
