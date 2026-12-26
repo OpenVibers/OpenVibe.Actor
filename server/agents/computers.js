@@ -154,6 +154,15 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         const r = await runCall('POST', `/sessions/${m[1]}/end`, subject, { signal });
         return r.ok ? { running: false, stopped: true } : runProblem(r, 'ending the session');
     }
+    // Run authenticates the named owner. Its persisted task binding and current state,
+    // not a model-supplied session-shaped string, establish the live attachment.
+    async function attachedSession(subject, id, taskId, { signal } = {}) {
+        if (!sessionsOn || !USER_SUBJECT.test(subject) || !SESSION_MACHINE.test(`run:${id}`)) return false;
+        try {
+            const r = await runCall('GET', `/sessions/${id}`, subject, { signal });
+            return Boolean(r.ok && r.data?.id === id && r.data.task_id === taskId && r.data.state === 'running');
+        } catch { return false; }
+    }
     async function sessionList(subject) {
         const r = await runCall('GET', '/sessions?state=all&limit=100', subject, {});
         if (!r.ok) throw Object.assign(new Error('The computer history could not be loaded.'), {status:r.status || 502});
@@ -626,7 +635,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, attachedSession, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
 module.exports = { guideField, createComputers };

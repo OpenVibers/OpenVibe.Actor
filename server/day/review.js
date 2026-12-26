@@ -6,8 +6,10 @@
  * the balance floor — with the decisions of that day: Asks still waiting for the person, and those they answered,
  * declined or let lapse. It only reads; it submits, applies, posts or pays nothing.
  */
+const ANSWERABLE = ['running', 'needs_you'];
+// Journal text is cleaned where it is read (day.journalPage does the same), so an older row shows no secret.
+const { clean } = require('../agent-ui/redact');
 const { capsToday } = require('./limit-today');
-const LIVE = ['queued', 'running', 'verifying', 'needs_you'];
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
 // The day loop's prompt names the goal and its lane ("Work on this standing goal: <text>\nLane: <lane>. Ask before: ").
 // A run the previous release started after migrations/0095 ran (a rollback, or both running while one replaces the
@@ -50,7 +52,7 @@ function createReview(ctx, day) {
             ORDER BY r.created_at,r.task_id`, [owner, a.id, date, date === today, PROMPT_LANE, PROMPT_GOAL]);
         const runs = rows.map((r) => ({ task_id: r.task_id, goal: r.goal_id, goal_text: r.goal_text ?? null, lane: r.lane ?? null, state: r.state,
             started: r.created_at, started_day: r.day, finished: r.finished_at || null, minutes: Math.round(Number(r.active_ms) / 600) / 100,
-            steps: r.steps, day_usd: usd(r.day_usd), recorded_usd: usd(r.recorded_usd), outcome: r.last_step || null }));
+            steps: r.steps, day_usd: usd(r.day_usd), recorded_usd: usd(r.recorded_usd), outcome: r.last_step ? clean(r.last_step) : null }));
         const lanes = new Map();
         for (const r of runs) {
             const l = lanes.get(r.lane) || { lane: r.lane, runs: 0, succeeded: 0, failed: 0, cancelled: 0, open: 0, recorded_usd: 0 };
@@ -62,9 +64,11 @@ function createReview(ctx, day) {
         const spent = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd,COALESCE(sum(active_ms),0) AS ms
             FROM actor_day_usage WHERE owner=$1 AND actor_id=$2 AND day=$3`, [owner, a.id, date]);
         // The day's decisions: Asks raised that day or decided that day, and (today) every Ask that still waits.
-        const asks = await s.db.many(`SELECT q.*,t.state AS task_state,w.status AS wait_status,w.deadline_at FROM actor_day_asks q
-            JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id
-            WHERE q.owner=$1 AND q.actor_id=$2 AND substr(q.created_at,1,10)<=$3 AND (substr(q.created_at,1,10)=$3 OR substr(q.answered->>'at',1,10)=$3
+        // An Ask the engine has not armed yet (no remaining_ms) is private, as on the Asks card.
+        const asks = await s.db.many(`SELECT q.*,t.state AS task_state,w.status AS wait_status,w.deadline_at,a.enabled,a.active_task FROM actor_day_asks q
+            JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
+            WHERE q.owner=$1 AND q.actor_id=$2 AND w.remaining_ms IS NOT NULL
+              AND substr(q.created_at,1,10)<=$3 AND (substr(q.created_at,1,10)=$3 OR substr(q.answered->>'at',1,10)=$3
                 OR ($4 AND q.answered IS NULL AND t.state IN ('queued','running','verifying','needs_you') AND w.status='waiting'))
             ORDER BY q.created_at,q.id`, [owner, a.id, date, date === today]);
         const decisions = { waiting: [], decided: [], lapsed: [] };
@@ -73,8 +77,10 @@ function createReview(ctx, day) {
             const view = day.askView(q);
             if (q.answered) decisions.decided.push({ ...view, decided_on: String(q.answered.at || '').slice(0, 10) || null,
                 decision: q.answered.decision === 'decline' ? 'declined' : q.kind === 'approve_action' ? 'approved' : 'answered' });
-            // Waiting only while it can still be answered: the run is open and its wait has neither ended nor expired.
-            else if (LIVE.includes(q.task_state) && q.wait_status === 'waiting' && q.deadline_at > nowIso) decisions.waiting.push(view);
+            // Waiting only while it can still be answered (day.answer's rule, the Asks card's too): the Actor is on and on
+            // this run, the run is working or needs you, and its wait has neither ended nor expired.
+            else if (q.enabled && q.active_task === q.task_id && ANSWERABLE.includes(q.task_state) && q.wait_status === 'waiting'
+                && q.deadline_at > nowIso) decisions.waiting.push(view);
             else decisions.lapsed.push(view);
         }
         // What the day cost by its receipts: the journal charges dated that day (a whole run's receipt is on each run).

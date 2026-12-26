@@ -36,7 +36,12 @@ function createPageData(ctx, day) {
     async function session(owner) {
         const a = await day.ensure(owner);
         if (!a.enabled || !a.active_task) return null;
-        const asked = await s.db.many('SELECT session_id,answered IS NULL AS open FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 2', [a.active_task]);
+        // An unanswered Ask counts only once its wait is armed and still in time: before the engine arms it the Ask is
+        // private, and after its wait ends it is no longer the person's to answer.
+        const asked = await s.db.many(`SELECT q.session_id,q.answered IS NULL AS open FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+            WHERE q.task_id=$1 AND q.session_id IS NOT NULL
+              AND (q.answered IS NOT NULL OR (w.status='waiting' AND w.remaining_ms IS NOT NULL AND w.deadline_at>$2))
+            ORDER BY q.created_at DESC, q.id DESC LIMIT 2`, [a.active_task, s.iso()]);
         const t = await tasks.getTask(s, a.active_task);
         const c = t && await tasks.taskComputer(s, t);
         const ids = new Set([...asked.filter((q) => q.open).map((q) => q.session_id), c && c.session_id, ...asked.filter((q) => !q.open).map((q) => q.session_id)].filter(Boolean));

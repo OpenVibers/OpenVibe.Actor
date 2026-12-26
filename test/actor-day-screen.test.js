@@ -14,9 +14,33 @@ const path = require('path');
 const vm = require('vm');
 const { boot, done } = require('./helpers/boot');
 const tasks = require('../server/tasks/store');
+const http = require('node:http');
+const { once } = require('node:events');
 const { createComputers } = require('../server/agents/computers');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const SCREEN = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
+// A local OpenVibe.Run stand-in for the desk a run starts itself: a sign-in Ask is only made for the task's own attached
+// screen (day.handoff), so each run opens SCREEN bound to its task before it hands it over. What Run says about the
+// screen when it is answered, controlled or ended is the test's own `seen` below.
+const sessions = new Map();
+const runMock = http.createServer(async (req, res) => {
+    const send = (data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    const subject = req.headers['x-ov-subject'];
+    if (!subject || !req.headers.authorization) return send({}, 403);
+    const where = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (where === '/api/v1/sessions' && req.method === 'POST') {
+        let body = ''; for await (const chunk of req) body += chunk;
+        const session = { id: SCREEN, task_id: JSON.parse(body).task_id, state: 'running' };
+        sessions.set(subject, session);
+        return send(session, 201);
+    }
+    const m = /^\/api\/v1\/sessions\/(ses_[0-9A-Z]{26})(\/[a-z/]+)?$/.exec(where);
+    const session = sessions.get(subject);
+    if (!m || !session || session.id !== m[1]) return send({}, 404);
+    if (!m[2] && req.method === 'GET') return send(session);
+    if (m[2] && req.method === 'POST') return send({ ok: true });
+    return send({}, 404);
+});
 const REPLACEMENT = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
 const OTHER_TASK = 'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2B';
 async function until(fn) {
@@ -70,7 +94,10 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
     assert.ok(kept.error.startsWith('error: ' + note), 'a refresh error does not lose the notice: ' + kept.error);
     assert.match(kept.error, /answer was sent, but this page could not be updated: Failed to fetch/);
 
-    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
+    runMock.listen(0, '127.0.0.1');
+    await once(runMock, 'listening');
+    const runUrl = 'http://127.0.0.1:' + runMock.address().port;
+    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_RUN_URL: runUrl, ACTOR_BOT_URL: runUrl } });
     try {
         const user = t.network.addUser('screen');
         const owner = 'user:' + user.subject;
@@ -96,15 +123,21 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         t.ctx.computers.still = async () => ({ type: 'image/png', bytes: Buffer.from('png') });
         t.providers.state.smart = 'tool';
         const own = (taskId) => async (subject, sid) => (subject === user.subject ? { id: sid, state: 'running', task_id: taskId } : null);
-        // Park one sign-in Ask on SCREEN and return its task id and Ask.
+        // Park one sign-in Ask on SCREEN and return its task id and Ask. The run starts its own desk first (an approved
+        // step), so SCREEN is this task's attached screen when it is handed over.
         async function park() {
             t.providers.reset();
-            t.providers.state.script = [{ content: 'Please sign in.', tool_calls: [{ id: 'sign', type: 'function', function: {
-                name: 'hand_to_person', arguments: JSON.stringify({ machine: 'run:' + SCREEN, what: 'Sign in on this screen' }) } }] }];
+            t.providers.state.script = [
+                { content: 'Opening the desk.', tool_calls: [{ id: 'desk', type: 'function', function: { name: 'computer_desk', arguments: JSON.stringify({ machine: 'any', action: 'start' }) } }] },
+                { content: 'Please sign in.', tool_calls: [{ id: 'sign', type: 'function', function: {
+                    name: 'hand_to_person', arguments: JSON.stringify({ machine: 'any', what: 'Sign in on this screen' }) } }] }];
             const id = (await api('/do-now', { goal: goal.id })).json().active_task;
             assert.ok(id, 'the goal starts');
-            const ask = await until(async () => (await t.ctx.day.asks(owner))[0]);
-            assert.equal(ask.kind, 'sign_in');
+            const start = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.kind === 'approve_action'));
+            await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [start.id])).remaining_ms != null);
+            assert.equal((await api('/asks/' + start.id + '/answer', { text: 'Approve' })).status, 200, 'the desk start is approved');
+            const ask = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.kind === 'sign_in'));
+            assert.equal(sessions.get(user.subject).task_id, id, 'the handed-over screen is this task\'s own session');
             await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [ask.id])).remaining_ms != null);
             calls.length = 0; used.length = 0; ends.length = 0; act = null;
             return { id, ask };
@@ -140,45 +173,81 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             assert.equal((await t.ctx.day.asks(owner))[0].id, ask.id, 'the Ask is still waiting');
         }
 
-        // Ended: the answer is kept and says the screen closed; the screen is neither saved nor taken back. A long answer
-        // does not push that outcome out of what the woken task reads.
+        // Ended: the answer is kept and says the screen closed; the screen is neither saved nor taken back. A sign-in Ask
+        // keeps none of the words sent with it (a credential typed there is never stored nor given to the task), so a long
+        // one does not push that outcome out of what the woken task reads.
         seen = async (subject, sid) => ({ id: sid, state: 'ended', task_id: id });
         assert.equal((await api('/computer/take', {})).status, 409, 'a closed screen cannot be taken over');
+        const resumed = (await t.ctx.s.db.maybe('SELECT resumes FROM tasks WHERE id=$1', [id])).resumes;
         r = await api('/asks/' + ask.id + '/answer', { text: 'Done. ' + 'x'.repeat(3000) });
         assert.equal(r.status, 200, r.text);
         assert.equal(r.json().answered.screen, 'closed');
-        assert.match(r.json().answered.note, /already closed/);
+        assert.equal(r.json().answered.note, note, 'only what became of the screen is said');
+        assert.equal(r.json().answered.text, undefined, 'a sign-in answer keeps no words');
         assert.deepEqual(calls, [], 'a closed screen is not saved or taken back');
         assert.equal((await t.waitFor(id)).state, 'succeeded');
         const woken = await wake(ask.id);
         assert.equal(woken.status, 'woken');
         assert.equal(woken.woken_by.by, 'person', 'the person’s answer woke the same task');
-        assert.equal((await t.ctx.s.db.maybe('SELECT resumes FROM tasks WHERE id=$1', [id])).resumes, 1, 'the task went on from its saved step');
+        assert.equal((await t.ctx.s.db.maybe('SELECT resumes FROM tasks WHERE id=$1', [id])).resumes, Number(resumed) + 1, 'the task went on from its saved step');
         assert.ok(resumedWith('had already closed when they answered'), 'the woken task’s model is told the screen closed');
         const woke = await t.ctx.day.wakePayload(id);
         assert.match(JSON.stringify(woke.event.payload.latest), /already closed/, 'the latest outcome leads the event');
-        // Too long to give whole: the cut is said to the task and to the person, and the event fits what the run reads.
-        assert.ok(JSON.stringify(woke.event.payload).length <= 2000, 'the event fits the run’s room');
-        const cut = woke.event.payload.latest.text_cut;
-        assert.equal(cut.of, 3006);
-        assert.equal(woke.event.payload.latest.text.length, cut.shown);
-        assert.ok(cut.shown > 1000, 'the latest answer gets the room: ' + cut.shown);
-        assert.match(r.json().answered.note, new RegExp(`reads the first ${cut.shown} characters of your answer`), 'the person is told how much is read');
-        assert.ok(resumedWith(`you have its first ${cut.shown} of 3006 characters`), 'the woken task is told its answer was cut');
+        assert.equal(woke.event.payload.latest.text, undefined, 'no words of a sign-in answer reach the task');
+        assert.ok(!resumedWith('x'.repeat(200)), 'the woken task’s model reads none of them');
         await settled();
         assert.deepEqual(ends, [], 'a screen Run says has ended is not ended again');
         const before = await t.ctx.s.db.maybe('SELECT state,resumes FROM tasks WHERE id=$1', [id]);
         const late = await api('/asks/' + ask.id + '/answer', { text: 'Done again' });
         assert.equal(late.status, 200);
-        assert.match(late.json().answered.text, /^Done\. x/, 'a late answer changes nothing');
+        assert.deepEqual(late.json().answered, r.json().answered, 'a late answer changes nothing');
         assert.deepEqual(await t.ctx.s.db.maybe('SELECT state,resumes FROM tasks WHERE id=$1', [id]), before, 'a late answer cannot restart the task');
         assert.deepEqual(await wake(ask.id), woken);
 
-        // Absent, and replaced by another task's screen: the same plain outcome. Another task's screen is not shown, cannot
-        // be taken over, and is not ended with this task.
-        // A 912-character answer fits what the woken task reads, so it reaches it whole and uncut.
+        // A question's answer is the person's own words for the task. Too long to give whole: the cut is said to the task
+        // and to the person, and the event fits what the run reads. One that fits (912 characters) reaches it whole.
+        async function question() {
+            t.providers.reset();
+            t.providers.state.script = [{ content: 'One question.', tool_calls: [{ id: 'q', type: 'function', function: {
+                name: 'ask_person', arguments: JSON.stringify({ kind: 'answer_question', text: 'Which city should I research?' }) } }] }];
+            const qid = (await api('/do-now', { goal: goal.id })).json().active_task;
+            assert.ok(qid, 'the goal starts');
+            const q = await until(async () => (await t.ctx.day.asks(owner)).find((x) => x.kind === 'answer_question'));
+            await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [q.id])).remaining_ms != null);
+            return { qid, q };
+        }
+        {
+            const { qid, q } = await question();
+            r = await api('/asks/' + q.id + '/answer', { text: 'Done. ' + 'x'.repeat(3000) });
+            assert.equal(r.status, 200, r.text);
+            await t.waitFor(qid);
+            const payload = (await t.ctx.day.wakePayload(qid)).event.payload;
+            assert.ok(JSON.stringify(payload).length <= 2000, 'the event fits the run’s room');
+            const cut = payload.latest.text_cut;
+            assert.equal(cut.of, 3006);
+            assert.equal(payload.latest.text.length, cut.shown);
+            assert.ok(cut.shown > 1000, 'the latest answer gets the room: ' + cut.shown);
+            assert.match(r.json().answered.note, new RegExp(`reads the first ${cut.shown} characters of your answer`), 'the person is told how much is read');
+            assert.ok(resumedWith(`you have its first ${cut.shown} of 3006 characters`), 'the woken task is told its answer was cut');
+            await settled();
+        }
         const whole = ('Done. ' + 'y'.repeat(1000)).slice(0, 904) + ' the-end';
         assert.equal(whole.length, 912);
+        {
+            const { qid, q } = await question();
+            r = await api('/asks/' + q.id + '/answer', { text: whole });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(r.json().answered.note, undefined, 'nothing to say about the length of an answer that fits');
+            await t.waitFor(qid);
+            const payload = (await t.ctx.day.wakePayload(qid)).event.payload;
+            assert.equal(payload.latest.text, whole, 'the whole answer reaches the woken task');
+            assert.equal(payload.latest.text_cut, undefined);
+            assert.ok(resumedWith(whole), 'the woken task’s model reads all of it');
+            await settled();
+        }
+
+        // Absent, and replaced by another task's screen: the same plain outcome. Another task's screen is not shown, cannot
+        // be taken over, and is not ended with this task.
         for (const look of [async () => null, async (subject, sid) => ({ id: sid, state: 'running', task_id: OTHER_TASK })]) {
             ({ id, ask } = await park());
             seen = look;
@@ -186,17 +255,16 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             assert.equal((await api('/computer/input', { kind: 'input', value: { action: 'type', text: 'x' } })).status, 409);
             assert.equal((await t.get('/api/v1/me/actor/computer/still', { as: user })).status, 404, 'no picture of it');
             assert.equal((await api('/page')).json().session_id, null);
-            const text = whole;
-            r = await api('/asks/' + ask.id + '/answer', { text });
+            r = await api('/asks/' + ask.id + '/answer', { text: whole });
             assert.equal(r.status, 200, r.text);
             assert.equal(r.json().answered.screen, 'closed');
-            assert.equal(r.json().answered.note, note, 'nothing to say about the length of an answer that fits');
+            assert.equal(r.json().answered.note, note, 'only what became of the screen is said');
             assert.deepEqual(calls, []);
             await t.waitFor(id);
             const payload = (await t.ctx.day.wakePayload(id)).event.payload;
-            assert.equal(payload.latest.text, text, 'the whole answer reaches the woken task');
-            assert.equal(payload.latest.text_cut, undefined);
-            assert.ok(resumedWith(text), 'the woken task’s model reads all of it');
+            assert.equal(payload.latest.screen, 'closed', 'the woken task is told the screen closed');
+            assert.equal(payload.latest.text, undefined, 'no words of a sign-in answer reach the task');
+            assert.ok(!resumedWith(whole), 'the woken task’s model reads none of them');
             await settled();
             assert.deepEqual(ends, [], 'another task’s screen is not ended with this one');
         }
@@ -386,6 +454,6 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         assert.equal((await row(ask.id)).answered, null);
         await api('/pause', {});
         process.stdout.write('actor day screen: a sign-in Ask returns only the task’s own open screen, once, while it still may\n');
-    } finally { await t.close(); }
+    } finally { await t.close(); runMock.close(); }
     done();
 })().catch((err) => { process.stderr.write((err.stack || String(err)) + '\n'); process.exit(1); });

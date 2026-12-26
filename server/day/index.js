@@ -2,11 +2,17 @@
 
 const crypto = require('crypto');
 const { LANES, LOCAL, DESK } = require('./lanes');
+// The attached-session machine shape the actual handoff accepts (agents/computers.js isSession): run:ses_ + 26 Crockford chars.
+const OPEN_VIBE_SESSION = /^run:ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
+const actions = require('../agents/actions');
+const { clean } = require('../agent-ui/redact');
 const limits = require('./limit-today');
+const SCREEN_ASK = 'Complete this step yourself on the Actor’s screen. Do not send credentials or codes in an answer.';
+const APPROVAL_ASK = 'An action is waiting for your approval.';
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
 // What Run's reply must say for a sign-in Ask's screen step to count as done (AW-02): a save says it saved, and a
 // hand-back names the Actor as the screen's holder. An empty, partial or other reply is not taken as done.
@@ -25,16 +31,19 @@ const SCREEN_NOTES = {
 const WAKE_ROOM = 2000;
 const EARLIER_CHARS = 150;
 // One answered Ask as the woken run sees it. A text longer than `room` is cut there and says so (text_cut).
+// A sign-in or an approval gives neither its asked text nor an answer text: those can hold raw step arguments or a credential.
+const guardedAsk = (r) => Boolean(r.session_id) || r.kind === 'approve_action';
+const answerText = (r) => !guardedAsk(r) && r.answered.text ? clean(String(r.answered.text)) : '';
 function askEntry(r, room) {
-    const full = r.answered.text ? String(r.answered.text) : '';
+    const full = answerText(r);
     const shown = full.slice(0, room);
-    return { id: r.id, kind: r.session_id ? 'sign_in' : r.kind, asked: plain(r.text, 200), decision: r.answered.decision,
+    return { id: r.id, kind: r.session_id ? 'sign_in' : r.kind, ...(!guardedAsk(r) ? { asked: plain(clean(r.text), 200) } : {}), decision: r.answered.decision,
         ...(r.answered.screen ? { screen: r.answered.screen } : {}), ...(r.answered.note ? { note: r.answered.note } : {}),
         ...(full ? { text: shown } : {}), ...(shown.length < full.length ? { text_cut: { shown: shown.length, of: full.length } } : {}) };
 }
 // The latest answer with as much of its text as fits the run's room on its own, and what was cut ({ shown, of }) or null.
 function latestView(r) {
-    const full = r.answered.text ? String(r.answered.text) : '';
+    const full = answerText(r);
     const fits = (n) => JSON.stringify({ latest: askEntry(r, n), earlier: [] }).length <= WAKE_ROOM;
     let lo = 0;
     let hi = full.length;
@@ -57,9 +66,21 @@ function budget(v, fallback, floor = false) {
     if (floor && out.runs == null) delete out.runs;
     return out;
 }
+function safeAnswer(answered, protectedAsk) {
+    if (!answered) return null;
+    // The screen's outcome and its note are the server's own words (SCREEN_NOTES), never the person's.
+    return { at: answered.at, decision: answered.decision, ...(!protectedAsk && answered.text ? { text: clean(answered.text) } : {}),
+        ...(answered.screen ? { screen: answered.screen } : {}), ...(answered.note ? { note: answered.note } : {}) };
+}
 function askView(r) {
-    return { id: r.id, actor: r.actor_id, goal: r.goal_id, kind: r.session_id ? 'sign_in' : r.kind, text: r.text,
-        options: r.options, evidence: r.evidence || null, screen_url: r.session_id ? '/you?screen=1' : null, created: r.created_at, answered: r.answered || null };
+    const signIn = Boolean(r.session_id);
+    const approval = r.kind === 'approve_action';
+    const evidence = approval ? actions.dayEvidence(r.evidence) : null;
+    return { id: r.id, actor: r.actor_id, goal: r.goal_id, kind: signIn ? 'sign_in' : r.kind,
+        text: signIn ? SCREEN_ASK : approval ? evidence?.label || APPROVAL_ASK : clean(r.text),
+        options: signIn ? ['Done'] : approval ? ['Approve', 'Decline'] : clean(r.options),
+        evidence, screen_url: signIn ? '/you?screen=1' : null, created: r.created_at,
+        answered: safeAnswer(r.answered, signIn || approval) };
 }
 function fingerprint(name, input) {
     const stable = (v) => Array.isArray(v) ? v.map(stable) : object(v)
@@ -284,9 +305,9 @@ function createDay(ctx) {
         if (!Number.isInteger(n) || n < 1) fail('limit must be a whole number between 1 and 100.');
         return Math.min(100, n);
     };
-    const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
+    const journalPage = async (owner, before = '', limit = 30) => (await s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
-        [owner, before, pageLimit(limit)]);
+        [owner, before, pageLimit(limit)])).map(j => ({ ...j, text: clean(j.text), looking_at: null }));
     // The complete receipt ledger (A8): one row per journalled task, joining what the journal
     // recorded step by step with the task's measured cost and state and the run's model switches.
     // Owner-scoped like the journal; another person's tasks never appear.
@@ -328,7 +349,6 @@ function createDay(ctx) {
         const a = await ensure(owner);
         const recent = await journalPage(owner, '', 3);
         const pending = await asks(owner);
-        const looking = a.active_task ? await s.db.maybe('SELECT looking_at FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [a.active_task]) : null;
         const next = queue(await goals(owner)).find((g) => g.enabled);
         // The picture by its full address (11-16): the menu shows your Actor on every site, so a face kept here
         // (PUT /api/v1/agents/actor/face) is named with this host.
@@ -337,7 +357,7 @@ function createDay(ctx) {
         const stop = await limitStop(a);
         return { ...a, avatar: a.avatar || { person: owner.slice(5) }, avatar_url: avatarUrl, now: {
             current_step: pending.length ? pending[0].text : stop ? `Stopped by today’s ${stop.limit === 'usd' ? 'money' : 'minutes'} limit.` : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
-            looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
+            looking_at: null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
             cost_today: (await usage(a.id)).cost_usd, minutes_today: await minutesToday(a.id), runs_today: await runsToday(a.id),
             caps_today: limits.capsToday(a, dayOf(s.now())), limit_stop: stop }, asks: pending };
@@ -470,7 +490,7 @@ function createDay(ctx) {
         const messages = await s.db.many('SELECT id,text,attachments FROM actor_day_messages WHERE actor_id=$1 AND task_id IS NULL AND read_at IS NULL ORDER BY created_at, id LIMIT 20', [a.id]);
         const recent = await journalPage(a.owner, '', 5);
         const prompt = `Work on this standing goal: ${g.text}\nLane: ${g.lane}. Ask before: ${g.asks_before.join(', ') || 'read-only work'}.
-Use ask_person when the person must answer or do something. Actions require exact approval; never work around an Ask.
+Use ask_person when the person must answer or do something. Actions require exact approval; never work around an Ask. Keep credentials and raw desk arguments out of progress notes and requests for the person.
 Computer: ${JSON.stringify(a.computer)}. Finish this slice with a plain account of progress, what you learned, and the next useful step.
 Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages from your person: ${JSON.stringify(messages.map((x) => ({ text: x.text, attachments: x.attachments })))}`;
         const out = await createTask({ s, config, engine: { submit() {} }, principal: { requester: a.owner, via: 'actor-day', kind: 'user' },
@@ -555,69 +575,111 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (e.kind !== 'output' || !['text', 'tool_result', 'tool_call'].includes(e.step)) return;
         const r = await run(taskId);
         if (!r) return;
-        // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
+        // The browser journal is not a tool-argument or prompt log.
         if (e.step === 'tool_call' && ['read_page', 'search_web', 'search_openvibe', 'computer_browser', 'computer_read'].includes(e.tool)) {
             const text = e.tool === 'read_page' ? 'Reading a page.' : e.tool.startsWith('search') ? 'Looking for useful information.' : e.tool === 'computer_read' ? 'Reading a file.' : 'Looking at the browser.';
-            await journal(r, text, { looking_at: plain(e.input, 300) });
+            await journal(r, text);
         }
-        if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
+        if (e.step === 'text' && plain(e.text)) await journal(r, clean(e.text));
         if (e.step === 'tool_result' && e.tool === 'computer_screen') {
             const image = (e.artifacts || []).find((x) => x.media_id);
             if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id } });
         }
     }
-    async function screen(taskId, artifact, question) {
+    async function screen(taskId, artifact) {
         const r = await run(taskId);
-        if (r) await journal(r, 'Looked at the screen.', { thumbnail: artifact, looking_at: plain(question, 300) });
+        if (r) await journal(r, 'Looked at the screen.', { thumbnail: artifact });
     }
-    // Pending: unanswered, its run still open and its wait still answerable (answer() refuses an ended or expired wait).
-    const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id
-        WHERE q.owner=$1 AND ($2 OR (q.answered IS NULL AND t.state IN ('queued','running','verifying','needs_you') AND w.status='waiting' AND w.deadline_at>$3))
+    // Pending: unanswered, armed, its run still open and its wait still answerable (answer() refuses the rest).
+    const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q
+        JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
+        WHERE q.owner=$1 AND w.remaining_ms IS NOT NULL
+          AND ($2 OR (q.answered IS NULL AND a.enabled AND a.active_task=q.task_id
+             AND w.status='waiting' AND w.deadline_at > $3 AND t.state IN ('running','needs_you')))
         ORDER BY q.created_at DESC LIMIT 100`, [owner, all, s.iso()])).map(askView);
-    async function ask(taskId, input, actionHash = null) {
+
+    async function ask(taskId, input, actionHash = null, boundSession = null) {
         const r = await run(taskId);
-        if (!r || !r.enabled || !checkpoints || !checkpoints.enabled) fail('This Actor is paused.', 409);
-        const text = plain(input.text);
+        if (!r || !r.enabled || r.finished_at || !checkpoints || !checkpoints.enabled) fail('This Actor is paused.', 409);
         const kind = input.kind || 'answer_question';
-        if (!text || !['approve_action', 'answer_question', 'do_yourself', 'sign_in'].includes(kind)) fail('Say what you need your person to do.');
-        if (kind === 'sign_in' && !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(input.session_id || '')) fail('Open the Actor’s screen first.');
-        const options = Array.isArray(input.options) ? [...new Set(input.options.map((x) => plain(x, 200)).filter(Boolean))].slice(0, 12) : [];
+        if ((kind === 'sign_in' && !boundSession) || !['approve_action', 'answer_question', 'do_yourself', 'sign_in'].includes(kind)) fail('Say what you need your person to do.');
+        const evidence = kind === 'approve_action' ? actions.dayEvidence(input.evidence) : null;
+        const text = kind === 'sign_in' ? SCREEN_ASK : kind === 'approve_action' ? evidence?.label || APPROVAL_ASK : plain(clean(input.text));
+        if (!text) fail('Say what you need your person to do.');
+        const options = kind === 'sign_in' ? ['Done'] : kind === 'approve_action' ? ['Approve', 'Decline']
+            : Array.isArray(input.options) ? [...new Set(input.options.map((x) => plain(clean(x), 200)).filter(Boolean))].slice(0, 12) : [];
         const q = await s.tx(async () => {
-            const a = await s.db.maybe('SELECT enabled FROM actors WHERE id=$1 FOR UPDATE', [r.actor_id]);
-            if (!a.enabled) fail('This Actor is paused.', 409);
+            const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [r.actor_id]);
+            if (!a?.enabled || a.active_task !== taskId) fail('This Actor is paused.', 409);
             const existing = await s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 AND answered IS NULL ORDER BY created_at LIMIT 1', [taskId]);
             if (existing) return existing;
-            const w = await waits.create({ taskId, requester: r.owner, source: 'time', seconds: 6 * 3600, onTimeout: 'fail', line: plain(text, 200) });
+            const w = await waits.create({ taskId, requester: r.owner, source: 'time', seconds: 6 * 3600, onTimeout: 'fail',
+                line: kind === 'approve_action' ? 'your approval to act' : kind === 'sign_in' ? 'you to finish a step on the Actor’s screen' : plain(text, 200) });
             return s.db.maybe(`INSERT INTO actor_day_asks (id,actor_id,goal_id,owner,task_id,wait_id,kind,text,options,action_hash,created_at,session_id,evidence)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb) RETURNING *`,
-            [s.newId('ask'), r.actor_id, r.goal_id, r.owner, taskId, w.id, kind === 'sign_in' ? 'do_yourself' : kind, text, JSON.stringify(options), actionHash, s.iso(), kind === 'sign_in' ? input.session_id : null, JSON.stringify(input.evidence || null)]);
+            [s.newId('ask'), r.actor_id, r.goal_id, r.owner, taskId, w.id, kind === 'sign_in' ? 'do_yourself' : kind,
+                text, JSON.stringify(options), actionHash, s.iso(), boundSession, JSON.stringify(evidence)]);
         });
-        await notify(q).catch((err) => ctx.log.warn('[Actor] ask notification:', err.message));
-        return { text: JSON.stringify({ waiting: true, ask: askView(q) }), data: askView(q), park: { wait_id: q.wait_id } };
+        // The engine arms the durable wait after recording its checkpoint; until then this Ask is private.
+        const view = askView(q);
+        return { text: JSON.stringify({ waiting: true, ask: view }), data: view, park: { wait_id: q.wait_id } };
     }
-    async function notify(q) {
-        const claimed = await s.db.maybe('UPDATE actor_day_asks SET notified_at=$2 WHERE id=$1 AND notified_at IS NULL RETURNING id', [q.id, s.iso()]);
-        if (claimed) await journal(await run(q.task_id), q.text);
-        if (claimed && notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: q.text, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
+
+    async function handoff(taskId, machine, desks, signal) {
+        const r = await run(taskId);
+        const session = OPEN_VIBE_SESSION.test(machine || '') ? machine.slice(4) : null;
+        if (!r?.enabled || r.finished_at || r.computer.kind !== 'openvibe' || !session
+            || desks?.taskId !== taskId || desks.placed !== machine
+            || !await ctx.computers.attachedSession(r.owner.slice(5), session, taskId, { signal })) {
+            return { text: 'Open this task’s attached Actor screen first.', isError: true };
+        }
+        return ask(taskId, { kind: 'sign_in' }, null, session);
     }
+
+    async function resumedDesk(taskId, signal) {
+        const r = await run(taskId);
+        if (!r?.enabled || r.finished_at || r.computer.kind !== 'openvibe') return null;
+        const handoff = await s.db.maybe(`SELECT q.session_id FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+            WHERE q.task_id=$1 AND q.session_id IS NOT NULL AND q.answered->>'decision'='answer' AND w.status='woken'
+            ORDER BY q.created_at DESC LIMIT 1`, [taskId]);
+        return handoff && await ctx.computers.attachedSession(r.owner.slice(5), handoff.session_id, taskId, { signal })
+            ? 'run:' + handoff.session_id : null;
+    }
+
+    async function waitReady(taskId, waitId) {
+        const q = await s.db.maybe(`UPDATE actor_day_asks q SET notified_at=$3 FROM actor_waits w, actors a
+            WHERE q.task_id=$1 AND q.wait_id=$2 AND q.answered IS NULL AND q.notified_at IS NULL
+              AND w.id=q.wait_id AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND w.deadline_at>$3
+              AND a.id=q.actor_id AND a.enabled AND a.active_task=q.task_id RETURNING q.*`, [taskId, waitId, s.iso()]);
+        if (!q) return;
+        const view = askView(q);
+        const safe = q.kind === 'approve_action' ? APPROVAL_ASK : view.text;
+        await journal(await run(q.task_id), safe);
+        if (notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: safe, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
+    }
+
+    // A refusal word sent to /answer (a page from before the Decline control went to /decline) never approves.
+    const REFUSAL = /^(?:decline|not now|no)$/i;
     // Why an Ask can no longer take an answer, in the person's words, or null while it still can: the Actor is on, this
     // is still its current task, and the Ask's wait is open and in time. Checked when an answer starts, before each step
     // on the screen and when it is kept, so a Pause or the end of the wait in between stops it (AW-02).
     function ended(a, q) {
         if (!a || !a.enabled) return 'Your Actor is paused, so this Ask ended and your answer was not sent. Resume your Actor to carry on.';
         if (q.wait_status === 'timed_out' || q.deadline_at <= s.iso()) return 'This Ask ran out of time, so your answer was not sent.';
-        if (a.active_task !== q.task_id || q.wait_status !== 'waiting') return 'Your Actor has finished that task, so this Ask ended and your answer was not sent.';
+        if (a.active_task !== q.task_id || q.wait_status !== 'waiting' || !['running', 'needs_you'].includes(q.task_state)) return 'Your Actor has finished that task, so this Ask ended and your answer was not sent.';
         return null;
     }
-    const locked = (id) => s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
-        WHERE q.id=$1 FOR UPDATE OF q,w`, [id]);
+    const locked = (id) => s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at,w.remaining_ms,t.state AS task_state FROM actor_day_asks q
+        JOIN actor_waits w ON w.id=q.wait_id JOIN tasks t ON t.id=q.task_id WHERE q.id=$1 FOR UPDATE OF q,w`, [id]);
     const CLAIM_MS = 120000;
     const held = (q, token) => q.answering && q.answering.token === token;
     async function answer(owner, id, body, decline = false) {
         const first = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
         if (!first) fail('Ask not found.', 404);
         if (first.answered) return askView(first);
-        const text = plain(body && body.text, 4000);
+        if (first.kind === 'approve_action' && REFUSAL.test(plain(body && body.text, 40))) decline = true;
+        // A sign-in or an approval keeps no words (a credential typed there is never stored), nor does a decline.
+        const text = !first.session_id && first.kind !== 'approve_action' && !decline ? plain(clean(body && body.text), 4000) : '';
         if (!decline && first.kind === 'answer_question' && !text) fail('Write your answer.');
         // One answer at a time: the first takes the Ask (a token, kept a short while so a crash cannot hold it for good); a
         // second answer or a decline meanwhile is refused instead of saving or handing back the screen again.
@@ -628,6 +690,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             if (row.answered) return row;
             const why = ended(a, row);
             if (why) fail(why, 409);
+            // The engine arms the wait after saving its checkpoint; until then the Ask is private and takes no answer.
+            if (row.remaining_ms == null) fail('The Actor is saving its place. Please try again.', 409);
             if (row.answering && row.answering.token && Date.parse(row.answering.at) > s.now() - CLAIM_MS) fail('This Ask is being answered already. Look again in a moment.', 409);
             return s.db.maybe(`UPDATE actor_day_asks SET answering=COALESCE(answering,'{}'::jsonb) || $2::jsonb WHERE id=$1 RETURNING *`, [id, JSON.stringify({ token, at: s.iso() })]);
         });
@@ -664,7 +728,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             throw err;
         }
         await resumeAnswers();
-        return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));
+        return askView(row);
     }
     // The screen an Ask named is the Actor's to use only while Run says it is running and was opened for this task, and
     // that task is still the Actor's current one with the Actor on (AW-02). The answer, the screen controls and their
@@ -720,20 +784,23 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     async function fence(q, token) {
         const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1', [q.actor_id]);
-        const cur = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1', [q.id]);
+        const cur = await s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at,t.state AS task_state FROM actor_day_asks q
+            JOIN actor_waits w ON w.id=q.wait_id JOIN tasks t ON t.id=q.task_id WHERE q.id=$1`, [q.id]);
         if (!cur || cur.answered || !held(cur, token)) fail('This Ask is being answered already. Look again in a moment.', 409);
         const why = ended(a, cur);
         if (why) fail(why, 409);
     }
     // Wakes every parked run whose ask was answered, or only `taskId`'s (the engine, right after that run parked).
     async function resumeAnswers(taskId = null) {
-        const pending = await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
+        const pending = await s.db.many(`SELECT q.*,w.remaining_ms FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
             WHERE q.answered IS NOT NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND a.enabled AND w.deadline_at > $1
             AND ($2::text IS NULL OR q.task_id=$2) LIMIT 50`, [s.iso(), taskId]);
         for (const q of pending) {
             const queued = await s.tx(async () => {
                 const a = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
                 if (!a.enabled || a.active_task !== q.task_id) return false;
+                const t = await s.db.maybe('SELECT state FROM tasks WHERE id=$1 FOR UPDATE', [q.task_id]);
+                if (!t || !['running','needs_you'].includes(t.state)) return false;
                 const w = await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
                 if (!w) return false;
                 // resumes starts NULL: NULL+1 stayed NULL, so the engine saw no resume and ran the task again from its
@@ -761,7 +828,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             unsure: ' The screen you handed over closed while their sign-in was being saved, so it may not have been kept, and you do not have that screen back. Open a new one and check whether you are signed in.',
             returned: ' They gave the screen back to you: look at it again before you go on.' }[rows[0].answered.screen] || '';
         const long = cut ? ` Their answer was too long to give you whole: you have its first ${cut.shown} of ${cut.of} characters. Ask them for the rest if you need it.` : '';
-        return { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.' + told + long,
+        return { notice: 'Your person answered. Continue this goal within its limits. An approved action runs once, in its own place, and its result is there: do not repeat it. A decline is final.' + told + long,
             event: { event_type: 'actor.ask.answered', at: rows[0].answered.at, payload } };
     }
     async function guardTool(taskId, name, input, tool) {
@@ -772,23 +839,41 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (DESK.includes(name)) {
             if (r.computer.kind === 'none') return { text: 'No computer is selected for this Actor.', isError: true };
             if (r.computer.kind === 'link' && input.machine !== r.computer.machine_id) return { text: 'Use only the Link computer your person selected.', isError: true };
-            if (r.computer.kind === 'openvibe' && input.machine && input.machine !== 'any' && !String(input.machine).startsWith('run:ses_')) return { text: 'Use the OpenVibe computer selected for this Actor.', isError: true };
+            if (r.computer.kind === 'openvibe' && input.machine && input.machine !== 'any' && !OPEN_VIBE_SESSION.test(String(input.machine))) return { text: 'Use the OpenVibe computer selected for this Actor.', isError: true };
         }
         if (name === 'hand_to_person') return { approved: true };
         if (tool.acts !== true || LOCAL.has(name)) return null;
         const hash = fingerprint(name, input);
         const prior = await s.db.maybe('SELECT * FROM actor_day_asks WHERE task_id=$1 AND action_hash=$2 ORDER BY created_at DESC LIMIT 1', [taskId, hash]);
         if (prior && prior.answered) {
-            if (prior.answered.decision === 'decline') return { text: 'Your person declined this action. Continue without it.', isError: true };
+            // Only an explicit approval runs; any other recorded decision refuses.
+            if (prior.answered.decision !== 'answer') return { text: 'Your person declined this action. Continue without it.', isError: true };
             const won = await s.db.maybe('UPDATE actor_day_asks SET used_at=$2 WHERE id=$1 AND used_at IS NULL RETURNING id', [prior.id, s.iso()]);
             return won ? { approved: true } : { text: 'This approval has already been used. Check the result; do not repeat the action.', isError: true };
         }
-        const step = require('../agents/actions').stepFor(name, input);
-        return ask(taskId, { kind: 'approve_action', text: step ? step.summary : `Allow this step: ${tool.description.split('.')[0]}?`, options: ['Approve', 'Decline'], evidence: { text: plain(JSON.stringify(input), 2000) } }, hash);
+        return ask(taskId, { kind: 'approve_action', evidence: actions.dayAction(name, input) }, hash);
     }
+    // The approval a parked call waited for, for the exact input it parked with (the resumed run executes it in place,
+    // so the model never needs the protected arguments back). null: not an approval, or not answered yet.
+    async function parkedDecision(taskId, waitId, name, input) {
+        const q = await s.db.maybe('SELECT kind,action_hash,answered FROM actor_day_asks WHERE task_id=$1 AND wait_id=$2', [taskId, waitId]);
+        if (!q || q.kind !== 'approve_action' || !q.answered) return null;
+        if (q.answered.decision !== 'answer') return 'decline';
+        return q.action_hash && q.action_hash === fingerprint(name, input) ? 'answer' : 'changed';
+    }
+    // A step the guard runs only after an atomic approval claim (used_at): after a stop it can go back through the
+    // guard, which either asks again or refuses a used approval, so it never runs twice.
+    const guarded = (name, tool) => Boolean(tool && tool.acts === true && !LOCAL.has(name) && name !== 'hand_to_person');
+    // An Ask whose wait was written but never armed (the process stopped before the engine saved remaining_ms).
+    const unarmedAsk = (taskId) => s.db.maybe(`SELECT q.id,q.wait_id FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+        WHERE q.task_id=$1 AND q.answered IS NULL AND w.status='waiting' AND w.remaining_ms IS NULL ORDER BY q.created_at DESC LIMIT 1`, [taskId]);
     async function tick() {
         if (config.drill || !checkpoints || !checkpoints.enabled) return [];
         await resumeAnswers();
+        const ready = await s.db.many(`SELECT q.task_id,q.wait_id FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+            WHERE q.notified_at IS NULL AND q.answered IS NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL
+              AND w.deadline_at>$1 ORDER BY q.created_at LIMIT 50`, [s.iso()]);
+        for (const q of ready) await waitReady(q.task_id, q.wait_id).catch(() => {});
         // Repair a crash after task completion but before its day card was updated.
         const ended = await s.db.many(`SELECT t.* FROM actors a JOIN tasks t ON t.id=a.active_task WHERE t.state IN ('succeeded','failed','cancelled')`);
         for (const t of ended) await taskState(t);
@@ -808,6 +893,6 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review });
     return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
-        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
+        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, guarded, parkedDecision, unarmedAsk, handoff, resumedDesk, waitReady, safeToolEvent: actions.dayToolEvent, safeToolInput: actions.dayToolInput, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

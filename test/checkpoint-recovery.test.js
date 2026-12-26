@@ -427,6 +427,84 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             assert.strictEqual(world.sent, 1);
         });
 
+        // A day run (#863) on AW-06's record: a protected step behind the approval guard is settled from the task's own
+        // log like any action (not sent back through the guard to run again), only an unsure one goes back through the
+        // guard, and the approved call a parked run executes writes its intent and outcomes the same way.
+        const dayStub = (extra = {}) => ({
+            run: async () => null,
+            guarded: (name, tool) => Boolean(tool && tool.acts === true),
+            safeToolInput: (name, args) => (name === 'send_note' && args && args.to ? { ...args, to: '[not shown]' } : args),
+            retainDesk: async () => false,
+            ...extra,
+        });
+        await check('a day run settles a guarded step from the log and sends only the unsure one back through its guard', async () => {
+            const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+            const id = await task('send the day notes', { state: 'running', resumes: 0 });
+            const position = Number(await s.db.value('SELECT last_seq FROM tasks WHERE id = $1', [id]));
+            await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'send_note', call_id: 'd1' });
+            await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'd1', outcome: 'done', text: 'Finished this step.' });
+            const pre = snapshot({
+                task: 'send the day notes', tier: 'smart', calls: 1, plan: { assumptions: [], steps: [{ goal: 'Send the notes', state: 'active' }] },
+                messages: [{ role: 'system', content: 'You are Actor.' }, { role: 'user', content: 'send the day notes' }, { role: 'assistant', content: null, tool_calls: [noteCall('d1'), noteCall('d2')] }],
+                acting: ['d1', 'd2'].map((c) => ({ call_id: c, tool: 'send_note', input: { to: c, mode: 'ok' }, step: 1, task_id: id, attempt: 0, after_seq: position })),
+                seen: [], allow: new Set(['send_note']), tools: fakeRegistry.definitions(),
+            });
+            const asked = [];
+            const events = [];
+            world.sent = 0;
+            const loop = createLoop({ config, models: fakeModels([{ text: 'The notes went out.' }]), registry: fakeRegistry, checkpoints: memoryCheckpoints(), store: s, log: { warn() {}, log() {} } });
+            const out = await loop.run({
+                task: 'send the day notes', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { events.push(e); }, meter: async () => {}, budgetLeft: () => 1, attempt: 1,
+                resume: { step: 1, state: pre }, day: dayStub(),
+                askPerson: async (q) => { asked.push(q); return 'Run it again'; },
+            });
+            assert.deepStrictEqual(asked, [], 'a guarded step needs no card');
+            assert.strictEqual(world.sent, 1, 'the recorded step was not run again; only the unsure one went back through its guard');
+            const results = events.filter((e) => e.step === 'tool_result');
+            assert.deepStrictEqual(results.map((e) => [e.call_id, e.outcome]), [['d1', 'confirmed'], ['d2', 'done']]);
+            const settled = out.evidence.find((e) => /finished before the restart/.test(e.text));
+            assert.ok(settled, 'the settled step is in the evidence');
+            assert.deepStrictEqual(settled.input, { to: '[not shown]', mode: 'ok' }, 'its evidence carries the safe input, not the step\'s own');
+        });
+
+        await check('a parked day call: a decline is recorded as refused, an approval writes its intent after the log\'s place', async () => {
+            const config = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0' });
+            for (const decision of ['decline', 'answer']) {
+                const id = await task('a parked day note ' + decision, { state: 'running', resumes: 0 });
+                await store.appendEvent(s, id, { kind: 'output', step: 'tool_call', tool: 'send_note', call_id: 'p1' });
+                await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'send_note', call_id: 'p1', outcome: 'unknown', text: 'Waiting for your approval.', is_error: true });
+                const position = Number(await s.db.value('SELECT last_seq FROM tasks WHERE id = $1', [id]));
+                const parked = snapshot({
+                    task: 'a parked day note', tier: 'smart', calls: 1, plan: { assumptions: [], steps: [{ goal: 'Send the note', state: 'active' }] },
+                    messages: [{ role: 'system', content: 'You are Actor.' }, { role: 'user', content: 'a parked day note' }, { role: 'assistant', content: null, tool_calls: [noteCall('p1')] },
+                        { role: 'tool', tool_call_id: 'p1', content: JSON.stringify({ tool: 'send_note', result: 'Waiting for your approval.' }) }],
+                    parked: { wait_id: 'wai_p1', call: { id: 'p1', tool: 'send_note', args: { to: 'p1', mode: 'ok' }, wait_id: 'wai_p1' } },
+                    acting: [], seen: [], allow: new Set(['send_note']), tools: fakeRegistry.definitions(),
+                });
+                const events = [];
+                const saved = memoryCheckpoints();
+                world.sent = 0;
+                const loop = createLoop({ config, models: fakeModels([{ text: 'Done.' }]), registry: fakeRegistry, checkpoints: saved, store: s, log: { warn() {}, log() {} } });
+                await loop.run({
+                    task: 'a parked day note', requester: owner, taskId: id, mode: 'balanced', emit: async (e) => { events.push(e); await store.appendEvent(s, id, { kind: 'output', ...e }); }, meter: async () => {}, budgetLeft: () => 1, attempt: 1,
+                    resume: { step: 1, state: parked }, day: dayStub({ parkedDecision: async () => decision }),
+                });
+                const result = events.find((e) => e.step === 'tool_result' && e.call_id === 'p1');
+                if (decision === 'decline') {
+                    assert.strictEqual(world.sent, 0);
+                    assert.strictEqual(result.outcome, 'refused', 'a declined call did not happen, and its record says so');
+                    assert.ok(result.is_error);
+                } else {
+                    assert.strictEqual(world.sent, 1);
+                    assert.strictEqual(result.outcome, 'done');
+                    const intent = saved.rows[0].state.acting[0];
+                    assert.strictEqual(intent.call_id, 'p1');
+                    assert.ok(Number.isInteger(intent.after_seq) && intent.after_seq >= position, 'the parked step\'s own earlier result is not this run\'s');
+                    assert.deepStrictEqual([...(await store.actionOutcomes(s, id, [intent])).values()].map((v) => v.outcome), ['confirmed'], 'a restart after it ran finds it finished');
+                }
+            }
+        });
+
         await check('a resume cap of 0 says so, not "twice"', async () => {
             const max = t.config.checkpoints.maxResumes;
             t.config.checkpoints.maxResumes = 0;

@@ -2,10 +2,36 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { boot, done } = require('./helpers/boot');
+const http = require('node:http');
+const { once } = require('node:events');
 const { render } = require('../server/day/page');
 const SAME = { 'sec-fetch-site':'same-origin' };
+// A local OpenVibe.Run stand-in: the desk the page's sign-in fixture starts is a real session bound to its task, so the
+// handoff's attachment check (computers.attachedSession) sees it running for that task.
+const sessions = new Map();
+const runMock = http.createServer(async (req, res) => {
+    const send = (data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    const subject = req.headers['x-ov-subject'];
+    if (!subject || !req.headers.authorization) return send({}, 403);
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/api/v1/sessions' && req.method === 'POST') {
+        let body = ''; for await (const chunk of req) body += chunk;
+        const session = { id: 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A', task_id: JSON.parse(body).task_id, state: 'running' };
+        sessions.set(subject, session);
+        return send(session, 201);
+    }
+    const m = /^\/api\/v1\/sessions\/(ses_[0-9A-Z]{26})(\/[a-z/]+)?$/.exec(path);
+    const session = sessions.get(subject);
+    if (!m || !session || session.id !== m[1]) return send({}, 404);
+    if (!m[2] && req.method === 'GET') return send(session);
+    if (m[2] && req.method === 'POST') return send({ ok: true });
+    return send({}, 404);
+});
 (async()=>{
-    const t = await boot({env:{ACTOR_CHECKPOINT_KEY:crypto.randomBytes(32).toString('hex'),ACTOR_A4_MODEL_SWITCH:'0'}});
+    runMock.listen(0, '127.0.0.1');
+    await once(runMock, 'listening');
+    const runUrl = 'http://127.0.0.1:' + runMock.address().port;
+    const t = await boot({env:{ACTOR_CHECKPOINT_KEY:crypto.randomBytes(32).toString('hex'),ACTOR_A4_MODEL_SWITCH:'0',ACTOR_RUN_URL:runUrl,ACTOR_BOT_URL:runUrl}});
     try {
         const user=t.network.addUser('you'), other=t.network.addUser('other');
         const api=(path='',json,method)=>t.get('/api/v1/me/actor'+path,{as:user,json,method,headers:SAME});
@@ -41,6 +67,12 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         assert.match(render({...base, actor:{...a, active_task:'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2A'}, active_run:{brain:'openvibe'}, model_switch_enabled:true}),/option value="openvibe" selected/);
         assert.match(render({...base,actor:{...a,adult_opt_in:true}}),/Uncensored/);
         assert.match(render({...base,actor:{...a,asks:[{id:'ask',kind:'sign_in',text:'Sign in to the site',options:['Sign in on its screen','Done']} ]}}),/Waiting for you/);
+        // An approval's refusal controls both decline (public/js/you.js sends data-decline to /decline); only Approve answers.
+        const approveHtml=render({...base,actor:{...a,asks:[{id:'ask_x',kind:'approve_action',text:'Run a command on your computer',options:['Approve','Decline'],evidence:{label:'Run a command on your computer'}}]}});
+        assert.match(approveHtml,/<button[^>]*data-answer="ask_x" data-text="Approve">Approve<\/button>/);
+        assert.match(approveHtml,/<button[^>]*data-decline="ask_x" data-option="Decline">Decline<\/button>/);
+        assert.match(approveHtml,/<button[^>]*data-decline="ask_x" data-option="Not now">Not now<\/button>/);
+        assert.doesNotMatch(approveHtml,/data-text="Decline"/,'Decline never posts an answer');
         const shared=render({...base,actor:{...a,active_task:'tsk_share_1',now:{...a.now,current_step:'Checking the listings'}},run_share:{audience:'private',title:'Work on this standing goal: Find a job'}});
         assert.match(shared,/data-ov-share-sheet[^>]*data-kind="run"[^>]*data-id="tsk_share_1"/);
         assert.match(shared,/Share this run/);
@@ -100,7 +132,10 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         // The ordinary day test covers full park/resume; sign-in also carries the screen and saves before answering.
         await api('',{computer:{kind:'openvibe'}},'PATCH');
         await api('/resume',{});
-        t.providers.state.smart='tool';t.providers.state.script=[{content:'What city?',tool_calls:[{id:'ask-city',type:'function',function:{name:'hand_to_person',arguments:JSON.stringify({machine:'run:ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A',what:'Sign in on this screen'})}}]}];
+        // The desk is started (an approved step) before it is handed over: the handoff only accepts this task's attached screen.
+        t.providers.state.smart='tool';t.providers.state.script=[
+            {content:'Opening the desk.',tool_calls:[{id:'desk-start',type:'function',function:{name:'computer_desk',arguments:JSON.stringify({machine:'any',action:'start'})}}]},
+            {content:'Please sign in.',tool_calls:[{id:'ask-city',type:'function',function:{name:'hand_to_person',arguments:JSON.stringify({machine:'any',what:'Sign in on this screen'})}}]}];
         const tomorrow=(new Date().getUTCDay()+1)%7;
         await t.ctx.s.db.query('UPDATE actor_day_goals SET schedule=$2::jsonb WHERE id=$1',[g.id,JSON.stringify({days:[tomorrow],start:0,end:24,zone:'UTC'})]);
         // The daily run starts as the person's default for new runs (createTask): here Everyone, set as /chat sets it.
@@ -148,9 +183,13 @@ const SAME = { 'sec-fetch-site':'same-origin' };
                 assert.match(u,/data-run-audience="unknown"> Open the Share sheet to see who can open it/);assert.doesNotMatch(u,/Only me|Who can open it:/);
             }
         } finally { t.ctx.sharing.audienceOf=realAudience; }
-        const until=Date.now()+15000;let q;
-        while(Date.now()<until){q=(await t.ctx.day.asks('user:'+user.subject))[0];if(q)break;await new Promise(r=>setTimeout(r,25));}
-        assert.ok(q);
+        const pendingAsk=async(kind)=>{const until=Date.now()+15000;while(Date.now()<until){const found=(await t.ctx.day.asks('user:'+user.subject)).find(x=>x.kind===kind);if(found)return found;await new Promise(r=>setTimeout(r,25));}return null;};
+        const start=await pendingAsk('approve_action');
+        assert.ok(start,'starting the desk asks first');
+        assert.equal((await api('/asks/'+start.id+'/answer',{text:'Approve'})).status,200);
+        const q=await pendingAsk('sign_in');
+        assert.ok(q,'the attached desk is handed over');
+        assert.equal(sessions.get(user.subject)?.task_id,ids[0],'the handed-over screen is this task\'s own session');
         await api('/tell',{text:'Use the newer notes',attachments:[{name:'next.txt',text:'Only remote roles.'}]});
         const incoming=await t.ctx.day.stepMessages(ids[0]);
         assert.equal(incoming.length,1);assert.equal(incoming[0].text,'Use the newer notes');
@@ -168,5 +207,5 @@ const SAME = { 'sec-fetch-site':'same-origin' };
         assert.deepEqual(calls.slice(0,2).map(c=>c[2]),['save','back']);
         assert.equal(await t.ctx.day.retainDesk(ids[0]),false);
         await api('/pause',{});
-    }finally{await t.close();}
-})().then(()=>done()).catch(e=>{process.stderr.write((e.stack||String(e))+'\n');process.exit(1);});
+    }finally{await t.close();runMock.close();}
+})().then(()=>done()).catch(e=>{process.stderr.write((e.stack||String(e))+'\n');runMock.close();process.exit(1);});

@@ -29,6 +29,10 @@ function safeInput(input, { removeText = false } = {}) {
     for (const [k, v] of Object.entries(input && typeof input === 'object' ? input : {})) {
         if (SECRET_KEYS.has(k)) out[k] = '[redacted]';
         else if (removeText && k === 'text') out[k] = '[redacted]';
+        // Persisted evidence (removeText) keeps metadata only: no prompt/instruction text, and a command line
+        // shows its program and arg count, never a secret riding in an argument. Execution input is untouched.
+        else if (removeText && (k === 'prompt' || k === 'instruction')) out[k] = '[not shown]';
+        else if (removeText && k === 'argv' && Array.isArray(v)) out[k] = v.length > 1 ? [text(v[0], 120), `(+${v.length - 1} more args)`] : v.map((x) => text(x, 120));
         else if (k === 'files' && Array.isArray(v)) out[k] = v.slice(0, 20).map((f) => ({ path: text(f && f.path, 80), content: '[not shown]' }));
         else if (k === 'content' || k === 'text') out[k] = k === 'content' ? '[not shown]' : text(v, 300);
         else if (typeof v === 'string') out[k] = text(v, 300);
@@ -36,6 +40,36 @@ function safeInput(input, { removeText = false } = {}) {
         else out[k] = v;
     }
     return out;
+}
+
+// Day approval details cross the browser, journal and resumed model. Project a fixed label
+// and bounded counts only; the original arguments still determine the approval and execution.
+const DAY_ACTION_LABELS = Object.freeze({
+    computer_run: 'Run a command on your computer', muse_run: 'Run a Muse Code step on your computer',
+    computer_browser: 'Use the browser on your computer', computer_input: 'Use the keyboard or pointer',
+    computer_desk: 'Set up or change the Actor’s desk', computer_write: 'Write a file on your computer',
+    codes_task: 'Start a coding task on your computer', hand_to_person: 'Ask you to use the Actor’s screen',
+    computer_screen: 'Look at the Actor’s screen', computer_read: 'Read a file', computer_list: 'List files',
+    list_my_computers: 'List available computers', ask_person: 'Ask you a question',
+});
+function dayAction(name, args = {}) {
+    const label = Object.hasOwn(DAY_ACTION_LABELS, name) ? DAY_ACTION_LABELS[name] : 'Run a step that needs your approval';
+    return { label, ...(name === 'computer_run' && Array.isArray(args?.argv) ? { arguments: Math.min(args.argv.length, 1000) } : {}) };
+}
+function dayEvidence(record) {
+    if (!record || typeof record !== 'object' || !Object.values(DAY_ACTION_LABELS).includes(record.label)
+        && record.label !== 'Run a step that needs your approval') return null;
+    return { label: record.label, ...(Number.isInteger(record.arguments) && record.arguments >= 0 && record.arguments <= 1000 ? { arguments: record.arguments } : {}) };
+}
+const dayToolInput = (name, args) => Object.hasOwn(DAY_ACTION_LABELS, name) ? dayAction(name, args) : args;
+
+function dayToolEvent(event) {
+    if (!Object.hasOwn(DAY_ACTION_LABELS, event.tool)) return event;
+    const { args, input, text, full_output, ui_sources, ...fixed } = event;
+    const evidence = dayAction(event.tool, args);
+    if (event.step === 'tool_call') return { ...fixed, args: evidence, input: evidence.label };
+    if (event.step === 'tool_result') return { ...fixed, text: event.is_error ? 'That step could not finish.' : 'Finished this step.' };
+    return event;
 }
 
 const commandOf = (argv) => (Array.isArray(argv) ? argv.map((a) => text(a, 120)) : []);
@@ -433,4 +467,4 @@ function stepFor(name, input) {
     }
 }
 
-module.exports = { stepFor, deletes, safeInput, SECRET_KEYS, PASSWORD_FIELD, toolKind, TOOL_KINDS, repoTarget, runTarget };
+module.exports = { dayAction, dayEvidence, dayToolEvent, dayToolInput, stepFor, deletes, safeInput, SECRET_KEYS, PASSWORD_FIELD, toolKind, TOOL_KINDS, repoTarget, runTarget };

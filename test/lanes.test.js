@@ -108,6 +108,12 @@ const READ = { acts: false, description: 'Read only.' };
         // the reservation comes from the lane budget, and guardTool holds the lane's limits.
         const submit = t.ctx.engine.submit;
         t.ctx.engine.submit = () => {};
+        // With the engine held, park the run on its Ask the way the engine does (the run is running and its wait is
+        // armed): an Ask is answerable only then, so the person's decision below is a real one.
+        const parkOn = async (taskId, asked) => {
+            await t.ctx.s.db.query("UPDATE tasks SET state='running' WHERE id=$1", [taskId]);
+            await t.ctx.waits.setRemaining(asked.park.wait_id, 60000);
+        };
         const outsideFor = (lane) => !LANES[lane].tools.includes('computer_read') ? 'computer_read'
             : !LANES[lane].tools.includes('codes_task') ? 'codes_task' : 'email_send';
         try {
@@ -174,6 +180,7 @@ const READ = { acts: false, description: 'Read only.' };
                     assert.equal(ask1.data.kind, 'approve_action', `${lane}: ${toolName} asks first`);
                     const ask2 = await t.ctx.day.guardTool(taskId, toolName, input, ACT);
                     assert.equal(ask2.data.id, ask1.data.id, `${lane}: the same pending ask is reused`);
+                    await parkOn(taskId, ask1);
                     await t.ctx.day.answer(owner, ask1.data.id, {}, true);
                     const refused = await t.ctx.day.guardTool(taskId, toolName, input, ACT);
                     assert.match(refused.text, /declined this action/, `${lane}: a decline is final`);
@@ -188,6 +195,7 @@ const READ = { acts: false, description: 'Read only.' };
                     assert.ok(taskId, 'custom: the goal runs again for the codes gate');
                     const codeAsk = await t.ctx.day.guardTool(taskId, 'codes_task', {}, ACT);
                     assert.equal(codeAsk.data.kind, 'approve_action', 'custom: codes_task asks first');
+                    await parkOn(taskId, codeAsk);
                     await t.ctx.day.answer(owner, codeAsk.data.id, {}, false);
                     assert.deepStrictEqual(await t.ctx.day.guardTool(taskId, 'codes_task', {}, ACT), { approved: true }, 'custom: approval lets the exact codes action run once');
                     const spent = await t.ctx.day.guardTool(taskId, 'codes_task', {}, ACT);
@@ -401,16 +409,17 @@ const READ = { acts: false, description: 'Read only.' };
                 const approved = await park(label, owner, taskId);
                 assert.deepEqual(calls, before, label + ': no effect before approval');
 
-                // Change one ordinary argument while the first approval is still unused.
+                // The approval runs the exact parked call once, in its own place (item 89: the resumed model never
+                // gets the protected arguments back to re-send); the model then offers one ordinary argument changed.
                 t.providers.state.script = [call('different-offer', changed)];
                 assert.equal((await api(user, '/asks/' + approved.id + '/answer', {})).status, 200);
                 const different = await park(label + ' different', owner, taskId);
                 assert.notEqual(different.id, approved.id, label + ': changed args require their own approval');
-                assert.equal((await askRow(approved.id)).used_at, null, label + ': another offer cannot spend that approval');
-                assert.deepEqual(calls, before, label + ': changed args did not invoke the callback');
+                assert.ok((await askRow(approved.id)).used_at, label + ': the approval was spent on the exact parked call');
+                assert.deepEqual(calls, [...before, args], label + ': changed args did not invoke the callback');
 
-                // Declining the changed offer must not revoke the original. Re-offering the exact
-                // approved action twice can invoke the inert callback once, under distinct call ids.
+                // Declining the changed offer leaves the spent approval as it was. Re-offering the exact
+                // approved action twice cannot invoke the inert callback again, under distinct call ids.
                 t.providers.state.script = [call('approved-offer'), call('repeat-offer'), { content: 'The fixture is finished.' }];
                 assert.equal((await api(user, '/asks/' + different.id + '/decline', {})).status, 200);
                 assert.equal((await t.waitFor(taskId)).state, 'succeeded');
@@ -420,8 +429,15 @@ const READ = { acts: false, description: 'Read only.' };
                 assert.equal(declined.answered.decision, 'decline', label + ': changed args were declined');
                 assert.equal(declined.used_at, null, label + ': the declined receipt remained unused');
                 const events = await tasks.eventsDetailed(t.ctx.s, taskId);
-                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.call_id === 'repeat-offer'
-                    && ev.is_error && /approval has already been used/i.test(ev.text)), label + ': the repeat reached dispatch and was refused as spent');
+                // The approval was spent in place, so the first re-offer is the one that reaches dispatch and is
+                // refused as spent (the third identical offer the loop stops before the guard). A day run's step
+                // events carry a fixed line (item 89); the refusal's reason is what the model reads back.
+                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.call_id === 'approved-offer' && ev.is_error),
+                    label + ': the re-offer reached dispatch and was refused');
+                const toolReplies = t.providers.requests.flatMap(({ body }) => (body && body.messages) || [])
+                    .filter((m) => m.role === 'tool' && m.tool_call_id === 'approved-offer').map((m) => String(m.content));
+                assert.ok(toolReplies.length && toolReplies.every((c) => /approval has already been used/i.test(c)),
+                    label + ': the re-offer was refused as spent');
                 await api(user, '/pause', {});
             }
 
@@ -499,7 +515,11 @@ const READ = { acts: false, description: 'Read only.' };
                 assert.deepEqual(deskCalls, before, 'desk link: no callback on a nonselected machine');
                 assert.deepEqual(await t.ctx.day.asks(owner), [], 'desk link: no approval on a nonselected machine');
                 const events = await tasks.eventsDetailed(t.ctx.s, taskId);
-                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.is_error && /use only the Link computer/i.test(ev.text)));
+                // The step event carries a fixed line (item 89); the guard's reason is what the model reads back.
+                assert.ok(events.some((ev) => ev.step === 'tool_result' && ev.call_id === 'wrong-machine' && ev.is_error));
+                const replies = t.providers.requests.flatMap(({ body }) => (body && body.messages) || [])
+                    .filter((m) => m.role === 'tool' && m.tool_call_id === 'wrong-machine').map((m) => String(m.content));
+                assert.ok(replies.length && replies.every((c) => /use only the Link computer/i.test(c)), 'desk link: refused for the nonselected machine');
                 await api(user, '/pause', {});
             }
             {
