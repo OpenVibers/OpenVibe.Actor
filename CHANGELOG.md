@@ -102,7 +102,9 @@
   whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
   this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
   keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
-  to the task are described. A task that never touches a computer no longer carries those schemas on every turn.
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
@@ -134,6 +136,15 @@
   order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
   The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
   Nothing is switched on. Test: `test/receipt-fold.test.js`.
+
+## Unreleased — the Action Center list in order of what needs you (plan 61)
+
+- **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
+  approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
+  scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. A task asking its one
+  question (stored as `needs_you`) and a running task whose newest line is "Needs you:" are read before every other
+  task, so they are not cut behind newer running or done work either. Nothing to turn on. Test: `test/actions.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

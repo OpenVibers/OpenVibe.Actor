@@ -230,6 +230,40 @@ const details = async (tool, o = {}) => {
         assert.strictEqual(first.tools.filter((t) => t.function.name === 'computer_list').length, 1, 'offered once');
     });
 
+    // A code-mode checkpoint hides its computer reads behind tools_search/tools_code as short lines: tool_details,
+    // which those lines name, must be a direct tool beside them, or their inputs must be back in full.
+    const codeCheckpoint = ({ direct, reads }) => checkpointState.snapshot({
+        task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(direct),
+        codeTools: reads.map((name) => ({ type: 'function', function: { name } })),
+        messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+    });
+    const deskReads = ['computer_list', 'computer_read', 'computer_screen', 'search_web'];
+
+    await ok('a code-mode checkpoint saved before the switch resumes its hidden computer reads with tool_details as a direct tool', async () => {
+        for (const direct of [['computer_browser', 'tools_search', 'tools_code'], ['tool_details', 'tools_search', 'tools_code']]) {
+            const m = loopWith((req, n) => (n === 0 ? { tools: [call('tool_details', { tool: 'computer_read' }, 'rd'), call('tools_search', { query: 'read a file on my computer' }, 'sr')] } : { text: 'Done.' }));
+            await m.loop.run(m.args({ resume: { state: codeCheckpoint({ direct, reads: deskReads }) } }));
+            const first = offeredIn(m.chats)[0];
+            assert.ok(fnOf(first, 'tools_code') && !fnOf(first, 'computer_read'), `the reads stay behind tools_code (${direct[0]})`);
+            assert.ok(fnOf(first, 'tool_details'), `the tool the short lines name can be called (${direct[0]})`);
+            assert.strictEqual(first.tools.filter((t) => t.function.name === 'tool_details').length, 1, 'offered once');
+            assert.match(JSON.stringify(toolAnswer(m.chats, 'sr')), /Call tool_details first/, 'the hidden read is still the short line');
+            assert.deepStrictEqual(toolAnswer(m.chats, 'rd').input, reg.get('computer_read').input, `tool_details loads the hidden read (${direct[0]})`);
+        }
+    });
+
+    await ok('a code-mode checkpoint resumed on a turn that leaves tool_details out gets its hidden computer reads in full', async () => {
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('tools_search', { query: 'read a file on my computer' }, 'sr'), call('tool_details', { tool: 'computer_read' }, 'rd')] } : { text: 'Done.' }));
+        await m.loop.run(m.args({ allowedTools: ['computer_browser', ...deskReads], resume: { state: codeCheckpoint({ direct: ['computer_browser', 'tools_search', 'tools_code'], reads: deskReads }) } }));
+        const first = offeredIn(m.chats)[0];
+        assert.ok(fnOf(first, 'tools_code') && !fnOf(first, 'computer_read'), 'the reads stay behind tools_code');
+        assert.ok(!fnOf(first, 'tool_details'), 'the turn\'s allow-list is not widened');
+        const found = JSON.stringify(toolAnswer(m.chats, 'sr'));
+        assert.doesNotMatch(found, /Call tool_details first/, 'no short line that names a tool this run cannot call');
+        assert.match(found, /path/, 'the hidden read carries its full input');
+        assert.ok(toolAnswer(m.chats, 'rd').error, 'tool_details is not callable on this turn');
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();
