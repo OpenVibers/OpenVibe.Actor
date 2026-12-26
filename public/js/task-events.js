@@ -259,6 +259,8 @@
             }
             if (e.step === 'handoff') { out.push(withAgent({ t: 'handoff', from: null, to: e.agent || null, reason: text }, e)); continue; }
             if (e.step === 'check') { out.push(withAgent({ t: 'note', level: /^checked/i.test(text) ? 'info' : 'warning', text: text }, e)); continue; }
+            // A raised token limit (plan 258): info when the second call answered, a warning when even it gave nothing.
+            if (e.step === 'answer_room') { if (text) out.push(withAgent({ t: 'note', level: e.answered ? 'info' : 'warning', text: text }, e)); continue; }
             if (e.step === 'escalation') { out.push(withAgent({ t: 'note', level: 'info', text: 'Escalated: ' + text }, e)); continue; }
             if (text) out.push(withAgent({ t: 'text', text: text }, e));
         }
@@ -318,5 +320,13 @@
         return out.replace(/[.?!]*$/, '') + '.';
     }
 
-    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows };
+    // How a check step ended (plan 258): "failed" (is_error), "unchecked" (no checker could read the answer: the engine
+    // says "Not checked: …" and delivers it as written) or "passed". A not-checked step is never drawn as passed.
+    function checkOutcome(e) {
+        if (!e) return 'passed';
+        if (e.is_error) return 'failed';
+        return /^Not checked\b/.test(String(e.text == null ? '' : e.text)) ? 'unchecked' : 'passed';
+    }
+
+    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows, checkOutcome: checkOutcome };
 });

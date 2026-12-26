@@ -12,7 +12,9 @@
  * The code itself is the listing's pinned code (`{ name, media_id, sha256 }` from Media, the exact bytes that were
  * scanned). It never runs here: the tool validates the input against the schema, then submits one OpenVibe.Run job as
  * the person (skills/run.js) and hands the tool's JSON back as an untrusted tool result, cut to 64 KiB, with the job
- * id, wall time and exit. No node means a plain message and a link to Link's setup; nothing runs elsewhere.
+ * id, wall time and exit. No node means a plain message and a link to Link's setup; nothing runs elsewhere. Right
+ * before each job the install and listing are read again (changedSince): a skill taken back, retired, stopped, moved
+ * to a new version or re-pinned since the task started sends nothing.
  */
 const crypto = require('crypto');
 const document = require('./document');
@@ -51,6 +53,27 @@ function pinsOf(row) {
 function withdrawn(row) {
     if (row.listing_retired_at) return 'the registry no longer offers it';
     if (row.listing_scan_state === 'failed') return 'a scan found something that stops it';
+    return null;
+}
+
+const pinKey = (pins) => JSON.stringify((pins || []).map((c) => [c.name, c.media_id, c.sha256]));
+
+/**
+ * Why the code snapshot taken when the task started may not go to Run now, or null. It is read again right before each
+ * job is sent, because a task can wait minutes or hours for the person's approval between the two: by then the skill
+ * may have been taken off the agent, retired, stopped by a scan, moved to a new version (the approval named the old
+ * one) or pinned to other bytes. A lookup that fails refuses too: only the objects this install still vouches for, as
+ * they were when the person was asked, ever reach a worker.
+ */
+async function changedSince(s, { owner, agentId, listingId, version, code }) {
+    let row;
+    try { row = await store.installNow(s, owner, agentId, listingId); } catch { return 'Actor could not check that this skill may still run, so nothing ran. Try again.'; }
+    if (!row) return 'This skill was taken off the agent, so nothing ran.';
+    const why = withdrawn(row);
+    if (why) return `This skill may not run any more (${why}), so nothing ran.`;
+    const doc = document.parse(row.listing_skill_text != null ? row.listing_skill_text : row.listing_skill);
+    if (!doc || doc.version !== version) return 'This skill has a new version since the task started, so nothing ran. Start the task again to use it.';
+    if (pinKey(pinsOf(row)) !== pinKey(code)) return 'This skill\'s code changed since the task started, so nothing ran. Start the task again to use it.';
     return null;
 }
 
@@ -148,7 +171,13 @@ async function toolsFor(s, { owner, agentId, run = null, config = null } = {}) {
                         return { text: JSON.stringify({ error: 'OpenVibe.Run is not connected on this server, so nothing could run.' }), data: null, isError: true };
                     }
                     const project = await projectOf(ctx);
-                    const out = await run.execute({ subject, project, tool, code, input: checked.value, signal: ctx.signal || null });
+                    const since = () => changedSince(s, { owner, agentId, listingId: row.listing_id, version: doc.version, code });
+                    const changed = await since();
+                    if (changed) return { text: JSON.stringify({ error: changed }), data: null, isError: true };
+                    // Asked again inside Run's client, right before the job is posted: its project and token lookups
+                    // can be slow, and the skill can be taken back meanwhile.
+                    const out = await run.execute({ subject, project, tool, code, input: checked.value, signal: ctx.signal || null, check: since });
+                    if (out && out.stopped) return { text: JSON.stringify({ error: out.error }), data: null, isError: true };
                     return wrapResult({ doc, tool, out });
                 },
             };
@@ -159,4 +188,4 @@ async function toolsFor(s, { owner, agentId, run = null, config = null } = {}) {
     return { definitions, byAlias };
 }
 
-module.exports = { toolsFor, aliasOf, wrapResult, resultText, pinsOf, withdrawn, NET_WORDS, MAX_RESULT };
+module.exports = { toolsFor, aliasOf, wrapResult, resultText, pinsOf, withdrawn, changedSince, NET_WORDS, MAX_RESULT };

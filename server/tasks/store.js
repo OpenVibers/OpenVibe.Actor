@@ -127,26 +127,86 @@ async function liveCount(s, requester, states = OPEN) {
     return Number(await s.db.value('SELECT count(*) FROM tasks WHERE requester = $1 AND state = ANY($2)', [requester, states]));
 }
 
-/** Patch a task's columns (only the ones named). */
-async function updateTask(s, id, patch) {
+/**
+ * The attempt a fenced write names (plan 18, AW-06): a whole number >= 0, else NaN (an attempt that proves nothing).
+ * `undefined`/`null` is "not fenced" and is told apart by the caller.
+ */
+function fenceOf(attempt) {
+    const n = typeof attempt === 'boolean' || attempt === '' ? NaN : Number(attempt);
+    return Number.isInteger(n) && n >= 0 ? n : NaN;
+}
+const fenced = (attempt) => attempt !== undefined && attempt !== null;
+
+/**
+ * Patch a task's columns (only the ones named).
+ *
+ * With `attempt` (plan 18, AW-06), the patch lands only while the row still counts that attempt (its `resumes`, a row
+ * from before resumes were counted being attempt 0): once a newer attempt of the task has started, a late write from
+ * the older run changes nothing and null is returned. The check is in the same UPDATE, so a resume that counts a new
+ * attempt either comes after it or makes it change nothing.
+ */
+async function updateTask(s, id, patch, { attempt } = {}) {
     const cols = Object.keys(patch);
+    const fence = fenced(attempt) ? fenceOf(attempt) : null;
+    if (Number.isNaN(fence)) return null;
     if (!cols.length) return getTask(s, id);
     const json = new Set(['result', 'explanation', 'fork_change', 'receipt']);
     const sets = cols.map((c, i) => `${c} = $${i + 2}${json.has(c) ? '::jsonb' : ''}`);
     const vals = cols.map((c) => (json.has(c) && patch[c] != null ? JSON.stringify(patch[c]) : patch[c]));
-    await s.db.query(`UPDATE tasks SET ${sets.join(', ')} WHERE id = $1`, [id, ...vals]);
-    return getTask(s, id);
+    if (fence === null) {
+        await s.db.query(`UPDATE tasks SET ${sets.join(', ')} WHERE id = $1`, [id, ...vals]);
+        return getTask(s, id);
+    }
+    const hit = await s.db.maybe(`UPDATE tasks SET ${sets.join(', ')} WHERE id = $1 AND COALESCE(resumes, 0) = $${cols.length + 2} RETURNING id`, [id, ...vals, fence]);
+    return hit ? getTask(s, id) : null;
 }
 
-/** Append one event; returns it with its seq (the task's own counter). */
-async function appendEvent(s, taskId, body) {
+/** True while the task row still counts `attempt` (a whole number); false once a newer one started or the row is gone. */
+async function isAttempt(s, id, attempt) {
+    const fence = fenceOf(attempt);
+    if (Number.isNaN(fence)) return false;
+    return !!(await s.db.maybe('SELECT id FROM tasks WHERE id = $1 AND COALESCE(resumes, 0) = $2', [id, fence]));
+}
+
+/**
+ * Count a newer attempt of an open task and queue it (a wait that ended, plan A2): the row's `resumes` goes up by one
+ * in the statement that writes it. Null when the task is not open, or when the attempt it counts has already written
+ * its end (plan 18, AW-06): that end goes out whole (its notice, trigger card, mail reply and row follow the event), so
+ * a wake that comes while it does finds the task ending, the same as one that comes just after. The row is locked
+ * first, so the end event (appendEvent, fenced on the attempt) and this either come one after the other.
+ */
+async function requeue(s, id) {
     return s.tx(async () => {
-        const seq = await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId]);
+        const row = await s.db.maybe('SELECT state FROM tasks WHERE id = $1 FOR UPDATE', [id]);
+        if (!row || !OPEN.includes(row.state)) return null;
+        // The newest end, or the newest queueing of an attempt: an end after the last queueing is this attempt's own.
+        const last = await s.db.maybe(`SELECT body->>'kind' AS kind FROM task_events WHERE task_id = $1
+            AND (body->>'kind' = 'end' OR (body->>'kind' = 'state' AND body->>'state' = 'queued')) ORDER BY seq DESC LIMIT 1`, [id]);
+        if (last && last.kind === 'end') return null;
+        const hit = await s.db.maybe("UPDATE tasks SET state = 'queued', resumes = COALESCE(resumes, 0) + 1, finished_at = NULL WHERE id = $1 RETURNING id", [id]);
+        return hit ? getTask(s, id) : null;
+    });
+}
+
+/**
+ * Append one event; returns it with its seq (the task's own counter). With `attempt` (plan 18, AW-06) it is written
+ * only while the row still counts that attempt, in the same statement that takes the seq; else null, nothing written.
+ */
+async function appendEvent(s, taskId, body, { attempt } = {}) {
+    const fence = fenced(attempt) ? fenceOf(attempt) : null;
+    if (Number.isNaN(fence)) return null;
+    return s.tx(async () => {
+        const seq = fence === null
+            ? await s.db.value('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq', [taskId])
+            : await s.db.maybe('UPDATE tasks SET last_seq = last_seq + 1 WHERE id = $1 AND COALESCE(resumes, 0) = $2 RETURNING last_seq', [taskId, fence])
+                .then((r) => (r ? r.last_seq : null));
+        if (fence !== null && (seq === null || seq === undefined)) return null;
         // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
         // outcome (plan AW-06): what became of an action, for boot recovery; also kept beside the event.
-        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome };
+        // refused_connector (plan 380): the connector whose call Actor's registry refused, for the person's own turn.
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -254,17 +314,26 @@ async function eventsAfter(s, taskId, after = 0) {
 /**
  * The events with the detail a replay needs (See it work, W1): the tool args that appendEvent keeps out of the public
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
- * the replay blanks typed text again. Only the task's own replay reads this.
+ * the replay blanks typed text again. Only the task's own replay reads this. `observations: true` also returns a
+ * result's stored safe observation (full_output: the whole cleaned output, '[redacted]' for a secret result) instead
+ * of leaving only the 600-character preview, plus server-written speech provenance; only ATIF asks for those.
  */
-async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {}) {
+async function eventsDetailed(s, taskId, after = 0, { childSteps = false, observations = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
         // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+        return {
+            ...body,
+            ...(detail.args !== undefined ? { args: detail.args } : {}),
+            ...(detail.call_id ? { call_id: detail.call_id } : {}),
             ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
-            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
+            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}),
+            ...(detail.refused_connector ? { refused_connector: detail.refused_connector } : {}),
+            ...(observations && typeof detail.full_output === 'string' ? { full_output: detail.full_output } : {}),
+            ...(observations && detail.trajectory ? { trajectory: detail.trajectory } : {}),
+        };
     });
 }
 
@@ -401,11 +470,18 @@ function sumUsage(rows, today) {
                 was.usd += n(b.usd); was.tokens += n(b.tokens); was.tasks += 1;
             }
         }
-        const m = r && r.model && typeof r.model.id === 'string' ? r.model : null;
-        if (m && c) {
+        if (!c) continue;
+        // Each model a task used gets its own share (plan 249: receipts since 2026-12-22 list every model, `models`);
+        // an older receipt names only the last model, which then counts for the whole task as before.
+        const listed = Array.isArray(r.models) ? r.models.filter((m) => m && typeof m.id === 'string' && m.id) : [];
+        const shares = listed.length ? listed.map((m) => ({ m, usd: n(m.usd), tokens: n(m.tokens) }))
+            : (r.model && typeof r.model.id === 'string' && r.model.id ? [{ m: r.model, usd: n(c.usd), tokens: n(c.tokens) }] : []);
+        const counted = new Set();
+        for (const { m, usd, tokens } of shares) {
             const id = m.id.slice(0, 200);
             const was = out.models.get(id) || { id, provider: typeof m.provider === 'string' ? m.provider.slice(0, 40) : null, usd: 0, tokens: 0, tasks: 0 };
-            was.usd += n(c.usd); was.tokens += n(c.tokens); was.tasks += 1;
+            was.usd += usd; was.tokens += tokens;
+            if (!counted.has(id)) { was.tasks += 1; counted.add(id); }
             out.models.set(id, was);
         }
     }
@@ -511,4 +587,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, lastHandoff, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, isAttempt, requeue, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, lastHandoff, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

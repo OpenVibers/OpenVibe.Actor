@@ -214,7 +214,12 @@ function responsesAgent({ baseUrl, apiKey, model, rates, fetchImpl = globalThis.
         // A completed response may hold an explicit refusal instead of text ({ type: 'refusal', refusal }): kept, so the
         // adapter can say the provider refused rather than that it gave no answer.
         const refusal = output.filter((o) => o.type === 'message').flatMap((o) => (o.content || []).filter((c) => c && c.type === 'refusal').map((c) => String(c.refusal || '').trim())).filter(Boolean).join(' ').trim();
-        const searches = output.filter((o) => o.type === 'web_search_call').map((o) => ({ kind: (o.action && o.action.type) || 'search', query: (o.action && (o.action.query || o.action.url)) || '' }));
+        const searches = output.filter((o) => o.type === 'web_search_call').map((o) => ({
+            id: typeof o.id === 'string' ? o.id : null,
+            kind: (o.action && o.action.type) || 'search',
+            query: (o.action && (o.action.query || o.action.url)) || '',
+            status: typeof o.status === 'string' ? o.status : null,
+        }));
         const u = j.usage || {};
         const usage = { input: u.input_tokens || 0, cached: (u.input_tokens_details && u.input_tokens_details.cached_tokens) || 0, output: u.output_tokens || 0, calls: searches.filter((s) => s.kind === 'search').length };
         if (j.status && j.status !== 'completed' && !text) throw new ProviderError(`the agent stopped (${j.status}${j.incomplete_details ? `: ${j.incomplete_details.reason}` : ''})`);

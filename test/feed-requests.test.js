@@ -34,6 +34,10 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
     const codesCancels = [];
     const codesStops = [];
     const finish = new Map();
+    // A slow run is in the adapter once its finish is set: the task is 'running' a few steps before that (routing, the
+    // loop), so a test that lets it finish waits for this first.
+    const armed = new Map();
+    const inAdapter = (repo) => (finish.has(repo) ? Promise.resolve() : new Promise((ok) => armed.set(repo, ok)));
     // The one agent loop: a model there would read the stranger's words and write codes_task's instruction itself.
     const loopCalls = [];
     const t = await boot({
@@ -58,6 +62,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
                     if (repoIn(task).startsWith('https://github.com/ada/slow')) {
                         await new Promise((ok, no) => {
                             finish.set(repoIn(task), ok);
+                            if (armed.has(repoIn(task))) armed.get(repoIn(task))();
                             const stop = () => no(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' }));
                             if (signal.aborted) return stop();
                             signal.addEventListener('abort', stop, { once: true });
@@ -267,6 +272,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.strictEqual(res.status, 303);
             const [{ task_id: id }] = await runsOf('obs_6');
             await t.waitFor(id, ['running']);
+            await inAdapter('https://github.com/ada/slow-last');
             const real = t.ctx.engine.cancel;
             t.ctx.engine.cancel = async (tid, by) => { finish.get('https://github.com/ada/slow-last')(); await t.waitFor(tid); return real(tid, by); };
             let took;
