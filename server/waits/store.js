@@ -18,9 +18,9 @@ const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const nowIso = (now) => new Date(now()).toISOString();
 
-/** A wait row as it is written. */
-function createWait(s, { taskId, requester, kind, until, filter, deadlineAt, onTimeout, line, traceId = null, step = null, at = null }) {
-    const id = ids.newId('wait');
+/** A wait row as it is written (id: the SDK wait's own, when createPgWaits holds it too). */
+function createWait(s, { id: given = null, taskId, requester, kind, until, filter, deadlineAt, onTimeout, line, traceId = null, step = null, at = null }) {
+    const id = given || ids.newId('wait');
     const ts = at || nowIso(s.now);
     return s.db.query(
         `INSERT INTO actor_waits (id, task_id, requester, step, kind, until, filter, deadline_at, on_timeout, line, status, trace_id, created_at, updated_at)
@@ -77,9 +77,12 @@ const failWait = (s, id) => s.db.maybe(
     [id, nowIso(s.now)],
 );
 
-/** One retry of the step that waited (on_timeout: 'retry' has one shot). */
+/**
+ * One retry of the step that waited (on_timeout: 'retry' has one shot). It runs after the deadline ended the wait
+ * (markTimedOut, or the SDK's onEnd), so it counts on the timed-out row: a row still waiting was never timed out.
+ */
 const bumpRetry = (s, id) => s.db.maybe(
-    "UPDATE actor_waits SET retries = retries + 1, updated_at = $2 WHERE id = $1 AND status = 'waiting' RETURNING *",
+    "UPDATE actor_waits SET retries = retries + 1, updated_at = $2 WHERE id = $1 AND status = 'timed_out' RETURNING *",
     [id, nowIso(s.now)],
 );
 

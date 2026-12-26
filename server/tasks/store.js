@@ -494,6 +494,8 @@ async function prune(s) {
     await s.db.query('DELETE FROM spend_daily WHERE day < $1', [cutoff.slice(0, 10)]);
     // See it work: a replay's pictures go with the task that saw them.
     await require('./stills').prune(s).catch(() => null);
+    // The ended waits openvibe-sdk held for those tasks (plan 377): no foreign key takes them with the task.
+    await require('../waits/sdk').prune(s);
     return n;
 }
 

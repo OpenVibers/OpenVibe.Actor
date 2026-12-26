@@ -47,6 +47,8 @@ const SERVICE_RE = /^[a-z][a-z0-9-]{1,40}$/;
 
 function createWaits({ s, config, log = console, now = () => Date.now(), events = null, engine = null, fetchImpl = globalThis.fetch }) {
     const L = limits(config);
+    // Plan 377: with ACTOR_WAITS_SDK=1 a new time wait is held by openvibe-sdk/events createPgWaits too (server/waits/sdk.js).
+    const sdk = config && config.waits && config.waits.sdk ? require('./sdk').createSdkTimeWaits({ s, limits: L, now }) : null;
     const iso = (ms) => new Date(ms).toISOString();
     const personOf = (requester) => {
         const r = String(requester || '');
@@ -152,13 +154,26 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
         if (forTask >= L.perTaskLifetime) throw Object.assign(new Error('this task has waited enough times'), { code: 'actor.wait.limit' });
         const clauses = Object.keys(filter).length;
         if (clauses > L.filterClauses) throw Object.assign(new Error('the wait needs too many conditions'), { code: 'actor.wait.limit' });
-        const text = String(line || defaultLine(source, target)).replace(/\s+/g, ' ').trim().slice(0, L.lineChars);
+        // One plain line: control characters go too (the SDK's wait refuses a line with one, and a page has no use for them).
+        const text = String(line || defaultLine(source, target)).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, L.lineChars);
         if (!text) throw Object.assign(new Error('a wait needs a line the person can read'), { code: 'actor.wait.line' });
-        const row = await store.createWait(s, {
+        const fields = {
             taskId, requester, kind: src.topic ? 'event' : 'time', until, filter, deadlineAt,
             onTimeout: ['ask', 'retry', 'fail'].includes(onTimeout) ? onTimeout : 'ask',
             line: text, traceId, step, at: iso(now()),
-        });
+        };
+        let row;
+        if (sdk && !src.topic) {
+            const held = await sdk.create({ requester, taskId, deadlineAt, line: text });
+            try {
+                row = await store.createWait(s, { ...fields, id: held.id });
+            } catch (err) {
+                await sdk.abandon(requester, held.id).catch((e) => log.warn && log.warn('[Actor waits] could not close an SDK wait:', held.id, (e && e.message) || e));
+                throw err;
+            }
+        } else {
+            row = await store.createWait(s, fields);
+        }
         if (src.topic) await ensureSubscription(src.topic);
         return row;
     }
@@ -173,16 +188,21 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
     }
 
     /** The wait woke: the row changes once, and the task goes back to the queue. */
-    async function wake(wait, wokenBy, { notice = null, event = null } = {}) {
+    async function wake(wait, wokenBy, opts = {}) {
         const row = await store.markWoken(s, wait.id, wokenBy);
         if (!row) return null;      // another delivery already woke it
+        await resumeWoken(wait, opts);
+        return row;
+    }
+
+    /** The task of a woken wait goes back to the queue, with the event as data. */
+    async function resumeWoken(wait, { notice = null, event = null } = {}) {
         if (engine && typeof engine.resumeWithEvent === 'function') {
             // The event's payload goes to the run as untrusted data (the loop marks it); the row keeps only the
             // event's name and id, never its body.
             const payload = event && event.payload ? { event_id: String(event.event_id || ''), event_type: String(event.event_type || ''), at: String(event.at || ''), payload: event.payload } : null;
             await engine.resumeWithEvent(wait.task_id, { event: payload, notice: notice || `The wait is over: ${wait.line}.` });
         }
-        return row;
     }
 
     /** An event arrived: the waits it matches are woken, each event used once. */
@@ -208,23 +228,70 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
 
     /** The person says stop: the wait ends, the task carries on without it. */
     async function cancel(id, by = null) {
+        const held = await heldBySdk(id);
+        if (held) return endBySdk(held, 'cancel', 'cancelled', resumeCancelled);
         const row = await store.cancelWait(s, id);
         if (!row) return null;
+        await resumeCancelled(row);
+        return row;
+    }
+
+    async function resumeCancelled(row) {
         if (engine && typeof engine.resumeWithNotice === 'function') {
             await engine.resumeWithNotice(row.task_id, `The person cancelled the wait: ${row.line}. Continue without it.`);
         }
-        return row;
+    }
+
+    /** The open Actor wait, when the SDK holds it (with the switch on, made after it); else null. */
+    async function heldBySdk(id) {
+        if (!sdk) return null;
+        const w = await store.getWait(s, id);
+        return w && w.status === 'waiting' && await sdk.owns(w) ? w : null;
+    }
+
+    /**
+     * Wake now or Stop waiting through the SDK. At or past the deadline it ends as the deadline says, whoever asked:
+     * then on_timeout decides, and the person's move returns null (it did not end the wait).
+     */
+    async function endBySdk(w, move, want, onEnded) {
+        const [row] = await sdk[move](w, (r) => (r.status === 'timed_out' ? handleTimeout(r) : onEnded(r)));
+        return row && row.status === want ? row : null;
+    }
+
+    /** Stop the open waits of a task that ended (the day's run): no resume, the task is over. */
+    async function closeForTask(taskId) {
+        if (sdk) {
+            for (const w of await store.openWaitsForTask(s, taskId)) {
+                if (await sdk.owns(w)) await sdk.cancel(w, async () => {});
+            }
+        }
+        await s.db.query("UPDATE actor_waits SET status='cancelled',finished_at=$2 WHERE task_id=$1 AND status='waiting'", [taskId, iso(now())]);
+    }
+
+    /**
+     * The day's answered ask wakes its wait, inside the day's own transaction: → the woken Actor row, or null. Past
+     * the deadline the SDK ends it as a timeout instead, and on_timeout decides.
+     */
+    async function wakeForAnswer(id) {
+        const held = await heldBySdk(id);
+        if (held) return endBySdk(held, 'wake', 'woken', async () => {});
+        return store.markWoken(s, id, { by: 'person', at: iso(now()) });
     }
 
     /** "Wake now" with no event: the step continues, and the model checks for itself. */
     async function wakeByPerson(id, by = null) {
+        const resume = async (row) => {
+            if (engine && typeof engine.resumeWithEvent === 'function') {
+                await engine.resumeWithEvent(row.task_id, { event: null, notice: 'The person woke this task: the wait is over with no event. Check the state yourself (for example read the task status) before you answer.' });
+            }
+        };
+        const held = await heldBySdk(id);
+        if (held) return endBySdk(held, 'wake', 'woken', resume);
         const w = await store.getWait(s, id);
         if (!w || w.status !== 'waiting') return null;
         const row = await store.markWoken(s, id, { at: iso(now()), by: 'person' });
         if (!row) return null;
-        if (engine && typeof engine.resumeWithEvent === 'function') {
-            await engine.resumeWithEvent(row.task_id, { event: null, notice: 'The person woke this task: the wait is over with no event. Check the state yourself (for example read the task status) before you answer.' });
-        }
+        await resume(row);
         return row;
     }
 
@@ -240,11 +307,13 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
             w = await store.getWait(s, approval.device_wait_id);
             if (!w) return null;
         }
-        return wake(w, { at: iso(now()), by: 'person', approval_id: approval.id }, {
+        const answered = {
             notice: result && result.declined ? 'The person declined the device request.' : 'The person answered the device request.',
             event: { event_id: approval.id, event_type: 'actor.device.answered', at: iso(now()),
                 payload: { approval_id: approval.id, kind: approval.kind, result } },
-        });
+        };
+        if (await heldBySdk(w.id)) return endBySdk(w, 'wake', 'woken', (row) => resumeWoken(row, answered));
+        return wake(w, { at: iso(now()), by: 'person', approval_id: approval.id }, answered);
     }
 
     /** The recovery path: the topics with open waits, read from the stored cursor. */
@@ -276,32 +345,45 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
      * same loop do the work once between them.
      */
     async function runDeadlines() {
+        let fired = 0;
+        let failure = null;
+        if (sdk) {
+            // The SDK's deadlines first; a failure is thrown after the Actor ones below have run too.
+            try { fired += (await sdk.expire(handleTimeout)).length; } catch (err) { failure = err; }
+        }
+        // The waits the SDK holds are its to end, never this loop's (a wait made before the switch is this loop's).
         const rows = await s.db.many(
-            "SELECT * FROM actor_waits WHERE status = 'waiting' AND deadline_at <= $1 ORDER BY deadline_at LIMIT 50",
+            `SELECT * FROM actor_waits WHERE status = 'waiting' AND deadline_at <= $1
+             ${sdk ? 'AND NOT EXISTS (SELECT 1 FROM actor_sdk_waits e WHERE e.id = actor_waits.id)' : ''} ORDER BY deadline_at LIMIT 50`,
             [iso(now())],
         );
-        let fired = 0;
         for (const w of rows) {
             const row = await store.markTimedOut(s, w.id, 'the deadline');
             if (!row) continue;      // it already fired
             fired += 1;
-            if (!engine) continue;
-            if (w.on_timeout === 'fail') {
-                await engine.failTask(w.task_id, 'actor.wait.timeout', `The wait for "${w.line}" timed out.`);
-                continue;
-            }
-            if (w.on_timeout === 'retry') {
-                const retried = await store.bumpRetry(s, w.id);
-                if (retried && Number(retried.retries) <= 1) {
-                    await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Try that step again.`);
-                    continue;
-                }
-            }
-            // 'ask': the person is told and the run continues; the model may ask them the usual way.
-            if (typeof engine.notifyWaitTimeout === 'function') await engine.notifyWaitTimeout(w);
-            await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Tell the person what is missing, or finish with what you have.`);
+            await handleTimeout(w);
         }
+        if (failure) throw failure;
         return fired;
+    }
+
+    /** A wait timed out (once): on_timeout says what the task does next. */
+    async function handleTimeout(w) {
+        if (!engine) return;
+        if (w.on_timeout === 'fail') {
+            await engine.failTask(w.task_id, 'actor.wait.timeout', `The wait for "${w.line}" timed out.`);
+            return;
+        }
+        if (w.on_timeout === 'retry') {
+            const retried = await store.bumpRetry(s, w.id);
+            if (retried && Number(retried.retries) <= 1) {
+                await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Try that step again.`);
+                return;
+            }
+        }
+        // 'ask': the person is told and the run continues; the model may ask them the usual way.
+        if (typeof engine.notifyWaitTimeout === 'function') await engine.notifyWaitTimeout(w);
+        await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Tell the person what is missing, or finish with what you have.`);
     }
 
     /** The wall clock the task had left when it parked (milliseconds), or null when it never parked. */
@@ -326,6 +408,7 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
     return {
         limits: L, create, get: (id) => store.getWait(s, id), listForTask: (taskId) => store.waitsForTask(s, taskId),
         listOpen: () => store.openWaits(s), topics, ensureSubscription, onEvent, cancel, wakeByPerson, wakeDevice, sweep, runDeadlines,
+        closeForTask, wakeForAnswer,
         remaining, setRemaining, hasOpenWait,
     };
 }
