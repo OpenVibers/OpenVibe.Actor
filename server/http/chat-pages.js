@@ -871,6 +871,29 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
 <template data-cc-canvas-doc>${canvasJson(doc)}</template></div></details>`;
     }
 
+    /**
+     * Calls left today (plan 380): when a run's connector call was refused (off, or its daily limit used up), the turn
+     * shows the person, and only them, how many calls they have left today of every connector with a daily limit, as
+     * they are now, and links to Settings → Connectors. A turn with no refusal shows nothing.
+     */
+    async function limitsBlock(row, events) {
+        const refused = connectors.refusedIn(events);
+        if (!refused.length) return '';
+        const state = await connectors.load(s, { requester: row.requester }).catch(() => null);
+        const left = state ? connectors.callsLeft(state) : null;
+        const names = refused.map((id) => connectors.get(id).name).join(', ');
+        const list = !left
+            ? html`<p class="ct-limits-none">The counts could not be read just now.</p>`
+            : left.length
+                ? html`<ul class="ct-limits-list">${left.map((c) => html`<li><b>${c.name}</b><span>${c.left === 0 ? 'none' : String(c.left)} of ${String(c.cap)} left</span></li>`)}</ul>`
+                : html`<p class="ct-limits-none">None of your connectors has a daily limit.</p>`;
+        return html`<section class="ct-limits" aria-label="Calls left today">
+<p class="ct-limits-head">Not used in this turn: ${names}. Calls left today:</p>
+${list}
+<p class="ct-limits-foot"><span>Counts start again at midnight UTC.</span><a class="ct-follow" href="/chat/settings#ct-set-connectors">Settings → Connectors</a></p>
+</section>`;
+    }
+
     async function turnHtml(row, { events = null, files = null, readOnly = false, viewer = null } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
@@ -893,6 +916,11 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
             // The desk's own tile is the live picture (See it work, W1): the old separate screen panel stays only for a
             // run that has no desk to stream (a single look), so there is never a second, empty Live box under the card.
             reply = html`${runCard(row, evs, readOnly)}${deskContext(evs) ? '' : screenBlock(row, evs, true)}${waitBlock(row, parked, readOnly)}`;
+        }
+        // Plan 380: a turn whose run was refused a connector says what the person has left today of every capped one.
+        if (!readOnly && !open) {
+            const limits = await limitsBlock(row, evs);
+            if (limits) reply = html`${reply}${limits}`;
         }
         // See it work (W1): a finished run keeps a replay of the pictures its steps saw.
         if (!readOnly && ['succeeded', 'failed', 'cancelled'].includes(row.state)) {
