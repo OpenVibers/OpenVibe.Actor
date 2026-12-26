@@ -334,9 +334,16 @@ function create({ db, note = 'A task row holds the task the person asked for, in
 
 // The sharing system's own tables carry a person (a member, an access request). Their subject column is jsonb, so the
 // table map cannot express them: they are erased in extraErase, with the rest of the person's rows.
+// Since openvibe-sdk 0.249.0 the guard checks every person-shaped column of a table, not only the one its entry goes
+// by. These columns have such a name but are no one's account: each exemption is one column, so a person column
+// added to the table later is still reported.
 const EXEMPT = {
     share_members: 'the sharing system own member rows: the subject is a jsonb subject, so they are erased in extraErase',
     share_access_requests: 'the sharing system own access requests: the subject is a jsonb subject, so they are erased in extraErase',
+    'actor_mail_runs.subject': 'the letter\'s subject line, not a person: the row is the owner\'s, exported (subject is in its columns) and deleted with them',
+    'actor_channel_bindings.account_id': 'the channel\'s own account (a Mail inbox, a Telegram, Discord or Slack account), not an OpenVibe account: the row is the owner\'s, exported and deleted with them',
+    'actor_run_policies.updated_by': 'who saved the row: on a person\'s row the person themselves (the row is exported and deleted with them by subject), on the site row the owner who changed the site\'s rules',
+    'actor_connector_settings.updated_by': 'the site\'s own connector switches: updated_by names the owner who changed one, not a person\'s account data (a person\'s switches are actor_person_connector_settings)',
 };
 
 module.exports = { create, TABLES, TOPICS, EXEMPT, exportFiles, exportSpans, exportCheckpoints, exportConnectionTools, exportExtra };
