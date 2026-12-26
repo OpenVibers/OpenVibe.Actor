@@ -3,7 +3,8 @@
  * A wake held for the run that parked (plan 18, AW-06), and then the person cancels the task before that run has
  * let go of it. The cancel's abort reaches a run that is already past its last model call (it is saving its paused
  * step), so that run ends without setting a state; the held wake must not queue the cancelled task again. It ends
- * cancelled, the model is not called again and the task is not resumed.
+ * cancelled, the model is not called again and the task is not resumed. engine.settled() (what a Feed request's Take
+ * over waits on before it reads the row) resolves only once that cancel has ended the task.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -22,13 +23,16 @@ async function run(t, bea, { cancelAt, codes = false }) {
     const stops = [];
     t.ctx.adapters.stop = { codes: async (args) => { stops.push(args); return { state: 'cancelled' }; } };
     let cancelled = null;
+    // The row as a Take over reads it: right when engine.settled() says the run is over, after the cancel.
+    let atSettled = null;
+    const watch = (taskId) => { atSettled = t.ctx.engine.settled(taskId).then(() => store.getTask(t.ctx.s, taskId)); };
     const realCreate = t.ctx.waits.create;
     const realRemaining = t.ctx.waits.setRemaining;
     t.ctx.waits.create = async (args) => {
         const row = await realCreate(args);
         if (codes) await store.appendEvent(t.ctx.s, args.taskId, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: ${PAGE}` });
         woke = await t.ctx.waits.wakeByPerson(row.id);
-        if (cancelAt === 'tool') cancelled = await t.ctx.engine.cancel(args.taskId, bea.requester || null);
+        if (cancelAt === 'tool') { cancelled = await t.ctx.engine.cancel(args.taskId, bea.requester || null); watch(args.taskId); }
         return row;
     };
     // The last thing the parked run does before it returns: the cancel comes here, after its paused step is saved.
@@ -36,6 +40,7 @@ async function run(t, bea, { cancelAt, codes = false }) {
         if (cancelAt === 'parked') {
             const wait = await t.ctx.waits.get(waitId);
             cancelled = await t.ctx.engine.cancel(wait.task_id, null);
+            watch(wait.task_id);
         }
         return realRemaining(waitId, ms);
     };
@@ -52,6 +57,7 @@ async function run(t, bea, { cancelAt, codes = false }) {
         assert.ok(woke, `${cancelAt}: the wait was woken inside the run`);
         assert.ok(cancelled, `${cancelAt}: the cancel was taken`);
         const calls = t.providers.requests.length;
+        assert.strictEqual((await atSettled).state, 'cancelled', `${cancelAt}: engine.settled() resolves after the held wake ended the cancelled task`);
         assert.strictEqual(ended.state, 'cancelled', `${cancelAt}: a cancelled task is not resumed by the wake held for its run (${ended.state})`);
         assert.strictEqual(Number(ended.resumes) || 0, 0, `${cancelAt}: no resume is counted for a cancelled task`);
         const events = (await t.ctx.s.db.query('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [id])).rows.map((r) => r.body);

@@ -107,6 +107,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
+    const finished = new Map();     // id → the promise of its run, until the run has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -371,19 +372,26 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            execute(id, ac.signal)
+            const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); release(id); pump(); });
+                // A wake held for this run (release) is part of its end: settled() resolves once the task is queued
+                // again or ended, so a Take over reads the row the cancel left. A run the wake starts keeps its own entry.
+                .finally(() => { running.delete(id); const after = release(id); pump(); return after; })
+                .finally(() => { if (finished.get(id) === run) finished.delete(id); });
+            finished.set(id, run);
         }
     }
-    /** The run let go of the task: a wake held for it now queues it (resumeWithEvent reads the row again). */
+    /**
+     * The run let go of the task: a wake held for it now queues it (resumeWithEvent reads the row again). → a promise
+     * that resolves when that is done (at once when nothing was held); it never rejects.
+     */
     function release(id) {
         const payload = held.get(id);
-        if (!payload) return;
+        if (!payload) return Promise.resolve();
         held.delete(id);
         // Shutting down: the row stays as the run left it, and the boot resumes it from its checkpoint.
-        if (stopped) return;
-        wakeHeld(id, payload).catch((err) => log.warn && log.warn('[Actor] held wake not resumed:', id, (err && err.message) || err));
+        if (stopped) return Promise.resolve();
+        return wakeHeld(id, payload).catch((err) => log.warn && log.warn('[Actor] held wake not resumed:', id, (err && err.message) || err));
     }
     /**
      * A held wake, once its run has ended. The person may have cancelled the task meanwhile: that cancel aborted a run
@@ -618,7 +626,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
             const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
-            const ask = await approvals.request(s, { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget, categories });
+            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget };
+            // The same step of this task already waits for the person (the model tried it again, or a resumed turn after
+            // a restart did): that card is the answer, so the person never gets a second one, nor a second notice.
+            const waiting = await approvals.pendingSame(s, asking);
+            if (waiting) return { asked: true, decision, ask: waiting, url: `${config.baseUrl}/me/approvals/${waiting.id}` };
+            const ask = await approvals.request(s, { ...asking, categories });
             const url = `${config.baseUrl}/me/approvals/${ask.id}`;
             const shown = money ? money.summary : summary;
             await emit(id, { kind: 'output', step: 'text', agent, ui_approval: { id: ask.id, question: String(shown), actions: [{ id: 'review', label: 'Review approval', url }] }, text: `Your agent wants to ${String(shown).toLowerCase()} Nothing runs until you approve it: ${url}` });
@@ -1390,6 +1403,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
     }
 
+    /** The end of a task's run in this process: resolved when it is over (at once for a task that is not running here). */
+    const settled = (id) => finished.get(id) || Promise.resolve();
+
     /** The public base of OpenVibe.Codes: only a page of it is kept as a link (the start's answer names the task there). */
     const codesPages = () => String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
 
@@ -1668,7 +1684,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

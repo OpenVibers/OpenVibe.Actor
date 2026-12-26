@@ -16,11 +16,13 @@
  * password, a deletion, a new recipient) is never covered by such a permission: it asks every time.
  *
  *   request(s, { owner, agentId, taskId, kind, summary, payload, target, categories }) → the row (pending)
+ *   pendingSame(s, { owner, agentId, taskId, kind, summary, payload, target }) → that task's same pending row, or null
  *   list(s, owner) / get(s, owner, id)                             → rows, pending past their expiry marked expired
  *   decide(ctx, owner, id, 'approve' | 'approve_always' | 'decline') → { row, task? } | { error, status }
  *   KINDS, EXPIRES_DAYS
  */
 const { createTask } = require('../tasks/create');
+const feedReview = require('../fabric/feed-review');
 const levels = require('./levels');
 const kinds = require('./kinds');
 const allows = require('./allows');
@@ -48,6 +50,20 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
         JSON.stringify(categoryList(categories)), now, expires, fabricReplyKey]);
     return row || s.db.one('SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND fabric_reply_key = $3',
         [owner, agentId, fabricReplyKey]);
+}
+
+/**
+ * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
+ * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
+ * Only an exact match is the same request (owner, agent, task, kind, target, words and input); anything else asks anew.
+ */
+async function pendingSame(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null }) {
+    if (!taskId || payload === undefined) return null;
+    await expire(s, owner);
+    return await s.db.maybe(`SELECT * FROM actor_approvals WHERE owner = $1 AND task_id = $2 AND kind = $3 AND state = 'pending'
+        AND agent_id IS NOT DISTINCT FROM $4 AND target IS NOT DISTINCT FROM $5 AND summary = $6 AND payload = $7::jsonb
+        ORDER BY created_at, id LIMIT 1`,
+    [owner, taskId, kind, agentId, allows.exact(target), String(summary).slice(0, 500), JSON.stringify(payload)]);
 }
 
 /** Pending requests past their expiry become expired as they are read. */
@@ -182,8 +198,14 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
     // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
     // the person's machine, and the task the approval links is the only one that runs.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
+    // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
+    // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
+    // request, so the owner keeps seeing its progress there.
+    const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
+    const fromFeed = !!origin && origin.via === feedReview.VIA;
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
     if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };
     const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",
@@ -337,4 +359,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
