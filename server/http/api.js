@@ -31,6 +31,7 @@ const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
 const { heuristic } = require('../agents/classify');
@@ -58,6 +59,7 @@ const replay = require('../tasks/replay');
 const { actionTrajectory } = require('../tasks/trajectory');
 const teach = require('../teach');
 const recorder = require('../teach/recorder');
+const routines = require('../teach/routines');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
@@ -291,7 +293,7 @@ function createApi(ctx) {
         const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
         const agent = row.agent_id ? await s.db.maybe('SELECT name FROM actor_agents WHERE id = $1 AND owner = $2', [row.agent_id, req.principal.requester]) : null;
         res.json({ id: row.id, kind: row.kind, state: row.state, summary: row.summary, why: payload && payload.why || null,
-            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null });
+            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null, revoked_at: row.answer_revoked_at || null });
     });
     r.post('/me/approvals/:id/photo', principal.requireCapability('actor.approval.decide'), personOnly,
         express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '10mb' }), async (req, res) => {
@@ -299,12 +301,21 @@ function createApi(ctx) {
             if (!row || row.kind !== 'device.camera') return problem(req, res, 404, 'actor.approval.not_found', 'No photo request of yours.');
             if (row.state !== 'pending') return problem(req, res, 409, 'actor.approval.decided', 'This request is no longer waiting.');
             if (!Buffer.isBuffer(req.body)) return problem(req, res, 422, 'actor.photo.invalid', 'Choose one JPEG, PNG or WebP photo.');
+            // One photo per request, and every photo kept in Media is linked to its request, so taking it back can
+            // delete it (plan item 166): a second upload is refused before it is stored, and a photo stored by an
+            // upload that lost a race is deleted again.
+            const taken = () => problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (await s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [row.id])) return taken();
             const out = await ctx.media.putPhoto(req.body, { mimeType: String(req.get('content-type') || '').split(';')[0].trim() });
             if (out.error) return problem(req, res, 422, 'actor.photo.invalid', out.error);
             const saved = await s.db.maybe(`INSERT INTO actor_device_photos (approval_id, owner, media_id, created_at)
                 SELECT id, owner, $2, $3 FROM actor_approvals WHERE id = $1 AND owner = $4 AND state = 'pending'
                 ON CONFLICT (approval_id) DO NOTHING RETURNING media_id`, [row.id, out.id, s.iso(), req.principal.requester]);
-            if (!saved) return problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (!saved) {
+                const gone = typeof ctx.media.deletePhoto === 'function' && await ctx.media.deletePhoto(out.id);
+                if (!gone) (ctx.log || console).warn('[Actor] an unlinked device photo could not be deleted from Media:', out.id);
+                return taken();
+            }
             res.status(201).json({ media_id: saved.media_id });
         });
     r.post('/me/approvals/:id/answer', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
@@ -318,6 +329,12 @@ function createApi(ctx) {
         const out = await approvals.answer(ctx, req.principal.requester, req.params.id, body);
         if (out.error) return problem(req, res, out.status, 'actor.approval.invalid', out.error);
         res.json({ id: out.row.id, state: out.row.state });
+    });
+    // Plan item 166: take back a one-time photo or location (deleted from Media, erased here, the run told).
+    r.post('/me/approvals/:id/revoke', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
+        const out = await approvals.revokeAnswer(ctx, req.principal.requester, req.params.id);
+        if (out.error) return problem(req, res, out.status, out.status === 503 ? 'actor.approval.revoke_failed' : 'actor.approval.invalid', out.error);
+        res.json({ id: out.row.id, state: out.row.state, revoked_at: out.row.answer_revoked_at, run_told: Boolean(out.told) });
     });
 
     // ── Make your own agent: blueprints (agents.blueprint@1, agents.install@1; 2026-11-12) ──
@@ -767,6 +784,42 @@ function createApi(ctx) {
         const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
         res.json({ lessons: (await teach.sessionsOf(s, row.owner, row.id, limit)).map(lessonOf) });
     });
+    // Approved routines (plan item 310, teach/routines.js): every version the agent's Link may replay, kept for good.
+    // Approving a version and repairing a step are the person's own: a service or an app may record and report only.
+    const routineFailed = (req, res, out) => problem(req, res, out.status, { 404: 'actor.routine.not_found', 409: 'actor.routine.conflict' }[out.status] || 'actor.routine.invalid', out.error);
+    const routineVersion = (req) => ({ name: String(req.params.name), version: /^[1-9][0-9]{0,6}$/.test(req.params.version) ? Number(req.params.version) : 0 });
+    r.post('/me/agents/:id/routines', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.record(s, { owner: row.owner, agentId: row.id, routine: (req.body || {}).routine });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(out.created ? 201 : 200).json(routines.wire(out.row));
+    });
+    r.get('/me/agents/:id/routines/:name', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.list(s, row.owner, row.id, String(req.params.name));
+        if (!out.versions.length) return problem(req, res, 404, 'actor.routine.not_found', 'No such routine.');
+        res.json(out);
+    });
+    r.post('/me/agents/:id/routines/:name/:version/approve', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.approve(s, { owner: row.owner, agentId: row.id, ...routineVersion(req) });
+        if (out.error) return routineFailed(req, res, out);
+        res.json(routines.wire(out.row));
+    });
+    r.post('/me/agents/:id/routines/:name/:version/receipt', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const { name, version } = routineVersion(req);
+        const out = await routines.report(s, { owner: row.owner, agentId: row.id, receipt: { ...(req.body || {}), routine: name, version } });
+        if (out.error) return routineFailed(req, res, out);
+        res.json({ version: routines.wire(out.row), repair: out.repair });
+    });
+    r.post('/me/agents/:id/routines/:name/:version/repair', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const b = req.body || {};
+        const out = await routines.repair(s, { owner: row.owner, agentId: row.id, ...routineVersion(req), step: String(b.step || ''), match: b.match });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(out.created ? 201 : 200).json({ version: routines.wire(out.row), change: out.change });
+    });
     // Suggestions the agent made for its instructions (agents/personal.js): list, then apply, dismiss or undo one.
     r.get('/me/agents/:id/suggestions', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
         const row = await personal.get(s, req.principal.requester, req.params.id);
@@ -987,6 +1040,20 @@ function createApi(ctx) {
         const computer = await store.taskComputer(s, row);
         if (computer) out.computer = { ...computer, driving: driving.is(row.id, s.now()) };
         res.json(out);
+    });
+
+    // The task's journal as an ATIF trajectory (item 90): owner-only in the strict sense — the person
+    // themselves (a user principal whose requester is the task's requester). A Dock sign-in never reaches the
+    // handler: requireCapability refuses it (403 scope.denied), as on every capability-guarded route. Project
+    // and delegated readers who may read the task itself are refused here: an export is a training handoff,
+    // not a read. Reads the detailed journal (call ids, args and the stored safe observations).
+    r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
+        if (!TASK_ID.test(req.params.id)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        const row = await store.getTask(s, req.params.id);
+        const p = req.principal;
+        if (!row || !p || p.kind !== 'user' || p.requester !== row.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
+        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0, { observations: true }), { agentVersion: require('../../package.json').version }));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.
