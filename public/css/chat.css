@@ -16,6 +16,10 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-own input { flex: 1 1 200px; min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-primary, #0a0f1c); color: inherit; font: inherit; }
 .ct-opt { min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font-weight: 600; }
 .ct-opt:hover { border-color: var(--accent, #f97316); }
+/* A link that reads as the card's button (the approval card's Review it / Follow it): 44 px to tap. */
+.ct-go { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
+.ct-check { display: flex; align-items: flex-start; gap: 10px; flex-basis: 100%; min-height: 44px; cursor: pointer; }
+.ct-check input[type="checkbox"] { flex: none; width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent, #f97316); }
 .ct-follow { display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line); color: var(--text-primary, #e6edf7); font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
 .ct-follow:hover { border-color: var(--accent, #f97316); }
 .ct-stopped { margin: 0; color: var(--text-muted, #7386a3); font-size: 14px; }

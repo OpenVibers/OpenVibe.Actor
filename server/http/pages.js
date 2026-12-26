@@ -9,6 +9,7 @@
  * public/js/task.js only adds the live stream on top. What is shown is read, never restated: the agents and their
  * prices are server/agents/catalog.js, the free tier is the running config.
  */
+const crypto = require('crypto');
 const ovServe = require('openvibe-shared/serve');
 const frame = require('openvibe-shared/frame');
 const showcase = require('openvibe-shared/showcase');
@@ -24,16 +25,29 @@ const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
+const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
+const placements = require('../agents/placements');
 const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
 const { findArtifact, sendArtifact } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
+const { MAX_EDITED_STEPS } = require('../runtime/loop');
+
+/** What a step edit did (plan 247), said in the steps form after the form's own POST. */
+const STEPS_NOTICE = {
+    done: { text: 'Your steps are in the plan: the agent works through them from its next step.', tone: 'ok' },
+    queued: { text: 'Your steps are waiting for the agent to finish getting ready; the plan shows them once it takes them. If the task restarts before then, send them again.', tone: 'info' },
+    empty: { text: 'Those steps could not be changed: write at least one step.', tone: 'warn' },
+    gone: { text: 'Those steps could not be changed: the task is no longer working through its plan.', tone: 'warn' },
+};
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { reliabilityOf } = require('../tasks/reliability');
+const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -128,6 +142,23 @@ const toolLabel = (name) => TOOL_LABEL[name] || String(name || 'tool').replace(/
 // The trace fold (stage V2-10): one line per span, at most this many on the page (a phone screen); the API has all.
 const TRACE_ROWS = 12;
 const TRACE_KIND = { model: 'model', tool: 'tool', check: 'check', judge: 'judge', delegate: 'sub-agent' };
+/**
+ * A model call whose reasoning used its whole token limit with no answer (plan 258): what came of raising the limit, in
+ * the words the task's steps use. `empty` and `not_asked` are calls that gave no answer.
+ */
+const ROOM_TEXT = {
+    answered: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, it answered.`,
+    empty: (n) => `No answer: its thinking used the whole limit, and asked again with ${n} tokens it still gave nothing.`,
+    not_asked: () => 'No answer: its thinking used the whole limit, and it was not asked again.',
+    failed: (n) => `Its thinking used the whole limit. Asked again with ${n} tokens, that call failed.`,
+};
+const NO_ANSWER = new Set(['empty', 'not_asked']);
+function roomLine(s) {
+    const say = ROOM_TEXT[s.answer_room];
+    if (!say) return '';
+    const n = Number(s.room_tokens) > 0 ? Number(s.room_tokens).toLocaleString('en-US') : 'more';
+    return html`<span class="tr-room${NO_ANSWER.has(s.answer_room) ? ' is-empty' : ''}">${say(n)}</span>`;
+}
 const msText = (n) => {
     const ms = Math.max(0, Number(n) || 0);
     if (ms < 1000) return `${Math.round(ms)} ms`;
@@ -223,11 +254,12 @@ function traceBlock(spans, taskId, id = 'trace') {
     };
     const shown = spans.slice(0, TRACE_ROWS);
     const failed = spans.filter((s) => s.ok === false).length;
+    const empty = spans.filter((s) => NO_ANSWER.has(s.answer_room)).length;
     const nameOf = (s) => (s.kind === 'model' || s.kind === 'check' || s.kind === 'judge' ? modelName(s.name) : toolLabel(s.name));
     return html`<details class="trace" id="${id}">
-<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}</span></summary>
+<summary><span>Trace</span><span class="muted">${spans.length} call${spans.length === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}${empty ? `, ${empty} with no answer` : ''}</span></summary>
 <ol class="trace-list">${shown.map((s) => html`<li class="tr tr-${s.kind} tr-d${depthOf(s)}${s.ok === false ? ' is-bad' : ''}"${s.error_code ? raw(` title="${String(s.error_code).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}"`) : ''}>
-<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}
+<span class="tr-name">${nameOf(s)}</span><span class="tr-kind">${TRACE_KIND[s.kind] || s.kind}</span><span class="tr-ms">${msText(s.ms)}</span><span class="tr-cost">${usd(s.cost_usd)}</span>${s.ok === false ? html`<span class="tr-bad">failed</span>` : ''}${roomLine(s)}
 </li>`)}</ol>
 ${spans.length > shown.length ? html`<p class="trace-more muted">And ${spans.length - shown.length} more call${spans.length - shown.length === 1 ? '' : 's'} in <a href="/api/v1/tasks/${taskId}/trace">the full trace</a>.</p>` : ''}
 <p class="trace-tot"><span>Model ${usd(totals.model_cost_usd)}</span><span>Tools ${usd(totals.tool_cost_usd)}</span><span>Time ${msText(totals.ms)}</span></p>
@@ -290,8 +322,14 @@ function savedStepsBlock(row, saved, spans) {
 </details>`;
 }
 
+/** A one-time key for a form that starts a run: the same form sent twice (a double click, a retry) starts one. */
+const formKey = () => crypto.randomBytes(12).toString('base64url');
+const FORM_KEY = /^[A-Za-z0-9_-]{16}$/;
+const formIdempotency = (kind, parentId, key) => (typeof key === 'string' && FORM_KEY.test(key) ? `${kind}-${parentId}-${key}` : null);
+
 /** The fork dialog: one change, the estimate first, and the task's own allowance in plain words. */
 function forkDialog(row, checkpoint, { tiers = [], tools = [], actingAfter = [] } = {}) {
+    const again = Array.isArray(actingAfter) ? actingAfter : [];
     const instruction = stepInstruction(row, checkpoint);
     const perTask = Number(row.budget_task) || 0.05;
     return html`<section class="fork-card" aria-labelledby="h-fork">
@@ -299,6 +337,7 @@ function forkDialog(row, checkpoint, { tiers = [], tools = [], actingAfter = [] 
 <p>A fork is a new task. It starts from this step's checkpoint, with the evidence and plan it already had, and gets its own budget: <b>${usd(perTask)}</b>, the same free allowance as any task. Only this step's saved state is used; your parent task stays as it is.</p>
 <form method="post" action="/tasks/${row.id}/fork" class="fork-form">
 <input type="hidden" name="step" value="${checkpoint.step}">
+<input type="hidden" name="key" value="${formKey()}">
 <fieldset class="fork-changes"><legend>One change</legend>
 <label class="fork-change"><input type="radio" name="change" value="instruction" checked><span><b>Edit this step's instruction</b><small>The run continues with your wording instead of the one it had.</small></span></label>
 <textarea name="instruction" rows="3" maxlength="2000" aria-label="The edited instruction">${instruction}</textarea>
@@ -308,8 +347,42 @@ function forkDialog(row, checkpoint, { tiers = [], tools = [], actingAfter = [] 
 <div class="fork-row"><label for="fork-tool">Tool</label><select id="fork-tool" name="tool">${tools.map((t) => html`<option value="${t}">${toolLabel(t)}</option>`)}</select></div>
 </fieldset>
 <p class="fork-estimate"><b>Estimate:</b> about ${usd(forkEstimate(row, checkpoint, 'smart'))} typical for this run, and at most ${usd(perTask)}. The real cost is metered, and shown when it ends.</p>
-${actingAfter.length ? html`<p class="fork-again"><b>A fork can do these again:</b> ${actingAfter.map((name) => `${toolLabel(name)} (${name})`).join(', ')}. They change something in the world; check them yourself after the fork, or take one off the allowed list below.</p>` : ''}
+${again.length ? html`<p class="fork-again"><b>A fork can do these again:</b> ${again.map((name) => `${toolLabel(name)} (${name})`).join(', ')}. They change something in the world; check them yourself after the fork, or take one off the allowed list below.</p>` : ''}
+${actingAfter === null ? html`<p class="fork-again"><b>Actor could not read what this run did after this step</b>, so a fork may do some of it again. Check what it changes after the fork.</p>` : ''}
 <div class="fork-actions"><button class="sc-btn sc-primary" type="submit">Fork this run</button> <a class="sc-btn" href="/tasks/${row.id}">Cancel</a></div>
+</form>
+</section>`;
+}
+
+/**
+ * Pick up a desk run (plan 129): a paused or interrupted desk run, resumed from its last clean saved step or forked from
+ * another one, on the placement the person picks. Every typed placement is listed; the ones this run cannot use say
+ * why and cannot be picked. A plain form: it works with no script.
+ */
+const PICKUP_PROBLEM = {
+    placement: 'Pick where it runs: one of the places that is not greyed out.',
+    step: 'That step is not saved, or it stopped mid-action. Pick another one.',
+    'actor.allowance.exhausted': 'You have used today\'s free tasks. They come back at midnight UTC.',
+    'actor.budget.day_spent': 'You have used today\'s free allowance. It comes back at midnight UTC.',
+    'actor.capacity.spent': 'Actor has used today\'s free capacity across everyone. It resets at midnight UTC.',
+};
+function pickUpCard(row, { kinds, current, steps, last, problem, again = null }) {
+    const key = formKey();
+    const why = row.state === 'cancelled' ? 'It was stopped' : 'Actor restarted while it ran';
+    const picked = kinds.some((k) => k.ready && k.kind === current) ? current : (kinds.find((k) => k.ready) || {}).kind;
+    return html`<section class="fork-card pickup-card" id="pick-up" aria-labelledby="h-pickup">
+<h2 id="h-pickup">Pick up this desk run</h2>
+${problem ? notice(problem, 'warn') : ''}
+${again ? html`<div class="fork-again" role="alert"><p><b>${again.from === 'resume' ? `Resume from step ${again.step}` : `A fork from step ${again.step}`} can do these again:</b> ${again.tools.map((name) => `${toolLabel(name)} (${name})`).join(', ')}. They change something in the world, and the run before may have done them already: check that first.</p>
+<form method="post" action="/tasks/${row.id}/pick-up" class="fork-actions"><input type="hidden" name="do" value="${again.from}"><input type="hidden" name="step" value="${again.step}"><input type="hidden" name="placement" value="${again.placement}"><input type="hidden" name="again" value="1"><input type="hidden" name="key" value="${key}"><button class="sc-btn sc-primary" type="submit">Start it anyway</button></form></div>` : ''}
+<p>${why} at step ${last}. Resume goes on from there; Fork starts again from the step you pick. Either one is a new task with its own budget, up to <b>${usd(Number(row.budget_task) || 0.05)}</b>. This task stays as it is.</p>
+<form method="post" action="/tasks/${row.id}/pick-up" class="fork-form">
+<input type="hidden" name="key" value="${key}">
+<fieldset class="fork-changes"><legend>Where it runs</legend>
+${kinds.map((k) => html`<label class="fork-change${k.ready ? '' : ' is-off'}"><input type="radio" name="placement" value="${k.kind}"${k.kind === picked ? raw(' checked') : ''}${k.ready ? '' : raw(' disabled')}><span><b>${k.label}${k.kind === current ? ' (before)' : ''}</b><small>${k.ready ? k.says : `${k.says} ${k.why}`}</small></span></label>`)}
+</fieldset>
+<div class="fork-row"><label for="pickup-step">Fork from</label><select id="pickup-step" name="step">${steps.map((st) => html`<option value="${st}"${st === last ? raw(' selected') : ''}>Step ${st}</option>`)}</select></div>
+<div class="fork-actions"><button class="sc-btn sc-primary" type="submit" name="do" value="resume">Resume</button><button class="sc-btn" type="submit" name="do" value="fork">Fork</button></div>
 </form>
 </section>`;
 }
@@ -350,7 +423,7 @@ function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
     // A run handed to the person's machine that Actor did not see end: "Not finished" and where to follow it, never "Done".
     const unfinished = (run) => (run.unfinished ? html`<div class="cmp-unfinished" role="status"><p><b>Not finished.</b> ${handoffs.words(run.handoff)} Actor has stopped following it here.</p><a class="sc-btn" href="${run.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div>` : '');
     const answer = (run) => html`${unfinished(run)}<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
-${run.claims.length ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
+${run.claims.length && run.check.reliable ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
     const bench = (run) => (run.bench.offered ? html`<a href="/tasks/${run.id}#bench">Offered as a Bench case</a>` : html`<span class="muted">Not offered as a Bench case</span>`);
@@ -693,13 +766,35 @@ ${raw(foldBlock({
     // from this origin, with the estimate shown before anything spends.
     const FORK_TIERS = ['fast', 'smart', 'best'];
     const finished = (row) => row && !store.OPEN.includes(row.state) && row.state !== 'needs_you';
+    const idem = (key) => (key ? { idempotency_key: key } : {});
+    const acting = (checkpoint) => Array.isArray(checkpoint && checkpoint.state && checkpoint.state.acting) && checkpoint.state.acting.length > 0;
+
+    /**
+     * The acting tools a run continued from this saved step can do again: the ones the task used after it, and an
+     * action that was still running when it stopped (on its newest saved step), which may or may not have happened.
+     * Shared by the fork dialog and the pick-up card. A saved step that cannot be read throws: never "nothing".
+     */
+    async function actingAfterStep(taskId, checkpoint) {
+        const latest = await checkpoints.last(taskId);
+        if (!latest || !checkpoint || Number(latest.step) <= Number(checkpoint.step)) return [];
+        const before = Array.isArray(checkpoint.state && checkpoint.state.ledger) ? checkpoint.state.ledger.length : 0;
+        const done = latest.state && Array.isArray(latest.state.ledger)
+            ? latest.state.ledger.slice(before).map((e) => e && e.tool).filter(Boolean)
+                .filter((name) => { const tool = ctx.registry && ctx.registry.get ? ctx.registry.get(name) : null; return Boolean(tool && tool.acts === true); })
+            : [];
+        const running = acting(latest) ? latest.state.acting.map((a) => a && a.tool).filter(Boolean) : [];
+        return [...new Set([...done, ...running])];
+    }
     const availableTiers = () => FORK_TIERS.filter((tier) => {
         try { return ctx.models && ctx.models.resolve(tier).available; } catch { return false; }
     });
     const forkTools = (checkpoint) => {
         const names = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.allow) ? checkpoint.state.allow
             : (checkpoint && checkpoint.state && Array.isArray(checkpoint.state.tools) ? checkpoint.state.tools : []);
-        return [...new Set(names)].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
+        // A code-mode run (plan §AD.26) keeps its reads behind tools_code, off the allow-list: they are its tools too,
+        // so the person can take one of them off (the resume offers the script at most these, without that one).
+        const reads = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.codeReads) ? checkpoint.state.codeReads : [];
+        return [...new Set(names.concat(reads))].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
     };
     const forkProblem = (code) => ({
         'actor.allowance.exhausted': 'You have used today\'s free tasks. They come back at midnight UTC.',
@@ -723,12 +818,8 @@ ${raw(foldBlock({
             return page(req, res, { title: 'That step stopped mid-action', body: html`<h1>That step stopped mid-action</h1><p>Actor was interrupted while an action was running at this step, so a fork from it could not tell whether the action happened. Pick an earlier saved step on <a href="/tasks/${row.id}#steps">the task</a>.</p>` }, 404);
         }
         // The acting tools used after this step: a fork replays them, and the person must see that before confirming.
-        const latest = await checkpoints.last(row.id).catch(() => null);
-        const before = Array.isArray(checkpoint.state && checkpoint.state.ledger) ? checkpoint.state.ledger.length : 0;
-        const actingAfter = latest && Number(latest.step) > step && latest.state && Array.isArray(latest.state.ledger)
-            ? [...new Set(latest.state.ledger.slice(before).map((e) => e && e.tool).filter(Boolean))]
-                .filter((name) => { const tool = ctx.registry && ctx.registry.get ? ctx.registry.get(name) : null; return Boolean(tool && tool.acts === true); })
-            : [];
+        // null: what came after could not be read, and the dialog says so rather than show nothing.
+        const actingAfter = await actingAfterStep(row.id, checkpoint).catch(() => null);
         const tiers = availableTiers();
         const tools = forkTools(checkpoint);
         const problem = typeof req.query.error === 'string' ? forkProblem(req.query.error) : null;
@@ -779,10 +870,78 @@ ${raw(foldBlock({
         const out = await createTask({
             s, config, engine,
             principal: { requester: requesterOf(req), project: null },
-            body: { task: parent.task, mode },
+            body: { task: parent.task, mode, ...idem(formIdempotency('fork', parent.id, req.body && req.body.key)) },
             parentId: parent.id, forkOfStep: step, forkChange,
         });
         if (out.code) return res.redirect(303, `/tasks/${parent.id}/fork?step=${step}&error=${encodeURIComponent(out.code)}`);
+        return res.redirect(303, `/tasks/${out.task.id}`);
+    });
+
+    // Pick up a desk run (plan 129), behind ACTOR_DESK_PICKUP and checkpoints. Owner-only, same-origin; a paused
+    // (stopped) or interrupted task that started a desk. Resume is the newest saved step that did not stop mid-action.
+    // A saved step that cannot be read throws (the caller refuses): it is never skipped for an older one.
+    const pickupOn = Boolean(config.deskPickup) && checkpointsOn;
+    const pickable = (row) => row && (row.state === 'cancelled' || (row.state === 'failed' && row.error_code === 'actor.task.interrupted'));
+    async function pickUp(row, events) {
+        if (!pickupOn || !pickable(row)) return null;
+        const current = placements.lastDeskKind(events || await store.eventsAfter(s, row.id, 0));
+        if (!current) return null;
+        const saved = await checkpoints.list(row.id);
+        let resume = null;
+        for (const cp of [...saved].reverse()) {
+            const at = await checkpoints.at(row.id, cp.step);
+            if (at && !acting(at)) { resume = at; break; }
+        }
+        if (!resume) return null;
+        const allow = resume.state && Array.isArray(resume.state.allow) ? resume.state.allow : (resume.state && Array.isArray(resume.state.tools) ? resume.state.tools : []);
+        return { current, kinds: placements.list(allow), steps: saved.map((cp) => Number(cp.step)), last: Number(resume.step) };
+    }
+
+    /**
+     * What the person asked for, checked against this offer: { from, step, placement, checkpoint }, or a problem code.
+     * Any acting tool the new run can do again is listed in `again`, for the person to see before it starts.
+     */
+    async function pickUpChoice(row, offer, input) {
+        const placement = String(input.placement || '');
+        if (!offer.kinds.some((k) => k.ready && k.kind === placement)) return { problem: 'placement' };
+        const from = input.do === 'fork' ? 'fork' : 'resume';
+        const step = from === 'resume' ? offer.last : Number(input.step);
+        const checkpoint = offer.steps.includes(step) ? await checkpoints.at(row.id, step) : null;
+        if (!checkpoint || acting(checkpoint)) return { problem: 'step' };
+        return { from, step, placement, checkpoint, again: await actingAfterStep(row.id, checkpoint) };
+    }
+
+    r.post('/tasks/:id/pick-up', require('express').urlencoded({ extended: false, limit: '8kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('This must be sent from openvibe.actor itself.');
+        const parent = await store.getTask(s, req.params.id);
+        if (!parent || parent.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        const body = req.body || {};
+        let offer;
+        let choice;
+        try {
+            offer = await pickUp(parent);
+            if (offer) choice = await pickUpChoice(parent, offer, body);
+        } catch (err) {
+            return res.status(503).type('text/plain').send('Its saved steps could not be read just now, so nothing started. Try again in a moment.');
+        }
+        if (!offer) return res.status(404).type('text/plain').send('This task cannot be picked up.');
+        const back = (code, extra = '') => res.redirect(303, `/tasks/${parent.id}?view=details&pickup=${encodeURIComponent(code)}${extra}#pick-up`);
+        if (choice.problem) return back(choice.problem);
+        const { from, step, placement } = choice;
+        // An action the new run can do again (one done after this step, or one that was running when it stopped) is
+        // shown to the person first, as the fork dialog does; only their "start it anyway" goes on.
+        if (choice.again.length && body.again !== '1') {
+            return back('again', `&do=${from}&step=${step}&placement=${encodeURIComponent(placement)}`);
+        }
+        const out = await createTask({
+            s, config, engine,
+            principal: { requester: requesterOf(req), project: null },
+            body: { task: parent.task, mode: parent.mode, ...idem(formIdempotency('pickup', parent.id, body.key)) },
+            parentId: parent.id, forkOfStep: step, forkChange: { kind: 'placement', placement, from },
+        });
+        if (out.code) return back(out.code);
         return res.redirect(303, `/tasks/${out.task.id}`);
     });
 
@@ -826,7 +985,9 @@ ${raw(foldBlock({
         const text = String(Array.isArray(raw) ? raw[0] : raw || '').trim().slice(0, 2000);
         if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
         if (!text) return res.redirect(303, `/tasks/${row.id}#question`);
-        const ok = await engine.answer(row.id, text);
+        // The question the form answers (plan AW-06): a late or repeated post never answers the next one.
+        const asked = req.body && req.body.question;
+        const ok = await engine.answer(row.id, text, { question: String(Array.isArray(asked) ? asked[0] : asked || '').trim().slice(0, 20) });
         return res.redirect(303, `/tasks/${row.id}${ok ? '' : '?answer=gone'}`);
     });
 
@@ -840,6 +1001,22 @@ ${raw(foldBlock({
         const text = String((req.body && req.body.assumptions) || '').slice(0, 2000);
         const out = await engine.assume(row.id, text);
         return res.redirect(303, `/tasks/${row.id}${out && out.ok ? '' : '?assume=gone'}#plan-card`);
+    });
+
+    // The plan's steps still to do are the person's too (plan 247): done steps stay; the run hears the new list.
+    r.post('/tasks/:id/steps', require('express').urlencoded({ extended: false, limit: '32kb' }), async (req, res) => {
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (!signedIn(req) || !TASK_ID.test(req.params.id)) return res.redirect(303, '/tasks');
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A step edit must come from openvibe.actor itself.');
+        const row = await store.getTask(s, req.params.id);
+        if (!row || row.requester !== requesterOf(req)) return res.status(404).type('text/plain').send('No such task');
+        if (!OPEN_STATES.includes(row.state)) return res.redirect(303, `/tasks/${row.id}`);
+        const raw = req.body && req.body.steps;
+        const text = String(Array.isArray(raw) ? raw[0] : raw || '').slice(0, 2000);
+        const out = await engine.editSteps(row.id, text);
+        // Back to the steps form, open, with what happened in it: taken, waiting for the run, or refused and why.
+        const said = out && out.ok ? (out.queued ? 'queued' : 'done') : (out && out.reason === 'no steps were given' ? 'empty' : 'gone');
+        return res.redirect(303, `/tasks/${row.id}?steps=${said}#steps-edit`);
     });
 
     /** The evidence item and the claim a Challenge would re-check, from a finished task's result. */
@@ -1112,6 +1289,11 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
+        // A turn that asked before a coding task is never Done: its pill says where the yes stands, to its owner only; a
+        // reader it was shared with sees that it asked its owner (tasks/approval-follow.js).
+        const asking = await approvalFollow.followOf(s, row, mine ? requesterOf(req) : null);
+        const pill = asking ? approvalFollow.view(asking).pill
+            : handoffs.isUnfinished(t.result) ? { cls: 'unfinished', text: 'Not finished' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1122,11 +1304,16 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             options: Array.isArray(questionEvent.options) ? questionEvent.options : [],
             // The resume card (stage V2-9): the run was stopped inside an action, not before it started.
             kind: questionEvent.question_kind === 'acting' ? 'acting' : 'question',
+            // Which question this is (plan AW-06): the form names it, so a late post never answers the next one.
+            seq: questionEvent.seq,
         } : null;
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
         const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
+        // A step edit's outcome (plan 247), said inside the open steps form the person sent it from.
+        const stepsNotice = !shared && Object.prototype.hasOwnProperty.call(STEPS_NOTICE, req.query.steps) ? STEPS_NOTICE[req.query.steps] : null;
+        const stepsEditable = !shared && (live || (waiting && !(question && question.kind === 'acting')));
         const cls = (events.find((e) => e.step === 'plan' && !e.agent && /"(\w+)" task/.test(e.text || '')) || { text: '' }).text.match(/"(\w+)"/);
         const kind = cls ? CLASS_TEXT[cls[1]] || cls[1] : null;
         const desk = !shared && open ? store.deskFrom(events) : null;
@@ -1139,6 +1326,12 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')
             ? await store.recentSucceeded(s, row.requester, row.id, 4) : [];
+        // A saved step that cannot be read hides the card (the POST says why); it never offers an older step instead.
+        const pickup = shared ? null : await pickUp(row, events).catch(() => null);
+        const pickupChoice = pickup && req.query.pickup === 'again' ? await pickUpChoice(row, pickup, req.query).catch(() => null) : null;
+        const pickupAgain = pickupChoice && !pickupChoice.problem && pickupChoice.again.length
+            ? { from: pickupChoice.from, step: pickupChoice.step, placement: pickupChoice.placement, tools: pickupChoice.again } : null;
+        const pickupProblem = pickup && typeof req.query.pickup === 'string' && !pickupAgain ? (PICKUP_PROBLEM[req.query.pickup] || 'That could not start. Try again in a moment.') : null;
         const forkProblem = req.query.fork === 'gone' ? 'That saved step is no longer there, so it could not be forked. Pick another step below.' : null;
         const offer = !shared && t.state === 'succeeded' ? await benchOffers.get(s, row.id, requesterOf(req)) : null;
         const skillDraft = !shared && t.state === 'succeeded' && /^agent:agt_/.test(String(row.via || ''))
@@ -1162,14 +1355,15 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             css: ['css/task.css'],
             noReferrer: true,
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
-<article class="task state-${t.state}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
+<article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
+${open ? runBar(t, row, { stop: !shared }) : ''}
 ${shared ? html`<p class="muted">${shareButton(row, false)} <span class="small">This run was shared with you. Only its owner can change it.</span></p>` : html`<p>${shareButton(row, true)}</p>`}
 ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
@@ -1179,9 +1373,11 @@ ${outcome(t, row, { acting: actingCard })}
 ${skillDraft ? require('./skill-draft-card').card(row.via.slice(6), skillDraft) : ''}
 ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
+${pickup ? pickUpCard(row, { ...pickup, problem: pickupProblem, again: pickupAgain }) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
-${open ? planCard(plan, { editable: !shared && (live || (waiting && !(question && question.kind === 'acting'))), taskId: row.id }) : ''}
+${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
+${open ? planCard(plan, { editable: stepsEditable, taskId: row.id, stepsNotice, live: true }) : ''}
 ${!shared && open ? html`<section class="desk-card" id="desk-card" aria-live="polite"${desk ? '' : raw(' hidden')}>
 <p><strong>Your agent is working on a desk of its own</strong><span id="desk-kind">${desk && desk.kind === 'browser' ? ' (a browser)' : ''}</span>. Watch it live, and take it over whenever you like: while you use it, the agent waits; when you stop, it goes on.</p>
 <a class="sc-btn sc-primary" id="desk-link" href="${desk ? desk.url : linkPages}" rel="noopener" target="_blank">Watch and take over</a>
@@ -1192,7 +1388,7 @@ ${open || look ? html`<figure class="last-look" id="last-look"${look ? '' : raw(
 </figure>` : ''}
 ${waiting ? html`<p class="muted small live-note" id="waiting-note">Waiting for your answer.${actingCard ? '' : ' The task keeps its place and its budget while you decide.'}</p>
 <section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2><div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div><script type="application/json" id="task-events">${raw(JSON.stringify(events.slice(-3000)).replace(/</g, '\\u003c'))}</script></section>` : html`<section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2>
-${!open && plan ? planCard(plan) : ''}
+${!open && plan ? planCard(plan, { evidence: t.state === 'succeeded' && t.result && Array.isArray(t.result.evidence) ? t.result.evidence : [] }) : ''}
 ${checkStep(t)}
 <div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div>
 ${traceBlock(spans, row.id)}
@@ -1205,6 +1401,20 @@ ${deliveries.length ? deliveriesBlock(deliveries) : ''}
 </article>`,
         });
     });
+
+    /**
+     * The run header on a phone (plan 247): the state, what it has cost and Stop stay in reach while the person reads
+     * the plan and its evidence. It sits in the page's flow and sticks under the site bar, one line high (task.css);
+     * the content below keeps a scroll margin of its height, so a step or evidence item jumped to lands below it.
+     * Wider screens have the task head and the outcome card's Cancel. Only the task's person gets Stop.
+     */
+    function runBar(t, row, { stop }) {
+        return html`<div class="run-bar" id="run-bar" role="group" aria-label="This run">
+<span class="pill pill-${t.state}" id="run-bar-state">${STATE_TEXT[t.state]}</span>
+<span class="run-bar-cost" id="run-bar-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>
+${stop ? html`<form method="post" action="/tasks/${row.id}/cancel" class="run-bar-stop"><button class="sc-btn" type="submit">Stop</button></form>` : ''}
+</div>`;
+    }
 
     /** The task's webhook deliveries: where, which state, and how it went (the receiver's answer code only). */
     const DELIVERY_TEXT = { pending: 'Waiting to retry', sending: 'Sending', delivered: 'Delivered', failed: 'Not delivered' };
@@ -1225,10 +1435,10 @@ ${table(['State', 'Endpoint', 'Delivery', 'Attempts'], rows.map((d) => [
         return html`<section class="question-card${acting ? ' question-act' : ''}" id="question" aria-labelledby="h-question">
 <h2 id="h-question">${acting ? 'Actor was stopped mid-action' : 'Before Actor starts, one question'}</h2>
 <p class="q-text">${question.text}</p>
-<form method="post" action="/tasks/${row.id}/answer" class="q-options">
+<form method="post" action="/tasks/${row.id}/answer" class="q-options"><input type="hidden" name="question" value="${question.seq}">
 ${question.options.map((o) => html`<button class="sc-btn q-option" type="submit" name="answer" value="${o}">${o}</button>`)}
 </form>
-${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own">
+${acting ? html`<p class="muted small">Check what happened before choosing. <b>It happened, go on</b> records that it did, without running the tool again; <b>Run it again</b> deliberately runs it once more.</p>` : html`<form method="post" action="/tasks/${row.id}/answer" class="q-own"><input type="hidden" name="question" value="${question.seq}">
 <label for="q-own-text">Or answer in your own words</label>
 <div class="q-own-row"><input id="q-own-text" name="answer" type="text" maxlength="2000" required placeholder="Your answer…"><button class="sc-btn" type="submit">Answer</button></div>
 </form>
@@ -1247,14 +1457,39 @@ ${acting ? html`<p class="muted small">Check what happened before choosing. <b>I
         const assumptions = plan ? plan.assumptions : [];
         const ledger = plan && plan.ledger ? plan.ledger : null;
         const progress = plan && plan.progress ? plan.progress : null;
+        // What each step found (plan 247). A finished task: chips that open the same evidence as the answer's, for ids
+        // the result has. A running task (opts.live), as js/task.js draws it live: marks, since there is no Evidence fold
+        // to open yet.
+        const known = new Map((Array.isArray(opts.evidence) ? opts.evidence : []).filter((e) => e && /^E\d{1,3}$/.test(String(e.id))).map((e) => [String(e.id), e]));
+        const stepIds = (st) => (Array.isArray(st.evidence) ? [...new Set(st.evidence.map(String))] : []).filter((id) => /^E\d{1,3}$/.test(id));
+        const found = (st) => stepIds(st).filter((id) => known.has(id));
+        const stepEvidence = (ids) => html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => {
+            const e = known.get(id);
+            const label = `Evidence ${id.slice(1)}: ${toolLabel(e.tool)}${inputText(e.input) ? `, ${inputText(e.input)}` : ''}`;
+            return html`<a class="ev" href="#ev-${id}" data-ev="${id}" aria-label="${label}" title="${label}">${id.slice(1)}</a>`;
+        })}</span>`;
+        const liveFound = (st) => {
+            const ids = opts.live ? stepIds(st) : [];
+            return ids.length ? html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => html`<span class="ev" title="Evidence ${id.slice(1)}">${id.slice(1)}</span>`)}</span>` : '';
+        };
+        const stepFound = (st) => (opts.live ? liveFound(st) : found(st).length ? stepEvidence(found(st)) : '');
         return html`<section class="plan-card" id="plan-card" aria-labelledby="h-plan"${steps.length ? '' : raw(' hidden')}>
 <h2 id="h-plan">The plan</h2>
-<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span></li>`)}</ol>
+<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span>${stepFound(st)}</li>`)}</ol>
 ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumptions" class="assume-form">
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
 <button class="sc-btn" type="submit">Update assumptions</button>
-</form>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
+</form>
+<details class="steps-edit" id="steps-edit"${opts.stepsNotice ? raw(' open') : ''}>
+<summary>Change the steps</summary>
+${opts.stepsNotice ? notice(opts.stepsNotice.text, opts.stepsNotice.tone) : ''}
+<form method="post" action="/tasks/${opts.taskId}/steps" class="assume-form">
+<label for="steps-text">Steps still to do, one per line (up to ${MAX_EDITED_STEPS}). Done steps stay.</label>
+<textarea id="steps-text" name="steps" rows="4" maxlength="2000">${steps.filter((st) => st.state !== 'done').map((st) => st.goal).join('\n')}</textarea>
+<button class="sc-btn" type="submit">Update steps</button>
+</form>
+</details>` : html`<p class="plan-assume" id="plan-assume"${assumptions.length ? '' : raw(' hidden')}>${taskEvents.assumingLine(assumptions)}</p>`}
 <div class="plan-ledger" id="plan-ledger"${ledger || progress ? '' : raw(' hidden')}>
 ${ledger ? html`<p><b>Given:</b> ${ledger.given.length ? ledger.given.join('; ') : 'none'}</p>
 <p><b>To find:</b> ${ledger.lookup.length ? ledger.lookup.join('; ') : 'none'}</p>
@@ -1292,7 +1527,10 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
         if (t.state === 'succeeded') return resultBlock(t.result, t);
         const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
-            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${again}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
+            // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
+            // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
+            const retry = recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;
         // The acting card above already says what was stopped; this box keeps only what the person can do here.
@@ -1304,8 +1542,9 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     /** What went wrong, for a person; the code stays visible underneath for anyone who needs it. */
     function friendlyError(err) {
         if (!err) return 'It stopped without saying why.';
-        // The resume cap has its own words (stage V2-9): a generic "Actor restarted" would hide why it stopped.
-        if (err.code === 'actor.task.interrupted' && /interrupted twice/.test(String(err.detail || ''))) return err.detail;
+        // A stopped task says why it was not continued (stage V2-9, plan AW-06): no saved step, one that does not open,
+        // the resume cap, or an action whose result was never recorded. Actor writes these words itself (engine.js).
+        if (err.code === 'actor.task.interrupted' && err.detail) return String(err.detail).slice(0, RECOVERY_MAX);
         // An agent that stopped before answering is named with its reason (engine.js): the check sentence would be untrue.
         if (err.code === 'actor.agents.exhausted' && err.detail && !/^No agent finished this task/.test(String(err.detail))) return String(err.detail).slice(0, 600);
         const plain = {
@@ -1361,12 +1600,17 @@ ${canChallenge && !e.challenge ? html`<p class="ev-actions"><a class="ev-challen
      */
     function checkStep(t) {
         if (t.state !== 'succeeded' || !t.result) return '';
-        const checked = t.result.checked || {};
+        // Plan 258: no tick for an answer no checker read, and no reliability counts without tool results behind them.
+        const rel = reliabilityOf(t.result);
+        if (!rel.checked) return html`<p class="checked-line is-unchecked" id="check-step"><span>Not checked: shown as it was written.</span></p>`;
+        const checked = t.result.checked;
         const claims = Number(checked.claims) || 0;
         const grounded = Math.min(claims, Number(checked.grounded) || 0);
         const by = `${modelName(checked.by)}${checked.cross_family ? ', another model family' : ', the same family'}`;
         const conf = checked.confidence || null;
-        return html`<p class="checked-line" id="check-step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
+        const tick = raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>');
+        if (!rel.show) return html`<p class="checked-line" id="check-step">${tick}<span>Checked by ${by} · no tool results, so no reliability shown</span></p>`;
+        return html`<p class="checked-line" id="check-step">${tick}<span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
     }
 
     /**
@@ -1411,12 +1655,14 @@ ${list.map((c) => html`<div class="ct-item"><p class="ct-claim">${c.claim}</p>
 
     function attemptBlock(a, i) {
         const agent = catalog.byId(a.agent);
-        const outcomeBadge = a.check ? (a.check.is_error ? badge('answer refused', 'bad') : badge('passed', 'ok')) : a.stopped ? badge('stopped', 'warn') : '';
+        // Plan 258: a "Not checked" step (the checker could not run) is neither passed nor refused: no green dot, no "passed".
+        const outcome = a.check ? taskEvents.checkOutcome(a.check) : null;
+        const outcomeBadge = outcome === 'failed' ? badge('answer refused', 'bad') : outcome === 'unchecked' ? badge('not checked') : outcome ? badge('passed', 'ok') : a.stopped ? badge('stopped', 'warn') : '';
         return html`<section class="attempt" data-agent="${a.agent}">
 <header class="attempt-head"><span class="attempt-n">${i + 1}</span><b>${agent ? agent.name : a.agent}</b>${outcomeBadge}</header>
 <ol class="tl">${a.steps.map(stepItem)}
 ${a.stopped ? html`<li class="tl-item tl-err"><span class="tl-k">Stopped</span><span class="tl-v">${a.stopped}</span></li>` : ''}
-${a.check ? html`<li class="tl-item ${a.check.is_error ? 'tl-err' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
+${a.check ? html`<li class="tl-item ${outcome === 'failed' ? 'tl-err' : outcome === 'unchecked' ? 'tl-unchecked' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
 </ol>
 ${a.refused ? html`<details class="refused"><summary>See the answer that didn't pass</summary><div class="prose">${raw(markdown(a.refused, { headingOffset: 3 }))}</div></details>` : ''}
 </section>`;
