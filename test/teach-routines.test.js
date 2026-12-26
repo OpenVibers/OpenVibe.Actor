@@ -189,6 +189,9 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
                 ['a fill step\'s text', { ...ROUTINE, name, steps: [{ ...fill, text: 'hunter2-secret' }, save] }],
                 ['a click step\'s input', { ...ROUTINE, name, steps: [fill, { ...save, input: 'note' }] }],
                 ['a field on the routine', { ...ROUTINE, name, password: 'hunter2-secret' }],
+                // An empty field name first: it is a field Actor does not read too, and it must not hide the one after it.
+                ['a fill step\'s value after an empty field name', { ...ROUTINE, name, steps: [{ ...fill, '': 'x', value: 'hunter2-secret' }, save] }],
+                ['a field on the routine after an empty field name', { ...ROUTINE, name, '': 'x', password: 'hunter2-secret' }],
             ]) {
                 const r = await post(base, { routine });
                 assert.strictEqual(r.status, 422, `${why}: ${r.text}`);

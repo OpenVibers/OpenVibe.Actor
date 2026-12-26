@@ -729,7 +729,8 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         if (want.error) return routineNot(req, res, a, want);
         const out = await routines.repair(s, { owner: a.owner, agentId: a.id, name, version, step: want.step, match: want.match });
         if (out.error) return routineNot(req, res, a, out);
-        res.redirect(303, routineBack(a, req));
+        // The repair is the routine's latest version, so the routine moved up the tab: back to the page its Approve is on now.
+        res.redirect(303, routinesUi.pageUrl(a, await routinesUi.pageWith(s, a, name)));
     });
     r.post('/me/agents/:id/skills-improve', async (req, res) => {
         if (!write(req, res)) return;

@@ -177,6 +177,23 @@ const routineOf = (name, version, save) => ({
             assert.match(past, /No routines on this page\./, 'a page past the last says so, the section stays');
         });
 
+        await check('a repair pressed on the next page goes back to the page its new Approve is on: a new version moves the routine up', async () => {
+            const a = await make('Paged');
+            const stopped = 'Paged stopped';
+            await stage(a, stopped);
+            for (let i = 1; i <= 10; i += 1) assert.strictEqual((await api(a, '', { routine: routineOf(`Paged ${String(i).padStart(2, '0')}`, 1, [['button.save']]) })).status, 201);
+            const two = (await t.get(`/me/agents/${a.id}?tab=teach&routines=2`, { as: kim })).text;
+            assert.ok(two.includes(`<h3 class="pa-sub">${stopped}</h3>`), 'the stopped routine is the oldest kept: on the next page');
+            const fixed = await form(`${at(a, stopped, 2)}/repair`, { page: '2', step: 'save', selector: 'button.fixed' });
+            assert.strictEqual(fixed.status, 303, fixed.text);
+            assert.match(fixed.headers.get('location'), new RegExp(`/me/agents/${a.id}\\?tab=teach#routines$`), 'back to the first page, where it is now');
+            const one = await tab(a);
+            const mine = one.slice(one.indexOf(`<h3 class="pa-sub">${stopped}</h3>`));
+            assert.ok(one.includes(`<h3 class="pa-sub">${stopped}</h3>`), 'the repaired routine is on the first page');
+            assert.match(mine, /<button type="submit" class="pa-btn pa-primary rt-btn">Approve v3<\/button>/, 'with the Approve of its repair');
+            assert.strictEqual((await versions(a, stopped))[2].state, 'proposed');
+        });
+
         await check('a routine whose versions went between the two reads (its agent deleted meanwhile) is left out, not a 500', async () => {
             assert.strictEqual((await api(agent, '', { routine: routineOf('Gone soon', 1, [['button.save']]) })).status, 201);
             const names = routines.names;

@@ -29,6 +29,9 @@ async function load(s, agent, page = 1) {
     return { items, page, more };
 }
 
+/** The page of the tab a routine is on now (a repair moves it to the front: its new version is the latest kept). */
+const pageWith = async (s, agent, name) => Math.floor((await routines.placeOf(s, agent.owner, agent.id, name)) / PER_PAGE) + 1;
+
 /** The form field that brings the person back to the page of routines they pressed on. */
 const pageField = (page) => (page > 1 ? html`<input type="hidden" name="page" value="${page}">` : '');
 
@@ -124,4 +127,4 @@ function repairMatch(r, version, body = {}) {
     return then ? { step, match: then.match } : { error: 'That earlier version has no match for this step that worked.', status: 409 };
 }
 
-module.exports = { load, section, repairMatch, matchText, pageOf, pageUrl };
+module.exports = { load, section, repairMatch, matchText, pageOf, pageUrl, pageWith };

@@ -63,7 +63,8 @@ function httpsOrigin(v) {
 function shapeError(r) {
     if (!r || typeof r !== 'object' || Array.isArray(r)) return 'routine is an object';
     const extra = Object.keys(r).find((k) => !ROUTINE_KEYS.includes(k));
-    if (extra) return `routine has no field ${JSON.stringify(extra.slice(0, 40))}: only ${ROUTINE_KEYS.join(', ')}`;
+    // An empty field name is one too: find() gives "" for it, which is falsy, so only undefined means none was found.
+    if (extra !== undefined) return `routine has no field ${JSON.stringify(extra.slice(0, 40))}: only ${ROUTINE_KEYS.join(', ')}`;
     if (typeof r.name !== 'string' || !r.name.trim() || r.name.length > 80) return 'routine name is 1 to 80 characters';
     // A name is a segment of its own address (/routines/<name>/<version>): "." and ".." would be read as a path step
     // by every browser and client, so that routine could never be approved or repaired.
@@ -80,7 +81,7 @@ function shapeError(r) {
         seen.add(step.id);
         if (!DOES.includes(step.do)) return `${where}: do is click, fill or press`;
         const odd = Object.keys(step).find((k) => !STEP_KEYS[step.do].includes(k));
-        if (odd) return `${where}: a ${step.do} step has no field ${JSON.stringify(odd.slice(0, 40))}${step.do === 'fill' ? ' (it names its input; the text typed is never kept)' : ''}`;
+        if (odd !== undefined) return `${where}: a ${step.do} step has no field ${JSON.stringify(odd.slice(0, 40))}${step.do === 'fill' ? ' (it names its input; the text typed is never kept)' : ''}`;
         if (step.do !== 'press' || 'match' in step) { const e = matchError(step.match); if (e) return `${where}: ${e}`; }
         if (step.do === 'fill' && !declared.includes(step.input)) return `${where}: fill types one of the routine's declared inputs`;
         if (step.do === 'press' && !KEYS.includes(step.key)) return `${where}: key is one the Link may press`;
@@ -241,4 +242,14 @@ async function names(s, owner, agentId, { limit = 10, offset = 0 } = {}) {
     return { names: rows.slice(0, limit).map((r) => r.name), more: rows.length > limit };
 }
 
-module.exports = { record, approve, report, repair, list, names, offer, wire, canonical, digestOf, shapeError, matchError, REPAIRABLE };
+/**
+ * How many of the agent's routines come before this one in names()' order (kept to most lately first, then by name): its
+ * place on the Teach tab, which a new version (a repair) changes. → a count from 0
+ */
+async function placeOf(s, owner, agentId, name) {
+    return Number(await s.db.value(`WITH n AS (SELECT name, max(created_at) AS at FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 GROUP BY name),
+            me AS (SELECT at FROM n WHERE name = $3)
+        SELECT count(*) FROM n, me WHERE n.at > me.at OR (n.at = me.at AND n.name < $3)`, [owner, agentId, name])) || 0;
+}
+
+module.exports = { record, approve, report, repair, list, names, placeOf, offer, wire, canonical, digestOf, shapeError, matchError, REPAIRABLE };
