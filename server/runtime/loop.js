@@ -485,7 +485,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             const o = out || {};
-            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
@@ -946,7 +946,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1315,7 +1315,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
-            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, at: item.at });
+            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, error: item.error === true, at: item.at });
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
@@ -1577,7 +1577,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1586,7 +1586,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null, error: true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
             await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
             note(name, false);
@@ -1642,7 +1642,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = redactText(done
                     ? `It finished before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}`
                     : `Actor refused it before it ran, so it did not happen.${was ? ` ${was}` : ''}`);
-                const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text, data: done ? { recorded_before_restart: true } : null });
+                // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
+                const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
                 if (done) noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'done', evidence: item.id, owner });
                 await ctx.emit({ step: 'tool_result', tool: name, call_id: id, outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });

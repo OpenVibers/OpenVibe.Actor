@@ -46,6 +46,7 @@ const STEPS_NOTICE = {
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { reliabilityOf } = require('../tasks/reliability');
 const { recoveryUnsure, RECOVERY_MAX, sessionAccount, seenPartial } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
 
@@ -456,7 +457,7 @@ function relatedRunsBlock(row, { forks = [], others = [] } = {}) {
  */
 function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
     const answer = (run) => html`<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
-${run.claims.length ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
+${run.claims.length && run.check.reliable ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
     const bench = (run) => (run.bench.offered ? html`<a href="/tasks/${run.id}#bench">Offered as a Bench case</a>` : html`<span class="muted">Not offered as a Bench case</span>`);
@@ -1645,12 +1646,17 @@ ${canChallenge && !e.challenge ? html`<p class="ev-actions"><a class="ev-challen
      */
     function checkStep(t) {
         if (t.state !== 'succeeded' || !t.result) return '';
-        const checked = t.result.checked || {};
+        // Plan 258: no tick for an answer no checker read, and no reliability counts without tool results behind them.
+        const rel = reliabilityOf(t.result);
+        if (!rel.checked) return html`<p class="checked-line is-unchecked" id="check-step"><span>Not checked: shown as it was written.</span></p>`;
+        const checked = t.result.checked;
         const claims = Number(checked.claims) || 0;
         const grounded = Math.min(claims, Number(checked.grounded) || 0);
         const by = `${modelName(checked.by)}${checked.cross_family ? ', another model family' : ', the same family'}`;
         const conf = checked.confidence || null;
-        return html`<p class="checked-line" id="check-step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
+        const tick = raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>');
+        if (!rel.show) return html`<p class="checked-line" id="check-step">${tick}<span>Checked by ${by} · no tool results, so no reliability shown</span></p>`;
+        return html`<p class="checked-line" id="check-step">${tick}<span>${claims ? `Checked: ${claims} claim${claims === 1 ? '' : 's'}, ${grounded} grounded` : 'Checked'}${conf ? ` · ${conf.sure || 0} sure · ${conf.likely || 0} likely · ${conf.unverified || 0} unverified${conf.unsure ? ` · ${conf.unsure} unsure` : ''}` : ''} · by ${by}</span></p>`;
     }
 
     /**
@@ -1695,12 +1701,14 @@ ${list.map((c) => html`<div class="ct-item"><p class="ct-claim">${c.claim}</p>
 
     function attemptBlock(a, i) {
         const agent = catalog.byId(a.agent);
-        const outcomeBadge = a.check ? (a.check.is_error ? badge('answer refused', 'bad') : badge('passed', 'ok')) : a.stopped ? badge('stopped', 'warn') : '';
+        // Plan 258: a "Not checked" step (the checker could not run) is neither passed nor refused: no green dot, no "passed".
+        const outcome = a.check ? taskEvents.checkOutcome(a.check) : null;
+        const outcomeBadge = outcome === 'failed' ? badge('answer refused', 'bad') : outcome === 'unchecked' ? badge('not checked') : outcome ? badge('passed', 'ok') : a.stopped ? badge('stopped', 'warn') : '';
         return html`<section class="attempt" data-agent="${a.agent}">
 <header class="attempt-head"><span class="attempt-n">${i + 1}</span><b>${agent ? agent.name : a.agent}</b>${outcomeBadge}</header>
 <ol class="tl">${a.steps.map(stepItem)}
 ${a.stopped ? html`<li class="tl-item tl-err"><span class="tl-k">Stopped</span><span class="tl-v">${a.stopped}</span></li>` : ''}
-${a.check ? html`<li class="tl-item ${a.check.is_error ? 'tl-err' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
+${a.check ? html`<li class="tl-item ${outcome === 'failed' ? 'tl-err' : outcome === 'unchecked' ? 'tl-unchecked' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
 </ol>
 ${a.refused ? html`<details class="refused"><summary>See the answer that didn't pass</summary><div class="prose">${raw(markdown(a.refused, { headingOffset: 3 }))}</div></details>` : ''}
 </section>`;
