@@ -167,6 +167,9 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         ledger: clone(state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items : []),
         counts: state.counts instanceof Map ? [...state.counts.entries()].map(([k, n]) => [String(k), Number(n) || 0]) : [],
         allow: state.allow instanceof Set ? [...state.allow] : (Array.isArray(state.allow) ? state.allow.slice() : null),
+        // Code mode (plan §AD.26): the read tools behind tools_search and tools_code are not on the allow-list, so their
+        // names are kept here; a resume or a fork offers the script at most these, never every read the registry has now.
+        codeReads: Array.isArray(state.codeTools) ? state.codeTools.map((t) => t && t.function && t.function.name).filter(Boolean) : null,
         tools: Array.isArray(state.tools) ? state.tools.map((t) => t && t.function && t.function.name).filter(Boolean) : [],
         brain: {
             understanding: clone(brain.understanding || null),
@@ -232,6 +235,7 @@ function restore(snap) {
         depth: 0,
         tools: [],
         allow: new Set(Array.isArray(snap.allow) ? snap.allow : []),
+        codeReads: Array.isArray(snap.codeReads) ? snap.codeReads.map(String) : null,
         brain: {
             understanding: clone(b.understanding || null),
             kind: b.kind || 'answer',
