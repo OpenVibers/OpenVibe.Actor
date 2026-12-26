@@ -23,7 +23,10 @@ const DESK_TOOLS = ['computer_desk', 'computer_screen', 'computer_input', 'compu
 // muse_run runs an agentic coding step on the person's computer, as the person: it is not one of the terminal's
 // three plain tools (computer_run, computer_read, computer_write), so a terminal loses it as well as "no computer".
 const AGENT_TOOLS = ['muse_run'];
-const COMPUTER_TOOLS = ['list_my_computers', 'computer_list', 'computer_read', 'computer_run', 'computer_write', ...AGENT_TOOLS, ...DESK_TOOLS];
+// computer_copy_file (plan 129, ACTOR_COMPUTER_FILE_COPY) writes a file on another of the person's computers: it is
+// not one of the terminal's three plain tools either, so a terminal drops it as well as "no computer".
+const COPY_TOOLS = ['computer_copy_file'];
+const COMPUTER_TOOLS = ['list_my_computers', 'computer_list', 'computer_read', 'computer_run', 'computer_write', ...AGENT_TOOLS, ...COPY_TOOLS, ...DESK_TOOLS];
 
 const KINDS = [
     { kind: 'browser', label: 'A browser', says: 'One browser of its own on a desk.', needs: 'computer_desk' },
@@ -46,7 +49,7 @@ const INSTRUCTION = {
 
 const DROPS = {
     browser: [], app: [], desktop: [],
-    terminal: [...AGENT_TOOLS, ...DESK_TOOLS],
+    terminal: [...AGENT_TOOLS, ...COPY_TOOLS, ...DESK_TOOLS],
     api: COMPUTER_TOOLS,
 };
 
