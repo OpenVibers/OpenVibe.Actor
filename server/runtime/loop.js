@@ -527,7 +527,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy, ...(o.refused ? { refused_connector: o.refused } : {}) });
             if (o.isError) return { ok: false, error: clip(o.text, 400) };
             if (o.secret === true) return { ok: true, value: '[a secret: it is not handed to a script]' };
             let value = o.data != null ? o.data : o.text;
@@ -954,7 +954,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 if (!stoppedBy(err)) await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: true });
                 throw err;
             }
-            await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: Boolean(out && out.isError) || undefined });
+            await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: Boolean(out && out.isError) || undefined, ...(out && out.refused ? { refused_connector: out.refused } : {}) });
             return out;
         };
         const runCall = async (p) => {
@@ -976,7 +976,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     p.shown = true;
                     // What the child did, kept here whatever it throws: a stop during a fetch throws the signal's reason, a
                     // plain string that can carry nothing.
-                    const kept = { steps: null };
+                    const kept = { steps: null, refused: null };
                     let out;
                     try {
                         out = await runChild(state, ctx, p.args, childTrace, p.call.id, kept);
@@ -985,7 +985,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                         await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.delegate.failed'), step: state.calls, id });
                         // Stopped (or failed) half way (plan 126): its row is up, so its result and what it did so far are
                         // written before the run ends, and the conversation keeps them. Never its error's own words.
-                        await keepRecord(state, ctx, p, { is_error: true, ...(kept.steps ? { sub_steps: kept.steps } : {}),
+                        // A connector Actor refused it before it stopped (plan 380) still shows the calls left today.
+                        await keepRecord(state, ctx, p, { is_error: true, ...(kept.steps ? { sub_steps: kept.steps } : {}), ...(kept.refused && kept.refused.length ? { refused_connector: kept.refused } : {}),
                             text: stoppedBy(err) ? 'Sub-agent: stopped before it finished.' : 'Sub-agent: it did not finish.' });
                         throw err;
                     }
@@ -993,7 +994,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     // (an action that rejects, a stop during a read) can no longer drop the report of a sub-agent that finished.
                     // Its row is up, so the result is on its own call; the turn's record below does not write it again.
                     if (out && out.delegate) {
-                        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }), ...(out.refused ? { refused_connector: out.refused } : {}) });
                         p.recorded = true;
                     }
                     return out;
@@ -1073,7 +1074,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
                 // The result names its call (call_id, private detail like the call's own): two sub-agents given the same
                 // goal each settle their own row, whatever order they finish in.
-                if (!p.recorded) await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                if (!p.recorded) await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }), ...(out.refused ? { refused_connector: out.refused } : {}) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -1085,7 +1086,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
             // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
             if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
@@ -1449,6 +1450,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         let spent = 0;
         const did = stepRecorder({ clean: redactText });
+        // The connectors Actor refused the child a call of (plan 380): its steps ride only as words under the parent's
+        // `delegate` step, so that step carries the mark, and the person's turn still shows the calls left today.
+        const refused = [];
         const cctx = {
             ...ctx,
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
@@ -1457,7 +1461,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             level: childLevel,
             requestApproval: childApproval,
             // A child's steps are its parent's one `delegate` step on the page; its result lists each one in words (sub_steps).
-            emit: did.emit,
+            emit: async (e) => {
+                const id = e && e.refused_connector;
+                if (typeof id === 'string' && !refused.includes(id)) refused.push(id);
+                await did.emit(e);
+            },
         };
         const child = {
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
@@ -1483,7 +1491,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // What it did before it stopped, for the delegate's own record (plan 126). Kept beside the error, never on
             // it: a stop during a fetch throws the signal's reason, a plain string, and one error object can reach two
             // sub-agents.
-            if (kept) kept.steps = did.steps();
+            if (kept) { kept.steps = did.steps(); kept.refused = refused.slice(); }
             await close(stopped(err) ? 'cancelled' : 'failed', spent);
             throw err;
         }
@@ -1495,7 +1503,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
-        return { delegate: true, goal, answer, evidence: [...ids.values()], steps: did.steps(), calls: child.calls, spent, stopped: child.stopped || 'answer' };
+        return { delegate: true, goal, answer, evidence: [...ids.values()], steps: did.steps(), calls: child.calls, spent, stopped: child.stopped || 'answer', ...(refused.length ? { refused } : {}) };
     }
 
     /**
@@ -1756,7 +1764,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };
