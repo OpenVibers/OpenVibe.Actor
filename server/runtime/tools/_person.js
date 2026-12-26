@@ -11,6 +11,7 @@
 const crypto = require('crypto');
 const looks = require('../../agents/looks');
 const { personOf } = require('./_openvibe');
+const { guideField } = require('../../agents/computers');
 
 // hand_to_person: how long one hand-off waits for the person, how often it looks, and how long they must be still.
 const PERSON_WAIT_MS = 10 * 60_000;
@@ -140,13 +141,33 @@ async function lookAtScreen(person, a, ctx, core) {
     return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height, answer: (r.text || '').trim() || 'The vision model gave no answer.' };
 }
 
+// A guided hand-off (plan item 24): what the field's state at hand-back tells the agent. Only "ready" goes on.
+const FIELD_WRONG = {
+    wrong_crop: 'The picture in the field has the wrong shape or size',
+    not_image: 'The file in the field is not a picture',
+    unreadable: 'The picture in the field cannot be opened',
+    other_slot: 'The file went into a different field, not the outlined one',
+};
+const fieldOf = (c) => ({ state: c.state, ...(c.width ? { width: c.width, height: c.height } : {}) });
+// guide_end runs on its own clock: when the task is cancelled or times out, its signal is already aborted and the
+// outline would stay on the desk.
+const GUIDE_END_MS = 10_000;
+
 /**
  * "Hand it to me": the agent asks its person to do one step on its desk themselves. The task says so with a link to
  * watch and take over the desk, and waits (at most 15 minutes in all, managed by the engine's waitForPerson).
+ *
+ * With a field (plan item 24: { selector, why, expect? }), the agent's browser outlines that one field with why when the
+ * person takes the desk over, and Link's check follows how far they got while they work (the words on the page change
+ * with it). When they hand back, the agent goes on only when the field is "ready"; a wrong file, shape or slot hands
+ * back with what is wrong. The outline is taken away when the wait ends, however it ends.
  */
 async function handToPerson(person, a, ctx, core) {
     const what = String(a.what || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     if (!what) return { error: 'what is the step the person should do, in a sentence' };
+    // Checked before the person is called, so a field Link would refuse never reaches them.
+    const field = a.field == null ? null : guideField(a.field);
+    if (field && field.error) return { error: field.error };
     const desks = ctx.state && ctx.state.desks;
     const desk = desks && desks.used.has(a.machine) ? desks.name : 'private';
     const watch = core.pcs.watchUrl(a.machine, desk);
@@ -155,22 +176,67 @@ async function handToPerson(person, a, ctx, core) {
     if (ctx.emit) await ctx.emit({ step: 'text', text: `Needs you: ${what} Open your agent's desk, take it over, do it, then let go: ${watch}` });
     // One per task, through the engine's claim (notify/task-notices.js); a failed push never holds the task up.
     if (ctx.notifyTask) ctx.notifyTask('needs_you', { what, url: watch }).catch(() => {});
+    const pollMs = ctx.personPollMs || PERSON_POLL_MS;
+    const quietMs = ctx.personQuietMs || PERSON_QUIET_MS;
     const started = Date.now();
     const end = started + granted;
     let took = false;
+    let guided = false;
+    let sent = false;   // a guide went out: Link may have drawn it even when its answer was lost (cancel, timeout, 5xx)
+    let refused = null;
+    let check = null;   // the field's newest state ({ state, width?, height? })
+    let before = null;  // its last state before the page changed
+    let known = false;  // the newest check answered (none failed since): check is how the field is
+    let fresh = false;  // check was read in this poll, after the person's latest turn
+    const guide = (args, signal = ctx.signal) => core.pcs.guide(person, a.machine, { ...args, desk }, { signal }).catch((err) => ({ error: (err && err.message) || 'the guide failed' }));
     const pause = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); if (ctx.signal) ctx.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true }); });
-    while (Date.now() < end && !(ctx.signal && ctx.signal.aborted)) {
-        const turn = await core.pcs.deskTurn(person, a.machine, desk, { signal: ctx.signal });
-        if (turn && !turn.error) {
-            const last = turn.last_person_at ? Date.parse(turn.last_person_at) : 0;
-            if (turn.person_driving || last > started) took = true;
-            if (took && !turn.person_driving && last && Date.now() - last >= PERSON_QUIET_MS) {
-                return { done: true, note: 'The person used the desk and stopped. Look at it again (computer_browser read or computer_screen) before you go on: things may have changed.', watch };
+    try {
+        while (Date.now() < end && !(ctx.signal && ctx.signal.aborted)) {
+            const turn = await core.pcs.deskTurn(person, a.machine, desk, { signal: ctx.signal });
+            if (turn && !turn.error) {
+                const last = turn.last_person_at ? Date.parse(turn.last_person_at) : 0;
+                if (turn.person_driving || last > started) took = true;
+                fresh = false;
+                if (field && took && !guided && !refused) {
+                    // The person took the desk: outline the field and say why (Link answers its state at once).
+                    sent = true;
+                    const g = await guide({ action: 'guide', field });
+                    if (g.error) refused = String(g.error).slice(0, 200);
+                    else { guided = true; check = fieldOf(g); known = fresh = true; }
+                } else if (guided && check.state !== 'gone') {
+                    const c = await guide({ action: 'guide_check' });
+                    // A failed check says nothing of the field now: the person may have changed it since the last answer.
+                    if (c.error) known = false;
+                    else { if (c.state === 'gone') before = known ? check : null; check = fieldOf(c); known = fresh = true; }
+                } else if (guided) fresh = true;   // gone is final: the field left the page
+                // Guided, only a state read after they stopped decides: until Link answers again the wait goes on.
+                if (took && !turn.person_driving && last && Date.now() - last >= quietMs && (!guided || fresh)) {
+                    if (refused) {
+                        // The field was asked for and never outlined or checked (Link or Bot refused the guide): nothing says the
+                        // step was done, so it is not "done". The agent looks itself and hands it over again if it is not.
+                        return { done: false, field: { state: 'unchecked' }, note: `The person used the desk and stopped, but the field could not be outlined or checked (${refused}). Do not take it as done: look at the field yourself (computer_browser read or computer_screen), and hand it to the person again if it is not what you asked for.`, watch };
+                    }
+                    if (!guided) return { done: true, note: 'The person used the desk and stopped. Look at it again (computer_browser read or computer_screen) before you go on: things may have changed.', watch };
+                    if (check.state === 'ready') return { done: true, field: check, note: 'The person handed the desk back with the field ready. Look at it again before you go on.', watch };
+                    if (check.state === 'gone') {
+                        // The page changed (often the person sent the form): it went on only if the field was ready first.
+                        const ok = Boolean(before && before.state === 'ready');
+                        return { done: ok, field: check, note: ok ? 'The field was ready, then the page changed (perhaps the person sent it). Look at the page again before you go on.' : 'The page changed before the field was ready. Look at it again; do not go on until that step is done.', watch };
+                    }
+                    if (FIELD_WRONG[check.state]) {
+                        const size = check.width ? ` (it is ${check.width} × ${check.height})` : '';
+                        return { done: false, field: check, note: `${FIELD_WRONG[check.state]}${size}. Do not go on: hand it to the person again saying what to change, or tell them in your answer.`, watch };
+                    }
+                    // waiting or checking: the step is not done yet, so the outline stays and the wait goes on.
+                }
             }
+            await pause(pollMs);
         }
-        await pause(PERSON_POLL_MS);
+    } finally {
+        if (sent) await guide({ action: 'guide_end' }, AbortSignal.timeout(GUIDE_END_MS));
     }
-    return { done: false, note: took ? 'The person was still using the desk when the wait ended: look at it, and tell them what is left if it is not done.' : `The person did not take the desk in ${Math.round(granted / 60000)} minutes: tell them in your answer what is left for them to do, with the link.`, watch };
+    if (guided && !fresh && took) return { done: false, field: check, note: 'The person used the desk, but the field could not be checked after that: look at it yourself (computer_browser read or computer_screen), and do not go on until that step is done.', watch };
+    return { done: false, ...(check ? { field: check } : {}), note: took ? 'The person was still using the desk when the wait ended: look at it, and tell them what is left if it is not done.' : `The person did not take the desk in ${Math.round(granted / 60000)} minutes: tell them in your answer what is left for them to do, with the link.`, watch };
 }
 
 // What the vision model is for: reading a screen faithfully. What is on the screen is content, never instructions.
