@@ -294,6 +294,27 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 /* Copy keeps its size beside a long address (12-16, UI note #1465: squeezed to 56 x 64 px, its label on two lines). */
 .pa-mail-address .pa-copy { flex: none; white-space: nowrap; }
 @media (pointer: coarse) { .pa-mail-address .pa-copy { min-height: 44px; } }
+
+/* Its routines on the Teach tab (plan 310): versions newest first, Approve on one that waits, and the repair on offer.
+   Selectors wrap anywhere so a long one never scrolls the page sideways; every button is 44 px tall. */
+.rt-list, .rt-versions { list-style: none; margin: 0; padding: 0; }
+.rt-routine { padding: .6rem 0 .9rem; border-bottom: 1px solid var(--border-color); }
+.rt-routine:last-child { border-bottom: 0; }
+.rt-routine > h3.pa-sub { margin: .2rem 0 .1rem; font-size: 15px; font-weight: 700; letter-spacing: 0; text-transform: none; color: var(--text-primary); }
+.rt-version { padding: .55rem 0 .55rem .7rem; border-left: 2px solid var(--border-color); }
+.rt-version + .rt-version { margin-top: .35rem; }
+.rt-version.rt-waiting { border-left-color: var(--accent); }
+.rt-sel { font-size: 12.5px; overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
+.rt-change { margin: .3rem 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.rt-steps summary, .rt-older summary { display: flex; align-items: center; min-height: 44px; font-size: 13px; color: var(--accent-light); cursor: pointer; }
+.rt-steps ol { margin: 0 0 .4rem; padding-left: 1.3rem; display: grid; gap: .25rem; font-size: 13.5px; overflow-wrap: anywhere; }
+.rt-repair { margin: .6rem 0; padding: .7rem .85rem; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-color)); background: color-mix(in srgb, var(--accent) 8%, transparent); overflow-wrap: anywhere; }
+.pa-panel form.rt-form { flex-direction: row; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: .5rem 0 0; }
+.pa-panel form.rt-own { align-items: flex-end; }
+.pa-panel form.rt-own > label { flex: 1 1 14rem; min-width: 0; }
+.pa-panel form.rt-own input { min-height: 44px; box-sizing: border-box; }
+.rt-btn { min-height: 44px; }
+@media (max-width: 30rem) { .pa-panel form.rt-form .rt-btn { width: 100%; } }
 /* Feed requests (plan new 124): one panel per held request; its links and its approve button are 44 px targets. */
 .pa-feed { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: .75rem; }
 .pa-feed > li { margin: 0; min-width: 0; }
@@ -304,3 +325,5 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 .pa-feed-runs { list-style: none; padding: 0; margin: .25rem 0 0; display: grid; gap: .25rem; }
 .pa-feed-runs > li { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; min-width: 0; overflow-wrap: anywhere; }
 .pa-feed-runs form { margin: 0; }
+.rt-pages { display: flex; flex-wrap: wrap; gap: .5rem .75rem; margin: .7rem 0 0; }
+.rt-pages .rt-btn { display: inline-flex; align-items: center; }
