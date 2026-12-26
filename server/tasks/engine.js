@@ -88,20 +88,51 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A long run's oldest
  * calls arrive folded into one entry per model (runtime/receipt-calls.js); its numbers add up the same way.
+ *
+ * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
+ * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
+ * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * A folded entry counts its `calls`; folding keeps first-used order, because the oldest calls fold first. Calls folded
+ * into a total that names no model (past receipt-calls' MAX_FOLDED) count in the totals but for no model.
+ * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
+ * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
+ * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
  */
+const MAX_RECEIPT_MODELS = 20;
 function receiptOf(calls) {
     const by = {};
-    let tokens = 0, usd = 0, ms = 0, model = null;
+    const used = new Map();
+    let tokens = 0, usd = 0, ms = 0, model = null, last = null;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        model = modelOf(c.model, typeof c.provider === 'string' ? c.provider : null) || model;
+        // A model named as an object (a provider's nested id) still counts under its id, never as '[object Object]'.
+        const named = modelOf(c.model, typeof c.provider === 'string' ? c.provider : null);
+        if (!named) continue;
+        model = named;
+        last = `${named.provider || ''}\n${named.id}`;
+        let m = used.get(last);
+        if (!m) {
+            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(last, m);
+        }
+        if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
+        m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
-    return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    let kept = [...used.keys()];
+    if (kept.length > MAX_RECEIPT_MODELS) {
+        kept = kept.slice(0, MAX_RECEIPT_MODELS);
+        // First used first still holds: a model that is not among the first ones was first called after all of them.
+        if (!kept.includes(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
+    }
+    if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
+    if (used.size > kept.length) out.models_more = used.size - kept.length;
+    return out;
 }
 
 function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null, reportClient = null }) {

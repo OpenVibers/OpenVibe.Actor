@@ -333,6 +333,12 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         assert.equal(buildActorReport({ ...row, requester: 'user:unverified' }, 't', 'public'), null);
         assert.deepEqual(receiptOf([{ rung: 'plan', model: { id: 'provider-model' }, provider: 'sample', usd: 0.025 }]).model,
             { id: 'provider-model', provider: 'sample' });
+        // Main's per-model list (plan 249) reads the same normalised id: one entry under the string, never an object id.
+        const listed = receiptOf([
+            { rung: 'plan', model: { id: 'provider-model' }, provider: 'sample', tokens: 5, usd: 0.025 },
+            { rung: 'key', model: 'provider-model', provider: 'sample', tokens: 5, usd: 0.01 },
+        ]).models;
+        assert.deepEqual(listed.map((m) => [m.id, m.provider, m.calls, m.rungs]), [['provider-model', 'sample', 2, ['plan', 'key']]]);
     });
 
     await check('client: expiry, bounded 401 refresh, and current sharing before every attempt', async () => {

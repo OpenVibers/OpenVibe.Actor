@@ -32,6 +32,17 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — every model a run used stays on its receipt (plan 249)
+
+- **Model switches keep their evidence:** a turn's receipt (`tasks.receipt`) now lists every model the run used, in
+  the order each was first called, with its rungs, calls, tokens, dollars and seconds (`models`, at most 20, always with
+  the model that wrote the answer; how many models were left off is `models_more`). Before, it named only the last model, so a run that switched mid-way (a fallback, the
+  person's key, their computer) hid the earlier ones. `model` is still the one that wrote the answer, and the answer
+  step (agents.step@1) is unchanged. `GET /api/v1/me/usage` now gives each model its own share of a task instead of
+  putting the whole task on the last model; older receipts count as before.
+  With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
+  calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
@@ -66,6 +77,22 @@
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
 
+## Unreleased — pick up a desk run on another placement (plan 129)
+
+- **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
+  shows "Pick up this desk run": Resume goes on from the newest saved step that did not stop mid-action, Fork starts
+  from the step picked. Either one is a new task with its own budget; the old task stays as it is. A placement picker
+  lists the seven typed placements (a browser, apps, a whole desktop, an app you have open, a terminal, no computer,
+  another agent's computer). The one the run had is picked; one the run had no tool for is greyed out with the reason,
+  and "an app you have open" and "another agent's computer" say "Not here yet." A placement only takes tools away
+  (a terminal drops the desk tools, no computer drops every computer tool) and the new run is told where to go on.
+  Owner-only, same-origin, a plain form. Off unless `ACTOR_DESK_PICKUP=1`, and it needs checkpoints. Test:
+  `test/desk-pickup.test.js`.
+- **Before a run that can act again:** when an action was done after the chosen step, or was still running when the
+  run stopped, Resume and Fork first list those actions and start only on "Start it anyway", as the fork dialog warns
+  (which now lists a running action too). A saved step that cannot be read refuses (503) instead of falling back to an
+  older one, and the same pick-up or fork form sent twice starts one run.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
@@ -93,6 +120,19 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
+
+## Unreleased — computer tools in one line, their details on demand (plan 255)
+
+- **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
+  model as one short line each, without their input schemas, plus `tool_details`, which loads one of them just before
+  it is used: its full input, the approval gate's answer for each of its actions (read from `agents/actions.js`, with
+  whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
+  this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
+  keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
+  Test: `test/desk-tool-details.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
