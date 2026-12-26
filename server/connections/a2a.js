@@ -111,7 +111,9 @@ async function rpc(target, method, params, { headers, timeoutMs, lookup, isAllow
     }
     if (body.error) {
         if (body.error.code === -32601) return { unsupported: true };   // method not found
-        throw new GuardedError("the agent refused: " + String(body.error.message || body.error.code).slice(0, 200), "actor.a2a.rpc_error");
+        const refused = new GuardedError("the agent refused: " + String(body.error.message || body.error.code).slice(0, 200), "actor.a2a.rpc_error");
+        refused.rpcCode = body.error.code;
+        throw refused;
     }
     return { result: body.result };
 }
@@ -157,6 +159,20 @@ async function sendTask(baseUrl, { text, skillId = null, taskId = null, contextI
     return { card, task: result, text: answerText(result), state, protocol: "jsonrpc" };
 }
 
+/**
+ * Read one existing session of an outside agent (an A2A task the agent itself started or keeps), and nothing more: one
+ * `tasks/get` with no history. Never message/send and never tasks/cancel, so reading it cannot start, change or stop
+ * anything there. → { card, task } or { card, unsupported: true } when the agent has no tasks/get; an unreachable agent
+ * or one that refuses throws (the caller says so; it is never read as "no session").
+ */
+async function sessionStatus(baseUrl, { sessionId, token = null, headerName = null, timeoutMs = DEFAULT_TIMEOUT_MS, lookup, isAllowed, ports } = {}) {
+    const card = await agentCard(baseUrl, { token, headerName, timeoutMs, lookup, isAllowed, ports });
+    const target = endpointOf(card) || (baseOf(baseUrl) || String(baseUrl).replace(/\/+$/, "")) + "/a2a/v1/tasks";
+    const got = await rpc(target, "tasks/get", { id: String(sessionId), historyLength: 0 }, { headers: authHeaders(token, headerName), timeoutMs, lookup, isAllowed, ports });
+    if (got.unsupported) return { card, unsupported: true };
+    return { card, task: got.result };
+}
+
 /** An earlier-shape answer's words (connections/service.js reads the same fields). */
 function taskTextLegacy(task) {
     if (!task || typeof task !== "object") return String(task || "");
@@ -197,4 +213,4 @@ function actorCard({ baseUrl = "https://openvibe.actor", version = "1.0" } = {})
     };
 }
 
-module.exports = { agentCard, sendTask, messageText, answerText, baseOf, endpointOf, actorCard, actorSkills, CARD_PATH, CARD_PATHS, DEFAULT_TIMEOUT_MS, MAX_BYTES };
+module.exports = { agentCard, sendTask, sessionStatus, messageText, answerText, baseOf, endpointOf, actorCard, actorSkills, CARD_PATH, CARD_PATHS, DEFAULT_TIMEOUT_MS, MAX_BYTES };

@@ -35,6 +35,7 @@ const ROUTE_EXTENSIONS = new Map([
     // Rename a conversation (plan §AD.8): the person's own conversation, the same grant as sending it a message.
     ['PATCH /api/v1/runs/:id', 'actor.task.create'],
     ['GET /api/v1/tasks/:id/trace', 'actor.task.read'],
+    ['GET /api/v1/tasks/:id/atif', 'actor.task.read'],
     ['GET /api/v1/stats/tools', null],
     ['GET /api/v1/stats/models', null],
     // The Dock's answers on the agent (design 2026-11-07): the approvals proxy and the kill switch. They are the

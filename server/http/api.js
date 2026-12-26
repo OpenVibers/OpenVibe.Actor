@@ -31,6 +31,7 @@ const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
 const { heuristic } = require('../agents/classify');
@@ -853,13 +854,13 @@ function createApi(ctx) {
     });
     r.delete('/me/agents/:id/memory/:mem', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
-        const note = personal.MEM_ID.test(req.params.mem) ? await s.db.maybe('DELETE FROM actor_agent_memory WHERE id = $1 AND agent_id = $2 AND owner = $3 RETURNING id', [req.params.mem, row.id, row.owner]) : null;
-        if (!note) return problem(req, res, 404, 'actor.agent.not_found', 'No such note.');
+        const gone = personal.MEM_ID.test(req.params.mem) ? await memoryStore.forget(s, row.owner, { id: req.params.mem, agentId: row.id }) : [];
+        if (!gone.length) return problem(req, res, 404, 'actor.agent.not_found', 'No such note.');
         res.status(204).end();
     });
     r.delete('/me/agents/:id/memory', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
-        await s.db.query('DELETE FROM actor_agent_memory WHERE agent_id = $1 AND owner = $2', [row.id, row.owner]);
+        await memoryStore.forget(s, row.owner, { agentId: row.id });
         res.status(204).end();
     });
 
@@ -1039,6 +1040,20 @@ function createApi(ctx) {
         const computer = await store.taskComputer(s, row);
         if (computer) out.computer = { ...computer, driving: driving.is(row.id, s.now()) };
         res.json(out);
+    });
+
+    // The task's journal as an ATIF trajectory (item 90): owner-only in the strict sense — the person
+    // themselves (a user principal whose requester is the task's requester). A Dock sign-in never reaches the
+    // handler: requireCapability refuses it (403 scope.denied), as on every capability-guarded route. Project
+    // and delegated readers who may read the task itself are refused here: an export is a training handoff,
+    // not a read. Reads the detailed journal (call ids, args and the stored safe observations).
+    r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
+        if (!TASK_ID.test(req.params.id)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        const row = await store.getTask(s, req.params.id);
+        const p = req.principal;
+        if (!row || !p || p.kind !== 'user' || p.requester !== row.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
+        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0, { observations: true }), { agentVersion: require('../../package.json').version }));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.

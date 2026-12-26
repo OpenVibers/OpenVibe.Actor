@@ -162,6 +162,22 @@
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
 
+## Unreleased — why each model call ended, on the task's receipt (plan 249)
+
+- **Every call says why it ended:** each model call on a task's receipt (`tasks.receipt`) now has its tier, its model,
+  the rung that paid and why it ended: `answered`, `tool_calls`, `refused`, `cut`, `no_answer`, or for a call that
+  threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
+  calls in order as `calls` (`calls_more` counts earlier ones, the folded ones too). A call that threw counts in no
+  total, as before; at the 500-call cap it goes through the same fold as any call (`runtime/receipt-calls.js`), so a
+  failure never pushes a counted call off the receipt, and it folds only with other failed calls.
+  Receipts written before this change list nothing.
+- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
+  on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
+  words, never a later reflection that gave nothing; the step on the page names that call's model and says so: "The check turned down the answer from
+  <model>. Tried a stronger model for this step (from smart to best)." The free allowance running out before the
+  person's own key or computer answers shows as an `unavailable` allowance call. Nothing is switched on or off.
+  Test: `test/call-ends-receipt.test.js`.
+
 ## Unreleased — pick up a desk run on another placement (plan 129)
 
 - **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
@@ -239,6 +255,21 @@
   to write a second line that could never be removed; now the same key from the same person answers with the line
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
+
+## Unreleased — a deleted memory takes the tidy's words with it (plan 19)
+
+- **Forget means forgotten:** deleting a note (on `/memory`, on an agent's page, by the token API, or with "Forget
+  everything") now also clears what the night's tidy kept about it (the merged text or the retire reason in
+  `actor_memory_changes.detail`, which is in the account export), in one place (`memory.forget`) for every path. A
+  change whose note was deleted says so and offers no Undo, and `tidy.undo` refuses it: before, it dropped the merged
+  note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
+  note. `migrations/0106_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
+  `test/memory-forget.test.js`.
+- **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
+  as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
+  written over a note deleted or rewritten meanwhile. Forget everything and the night take the agent's lock, so a
+  merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
+  words of notes the previous release deleted while it ran beside this one, or after a rollback.
 
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
