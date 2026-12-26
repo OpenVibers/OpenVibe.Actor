@@ -142,6 +142,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         // An acting tool call that started but had not returned: a resume must ask the person, never run it again on
         // its own (stage V2-9 follow-up).
         acting: clone(Array.isArray(state.acting) ? state.acting : []),
+        // What that same turn refused (a tool not offered, withheld, down, a repeat): a resume answers it with the refusal.
+        actingRefused: clone(Array.isArray(state.actingRefused) ? state.actingRefused : []),
         // Which task and attempt ran each read and action (plan 18, AW-06).
         seen: clone(Array.isArray(state.seen) ? state.seen.slice(-MAX_SEEN) : []),
         stopped: state.stopped || null,
@@ -167,6 +169,9 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         ledger: clone(state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items : []),
         counts: state.counts instanceof Map ? [...state.counts.entries()].map(([k, n]) => [String(k), Number(n) || 0]) : [],
         allow: state.allow instanceof Set ? [...state.allow] : (Array.isArray(state.allow) ? state.allow.slice() : null),
+        // Code mode (plan §AD.26): the read tools behind tools_search and tools_code are not on the allow-list, so their
+        // names are kept here; a resume or a fork offers the script at most these, never every read the registry has now.
+        codeReads: Array.isArray(state.codeTools) ? state.codeTools.map((t) => t && t.function && t.function.name).filter(Boolean) : null,
         tools: Array.isArray(state.tools) ? state.tools.map((t) => t && t.function && t.function.name).filter(Boolean) : [],
         brain: {
             understanding: clone(brain.understanding || null),
@@ -210,6 +215,7 @@ function restore(snap) {
         dayMessageIds: clone(snap.dayMessageIds || []),
         answered: snap.answered === true,
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
+        actingRefused: clone(Array.isArray(snap.actingRefused) ? snap.actingRefused : []),
         seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
         model: snap.model || null,
         family: snap.family || null,
@@ -232,6 +238,7 @@ function restore(snap) {
         depth: 0,
         tools: [],
         allow: new Set(Array.isArray(snap.allow) ? snap.allow : []),
+        codeReads: Array.isArray(snap.codeReads) ? snap.codeReads.map(String) : null,
         fixedTier: false,
         brain: {
             understanding: clone(b.understanding || null),
