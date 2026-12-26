@@ -7,7 +7,7 @@
  *   GET  /experts                 the gallery: OpenVibe's own first, then what people shared in public
  *   GET  /experts/:id             one Expert: who it is, how it talks, what it believes and never does, what it may use,
  *                                 what to try first; Install
- *   GET  /experts/:id/install     signed in: the inputs it needs and everything it may do, one yes for all of it
+ *   GET  /experts/:id/install     signed in: the inputs it needs, everything it may do and its price a run, one yes
  *   POST /experts/:id/install     makes it the person's own agent (blueprints.install) → /me/agents/:id
  *
  * The documents come from the store (server/agents/blueprints.js): a private blueprint is 404 here, a link-only one
@@ -99,6 +99,16 @@ function priceLine(doc, p) {
     if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
     const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
     return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
+/**
+ * The price an install screen showed, as its form carries it: `none`, `free` (the allowance only), or the dollars shown
+ * with `+free` when the allowance can run it too. A yes counts only for the price its screen named (plan 254).
+ */
+function priceKey(p) {
+    if (!p) return 'none';
+    if (p.usd == null) return 'free';
+    return `${dollars(p.usd).slice(1)}${p.free ? '+free' : ''}`;
 }
 
 /**
@@ -250,20 +260,27 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
         });
     });
 
-    function installForm(req, res, row, doc, { error = '', inputs = {} } = {}, status = 200) {
+    // The price of a run of DOC (the same as on its page), or null: off, Exchange unread, nothing it may use priced, or a
+    // retired version (it takes no new run, so its page shows no price either; blueprints.get gives DOC its own state).
+    // Fresh: a cached catalog past its ten minutes waits for the read replacing it, so the yes is checked against it.
+    const priceNow = async (doc) => (ctx.expertPrices && doc.state === 'published' ? ctx.expertPrices.perRun(doc, { fresh: true }).catch(() => null) : null);
+
+    async function installForm(req, res, row, doc, { error = '', inputs = {}, price } = {}, status = 200) {
         const asks = bp.asks(doc);
+        if (price === undefined) price = await priceNow(doc);
         const body = html`<header class="ex-head ex-head--small">${face(doc, 56)}<div class="ex-head-t"><h1>Install ${doc.name}</h1>
 <p class="ex-sum">It becomes your own agent. You can change its rules, pause it or remove it any time.</p>
 <p class="ex-meta">Version ${String(doc.version)}</p>
 ${Number(doc.version) < Number(row.latest) ? html`<p class="ex-note">Version ${String(row.latest)} is newer. This installs version ${String(doc.version)} and only what it may do below; version ${String(row.latest)} waits on your agent as an update until you say yes to it.</p>` : ''}</div></header>
 ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
-<form class="ex-form" method="post" action="/experts/${row.id}/install">${pinField(doc)}
+<form class="ex-form" method="post" action="/experts/${row.id}/install">${pinField(doc)}<input type="hidden" name="price" value="${priceKey(price)}">
 ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || i.id}${i.required ? '' : ' (optional)'}</span>
 <input name="input_${i.id}" value="${String(inputs[i.id] || '')}" autocomplete="off" spellcheck="false"${i.required ? raw(' required') : ''} maxlength="200"></label>`)}
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may do</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul>
+${price ? priceLine(doc, price) : ''}
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
-<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
+<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Install version ${String(doc.version)} and let it do only what is listed above${price ? ', at the price shown' : ''}</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
 <a class="ex-btn" href="${here(req, pinned(`/experts/${row.id}`, doc.version))}">Back</a></p>
 </form>`;
@@ -274,7 +291,7 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
         if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
         const got = await load(req.params.id, pinOf(req.query.version));
         if (!got || got.doc.state === 'draft') return notFound(req, res);
-        installForm(req, res, got.row, got.doc);
+        return installForm(req, res, got.row, got.doc);
     });
 
     // Try it (plan §AD.28 item 9): a chat with a trial of this Expert (its persona, nothing it may do granted, sample
@@ -328,17 +345,24 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
             const why = pin == null ? 'Read what it may do, then say yes.' : `Version ${pin} takes no new installs. This is version ${fresh.doc.version}: read what it may do, then say yes.`;
             return installForm(req, res, fresh.row, fresh.doc, { error: why, inputs }, 409);
         }
-        if (body.agreed !== 'all') return installForm(req, res, got.row, got.doc, { error: 'Say yes to what it may do first.', inputs }, 422);
+        // Read again right before the install: a yes is to the price its screen showed. A form from before prices were
+        // carried names none, and a price that moved or can no longer be read shows the screen again as it is now.
+        const price = await priceNow(got.doc);
+        if (body.agreed !== 'all') return installForm(req, res, got.row, got.doc, { error: 'Say yes to what it may do first.', inputs, price }, 422);
+        if (String(body.price || 'none') !== priceKey(price)) {
+            const why = price ? 'The price is not the one you said yes to. Read it, then say yes.' : 'The price could not be checked again just now. Say yes again to install without it.';
+            return installForm(req, res, got.row, got.doc, { error: why, inputs, price }, 409);
+        }
         try {
             const out = await blueprints.install(s, config, owner(req), got.row.id, { version: got.doc.version, inputs, agreed: bp.asks(got.doc).map((a) => a.key) });
             if (!out) return notFound(req, res);
             return res.redirect(303, `/me/agents/${out.agent.id}?installed=1`);
         } catch (e) {
-            if (e instanceof blueprints.BlueprintError) return installForm(req, res, got.row, got.doc, { error: e.message, inputs }, e.status >= 400 && e.status < 500 ? e.status : 422);
+            if (e instanceof blueprints.BlueprintError) return installForm(req, res, got.row, got.doc, { error: e.message, inputs, price }, e.status >= 400 && e.status < 500 ? e.status : 422);
             throw e;
         }
     });
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, runCommand };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, priceKey, runCommand };

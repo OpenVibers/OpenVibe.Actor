@@ -303,6 +303,9 @@ function load(env = process.env) {
         connectors: {
             key: String(env.ACTOR_CONNECTOR_KEY || ''),
             builtins: jsonList(env.ACTOR_CONNECTOR_SERVERS),
+            // A read-only look at an existing session of a connected A2A agent (plan 252,
+            // server/connections/session-view.js). Off unless ACTOR_HARNESS_SESSION_VIEW=1.
+            sessionView: bool(env.ACTOR_HARNESS_SESSION_VIEW),
         },
 
         // What one person may spend without paying (plan T17: "free tier from the bounded allowance"), and the

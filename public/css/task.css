@@ -34,6 +34,7 @@ span.ev:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 15%, trans
 .ev:hover, .ev:focus-visible, .ev.is-on { background: color-mix(in srgb, var(--accent, #3b82f6) 30%, transparent); color: var(--text-primary, #e6edf7); }
 /* The check is a step of How it went, under the plan (plan 62): the answer above leads on its own. */
 .checked-line { display: flex; align-items: center; gap: 8px; margin: .2rem 0 1rem; font-size: .9rem; color: var(--success-text, var(--success, #22c55e)); }
+.checked-line.is-unchecked { color: var(--text-muted, #94a3b8); }
 .checked-line svg { flex: none; width: 18px; height: 18px; padding: 2px; border-radius: 50%; box-sizing: border-box; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round;
   background: color-mix(in srgb, var(--success, #22c55e) 16%, transparent); }
 
@@ -242,7 +243,11 @@ span.ev:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 15%, trans
 .cmp-cost th, .cmp-cost td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border, #1f2d47); vertical-align: top; }
 .cmp-cost th { width: 34%; color: var(--text-muted, #7386a3); font-size: .82rem; }
 .cmp-foot { margin-top: 1rem; }
+.cmp-answer { max-height: 28rem; overflow-y: auto; overscroll-behavior: contain; }
 .cmp-answer .prose { font-size: .95rem; }
+.cmp-unfinished { display: grid; gap: .5rem; margin: 0 0 .8rem; }
+.cmp-unfinished p { margin: 0; overflow-wrap: anywhere; }
+.cmp-unfinished .sc-btn { justify-self: start; min-height: 44px; }
 
 @media (max-width: 640px) {
   .saved, .related-runs, .fork-card { padding: 12px 13px; }

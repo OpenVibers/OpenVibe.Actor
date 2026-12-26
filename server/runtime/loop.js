@@ -52,6 +52,9 @@ const skillTools = require('../skills/tools');
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
 const levels = require('../agents/levels');
+const { RECEIPT_CALL } = require('./models');
+// The note of the call that wrote a result's text (runtime/models.js noteReceipt), or null.
+const noteOf = (r) => (r && r[RECEIPT_CALL] && typeof r[RECEIPT_CALL] === 'object' ? r[RECEIPT_CALL] : null);
 const { stepRecorder, liveBoard, reportText } = require('./subagent');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
@@ -334,6 +337,7 @@ function bindStepEvidence(state, editsSeen) {
     linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
 }
 
+const { clean: journalClean } = require('../agent-ui/redact');
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -360,6 +364,40 @@ function summarize(args) {
     const v = a.query || a.need || a.goal || a.url || a.instruction || (a.tool ? `${a.tool} ${JSON.stringify(a.input || {})}` : a.robot ? `${a.robot}: ${[].concat(a.steps || []).join(', ')}`
         : a.machine ? `${a.machine}: ${Array.isArray(a.argv) ? a.argv.join(' ') : a.path || a.what || a.action || ''}` : JSON.stringify(a));
     return clip(v, 300);
+}
+
+/**
+ * What the task says when Actor raised a call's token limit (plan 258, models.js answerRoomFor): the model's reasoning
+ * used the whole allowance with no answer, so the call was made once more with more room, or could not be. The words
+ * say plainly when even the second call gave nothing. Null when the limit was not raised, or the task was stopped.
+ */
+function answerRoomNotice(room, { cancelled = false, failed = false } = {}) {
+    if (!room || typeof room !== 'object') return null;
+    // The limits the provider was really given (a reasoning model gets more to think in than Actor's own number);
+    // a room from before they were carried says Actor's own.
+    const asked = Math.max(0, Math.round(Number(room.sent != null ? room.sent : room.asked) || 0));
+    const raised = Math.max(0, Math.round(Number(room.sent_raised != null ? room.sent_raised : room.raised) || 0));
+    if (!asked || !raised) return null;
+    const n = (v) => v.toLocaleString('en-US');
+    const why = `The model spent all ${n(asked)} tokens it was given on thinking and wrote no answer.`;
+    // The second call failed (an error from the provider, its own timeout): the first call is paid all the same. A
+    // stopped task, or an admission that itself failed, says nothing.
+    if (failed) {
+        if (cancelled || !room.admitted) return null;
+        return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and that call failed. The first call counts in the task's cost.` };
+    }
+    if (!room.admitted) {
+        if (cancelled) return null;
+        return { step: 'answer_room', asked, raised, admitted: false, answered: false, is_error: true,
+            text: `${why} Actor did not ask again with ${n(raised)}: the task's budget has nothing left for it.` };
+    }
+    if (room.answered) {
+        return { step: 'answer_room', asked, raised, admitted: true, answered: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model answered.` };
+    }
+    return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+        text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model still gave no answer. Both calls count in the task's cost.` };
 }
 
 /** A model call's span: the model id, tier, family, ms, cost and tokens; a failure is a code, never a message. */
@@ -487,10 +525,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             const o = out || {};
-            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: o.secret ? '[redacted]' : clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy, ...(o.refused ? { refused_connector: o.refused } : {}) });
             if (o.isError) return { ok: false, error: clip(o.text, 400) };
             if (o.secret === true) return { ok: true, value: '[a secret: it is not handed to a script]' };
             let value = o.data != null ? o.data : o.text;
@@ -708,6 +746,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (known > metered) {
                 try { await ctx.meter(known - metered); metered = known; } catch (e) { if (log && log.warn) log.warn('[Actor] a failed call\'s cost was not metered:', (e && e.message) || e); }
             }
+            // A raised limit whose second call failed is said too (plan 258): the first call is paid, and the task's
+            // steps say why. A note that cannot be stored never hides the call's own error.
+            const failedNotice = answerRoomNotice(err && err.answer_room, { failed: true, cancelled: Boolean(state.signal && state.signal.aborted) });
+            if (failedNotice) {
+                try { await ctx.emit(failedNotice); } catch (e) { if (log && log.warn) log.warn('[Actor] the raised-limit note was not stored:', (e && e.message) || e); }
+            }
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
             throw err;
@@ -715,6 +759,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, result: r, step: state.calls + 1 });
         // What the admission already counted is not counted twice.
         await ctx.meter(metered ? Math.max(0, (Number(r.cost_usd) || 0) - metered) : r.cost_usd);
+        // A raised token limit is said on the task, with whether the second call answered (plan 258). Said after the
+        // calls are counted: a note that cannot be stored never loses what they cost.
+        const notice = answerRoomNotice(r && r.answer_room, { cancelled: Boolean(state.signal && state.signal.aborted) });
+        if (notice) await ctx.emit(notice);
         if (state.brain) { state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: true }); state.brain.tiers.add(state.tier); }
         state.model = r.model;
         state.family = r.family;
@@ -820,7 +868,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 if (!stoppedBy(err)) await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: true });
                 throw err;
             }
-            await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: Boolean(out && out.isError) || undefined });
+            await ctx.emit({ step: 'tool_result', tool: p.name, call_id: p.call.id, is_error: Boolean(out && out.isError) || undefined, ...(out && out.refused ? { refused_connector: out.refused } : {}) });
             return out;
         };
         const runCall = async (p) => {
@@ -842,7 +890,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     p.shown = true;
                     // What the child did, kept here whatever it throws: a stop during a fetch throws the signal's reason, a
                     // plain string that can carry nothing.
-                    const kept = { steps: null };
+                    const kept = { steps: null, refused: null };
                     let out;
                     try {
                         out = await runChild(state, ctx, p.args, childTrace, p.call.id, kept);
@@ -851,7 +899,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                         await spanCall(ctx.trace, { kind: 'delegate', name: 'delegate', tier: state.tier, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.delegate.failed'), step: state.calls, id });
                         // Stopped (or failed) half way (plan 126): its row is up, so its result and what it did so far are
                         // written before the run ends, and the conversation keeps them. Never its error's own words.
-                        await keepRecord(state, ctx, p, { is_error: true, ...(kept.steps ? { sub_steps: kept.steps } : {}),
+                        // A connector Actor refused it before it stopped (plan 380) still shows the calls left today.
+                        await keepRecord(state, ctx, p, { is_error: true, ...(kept.steps ? { sub_steps: kept.steps } : {}), ...(kept.refused && kept.refused.length ? { refused_connector: kept.refused } : {}),
                             text: stoppedBy(err) ? 'Sub-agent: stopped before it finished.' : 'Sub-agent: it did not finish.' });
                         throw err;
                     }
@@ -859,7 +908,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     // (an action that rejects, a stop during a read) can no longer drop the report of a sub-agent that finished.
                     // Its row is up, so the result is on its own call; the turn's record below does not write it again.
                     if (out && out.delegate) {
-                        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }), ...(out.refused ? { refused_connector: out.refused } : {}) });
                         p.recorded = true;
                     }
                     return out;
@@ -939,7 +988,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // Its steps ride as a structured list beside the text (private detail: the owner's page only), never inside it.
                 // The result names its call (call_id, private detail like the call's own): two sub-agents given the same
                 // goal each settle their own row, whatever order they finish in.
-                if (!p.recorded) await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }) });
+                if (!p.recorded) await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: p.name, call_id: p.call.id, text: out.error || clip(reportText(out), 600), is_error: out.error ? true : undefined, ...(out.error || !out.steps ? {} : { sub_steps: out.steps }), ...(out.refused ? { refused_connector: out.refused } : {}) });
                 if (out.error) errorResults += 1; else okResults += 1;
                 if (state.brain) {
                     state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
@@ -948,10 +997,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
             // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
             if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
@@ -982,7 +1031,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push({ role: 'user', content: `Stop working now (${why}). Answer from the evidence you already have, citing [E#] for every live fact; remove anything the evidence does not support. If the evidence cannot answer the task, say exactly what is missing.` });
             try {
                 const r = await callModel(state, ctx, { tools: null, forceNoTools: true, taskEnd: state.depth === 0 });
-                if (r && r.text && r.text.trim()) return r.text.trim();
+                if (r && r.text && r.text.trim()) { state.textCall = noteOf(r); return r.text.trim(); }
             } catch (err) {
                 if (state.signal && state.signal.aborted) throw err;
             }
@@ -1009,6 +1058,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             turns: state.calls,
             stopped: state.stopped || 'answer',
             readOutside: state.readOutside,
+            // The note of the call that wrote this text (plan 249), so a check that turns it down marks that call.
+            [RECEIPT_CALL]: state.textCall || null,
             // Plan 1.7: the run's own open work as it ended, and how often it was reminded.
             work: Array.isArray(state.work) && state.work.length ? { items: state.work, open: state.work.filter((it) => it.state === 'open').length, nudges: (state.workHeld && state.workHeld.nudges) || 0 } : null,
             brain: state.brain ? {
@@ -1086,10 +1137,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      */
     /** What the person says to a running task (the chat's composer while it works): queued, said at the next turn. */
     const steerOf = (state, ctx) => async (text) => {
-        const said = clip(String(text == null ? '' : text).trim(), 1000);
+        const raw = String(text == null ? '' : text).trim();
+        const said = clip(raw, 1000);
         if (!said) return { ok: false, reason: 'nothing was said' };
         (state.steers = state.steers || []).push(said);
-        await ctx.emit({ step: 'text', text: `You: ${clip(said, 300)}` });
+        const safe = clip(journalClean(raw), 1000);
+        await ctx.emit({ step: 'text', text: `You: ${clip(safe, 300)}`, trajectory: { role: 'steer', text: safe } });
         return { ok: true };
     };
 
@@ -1153,7 +1206,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const r = await callModel(state, ctx, { tools: state.tools, stepKind: 'work', taskEnd: state.depth === 0 && state.selfReflections >= reflections });
             if (!r) { await answered('the task reached its budget'); break; }
             state.messages.push(r.message);
-            if (r.text && r.text.trim()) { state.lastText = r.text.trim(); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
+            if (r.text && r.text.trim()) { state.lastText = r.text.trim(); state.textCall = noteOf(r); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
             if (!r.toolCalls || !r.toolCalls.length) {
                 // The person changed the steps while this answer was written: it answers the old plan. Not the end:
                 // the next turn hears the new steps first.
@@ -1189,7 +1242,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await saveCheckpoint(state, ctx);
                 break;
             }
-            if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
+            if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000), trajectory: { role: 'draft' } }); }
             const actOut = await act(state, ctx, r.toolCalls);
             // What this turn found belongs to the step in hand, before the plan moves on (plan 247). A turn asked under
             // steps the person has since replaced found it for those steps: none of the new steps claims it.
@@ -1276,6 +1329,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         let spent = 0;
         const did = stepRecorder({ clean: redactText });
+        // The connectors Actor refused the child a call of (plan 380): its steps ride only as words under the parent's
+        // `delegate` step, so that step carries the mark, and the person's turn still shows the calls left today.
+        const refused = [];
         const cctx = {
             ...ctx,
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
@@ -1284,7 +1340,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             level: childLevel,
             requestApproval: childApproval,
             // A child's steps are its parent's one `delegate` step on the page; its result lists each one in words (sub_steps).
-            emit: did.emit,
+            emit: async (e) => {
+                const id = e && e.refused_connector;
+                if (typeof id === 'string' && !refused.includes(id)) refused.push(id);
+                await did.emit(e);
+            },
         };
         const child = {
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
@@ -1309,7 +1369,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // What it did before it stopped, for the delegate's own record (plan 126). Kept beside the error, never on
             // it: a stop during a fetch throws the signal's reason, a plain string, and one error object can reach two
             // sub-agents.
-            if (kept) kept.steps = did.steps();
+            if (kept) { kept.steps = did.steps(); kept.refused = refused.slice(); }
             await close(stopped(err) ? 'cancelled' : 'failed', spent);
             throw err;
         }
@@ -1317,11 +1377,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
-            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, at: item.at });
+            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, error: item.error === true, at: item.at });
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
-        return { delegate: true, goal, answer, evidence: [...ids.values()], steps: did.steps(), calls: child.calls, spent, stopped: child.stopped || 'answer' };
+        return { delegate: true, goal, answer, evidence: [...ids.values()], steps: did.steps(), calls: child.calls, spent, stopped: child.stopped || 'answer', ...(refused.length ? { refused } : {}) };
     }
 
     /**
@@ -1352,7 +1412,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const next = make();
             if (!next) return null;
             try {
-                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state });
+                // The attempt that runs now (plan 18, AW-06): once a newer attempt of this task has started, this run's
+                // late write (its own step or a step edit) is refused, so it never replaces the step the newer attempt
+                // resumed from.
+                const by = state.seenBy && state.seenBy.task_id === state.taskId ? state.seenBy.attempt : null;
+                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state, attempt: by });
                 if (n != null) state.savedCheckpoint = { step: n, state: next.state };
                 return n;
             } catch (err) {
@@ -1579,18 +1643,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null, error: true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
-            await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: clean, is_error: true });
             note(name, false);
         };
 
@@ -1622,6 +1686,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             if (!args) {
+                // The call is journaled before its refusal, as on a regular turn, so the result never stands alone.
+                await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: {}, input: summarize({}) });
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
@@ -1632,7 +1698,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordRefused(name, args, id, 'that tool is not offered for this task');
                 continue;
             }
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
+            const journaledArgs = eventArgs(name, args);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: journaledArgs, input: summarize(journaledArgs) });
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
             if (choice === 'confirmed' || choice === 'refused') {
@@ -1644,7 +1711,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = redactText(done
                     ? `It finished before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}`
                     : `Actor refused it before it ran, so it did not happen.${was ? ` ${was}` : ''}`);
-                const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text, data: done ? { recorded_before_restart: true } : null });
+                // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
+                const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
                 if (done) noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'done', evidence: item.id, owner });
                 await ctx.emit({ step: 'tool_result', tool: name, call_id: id, outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
@@ -1884,6 +1952,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 };
                 control.pending = Array.isArray(control.pending) ? control.pending : [];
                 control.steer = steerOf(state, ctx);
+                // Words steered while the run was being prepared (engine.js) come after the wake it resumed with.
+                for (const text of (Array.isArray(control.steers) ? control.steers.splice(0) : [])) await control.steer(text);
                 control.plan = () => state.plan;
                 await drainEdits(control, state, ctx, applyAssumptions);
             }
@@ -1987,6 +2057,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             control.assume = async (text) => queueEdit(control.pending, text);
             control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
             control.steer = steerOf(state, ctx);
+            for (const text of (Array.isArray(control.steers) ? control.steers.splice(0) : [])) await control.steer(text);
         }
         try {
             // Understand first (stage V2-8): one cheap call, before any tool, that sets the deliverable, the risk and
@@ -2142,6 +2213,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function revise(prev, claims) {
         const state = prev.state;
         if (!state || !state.ctx) return prev;
+        checkTurnedDown(prev);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return prev;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
@@ -2162,9 +2234,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {
                     state.messages.push(final.message);
-                    if (final.text && final.text.trim()) state.lastText = final.text.trim();
+                    if (final.text && final.text.trim()) { state.lastText = final.text.trim(); state.textCall = noteOf(final); }
                 }
-            } else if (r.text && r.text.trim()) state.lastText = r.text.trim();
+            } else if (r.text && r.text.trim()) { state.lastText = r.text.trim(); state.textCall = noteOf(r); }
         }
         state.stopped = 'revised';
         state.answered = true;
@@ -2173,7 +2245,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return {
             ...prev, text: withoutMeta(state.lastText), sources: state.ledger.sourceUrls(), evidence: state.ledger.forResult(),
             citations: state.ledger.citations(state.lastText), artifacts: artifactsOf(state.ledger.items), stopped: 'revised',
+            [RECEIPT_CALL]: state.textCall || null,
         };
+    }
+
+    /**
+     * The call whose answer the check turned down says so on the task's receipt: the call that wrote the result's text
+     * (resultOf, revise), not the last call of the run, which may be a reflection or a forced answer that gave nothing.
+     */
+    function checkTurnedDown(result) {
+        const note = result && result[RECEIPT_CALL];
+        if (note && typeof note === 'object' && !note.failed) note.ended = 'failed_check';
     }
 
     /**
@@ -2184,6 +2266,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function escalate(prev, claims) {
         const state = prev && prev.state;
         if (!state || !state.ctx || !state.brain) return null;
+        checkTurnedDown(prev);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return null;
         if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
@@ -2194,14 +2277,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             triedTiers: state.brain.triedTiers, triedTools: state.brain.triedTools,
         });
         if (!esc || esc.kind !== 'model') return null;
+        // The step-up says why the call before it ended (plan 249): the check turned that model's answer down.
+        const wrote = prev[RECEIPT_CALL] && typeof prev[RECEIPT_CALL] === 'object' && prev[RECEIPT_CALL].model ? prev[RECEIPT_CALL].model : state.model;
+        const from = wrote ? ` from ${clip(wrote, 120)}` : '';
         state.tier = esc.tier;
         state.brain.triedTiers.push(esc.tier);
         await state.brain.escalations.span(ctx.trace, esc, { step: state.calls, name: state.model || 'escalation', date: () => new Date(now()).toISOString() });
-        await ctx.emit({ step: 'escalation', text: esc.text });
+        await ctx.emit({ step: 'escalation', text: `The check turned down the answer${from}. ${esc.text}` });
         return await revise(prev, claims);
     }
 
-    return { run, revise, escalate, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
+    return { run, revise, escalate, turnedDown: checkTurnedDown, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
 }
 
-module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure, eventArgs, answerRoomNotice };

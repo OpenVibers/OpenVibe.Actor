@@ -47,10 +47,26 @@ function gate(t, p, source, followup = false) {
     if (source.kind === 'feed') strength = 'inferred';
     return strength === 'inferred' && p.mode === 'off' ? null : { strength, basis };
 }
+// A lane without an explicit mode is in observe: lanes never inherit autonomy from a global switch by accident.
+const laneMode = (rule) => (rule && rule.mode === 'auto' ? 'auto' : 'observe');
+// Whether a stored mandate may start one more run now: not stopped or revoked, budget left, and an inferred mandate
+// still has every lane it matched enabled and in auto. Asked again right before each run starts, from fresh state.
+function standing(ticket, meta, p) {
+    const m = (ticket && ticket.mandate) || {}, info = meta || {};
+    if (info.stopped || info.revoked) return { ok: false, reason: 'The job was stopped, so nothing more was run.' };
+    const budget = Number(m.budget && m.budget.usd) || 0, spent = Number(info.spent_usd) || 0;
+    if (info.budget_stopped || (budget > 0 && spent >= budget - 1e-9)) return { ok: false, reason: `The job used its whole budget of $${budget.toFixed(2)}, so nothing more was run.` };
+    if (m.strength !== 'explicit') {
+        const rules = Array.isArray(m.matched_rules) ? m.matched_rules : [];
+        const live = (id) => p.rules.some(r => r.id === id && r.enabled && laneMode(r) === 'auto');
+        if (p.mode !== 'auto' || !rules.length || !rules.every(live)) return { ok: false, reason: 'A lane this job came from is no longer in auto, so nothing more was run.' };
+    }
+    return { ok: true, budget_usd: budget > 0 ? Math.round((budget - spent) * 1e6) / 1e6 : budget };
+}
 function revalidate(ticket, meta, original, p, sources) {
     const m = ticket.mandate, source = sources[original.source];
     if (!source || source.enabled === false || !source.scopes.includes(original.source_scope)) return false;
-    if (m.strength === 'inferred' && (p.mode !== 'auto' || m.matched_rules.some(id => !p.rules.some(r => r.id === id && r.enabled)))) return false;
+    if (!standing(ticket, meta, p).ok) return false;
     if (meta.basis === 'followup' && m.strength === 'explicit') return true;
     if (meta.basis === 'addressed' && !p.sources[original.source]?.allowed.includes(m.actor.id)) return false;
     const g = gate(original, p, source, meta.basis === 'followup');
@@ -69,6 +85,4 @@ function assessment(a, p, triggers) {
     if (accepted) assert(text(a.scope), 'Acceptance needs a scope');
     return { matched, accepted };
 }
-// A lane without an explicit mode is in observe: lanes never inherit autonomy from a global switch by accident.
-const laneMode = (rule) => (rule && rule.mode === 'auto' ? 'auto' : 'observe');
-module.exports = { policy, gate, revalidate, assessment, assert, text, laneMode };
+module.exports = { policy, gate, revalidate, standing, assessment, assert, text, laneMode };
