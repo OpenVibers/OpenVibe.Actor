@@ -143,7 +143,8 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             t.config.handoffNotes = true;
             state.asked = [];
             try {
-                const words = `Bill the client for June. ${'Line the invoice up. '.repeat(380)}`.slice(0, 7800);
+                // Filler without money or deletion words: those always ask before Codes (engine askBeforeCodesTask).
+                const words = `Bill the client for June. ${'Line the report up. '.repeat(400)}`.slice(0, 7800);
                 const row = await t.waitFor(await create(words));
                 assert.strictEqual(row.state, 'succeeded', row.error_detail);
                 const { note } = state.asked[0];
