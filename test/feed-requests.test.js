@@ -34,6 +34,13 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
     const codesCancels = [];
     const codesStops = [];
     const finish = new Map();
+    // A slow… task reads `running` before its run has reached the Codes stub below (on PostgreSQL by more round trips):
+    // reached(repo) settles once the stub holds it, so its finish(…) exists. Not reached in 15 s fails the check.
+    const arrivals = new Map();
+    const reached = (repo) => (finish.has(repo) ? Promise.resolve() : new Promise((ok, no) => {
+        const timer = setTimeout(() => no(new Error(`the run of ${repo} never reached Codes`)), 15_000);
+        arrivals.set(repo, () => { clearTimeout(timer); ok(); });
+    }));
     // The one agent loop: a model there would read the stranger's words and write codes_task's instruction itself.
     const loopCalls = [];
     const t = await boot({
@@ -58,6 +65,8 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
                     if (repoIn(task).startsWith('https://github.com/ada/slow')) {
                         await new Promise((ok, no) => {
                             finish.set(repoIn(task), ok);
+                            const arrived = arrivals.get(repoIn(task));
+                            if (arrived) { arrivals.delete(repoIn(task)); arrived(); }
                             const stop = () => no(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' }));
                             if (signal.aborted) return stop();
                             signal.addEventListener('abort', stop, { once: true });
@@ -265,6 +274,8 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.strictEqual(res.status, 303);
             const [{ task_id: id }] = await runsOf('obs_6');
             await t.waitFor(id, ['running']);
+            // The click lands while Codes still works on it: the run must be in the stub before finish(…) is called.
+            await reached('https://github.com/ada/slow-last');
             const real = t.ctx.engine.cancel;
             t.ctx.engine.cancel = async (tid, by) => { finish.get('https://github.com/ada/slow-last')(); await t.waitFor(tid); return real(tid, by); };
             let took;
