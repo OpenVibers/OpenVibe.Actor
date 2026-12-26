@@ -15,6 +15,12 @@
 .ps.is-active { color: var(--text-primary, #e6edf7); font-weight: 650; }
 .ps.is-active .ps-mark { border-color: var(--accent, #3b82f6); animation: ps-pulse 1.4s ease-out infinite; }   /* the step on now: a ring that pulses out, never a spinner */
 .state-succeeded .ps.is-active .ps-mark, .state-failed .ps.is-active .ps-mark, .state-cancelled .ps.is-active .ps-mark { animation: none; border-color: var(--accent, #3b82f6); }
+/* What each step found (plan 247): the same chips as the answer's, on their own line under the step. */
+.ps-ev { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: .8rem; font-weight: 400; color: var(--text-muted, #7386a3); }
+.ps-ev-k { margin-right: 2px; }
+.ps-ev .ev { min-width: 28px; height: 28px; margin: 0; font-size: .78rem; vertical-align: middle; }
+@media (pointer: coarse) { .ps-ev .ev { min-width: 44px; height: 44px; } }
+span.ev:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 15%, transparent); color: var(--accent-light, #60a5fa); }   /* a mark while it runs, not a link */
 .plan-assume { margin: .4rem 0 0 32px; font-size: .85rem; color: var(--text-muted, #7386a3); }
 .plan-assume[hidden] { display: none; }
 @keyframes ps-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #3b82f6) 50%, transparent); } to { box-shadow: 0 0 0 7px transparent; } }
@@ -28,6 +34,7 @@
 .ev:hover, .ev:focus-visible, .ev.is-on { background: color-mix(in srgb, var(--accent, #3b82f6) 30%, transparent); color: var(--text-primary, #e6edf7); }
 /* The check is a step of How it went, under the plan (plan 62): the answer above leads on its own. */
 .checked-line { display: flex; align-items: center; gap: 8px; margin: .2rem 0 1rem; font-size: .9rem; color: var(--success-text, var(--success, #22c55e)); }
+.checked-line.is-unchecked { color: var(--text-muted, #94a3b8); }
 .checked-line svg { flex: none; width: 18px; height: 18px; padding: 2px; border-radius: 50%; box-sizing: border-box; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round;
   background: color-mix(in srgb, var(--success, #22c55e) 16%, transparent); }
 
@@ -118,6 +125,8 @@
 .tr-ms, .tr-cost { text-align: right; }
 .tr-bad { color: var(--danger-text, var(--danger, #ef4444)); font-size: .75rem; font-weight: 800; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; }
 .tr.is-bad .tr-name { color: var(--danger-text, var(--danger, #ef4444)); }
+.tr-room { grid-column: 1 / -1; color: var(--text-secondary, #96a7c2); font-size: .75rem; overflow-wrap: anywhere; }
+.tr-room.is-empty { color: var(--warning-text, var(--warning, #f59e0b)); font-weight: 700; }
 .trace-more { margin: .5rem 0 0; font-size: .8rem; }
 .trace-tot { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: .55rem 0 0; font-size: .8rem; font-weight: 700; color: var(--text-secondary, #96a7c2); }
 
@@ -153,6 +162,11 @@
 .assume-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 54px; max-height: 30vh; padding: 8px 10px; resize: vertical; border-radius: 10px; border: 1px solid var(--border-light, #2c3d5c);
   background: var(--bg-secondary, #101828); color: var(--text-primary, #e6edf7); font: inherit; line-height: 1.45; overflow-wrap: anywhere; }
 .assume-form .sc-btn { justify-self: start; min-height: 38px; }
+/* Change the steps (plan 247): folded under the assumptions; the summary is a full touch target. */
+.steps-edit { margin: .4rem 0 0 32px; }
+.steps-edit > summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-size: .85rem; font-weight: 700; color: var(--accent); }
+.steps-edit .assume-form { margin-left: 0; }
+.steps-edit .assume-form .sc-btn { min-height: 44px; }
 .plan-ledger { margin: .7rem 0 0 32px; padding-top: .55rem; border-top: 1px solid var(--border, #1f2d47); font-size: .8rem; line-height: 1.5; color: var(--text-secondary, #96a7c2); overflow-wrap: anywhere; }
 .plan-ledger p { margin: 0; }
 .plan-ledger p + p { margin-top: .2rem; }
@@ -208,6 +222,8 @@
 .fork-again b { color: var(--warning-text, var(--warning, #f59e0b)); }
 .fork-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fork-actions .sc-btn { min-height: 42px; }
+.pickup-card .fork-change.is-off { cursor: not-allowed; color: var(--text-muted, #7386a3); background: transparent; }
+.pickup-card .fork-row select, .pickup-card .fork-actions .sc-btn { min-height: 44px; }
 
 .compare { max-width: 72rem; }
 .cmp-head h1 { margin: 0 0 .25rem; }
@@ -237,7 +253,7 @@
   .fork-row { padding-left: 0; }
   .fork-row select { width: 100%; }
   .cmp-grid { grid-template-columns: minmax(0, 1fr); }
-  .plan-ledger, .assume-form { margin-left: 0; }
+  .plan-ledger, .assume-form, .steps-edit { margin-left: 0; }
   .q-options .q-option { flex-basis: 100%; }
   .assume-form .sc-btn { width: 100%; }
   .plan-ledger b { display: block; }
@@ -276,3 +292,26 @@
 .rel-what b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .rel-cmp { min-height: 36px; }
 html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="off"] .rel-fold > summary::after { transition: none; }
+/* A retry after an action whose result is unsure waits for the person's check (plan AW-06); only this page draws it. */
+.retry-check { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.retry-check label { display: flex; gap: 10px; flex-basis: 100%; min-height: 44px; }
+
+/* The run header on a phone (plan 247): state, cost and Stop, one line that sticks under the site bar (or at the top
+   while the bar is tucked away). It is in the page's flow, so it covers nothing at rest; a plan step, its evidence or
+   anything else jumped to keeps a scroll margin of the header's height, so it lands below it. Wider screens use the
+   task head and the outcome card. */
+.run-bar { display: none; }
+@media (max-width: 760px) {
+  .task.has-run-bar { --run-top: var(--ovnav-real-h, 52px); --run-bar-h: 56px; }
+  html.ov-nav-hidden .task.has-run-bar { --run-top: 0px; }
+  .run-bar { position: sticky; top: var(--run-top); z-index: 9; display: flex; align-items: center; gap: 10px; box-sizing: border-box; height: var(--run-bar-h); min-width: 0;
+    margin: 0 0 1rem; padding: 6px 6px 6px 12px; border-radius: 14px; border: 1px solid var(--border, #1f2d47); background: var(--bg-card, #131c2e);
+    box-shadow: 0 8px 20px -14px color-mix(in srgb, var(--text-primary, #e6edf7) 30%, transparent); transition: top .32s cubic-bezier(.2, .7, .2, 1); }
+  .run-bar .pill { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-bar-cost { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .88rem; font-variant-numeric: tabular-nums; color: var(--text-secondary, #96a7c2); }
+  .run-bar-stop { flex: none; margin: 0; }
+  .run-bar-stop .sc-btn { min-width: 64px; min-height: 44px; }
+  .task.has-run-bar :is([id], .ps, .ev-item) { scroll-margin-top: calc(var(--run-bar-h) + 16px); }
+  /* Motion Off: the header jumps with the site bar instead of sliding after it. */
+  html[data-ov-motion="off"] .run-bar { transition: none; }
+}
