@@ -15,3 +15,11 @@
 .ovk-chip-btn { border: 1px solid var(--ov-line, #d7d9de); border-radius: 999px; padding: 3px 10px; font-size: 12px; background: transparent; color: inherit; }
 .ovk-chip--on .ovk-chip-btn { background: var(--ov-accent, #1a56db); border-color: transparent; color: #fff; }
 .cnx-builtin, .cnx-own { margin: 18px 0; }
+/* Plan 252: the read-only state of an outside agent's session. */
+.cnx-session { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin: 8px 0 0; }
+.cnx-session label { display: grid; gap: 4px; font-size: 13px; flex: 1 1 180px; min-width: 0; }
+.cnx-session input { min-height: var(--ovk-tap); padding: 8px; font-size: 15px; box-sizing: border-box; width: 100%; }
+.cnx-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 12px 0; }
+.cnx-facts dt { color: var(--ovk-muted); }
+.cnx-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) { .cnx-facts { grid-template-columns: minmax(0, 1fr); } .cnx-facts dd { margin-bottom: 6px; } }
