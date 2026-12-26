@@ -9,6 +9,7 @@
  */
 const assert = require('assert');
 const { waitsSchema } = require('openvibe-sdk/events');
+const { createDb } = require('openvibe-sdk/db');
 const { testDb } = require('./helpers/db');
 const { createStore } = require('../server/db');
 const { createWaits } = require('../server/waits');
@@ -52,14 +53,23 @@ const quiet = { warn() {}, log() {}, error() {} };
     };
 
     await ok('the table is the SDK\'s own schema, column for column and index for index', async () => {
-        await s.db.query(waitsSchema('probe_sdk_waits'));
-        const cols = (t) => s.db.many(`SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
-            WHERE table_name = $1 ORDER BY ordinal_position`, [t]);
-        assert.deepStrictEqual(await cols('actor_sdk_waits'), await cols('probe_sdk_waits'));
-        const idx = async (t) => (await s.db.many('SELECT indexdef FROM pg_indexes WHERE tablename = $1', [t]))
-            .map((r) => r.indexdef.split(t).join('T')).sort();
-        assert.deepStrictEqual(await idx('actor_sdk_waits'), await idx('probe_sdk_waits'));
-        await s.db.query('DROP TABLE probe_sdk_waits');
+        // Making the probe table is DDL, which only the schema owner may run: on PostgreSQL the app is a DML-only role
+        // (as in production) and the owner is on the direct connection. PGlite has one role. Every run on the shared
+        // database has its own actor_sdk_waits, so the catalogue is read for this run's schema only.
+        const owned = d.directUrl ? createDb({ url: d.directUrl, service: 'actor-test-owner', max: 1 }) : null;
+        const ddl = owned || s.db;
+        try {
+            await ddl.query(waitsSchema('probe_sdk_waits'));
+            const cols = (t) => ddl.many(`SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position`, [t]);
+            assert.deepStrictEqual(await cols('actor_sdk_waits'), await cols('probe_sdk_waits'));
+            const idx = async (t) => (await ddl.many('SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1', [t]))
+                .map((r) => r.indexdef.split(t).join('T')).sort();
+            assert.deepStrictEqual(await idx('actor_sdk_waits'), await idx('probe_sdk_waits'));
+        } finally {
+            await ddl.query('DROP TABLE IF EXISTS probe_sdk_waits');
+            if (owned) await owned.close();
+        }
     });
 
     await ok('off by default: a time wait is only Actor\'s, as before', async () => {
