@@ -567,7 +567,7 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         const lessons = await teach.sessionsOf(s, a.owner, a.id, 3);
         const skillChanges = suggestions.filter((p) => p.kind === 'skill' && p.updates_listing);
         // Its routines (plan 310): a failed read is said on the tab, never shown as "no routines".
-        const routineList = await routinesUi.load(s, a).catch(() => null);
+        const routineList = await routinesUi.load(s, a, routinesUi.pageOf(req.query.routines)).catch(() => null);
         // Its mail address (track HO6): what Mail gave it, whether it answers there, and the last ten letters it
         // answered with the thread each one stayed in.
         const mail = ctx.agentMail ? await ctx.agentMail.statusFor(a.owner, a).catch(() => ({ address: null, enabled: false, inboxId: null, available: false })) : { address: null, enabled: false, inboxId: null, available: false };
@@ -684,15 +684,15 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
     // A routine's version approved, or a stopped step repaired, from the Teach tab (plan 310): the person's own, with the
     // same rules as the API (teach/routines.js). Approve pressed twice is the one approval; a repair sent twice is the one
     // version it made. Back to the tab, or the reason it was not done.
-    const routineBack = (a) => `/me/agents/${a.id}?tab=teach#routines`;
-    const routineNot = (req, res, a, out) => page(req, res, 'Not done', html`<h1>Not done</h1><p role="alert">${out.error}</p><p><a href="${routineBack(a)}">Back to ${a.name}</a></p>`, out.status || 422);
+    const routineBack = (a, req) => routinesUi.pageUrl(a, routinesUi.pageOf((req.body || {}).page));
+    const routineNot = (req, res, a, out) => page(req, res, 'Not done', html`<h1>Not done</h1><p role="alert">${out.error}</p><p><a href="${routineBack(a, req)}">Back to ${a.name}</a></p>`, out.status || 422);
     const routineNumber = (v) => (/^[1-9][0-9]{0,6}$/.test(v) ? Number(v) : 0);
     r.post('/me/agents/:id/routines/:name/:version/approve', async (req, res) => {
         if (!write(req, res)) return;
         const a = await find(req, res); if (!a) return;
         const out = await routines.approve(s, { owner: a.owner, agentId: a.id, name: String(req.params.name), version: routineNumber(req.params.version) });
         if (out.error && out.status !== 409) return routineNot(req, res, a, out);
-        res.redirect(303, routineBack(a));
+        res.redirect(303, routineBack(a, req));
     });
     r.post('/me/agents/:id/routines/:name/:version/repair', async (req, res) => {
         if (!write(req, res)) return;
@@ -704,7 +704,7 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         if (want.error) return routineNot(req, res, a, want);
         const out = await routines.repair(s, { owner: a.owner, agentId: a.id, name, version, step: want.step, match: want.match });
         if (out.error) return routineNot(req, res, a, out);
-        res.redirect(303, routineBack(a));
+        res.redirect(303, routineBack(a, req));
     });
     r.post('/me/agents/:id/skills-improve', async (req, res) => {
         if (!write(req, res)) return;

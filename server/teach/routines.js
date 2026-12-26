@@ -30,6 +30,10 @@ const STEP_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const DOES = ['click', 'fill', 'press'];
 const KEYS = ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', 'Space'];
 const REPAIRABLE = ['not_found', 'ambiguous'];
+// The only fields a routine and a step may carry: a document is kept and exported whole, so a field Actor does not read
+// (a step's `value`, a typed password) is refused, never stored. A step's input names what to type, never the text.
+const ROUTINE_KEYS = ['name', 'version', 'origin', 'inputs', 'steps'];
+const STEP_KEYS = { click: ['id', 'do', 'match', 'expect', 'retries', 'confirm'], fill: ['id', 'do', 'match', 'input', 'expect', 'retries', 'confirm'], press: ['id', 'do', 'match', 'key', 'expect', 'retries', 'confirm'] };
 const HOLDS = ['confirm', 'uncertain', 'not_found', 'ambiguous', 'disabled', 'covered', 'outside_origin', 'left_origin', 'context', 'stopped', 'level', 'expired', 'lost'];
 
 /** The one text form of a value, keys sorted (the Link's canonical JSON): what a version's digest is taken over. */
@@ -58,6 +62,8 @@ function httpsOrigin(v) {
 /** A routine as the Link would check it (its origin against the task's own origins is the Link's). → error or null */
 function shapeError(r) {
     if (!r || typeof r !== 'object' || Array.isArray(r)) return 'routine is an object';
+    const extra = Object.keys(r).find((k) => !ROUTINE_KEYS.includes(k));
+    if (extra) return `routine has no field ${JSON.stringify(extra.slice(0, 40))}: only ${ROUTINE_KEYS.join(', ')}`;
     if (typeof r.name !== 'string' || !r.name.trim() || r.name.length > 80) return 'routine name is 1 to 80 characters';
     // A name is a segment of its own address (/routines/<name>/<version>): "." and ".." would be read as a path step
     // by every browser and client, so that routine could never be approved or repaired.
@@ -73,6 +79,8 @@ function shapeError(r) {
         if (!step || typeof step !== 'object' || typeof step.id !== 'string' || !STEP_ID.test(step.id) || seen.has(step.id)) return `${where}: id is a short name of its own`;
         seen.add(step.id);
         if (!DOES.includes(step.do)) return `${where}: do is click, fill or press`;
+        const odd = Object.keys(step).find((k) => !STEP_KEYS[step.do].includes(k));
+        if (odd) return `${where}: a ${step.do} step has no field ${JSON.stringify(odd.slice(0, 40))}${step.do === 'fill' ? ' (it names its input; the text typed is never kept)' : ''}`;
         if (step.do !== 'press' || 'match' in step) { const e = matchError(step.match); if (e) return `${where}: ${e}`; }
         if (step.do === 'fill' && !declared.includes(step.input)) return `${where}: fill types one of the routine's declared inputs`;
         if (step.do === 'press' && !KEYS.includes(step.key)) return `${where}: key is one the Link may press`;
@@ -98,14 +106,20 @@ const versionsOf = (s, owner, agentId, name) => s.db.many('SELECT * FROM actor_r
 // A number outside what a version can be (a URL's 3000000000) names no version: it is never handed to the integer column.
 const versionOf = (s, owner, agentId, name, version) => !isInt(version, 1, 1000000) ? null : s.db.maybe('SELECT * FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3 AND version = $4', [owner, agentId, name, version]);
 
+// A repair's identity: the version it repairs and the document it makes, whatever number it got. Two of the same repair
+// at once meet on it in the index (actor_routine_versions_repair), so the second can never become one more version.
+const unversioned = (r) => canonical({ ...r, version: 0 });
+const repairKeyOf = (routine) => crypto.createHash('sha256').update(unversioned(routine), 'utf8').digest('hex');
+
 // Kept only while the agent is still the owner's: an agent deleted after the request looked it up gets no version (and the
-// insert is not a foreign-key error). Null when the agent is gone or the number is taken.
+// insert is not a foreign-key error). Null when the agent is gone, the number is taken or the same repair is kept already:
+// the one statement checks both unique indexes, so no read before it can be outrun.
 async function insert(s, { owner, agentId, routine, repairOf = null, repairStep = null }) {
-    return s.db.maybe(`INSERT INTO actor_routine_versions (id, owner, agent_id, name, version, digest, routine, state, repair_of, repair_step, created_at)
-        SELECT $1,$2,$3,$4,$5,$6,$7::jsonb,'proposed',$8,$9,$10
+    return s.db.maybe(`INSERT INTO actor_routine_versions (id, owner, agent_id, name, version, digest, routine, state, repair_of, repair_step, repair_key, created_at)
+        SELECT $1,$2,$3,$4,$5,$6,$7::jsonb,'proposed',$8,$9,$10,$11
         WHERE EXISTS (SELECT 1 FROM actor_agents WHERE id = $3 AND owner = $2)
-        ON CONFLICT (owner, agent_id, name, version) DO NOTHING RETURNING *`,
-    [s.newId('rtv'), owner, agentId, routine.name, routine.version, digestOf(routine), JSON.stringify(routine), repairOf, repairStep, s.iso()]);
+        ON CONFLICT DO NOTHING RETURNING *`,
+    [s.newId('rtv'), owner, agentId, routine.name, routine.version, digestOf(routine), JSON.stringify(routine), repairOf, repairStep, repairOf == null ? null : repairKeyOf(routine), s.iso()]);
 }
 
 /** Keep a version, proposed. The same version again is the same row; another document under its number is refused. */
@@ -185,7 +199,6 @@ async function repair(s, { owner, agentId, name, version, step, match }) {
     next.steps = next.steps.map((x) => (x.id === step ? { ...x, match: JSON.parse(canonical(match)) } : x));
     // The same repair again (a retry after a timeout, a second click) is the version it already made, not one more: also
     // when a run's receipt cleared or moved the stop in the meantime (a late done), so it is looked for before the offer.
-    const unversioned = (r) => canonical({ ...r, version: 0 });
     const madeBefore = async () => (await versionsOf(s, owner, agentId, name)).find((v) => Number(v.repair_of) === Number(row.version)
         && v.repair_step === step && unversioned(v.routine) === unversioned(next));
     const change = (made) => ({ step, before: was.match, after: made.routine.steps.find((x) => x.id === step).match });
@@ -204,8 +217,8 @@ async function repair(s, { owner, agentId, name, version, step, match }) {
     if (shape) return fail(shape);
     const made = await insert(s, { owner, agentId, routine: next, repairOf: Number(row.version), repairStep: step });
     if (made) return { row: made, change: change(made), created: true };
-    // Another version took that number between the read and the insert: the same repair is that one, another is refused.
-    // Or the agent went meanwhile: then there is nothing to repair.
+    // The same repair kept beside this one after its look (two presses at once): that version, not one more. Another
+    // version that took the number is refused. Or the agent went meanwhile: then there is nothing to repair.
     const raced = await madeBefore();
     if (raced) return { row: raced, change: change(raced), created: false };
     if (!(await versionOf(s, owner, agentId, name, version))) return fail('No such routine version.', 404);
@@ -219,10 +232,13 @@ async function list(s, owner, agentId, name) {
     return { name, current: current ? Number(current.version) : null, repair: current ? offer(current, versions) : null, versions: versions.map(wire) };
 }
 
-/** The names of an agent's routines, the one kept to most lately first (the Teach tab shows up to ten). */
-async function names(s, owner, agentId, limit = 10) {
-    const rows = await s.db.many('SELECT name FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 GROUP BY name ORDER BY max(created_at) DESC, name LIMIT $3', [owner, agentId, limit]);
-    return rows.map((r) => r.name);
+/**
+ * The names of an agent's routines, the one kept to most lately first, a page at a time (the Teach tab shows ten a page).
+ * → { names, more }: more is true when a later page has some.
+ */
+async function names(s, owner, agentId, { limit = 10, offset = 0 } = {}) {
+    const rows = await s.db.many('SELECT name FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 GROUP BY name ORDER BY max(created_at) DESC, name LIMIT $3 OFFSET $4', [owner, agentId, limit + 1, offset]);
+    return { names: rows.slice(0, limit).map((r) => r.name), more: rows.length > limit };
 }
 
 module.exports = { record, approve, report, repair, list, names, offer, wire, canonical, digestOf, shapeError, matchError, REPAIRABLE };

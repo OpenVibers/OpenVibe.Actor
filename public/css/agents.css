@@ -324,3 +324,5 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 .pa-feed-runs { list-style: none; padding: 0; margin: .25rem 0 0; display: grid; gap: .25rem; }
 .pa-feed-runs > li { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; min-width: 0; overflow-wrap: anywhere; }
 .pa-feed-runs form { margin: 0; }
+.rt-pages { display: flex; flex-wrap: wrap; gap: .5rem .75rem; margin: .7rem 0 0; }
+.rt-pages .rt-btn { display: inline-flex; align-items: center; }

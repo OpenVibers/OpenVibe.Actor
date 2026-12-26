@@ -179,6 +179,55 @@ const LINK_DIGEST = '7899d50a46aee08f637b90e9c4c85df3433185aefbb36518bea73f8e48d
             assert.strictEqual((await post(base, { routine: { ...ROUTINE, name: '...' } })).status, 201, 'three dots are a plain segment');
         });
 
+        await check('a step or routine with a field Actor does not read (a typed value, a password) is refused, never stored', async () => {
+            const owner = `user:${kim.subject}`;
+            const name = 'Sign in';
+            const fill = { id: 'pw', do: 'fill', input: 'note', match: [['input[type=password]']] };
+            const save = ROUTINE.steps[1];
+            for (const [why, routine] of [
+                ['a fill step\'s value', { ...ROUTINE, name, steps: [{ ...fill, value: 'hunter2-secret' }, save] }],
+                ['a fill step\'s text', { ...ROUTINE, name, steps: [{ ...fill, text: 'hunter2-secret' }, save] }],
+                ['a click step\'s input', { ...ROUTINE, name, steps: [fill, { ...save, input: 'note' }] }],
+                ['a field on the routine', { ...ROUTINE, name, password: 'hunter2-secret' }],
+            ]) {
+                const r = await post(base, { routine });
+                assert.strictEqual(r.status, 422, `${why}: ${r.text}`);
+                assert.strictEqual(r.json().code, 'actor.routine.invalid');
+                assert.ok(!r.text.includes('hunter2'), `${why}: the refusal does not echo the value`);
+            }
+            assert.strictEqual(Number(await s.db.value('SELECT count(*) FROM actor_routine_versions WHERE owner = $1 AND name = $2', [owner, name])), 0, 'nothing kept');
+            const ok = await post(base, { routine: { ...ROUTINE, name, steps: [fill, save] } });
+            assert.strictEqual(ok.status, 201, 'the same routine with only the fields Actor reads is kept');
+            assert.ok(!JSON.stringify(await s.db.many('SELECT routine FROM actor_routine_versions WHERE owner = $1', [owner])).includes('hunter2'));
+        });
+
+        await check('two identical repairs at the same moment make one version, not two: the second meets the first in the insert', async () => {
+            const owner = `user:${kim.subject}`;
+            const name = 'Overlap';
+            const call = { owner, agentId: agent.id, name, version: 1, step: 'save', match: [['#overlap-save']] };
+            assert.strictEqual((await routines.record(s, { owner, agentId: agent.id, routine: { ...ROUTINE, name } })).created, true);
+            assert.strictEqual((await routines.approve(s, { owner, agentId: agent.id, name, version: 1 })).row.state, 'approved');
+            assert.notStrictEqual((await routines.report(s, { owner, agentId: agent.id, receipt: { routine: name, version: 1, state: 'held', hold: 'not_found', at: 'save' } })).repair, null);
+            // The first request has looked for the same repair and found none; the second runs whole before the first reads
+            // the newest number (which is now the second's version) and inserts.
+            let second = null;
+            const slow = { ...s, db: new Proxy(s.db, { get: (db, k) => (k === 'value' ? async (sql, args) => {
+                if (!second && /max\(version\)/.test(sql)) second = await routines.repair(s, call);
+                return db.value(sql, args);
+            } : (typeof db[k] === 'function' ? db[k].bind(db) : db[k])) }) };
+            const first = await routines.repair(slow, call);
+            assert.strictEqual(second.created, true, JSON.stringify(second));
+            assert.strictEqual(Number(second.row.version), 2);
+            assert.ok(!first.error, JSON.stringify(first));
+            assert.strictEqual(first.created, false, 'the first is the version the second made');
+            assert.strictEqual(Number(first.row.version), 2);
+            const kept = await s.db.many('SELECT version, repair_of FROM actor_routine_versions WHERE owner = $1 AND agent_id = $2 AND name = $3 ORDER BY version', [owner, agent.id, name]);
+            assert.deepStrictEqual(kept.map((x) => [Number(x.version), x.repair_of == null ? null : Number(x.repair_of)]), [[1, null], [2, 1]], 'no version 3');
+            // A different repair of the same stop is still its own next version.
+            const other = await routines.repair(s, { ...call, match: [['#overlap-other']] });
+            assert.deepStrictEqual([other.created, Number(other.row.version)], [true, 3]);
+        });
+
         await check('an agent or version deleted while a request waited is no such routine, never a server error or a stray row', async () => {
             const owner = `user:${kim.subject}`;
             const gone = (await personal.create(s, t.config, owner, { name: 'Gone', instructions: 'Soon deleted.', mode: 'balanced', budget_per_run_usd: 0.05, daily_runs_max: 20, schedule: 'off', status: 'active' })).row;

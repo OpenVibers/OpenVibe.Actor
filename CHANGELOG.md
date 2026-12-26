@@ -50,6 +50,18 @@
   refused (`409`, "look again") instead of making a version out of the replaced one's steps, and a late stop of a
   replaced version offers no repair. A routine named `.` or `..` is refused (its address would lose that segment, so it
   could never be approved). A routine whose versions went while the tab was read is left out, not a server error.
+- **Two identical repairs at once are one version:** a repair now carries its identity (`repair_key`, the sha256 of its
+  document without the version number) under a unique index. The insert checks it in the same statement that takes
+  the next number, so a second press that arrives while the first is being kept gets the first's version, not a v3.
+  Tests: `test/teach-routines.test.js`.
+- **A routine keeps only the fields Actor reads:** a step with any other field (a fill step's `value`, say) or a routine
+  with an extra field is refused (`422`) before it is stored, so a typed password never reaches the table, the API or
+  the account export. A fill step names its input; the text typed is never kept.
+- **Each version says its own site:** every version on the Teach tab shows its origin, and one that waits on a site other
+  than the version in use says so beside its Approve. The routine's line shows where the version in use runs.
+- **Ten routines a page:** the tab shows ten routines, latest first, with **Older routines** and **Newer routines**
+  links (`?routines=2`). No routine, and nothing waiting on one, drops off the tab. Approve and Repair go back to the
+  page they were pressed on. Test: `test/teach-routines-page.test.js`.
 
 ## Unreleased — approved routines keep every version, and a stopped step is repaired by the person (plan 310)
 

@@ -138,6 +138,45 @@ const routineOf = (name, version, save) => ({
             assert.ok(/v3 in use/.test(moved) && !/class="rt-repair"/.test(moved), 'and the tab offers no repair of v2 any more');
         });
 
+        await check('each version says its own site: one waiting on another site than the version in use says so beside its Approve', async () => {
+            const a = await make('Sites');
+            const on = (version, origin) => ({ ...routineOf('Two sites', version, [['button.save']]), origin });
+            assert.strictEqual((await api(a, '', { routine: on(1, 'https://notes.example') })).status, 201);
+            assert.strictEqual((await form(`${at(a, 'Two sites', 1)}/approve`)).status, 303);
+            assert.strictEqual((await api(a, '', { routine: on(2, 'https://other.example') })).status, 201);
+            const page = await tab(a);
+            assert.match(page, /Two sites<\/h3><p class="pa-note-meta">On https:\/\/notes\.example · v1 in use/, 'the routine says where the version in use runs');
+            const v2 = page.slice(page.indexOf('<span class="tc-ver">v2</span>'), page.indexOf('</li>', page.indexOf('Approve v2')));
+            assert.match(v2, /On <b class="rt-origin">https:\/\/other\.example<\/b>/);
+            assert.match(v2, /Another site than v1 in use, which runs on https:\/\/notes\.example\./);
+            assert.match(page, /Approve v2<\/button> <span class="pa-note-meta">to run on https:\/\/other\.example<\/span><\/form>/, 'its Approve says the site it approves');
+            const v1 = page.slice(page.indexOf('<span class="tc-ver">v1</span>'));
+            assert.match(v1, /^[^]*?On <b class="rt-origin">https:\/\/notes\.example<\/b>/);
+        });
+
+        await check('with more than ten routines the older ones are on the next page, with what waits on them, and Approve comes back there', async () => {
+            const a = await make('Many');
+            const names = Array.from({ length: 11 }, (_, i) => `Many ${String(i + 1).padStart(2, '0')}`);
+            for (const name of names) assert.strictEqual((await api(a, '', { routine: routineOf(name, 1, [['button.save']]) })).status, 201);
+            const shownOn = (html) => names.filter((n) => html.includes(`<h3 class="pa-sub">${n}</h3>`));
+            const one = await tab(a);
+            const two = (await t.get(`/me/agents/${a.id}?tab=teach&routines=2`, { as: kim })).text;
+            assert.strictEqual(shownOn(one).length, 10, 'ten on the first page');
+            assert.match(one, new RegExp(`href="/me/agents/${a.id}\\?tab=teach&amp;routines=2#routines">Older routines</a>`));
+            const later = shownOn(two);
+            assert.strictEqual(later.length, 1, 'the eleventh on the next');
+            assert.deepStrictEqual([...shownOn(one), ...later].sort(), names, 'every routine is on one page or the other');
+            assert.match(two, new RegExp(`href="/me/agents/${a.id}\\?tab=teach#routines">Newer routines</a>`));
+            assert.ok(!/Older routines/.test(two), 'no page after the last');
+            assert.match(two, /<input type="hidden" name="page" value="2"><button type="submit" class="pa-btn pa-primary rt-btn">Approve v1<\/button>/, 'its Approve is there');
+            const back = await form(`${at(a, later[0], 1)}/approve`, { page: '2' });
+            assert.strictEqual(back.status, 303, back.text);
+            assert.match(back.headers.get('location'), /\?tab=teach&routines=2#routines$/, 'back to the page it was pressed on');
+            assert.strictEqual((await versions(a, later[0]))[0].state, 'approved');
+            const past = (await t.get(`/me/agents/${a.id}?tab=teach&routines=9`, { as: kim })).text;
+            assert.match(past, /No routines on this page\./, 'a page past the last says so, the section stays');
+        });
+
         await check('a routine whose versions went between the two reads (its agent deleted meanwhile) is left out, not a 500', async () => {
             assert.strictEqual((await api(agent, '', { routine: routineOf('Gone soon', 1, [['button.save']]) })).status, 201);
             const names = routines.names;

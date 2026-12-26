@@ -17,9 +17,13 @@ CREATE TABLE IF NOT EXISTS actor_routine_versions (
     state text COLLATE "C" NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved')),
     repair_of integer,
     repair_step text COLLATE "C",
+    -- A repair's identity (sha256 of its document with the version left out): the same repair kept once, however many
+    -- presses arrive at the same moment. Null on a version the Link recorded.
+    repair_key text COLLATE "C" CHECK ((repair_of IS NULL) = (repair_key IS NULL)),
     last_hold jsonb,
     approved_at text COLLATE "C",
     worked_at text COLLATE "C",
     created_at text COLLATE "C" NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS actor_routine_versions_one ON actor_routine_versions (owner, agent_id, name, version);
+CREATE UNIQUE INDEX IF NOT EXISTS actor_routine_versions_repair ON actor_routine_versions (owner, agent_id, name, repair_of, repair_key) WHERE repair_key IS NOT NULL;
