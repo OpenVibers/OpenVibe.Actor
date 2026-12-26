@@ -411,6 +411,11 @@ const runArgs = (m, extra = {}) => ({
         assert.ok(said > 0, 'the next model turn hears it');
         assert.ok(last.slice(0, said).some((x) => x.role === 'tool'), 'after the tool round it arrived in, not inside it');
         assert.ok(m.events.some((e) => e.step === 'text' && e.text === 'You: only look at Hetzner'), 'the steps show it as the person\'s');
+        const emitted = m.events.find((e) => e.text === 'You: only look at Hetzner');
+        assert.deepStrictEqual(emitted.trajectory, { role: 'steer', text: 'only look at Hetzner' }, 'the actual control attests the human source');
+        const { buildTrajectory } = require('../server/agents/atif');
+        const traj = buildTrajectory({ id: 'tsk_runtime', task: 'Find a fixture.', result: { answer: out.text } }, m.events);
+        assert.ok(traj.steps.some((e) => e.source === 'user' && e.message === 'only look at Hetzner'));
         assert.deepStrictEqual(await control.steer('   '), { ok: false, reason: 'nothing was said' });
         await m.loop.close(out.state);
     });
