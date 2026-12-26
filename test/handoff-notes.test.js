@@ -609,6 +609,31 @@ function fakeCodes(start) {
             assert.deepStrictEqual(parse(a2.payload).handoff_note, handoff.frozen(frozen), 'the second request holds the same frozen note');
         });
 
+        await check('no-repo-floor-carries', async () => {
+            // No repository named: Codes would make a new private one, so only the always-ask floor asks (engine.js
+            // askBeforeCodesTask). When it does, the request still freezes the note, and approving carries exactly it.
+            // A person of their own: the free tier's daily task count stays the other checks'.
+            const bea = t.network.addUser('bea');
+            const beaOwner = `user:${bea.subject}`;
+            const task = 'Delete the stale GPU rentals from my list';
+            const before = asked.length;
+            const r = await t.get('/api/v1/tasks', { as: bea, json: { task }, headers: SAME });
+            assert.ok(r.status < 300, r.text);
+            const { row, result } = await story(r.json().id);
+            assert.strictEqual(row.state, 'succeeded', row.error_detail);
+            assert.ok(result.approval, 'words that delete ask first, with no repository named');
+            assert.strictEqual(asked.length, before, 'nothing reached Codes while it waits');
+            assert.match(result.answer, /in a new private repository\. Nothing has run: .*If you approve it, the earlier run's note goes with it as it is now: /);
+            const a = await approvals.get(t.ctx.s, beaOwner, result.approval.id);
+            assert.strictEqual(a.target, null);
+            const frozen = parse(a.payload).handoff_note;
+            assert.ok(frozen && frozen.text && frozen.receipt.state === 'offered');
+            const yes = await t.get(`/me/approvals/${a.id}`, { as: bea, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            assert.strictEqual(yes.status, 303, yes.text);
+            const next = await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1]);
+            assert.deepStrictEqual(parse(next.row.handoff_note), handoff.frozen(frozen), 'the approved task holds the frozen note');
+        });
+
         await check('private-inputs', async () => {
             // A run whose plan, next step and search repeat what the person's attached letter, an earlier turn, a mail
             // that ended a wait or a Day message said, with no private tool call in its ledger.

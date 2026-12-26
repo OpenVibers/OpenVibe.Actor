@@ -731,17 +731,23 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // decision reads, so approving starts exactly that note with the work and declining or expiry carries nothing.
         const askBeforeCodesTask = async (agentId, cls, carry = null) => {
             const repo = codesRepoIn(row.task);
-            if (!taskAgent || !repo) return null;
+            if (!taskAgent) return null;
+            const where = repo || 'a new private repository';
+            const summary = `Start a coding task on your machine in ${where}`;
+            // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
+            // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
+            // that delete or pay never reach their machine unasked, at any level, with or without a repository.
+            if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
             const frozen = carry && carry.receipt && carry.receipt.state === 'offered' ? { text: carry.text, receipt: carry.receipt } : null;
             const asked = await askForApproval({
-                kind: 'codes.task', summary: `Start a coding task on your machine in ${repo}`,
+                kind: 'codes.task', summary,
                 payload: { task: row.task }, ...(frozen ? { stored: { task: row.task, handoff_note: frozen } } : {}), act: 'edit', agent: agentId,
-                target: require('../agents/actions').repoTarget(repo),
+                target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });
             if (!asked.asked) return null;
             const carried = frozen ? ` If you approve it, the earlier run's note goes with it as it is now: ${handoffNotes.summary(frozen.receipt)}` : '';
             const result = {
-                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${repo}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.${carried}`,
+                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.${carried}`,
                 sources: [asked.url], agent: agentId, model: null, class: cls,
                 approval: { id: asked.ask.id, url: asked.url },
                 checked: { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' },

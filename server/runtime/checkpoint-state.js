@@ -148,6 +148,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         // An acting tool call that started but had not returned: a resume must ask the person, never run it again on
         // its own (stage V2-9 follow-up).
         acting: clone(Array.isArray(state.acting) ? state.acting : []),
+        // What that same turn refused (a tool not offered, withheld, down, a repeat): a resume answers it with the refusal.
+        actingRefused: clone(Array.isArray(state.actingRefused) ? state.actingRefused : []),
         // Which task and attempt ran each read and action (plan 18, AW-06).
         seen: clone(Array.isArray(state.seen) ? state.seen.slice(-MAX_SEEN) : []),
         stopped: state.stopped || null,
@@ -225,6 +227,7 @@ function restore(snap) {
         dayMessageIds: clone(snap.dayMessageIds || []),
         answered: snap.answered === true,
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
+        actingRefused: clone(Array.isArray(snap.actingRefused) ? snap.actingRefused : []),
         seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
         model: snap.model || null,
         family: snap.family || null,

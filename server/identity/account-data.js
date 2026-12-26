@@ -106,7 +106,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // An approved coding task's frozen hand-off note (plan 249, migration 0103): what of the earlier run went
+            // An approved coding task's frozen hand-off note (plan 249, migration 0104): what of the earlier run went
             // to their own computer, and its receipt. Redacted when made; the person's export shows what was sent.
             'handoff_note'],
     },
