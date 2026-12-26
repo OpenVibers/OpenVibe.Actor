@@ -34,6 +34,13 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
     const codesCancels = [];
     const codesStops = [];
     const finish = new Map();
+    // Settles once the Codes stand-in holds a slow repository's task (its finish is set): a task row reads running before
+    // its run reaches Codes, so a test that lets the work finish waits for this first.
+    const holding = new Map();
+    const codesHolds = (repo) => {
+        if (!holding.has(repo)) { let ok; holding.set(repo, Object.assign(new Promise((r) => { ok = r; }), { ok })); }
+        return holding.get(repo);
+    };
     // The one agent loop: a model there would read the stranger's words and write codes_task's instruction itself.
     const loopCalls = [];
     const t = await boot({
@@ -58,6 +65,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
                     if (repoIn(task).startsWith('https://github.com/ada/slow')) {
                         await new Promise((ok, no) => {
                             finish.set(repoIn(task), ok);
+                            codesHolds(repoIn(task)).ok();
                             const stop = () => no(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' }));
                             if (signal.aborted) return stop();
                             signal.addEventListener('abort', stop, { once: true });
@@ -265,6 +273,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.strictEqual(res.status, 303);
             const [{ task_id: id }] = await runsOf('obs_6');
             await t.waitFor(id, ['running']);
+            await codesHolds('https://github.com/ada/slow-last');
             const real = t.ctx.engine.cancel;
             t.ctx.engine.cancel = async (tid, by) => { finish.get('https://github.com/ada/slow-last')(); await t.waitFor(tid); return real(tid, by); };
             let took;
