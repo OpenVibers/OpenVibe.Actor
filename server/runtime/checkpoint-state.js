@@ -142,6 +142,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         // An acting tool call that started but had not returned: a resume must ask the person, never run it again on
         // its own (stage V2-9 follow-up).
         acting: clone(Array.isArray(state.acting) ? state.acting : []),
+        // What that same turn refused (a tool not offered, withheld, down, a repeat): a resume answers it with the refusal.
+        actingRefused: clone(Array.isArray(state.actingRefused) ? state.actingRefused : []),
         // Which task and attempt ran each read and action (plan 18, AW-06).
         seen: clone(Array.isArray(state.seen) ? state.seen.slice(-MAX_SEEN) : []),
         stopped: state.stopped || null,
@@ -153,6 +155,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         workHeld: clone(state.workHeld || null),
         context: clone(Array.isArray(state.context) ? state.context : []),
         plan: clone(state.plan || { assumptions: [], steps: [] }),
+        // The plan's steps keep their evidence ids (plan 247); `from` is the first ledger item a step may claim.
+        stepEvidence: { from: Math.max(0, Number(state.stepEvidenceFrom) || 0) },
         // A step edit the run acknowledged but has not said to the model yet (plan 247): a resume says it first.
         planNote: typeof state.planNote === 'string' && state.planNote ? state.planNote : null,
         // The plan's revision (each step edit) and the one the model has heard: a resumed run binds results the same way.
@@ -213,6 +217,7 @@ function restore(snap) {
         dayMessageIds: clone(snap.dayMessageIds || []),
         answered: snap.answered === true,
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
+        actingRefused: clone(Array.isArray(snap.actingRefused) ? snap.actingRefused : []),
         seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
         model: snap.model || null,
         family: snap.family || null,
@@ -220,6 +225,11 @@ function restore(snap) {
         calls: Number(snap.calls) || 0,
         ledger: createLedger(),
         plan: clone(snap.plan || { assumptions: [], steps: [] }),
+        // A checkpoint from before plan 247 has items no step kept: which step found them is not known, so none claims
+        // them on the resumed run (the loop's linkStepEvidence starts after them).
+        stepEvidenceFrom: snap.stepEvidence && typeof snap.stepEvidence === 'object'
+            ? Math.max(0, Number(snap.stepEvidence.from) || 0)
+            : (Array.isArray(snap.ledger) ? snap.ledger.length : 0),
         ...(typeof snap.planNote === 'string' && snap.planNote ? { planNote: snap.planNote } : {}),
         planEdits: Number(snap.planEdits) || 0,
         planHeard: Number(snap.planHeard) || 0,
@@ -277,6 +287,7 @@ function restore(snap) {
             artifacts: item && item.artifacts,
             refs: item && item.refs,
             secret: item && item.secret === true,
+            error: !!item && item.error === true,
             at: item && item.at,
         });
     }

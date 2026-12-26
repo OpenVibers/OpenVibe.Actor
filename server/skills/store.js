@@ -108,13 +108,22 @@ async function retire(s, id, at = null) {
     return s.db.maybe('UPDATE actor_skill_listings SET retired_at = $2, updated_at = $2 WHERE id = $1 RETURNING *', [id, at || s.iso()]);
 }
 
-/** The installs of one agent, newest first: what its page lists and what its prompt may name. */
-const installsOf = (s, owner, agentId) => s.db.many(`SELECT i.*, l.slug AS listing_slug, l.skill AS listing_skill, l.skill_text AS listing_skill_text, l.code AS listing_code,
+const INSTALL_WITH_LISTING = `SELECT i.*, l.slug AS listing_slug, l.skill AS listing_skill, l.skill_text AS listing_skill_text, l.code AS listing_code,
         l.skill->>'name' AS listing_name, l.skill->>'description' AS listing_description,
         l.scan_state AS listing_scan_state, l.scan AS listing_scan, l.retired_at AS listing_retired_at,
         l.curator_state AS listing_curator_state, l.publisher_kind AS listing_publisher_kind, l.visibility AS listing_visibility
     FROM actor_skill_installs i JOIN actor_skill_listings l ON l.id = i.listing_id
-    WHERE i.owner = $1 AND i.agent_id = $2 AND i.removed_at IS NULL ORDER BY i.installed_at DESC`, [owner, agentId]);
+    WHERE i.owner = $1 AND i.agent_id = $2 AND i.removed_at IS NULL`;
+
+/** The installs of one agent, newest first: what its page lists and what its prompt may name. */
+const installsOf = (s, owner, agentId) => s.db.many(`${INSTALL_WITH_LISTING} ORDER BY i.installed_at DESC`, [owner, agentId]);
+
+/**
+ * One live install of one agent with its listing as it is now: read again before code runs. Null once the skill was
+ * taken back or the agent itself was deleted (deleting an agent leaves its install rows behind).
+ */
+const installNow = (s, owner, agentId, listingId) => s.db.maybe(`${INSTALL_WITH_LISTING} AND i.listing_id = $3
+    AND EXISTS (SELECT 1 FROM actor_agents a WHERE a.id = i.agent_id AND a.owner = i.owner)`, [owner, agentId, listingId]);
 
 /** Every install of a person: their account export and their deletion. */
 const installsOfOwner = (s, owner) => s.db.many('SELECT * FROM actor_skill_installs WHERE owner = $1 ORDER BY installed_at DESC', [owner]);
@@ -157,4 +166,4 @@ async function touch(s, { owner, agentId, listingId, at = null }) {
     await s.db.query(`UPDATE actor_skill_listings SET curator = jsonb_set(curator, '{last_used_at}', to_jsonb($2::text), true), updated_at = $2 WHERE id = $1`, [listingId, now]);
 }
 
-module.exports = { LISTING_ID, INSTALL_ID, SLUG, wire, byId, bySlug, offered, owned, all, insert, insertPrivate, setScan, setCurator, retire, installsOf, installsOfOwner, installOf, install, remove, touch };
+module.exports = { LISTING_ID, INSTALL_ID, SLUG, wire, byId, bySlug, offered, owned, all, insert, insertPrivate, setScan, setCurator, retire, installsOf, installNow, installsOfOwner, installOf, install, remove, touch };

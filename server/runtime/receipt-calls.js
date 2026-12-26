@@ -11,7 +11,10 @@
 const MAX_RECEIPT_CALLS = 500;
 const MAX_FOLDED = 50;
 
-const same = (a, b) => a.rung === b.rung && (a.provider || null) === (b.provider || null) && (a.model || '') === (b.model || '');
+// A call that threw (models.js noteFailed, `failed: true`) folds only with failed calls: its total stays failed, so the
+// receipt's totals (engine.js receiptOf) count it no more folded than one by one.
+const same = (a, b) => a.rung === b.rung && (a.provider || null) === (b.provider || null) && (a.model || '') === (b.model || '') && !!a.failed === !!b.failed;
+const failedMark = (c) => (c && c.failed ? { failed: true } : {});
 
 /** How many calls the list stands for: a folded total counts its calls. It only grows, so it marks what was written. */
 function callCount(list) {
@@ -32,11 +35,11 @@ function noteCall(list, entry, { max = MAX_RECEIPT_CALLS, maxFolded = MAX_FOLDED
         const folded = list.slice(0, k);
         let into = folded.find((f) => same(f, c));
         if (!into && k >= maxFolded) {
-            const rest = { rung: c.rung, provider: null, model: '' };
+            const rest = { rung: c.rung, provider: null, model: '', ...failedMark(c) };
             into = folded.find((f) => same(f, rest));
             if (!into) { into = { ...rest, tokens: 0, usd: 0, ms: 0, calls: 0, folded: true }; list.splice(k, 0, into); }
         }
-        if (!into) { into = { rung: c.rung, provider: c.provider || null, model: c.model || '', tokens: 0, usd: 0, ms: 0, calls: 0, folded: true }; list.splice(k, 0, into); }
+        if (!into) { into = { rung: c.rung, provider: c.provider || null, model: c.model || '', ...failedMark(c), tokens: 0, usd: 0, ms: 0, calls: 0, folded: true }; list.splice(k, 0, into); }
         into.tokens += Number(c.tokens) || 0;
         into.usd += Number(c.usd) || 0;
         into.ms += Number(c.ms) || 0;

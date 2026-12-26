@@ -209,6 +209,37 @@ function capMessage(id, cap) {
     return `${name} has had all ${cap} calls of today. Ask the owner to raise the limit, or wait for tomorrow.`;
 }
 
+/**
+ * The connectors a run's events show Actor refused a call of, in order, each once. Only the registry's own refusal
+ * counts: Actor marks the step with `refused_connector` (kept beside the event, off the wire): a tool_result the
+ * registry refused, or a sub-agent's `delegate` step (a list: the child's own steps are not stored). The words alone
+ * are never read, so a tool or a connected server that answers an error in the same words is not taken for a refusal.
+ */
+function refusedIn(events) {
+    const out = [];
+    for (const e of events || []) {
+        if (!e || e.refused_connector == null) continue;
+        const ids = Array.isArray(e.refused_connector) ? e.refused_connector : [e.refused_connector];
+        for (const id of ids) if (isConnectorId(id) && !out.includes(id)) out.push(id);
+    }
+    return out;
+}
+
+/**
+ * The calls one person has left today of every connector with a daily limit, from load()'s state: the connectors the
+ * owner left on and capped, in the manifest's order. → [{ id, name, cap, calls, left }]
+ */
+function callsLeft(state) {
+    const out = [];
+    for (const c of manifest()) {
+        const row = state && state.connectors ? state.connectors[c.id] : null;
+        if (!row || row.offForEveryone || row.cap == null || row.cap < 1) continue;
+        const calls = Math.max(0, Number(row.calls) || 0);
+        out.push({ id: c.id, name: c.name, cap: row.cap, calls, left: Math.max(0, row.cap - calls) });
+    }
+    return out;
+}
+
 const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
 
 /**
@@ -390,6 +421,8 @@ module.exports = {
     get,
     offMessage,
     capMessage,
+    refusedIn,
+    callsLeft,
     load,
     unknown,
     ownerSwitch,

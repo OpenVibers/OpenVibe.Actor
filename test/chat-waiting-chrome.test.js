@@ -93,14 +93,14 @@ async function hit(locator, label, { scroll = true, height = 1 } = {}) {
             });
             const page = await context.newPage();
             await page.clock.install();
-            page.setDefaultTimeout(12000);
+            page.setDefaultTimeout(40000);   // a busy test machine takes more than 12 s for the first signed-in page (12-25: red on three of four runs)
             const errors = [];
             page.on('pageerror', (e) => errors.push(e.message));
             await setCount(2);
             const routeLabel = width + ' / ' + id + ' / ' + path;
             const mounted = !path.endsWith(retained);
             if (process.env.VERBOSE) process.stderr.write(routeLabel + '\n');
-            await page.goto(t.base + path, { waitUntil: 'commit', timeout: 12000 });
+            await page.goto(t.base + path, { waitUntil: 'commit', timeout: 40000 });
             if (mounted) await page.locator('.ac-messenger.ac-session').waitFor();
             await page.waitForFunction(({ id, bg }) => document.documentElement.dataset.theme === id
                 && getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim() === bg,

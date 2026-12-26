@@ -101,6 +101,15 @@ async function addRun(s, triggerId, taskId, state, at, costUsd = null, why = nul
         VALUES ($1,$2,$3,$4,$5,$6,$6) ON CONFLICT (task_id) DO UPDATE SET state = EXCLUDED.state, cost_usd = COALESCE(EXCLUDED.cost_usd, actor_trigger_runs.cost_usd), updated_at = EXCLUDED.updated_at`,
     [triggerId, taskId, state, costUsd, why, at]);
 }
+/**
+ * A run moves to its next state, and only forward: a run that ended (ok or failed) never moves again. One
+ * statement, so of two calls that bring the same end at once (the run's own end and a stop, on two pool
+ * connections) exactly one gets the row back, and only that one posts the answer and counts the run.
+ */
+const moveRun = (s, taskId, state, at, costUsd = null) => s.db.maybe(`UPDATE actor_trigger_runs
+        SET state = $2, cost_usd = COALESCE($3, cost_usd), updated_at = $4
+        WHERE task_id = $1 AND state <> $2 AND state NOT IN ('ok', 'failed')
+        RETURNING *`, [taskId, state, costUsd, at]);
 const runForTask = (s, taskId) => s.db.maybe('SELECT * FROM actor_trigger_runs WHERE task_id = $1', [taskId]);
 const runs = (s, triggerId, limit = 20) => s.db.many('SELECT * FROM actor_trigger_runs WHERE trigger_id = $1 ORDER BY created_at DESC LIMIT $2', [triggerId, limit]);
 const removeRuns = (s, triggerId) => s.db.query('DELETE FROM actor_trigger_runs WHERE trigger_id = $1', [triggerId]);
@@ -113,4 +122,4 @@ const remove = async (s, owner, id) => {
     await s.db.query('DELETE FROM actor_triggers WHERE id = $1 AND owner = $2', [id, owner]);
 };
 
-module.exports = { wire, get, byWatch, list, countActive, countMention, activeMentions, countForAgent, insert, update, bumpCounters, addRun, runForTask, runs, removeRuns, claimMention, linkMention, releaseMention, remove };
+module.exports = { wire, get, byWatch, list, countActive, countMention, activeMentions, countForAgent, insert, update, bumpCounters, addRun, moveRun, runForTask, runs, removeRuns, claimMention, linkMention, releaseMention, remove };

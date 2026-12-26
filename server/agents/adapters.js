@@ -17,8 +17,30 @@ const { chatClient, responsesAgent, ProviderError } = require('./providers');
 const { createOpenVibeTools } = require('./tools');
 const { createCodes } = require('./codes');
 const { routerOn } = require('./catalog');
+const { randomUUID } = require('node:crypto');
+const { stripSecrets } = require('../runtime/checkpoints');
+const { clean: journalClean } = require('../agent-ui/redact');
 
 const MAX_TURNS = 10;
+
+/** Args as they may be journaled: credentials stripped, typed/filled desk text never stored verbatim (mirrors runtime/loop eventArgs). */
+function journalArgs(name, args) {
+    const safe = stripSecrets(args);
+    if (safe && typeof safe === 'object' && !Array.isArray(safe)) {
+        if (name === 'computer_input' && safe.action === 'type') safe.text = '[redacted: typed on the desk]';
+        if (name === 'computer_browser' && safe.action === 'fill') safe.text = '[redacted: typed on the desk]';
+    }
+    return safe;
+}
+
+// The full journal may carry safe content, but a tool-marked secret never supplies even a display preview.
+function journalOutput(out) {
+    try {
+        const marked = JSON.parse(out);
+        if (marked?.secret === true || marked?.sensitive === true) return '[redacted]';
+    } catch { /* most outputs are plain text */ }
+    return journalClean(out);
+}
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -60,7 +82,7 @@ const summarize = (args) => {
  * What a hosted web search turned up, for its step's result: the query and the sources the answer cites, with the
  * titles the Responses output gives them (a search item itself carries the query only).
  */
-const searchFound = (query, sources, citations) => {
+const searchFound = (query, sources, citations, status) => {
     const found = [];
     const seen = new Set();
     for (const c of citations || []) {
@@ -74,10 +96,12 @@ const searchFound = (query, sources, citations) => {
         seen.add(url);
         found.push({ title: '', url });
     }
-    const head = query ? `Searched the web for "${query}".` : 'Searched the web.';
+    const head = status && status !== 'completed'
+        ? 'The hosted web call did not complete.'
+        : query ? `Searched the web for "${query}".` : 'Searched the web.';
     if (!found.length) return `${head} The answer cites no sources.`;
     const lines = found.slice(0, 8).map((s) => `- ${s.title ? `${s.title}: ` : ''}${s.url}`);
-    return `${head} The answer cites ${found.length} source${found.length === 1 ? '' : 's'}:\n${lines.join('\n')}`.slice(0, 1200);
+    return `${head} The answer cites ${found.length} source${found.length === 1 ? '' : 's'}:\n${lines.join('\n')}`;
 };
 
 function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = console, tools: toolsOverride, codes: codesOverride, agentCard = null, models = null }) {
@@ -118,16 +142,18 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
                 messages.push(r.message);
                 if (r.text && r.text.trim()) { last = r.text.trim(); }
                 if (!r.toolCalls.length) return { text: last, sources: [], model: r.model, offer: r.offer || null, evidence };
-                if (r.text && r.text.trim()) await emit({ step: 'text', text: r.text.trim().slice(0, 2000) });
+                if (r.text && r.text.trim()) await emit({ step: 'text', text: r.text.trim().slice(0, 2000), trajectory: { role: 'draft' } });
                 for (const call of r.toolCalls) {
                     const name = call.function && call.function.name;
                     let args = {};
                     try { args = JSON.parse((call.function && call.function.arguments) || '{}'); } catch { args = {}; }
-                    await emit({ step: 'tool_call', tool: name, input: summarize(args) });
+                    const journaled = journalArgs(name, args);
+                    await emit({ step: 'tool_call', tool: name, call_id: call.id, args: journaled, input: summarize(journaled) });
                     const out = await ovTools.call(name, args, { signal, requester, taskId, meter, budgetLeft, desks, emit, waitForPerson, requestApproval });
                     evidence.push({ tool: name, result: out.slice(0, 2000) });
                     const isError = /^\{"error"/.test(out);
-                    await emit({ step: 'tool_result', tool: name, text: out.slice(0, 600), is_error: isError });
+                    const full = journalOutput(out);
+                    await emit({ step: 'tool_result', tool: name, call_id: call.id, text: full.slice(0, 600), full_output: full, is_error: isError });
                     messages.push({ role: 'tool', tool_call_id: call.id, content: out });
                 }
             }
@@ -145,12 +171,19 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         const r = await openaiAgent({ instructions: AGENT_INSTRUCTIONS(), input: task, effort: mode === 'best' ? 'medium' : 'low', signal });
         await meter(r.cost_usd);
         // Each search is a step with both ends: without its result the shared step view shows it running forever.
-        for (const s of r.searches) {
+        for (const [index, s] of r.searches.entries()) {
             const tool = s.kind === 'search' ? 'web_search' : `web_${s.kind}`;
-            const query = String(s.query || '').slice(0, 300);
-            await emit({ step: 'tool_call', tool, input: query });
-            await emit({ step: 'tool_result', tool, text: searchFound(query, r.sources, r.citations) });
+            const query = journalClean(String(s.query || '')).slice(0, 300);
+            // Old journals with no ID stay unknown; new hosted calls and their own results share a stored ID.
+            const providerId = typeof s.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(s.id) ? s.id : randomUUID();
+            const callId = `hosted-web:${providerId}:${index}`;
+            const full = journalOutput(searchFound(query, r.sources, r.citations, s.status));
+            await emit({ step: 'tool_call', tool, call_id: callId, args: query ? { query } : {}, input: query });
+            await emit({ step: 'tool_result', tool, call_id: callId, text: full.slice(0, 1200), full_output: full,
+                ...(s.status && s.status !== 'completed' ? { is_error: true } : {}) });
         }
+        // An explicit refusal is the provider refusing the request (agents/attempt-end.js), never "no answer".
+        if (!r.text && r.refusal) throw new ProviderError(`OpenAI refused the request: ${r.refusal.replace(/\s+/g, ' ').slice(0, 300)}`, { code: 'actor.provider.refused' });
         if (!r.text) throw new ProviderError('the agent finished without an answer', { code: 'actor.agent.no_answer' });
         return { text: r.text, sources: r.sources, model: r.model };
     }
@@ -166,7 +199,14 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         const subject = typeof requester === 'string' && requester.startsWith('user:') ? requester.slice(5) : null;
         const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal, subject });
         await meter(r.cost_usd);
-        if (!String(r.text || '').trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
+        if (!String(r.text || '').trim()) {
+            // An explicit refusal, or a stop by the provider's content filter, is the provider refusing (agents/attempt-end.js),
+            // never "no answer": the same reading as the OpenAI agent's.
+            const refusal = r.message && typeof r.message.refusal === 'string' ? r.message.refusal.replace(/\s+/g, ' ').trim() : '';
+            if (refusal) throw new ProviderError(`the open model refused the request: ${refusal.slice(0, 300)}`, { code: 'actor.provider.refused' });
+            if (r.finish === 'content_filter') throw new ProviderError('the open model\'s provider stopped the answer with its content filter', { code: 'actor.provider.refused' });
+            throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
+        }
         return { text: String(r.text).trim(), sources: [], model: r.model, offer: r.offer || null };
     }
 
@@ -189,4 +229,4 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
     return { run, checkers, tools: ovTools, stop: { codes: typeof codes.stop === 'function' ? codes.stop : null } };
 }
 
-module.exports = { createAdapters, MAX_TURNS };
+module.exports = { createAdapters, MAX_TURNS, journalArgs };

@@ -8,7 +8,7 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote? }) → { text, sources, model, handoff }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
@@ -28,6 +28,8 @@
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
+ * `handoffNote` is what an earlier run of the same task leaves for Codes (today: its approvals still waiting for the
+ * person, agents/open-approvals.js): it follows the task in the prompt only, whole or not at all (promptWith).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -61,6 +63,21 @@ function repoIn(text) {
     const m = REPO.exec(String(text || ''));
     if (!m) return null;
     return m[0].replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
+}
+
+const PROMPT_MAX = 8000;
+
+/**
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then a hand-off note. The
+ * note is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long
+ * for both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds
+ * at most ten ids and links, so not one this server writes) is left out. The repository is read from the task alone,
+ * never from the note, so a link in the note never picks the repository.
+ */
+function promptWith(task, note) {
+    const add = typeof note === 'string' ? note : '';
+    if (!add || add.length + 2 >= PROMPT_MAX) return String(task).slice(0, PROMPT_MAX);
+    return `${String(task).slice(0, PROMPT_MAX - 2 - add.length)}\n\n${add}`;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -199,7 +216,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -224,10 +241,12 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
         // A Stop given while the repository was being made: still nothing reached Codes.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
+        // A stored call id on the call and its result, so the journal (and the ATIF export) pairs them.
+        const startCallId = `codes.task.start:${taskId || 'task'}`;
+        await emit({ step: 'tool_call', tool: 'codes.task.start', call_id: startCallId, args: { repo }, input: repo });
         // A Stop given while that step was being written: nothing has been sent, and nothing may be.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        const startBody = { repo, prompt: promptWith(task, handoffNote), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
         // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
@@ -270,7 +289,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (started.unsent) throw new ProviderError('Actor could not sign in to OpenVibe.Codes, so nothing was sent to your machine. Try again in a minute.', { code: 'actor.agent.failed' });
         if (!took(started)) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         let t = started.data.task;
-        await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        await emit({ step: 'tool_result', tool: 'codes.task.start', call_id: startCallId, text: `${LABEL[t.state] || t.state}: ${t.url}` });
         // The same key answered the task Codes already had: nothing new started, Actor follows that one.
         if (started.data.created === false) await emit({ step: 'text', text: 'Following the same coding task on your machine: nothing new was started.' });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
@@ -337,7 +356,21 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (config.codesSessionBridge === true) {
             const page = await sessionPage(t.id, subject, signal).catch(() => null);
             const lines = sessionEventsOf(page, t.id);
-            for (const line of lines) await emit({ step: 'tool_result', tool: `codes.session.${line.kind}`, text: JSON.stringify(line.body).slice(0, 3000) });
+            for (const line of lines) {
+                // A session tool call and its result share the Codes body id: it becomes the stored call id, so the
+                // journal pairs them. Lines that are not a call's result (narration, the end) are not results at all.
+                const id = typeof line.body.id === 'string' && line.body.id && line.body.id.length <= 200 ? line.body.id : null;
+                const shown = JSON.stringify(line.body).slice(0, 3000);
+                if (line.kind === 'tool') {
+                    const args = line.body.input && typeof line.body.input === 'object' && !Array.isArray(line.body.input) ? line.body.input : {};
+                    await emit({ step: 'tool_call', tool: `codes.session.${line.kind}`, ...(id ? { call_id: id } : {}), args, input: shown });
+                } else if (line.kind === 'tool_result') {
+                    await emit({ step: 'tool_result', tool: `codes.session.${line.kind}`, ...(id ? { call_id: id } : {}), text: shown, ...(line.body.ok === false ? { is_error: true } : {}) });
+                } else {
+                    // A status line, not an answer (a text step would stand in for the answer).
+                    await emit({ step: 'plan', text: typeof line.body.text === 'string' && line.body.text.trim() ? line.body.text.trim().slice(0, 3000) : shown });
+                }
+            }
             const done = [...lines].reverse().find(line => line.kind === 'done' && line.body.ok === true);
             if (done && typeof done.body.text === 'string' && done.body.text.trim()) text += `\n\nCodes session result: ${done.body.text.trim().slice(0, 4000)}`;
         }
@@ -348,4 +381,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { REPO, createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };

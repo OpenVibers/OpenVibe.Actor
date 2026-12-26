@@ -12,17 +12,32 @@
  * Codes task each, whose progress the page shows. The owner may take any running one over: it stops, with its job on
  * their machine, and they carry on themselves.
  *
- *   list(s, owner, { limit })                      → [{ id, agent_id, agent_name, at, link, text, task_id, suggested, runs }]
- *   approve(ctx, owner, observeId, { repos })      → { tasks, task } | { error, status }
- *   takeOver(ctx, owner, observeId, taskId)        → { ok } | { error, status }
- *   follow(s, owner, fromTaskId, toTaskId)         → the request's run that was task `fromTaskId` is now `toTaskId`
+ * An observe record's id is numbered per agent (engine.js recordObserve: observe_1, observe_2, …), so a request is
+ * named by its agent and its id together, and actor_feed_approvals is keyed by owner, agent and record (migration
+ * 0103). The agent's aggregate is the truth and keeps its newest records; its SQL mirror keeps the older ones, but
+ * drops a record whose id another agent's record already took (actor_fabric_observe's key is the id alone), so both
+ * are read.
+ *
+ * A held request has a review window (the fabric's `review_until` per Trigger, epoch ms, and never more than
+ * FEED_REVIEW_RETENTION_MS after it was held). The fabric's tick sweeps a lapsed request away, but until it runs the
+ * words and the link are still there; a request past its window is read as removed here too, so it is neither listed
+ * nor approved.
+ *
+ *   list(s, owner, { limit, from, agent, id })              → [{ id, agent_id, agent_name, at, link, text, task_id, suggested, runs }]
+ *   approve(ctx, owner, agentId, observeId, { repos })      → { tasks, task } | { error, status }
+ *   takeOver(ctx, owner, agentId, observeId, taskId)        → { ok } | { error, status }
+ *   follow(s, owner, fromTaskId, toTaskId)                  → the request's run that was task `fromTaskId` is now `toTaskId`
+ *
+ * The list puts the requests still waiting first (newest first), then the approved ones; `from` pages through them.
  *
  * A run's progress is what is true on the owner's machine, not only what Actor's own task says: a task Actor ended
  * while Codes still works (an unfinished hand-off), or ended by asking its owner first (a pending approval), is not done.
  */
+const crypto = require('crypto');
 const { createTask } = require('../tasks/create');
 const { REPO } = require('../agents/codes');
 const handoffs = require('../tasks/handoff');
+const { FEED_REVIEW_RETENTION_MS } = require('./engine');
 
 const MAX_REPOS = 3;
 const WHOLE_REPO = new RegExp(`^${REPO.source}$`);
@@ -32,6 +47,11 @@ const OPEN = new Set(['queued', 'running', 'verifying', 'needs_you']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 const VIA = 'feed';
 const clean = (url) => url.replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
+// The SQL rows read beside the aggregates: held requests live 14 days at most, so this bounds a page, not a person.
+const SQL_ROWS = 2000;
+const REVIEW_DAYS = FEED_REVIEW_RETENTION_MS / 86_400_000;
+// An agent id and an observe record id: letters, digits and underscores (agt_…, observe_12).
+const NAME = /^[A-Za-z0-9_]{1,120}$/;
 
 /** The repositories the request's words mention, to fill the approval in: only suggestions, which the owner checks. */
 function reposIn(text) {
@@ -51,39 +71,90 @@ function parseRepos(input) {
 const HTTPS = /^https:\/\/[^\s<>"]+$/;
 const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v) || {};
+const isFeed = (record) => record && record.review && record.review.source === 'feed' && !record.review.removed;
+const iso = (v) => (v instanceof Date ? v.toISOString() : String(v || ''));
 
-/** The held Feed requests of one owner, newest first; each with its post link and its words. */
-async function list(s, owner, { limit = 50, id = null } = {}) {
-    const rows = await s.db.many(`SELECT o.id, o.agent_id, o.record, o.created_at, a.name AS agent_name, f.task_id, f.tasks
-        FROM actor_fabric_observe o JOIN actor_agents a ON a.id = o.agent_id AND a.owner = o.owner
-        LEFT JOIN actor_feed_approvals f ON f.owner = o.owner AND f.observe_id = o.id
-        WHERE o.owner = $1 AND o.record->'review'->>'source' = 'feed' AND ($2::text IS NULL OR o.id = $2)
-        ORDER BY o.created_at DESC, o.seq DESC LIMIT $3`, [owner, id, Math.max(1, Math.min(200, Number(limit) || 50))]);
-    if (!rows.length) return [];
-    const agents = [...new Set(rows.map((r) => r.agent_id))];
-    const states = new Map((await s.db.many('SELECT agent_id, state FROM actor_work_fabric WHERE owner = $1 AND agent_id = ANY($2::text[])', [owner, agents]))
-        .map((r) => [r.agent_id, parse(r.state)]));
+/** When a held request's review window ends: the earliest of its Triggers' windows and the window after it was held. */
+function reviewEnds(record, until) {
+    const ends = (Array.isArray(record.trigger_ids) ? record.trigger_ids : [])
+        .map((t) => (Object.hasOwn(until, t) ? Number(until[t]) : NaN)).filter(Number.isFinite);
+    const held = Date.parse(record.at);
+    // A record with no time of its own has no window to keep it, so it has already lapsed.
+    ends.push(Number.isFinite(held) ? held + FEED_REVIEW_RETENTION_MS : -Infinity);
+    return Math.min(...ends);
+}
+
+/** The repositories a claim named (an approve that was cut off before its tasks were written down). */
+const claimedRepos = (tasks) => (Array.isArray(tasks) ? tasks : []).map((x) => x && x.repo).filter((r) => typeof r === 'string' && WHOLE_REPO.test(r));
+
+/** The held Feed requests of one owner, the waiting ones first, newest first; each with its post link and its words. */
+async function list(s, owner, { limit = 50, from = 0, agent = null, id = null } = {}) {
+    const max = Math.max(1, Math.min(200, Number(limit) || 50));
+    const skip = Math.max(0, Math.min(100_000, Math.floor(Number(from)) || 0));
+    const now = typeof s.now === 'function' ? s.now() : Date.now();
+    const aggregates = await s.db.many(`SELECT f.agent_id, f.state, a.name AS agent_name FROM actor_work_fabric f
+        JOIN actor_agents a ON a.id = f.agent_id AND a.owner = f.owner
+        WHERE f.owner = $1 AND ($2::text IS NULL OR f.agent_id = $2)`, [owner, agent]);
+    if (!aggregates.length) return [];
+    const agents = new Map(aggregates.map((r) => [r.agent_id, { name: r.agent_name, state: parse(r.state) }]));
+    // One entry per agent and record id; the aggregate's copy wins over the mirror's.
+    const found = new Map();
+    const key = (agentId, recordId) => `${agentId}\u0000${recordId}`;
+    const mirrored = await s.db.many(`SELECT agent_id, record, created_at FROM actor_fabric_observe
+        WHERE owner = $1 AND record->'review'->>'source' = 'feed' AND NOT jsonb_exists(record->'review', 'removed')
+        AND ($2::text IS NULL OR agent_id = $2) AND ($3::text IS NULL OR id = $3)
+        ORDER BY created_at DESC, seq DESC LIMIT ${SQL_ROWS}`, [owner, agent, id]);
+    for (const r of mirrored) {
+        const record = parse(r.record);
+        if (agents.has(r.agent_id) && record.id != null) found.set(key(r.agent_id, String(record.id)), { agent_id: r.agent_id, record: { at: iso(r.created_at), ...record } });
+    }
+    for (const [agentId, { state }] of agents) {
+        for (const record of Array.isArray(state.observe) ? state.observe : []) {
+            if (record && record.id != null && (id == null || String(record.id) === id)) found.set(key(agentId, String(record.id)), { agent_id: agentId, record });
+        }
+    }
     const out = [];
-    for (const r of rows) {
-        const record = parse(r.record), review = record.review || {};
-        if (review.removed) continue;
+    for (const { agent_id: agentId, record } of found.values()) {
+        if (!isFeed(record)) continue;
+        const review = record.review;
         const link = (Array.isArray(review.links) ? review.links : []).find((l) => typeof l === 'string' && HTTPS.test(l));
-        const triggers = (states.get(r.agent_id) || {}).triggers || {};
-        const words = (record.trigger_ids || []).map((t) => Object.hasOwn(triggers, t) ? triggers[t].text : null).filter((t) => typeof t === 'string' && t.trim());
+        const { triggers = {}, review_until: until = {} } = agents.get(agentId).state;
+        // Past its review window: removed, even before the fabric's tick has swept it.
+        if (!(now < reviewEnds(record, until || {}))) continue;
+        const words = (Array.isArray(record.trigger_ids) ? record.trigger_ids : []).map((t) => (Object.hasOwn(triggers || {}, t) ? triggers[t].text : null)).filter((t) => typeof t === 'string' && t.trim());
         // No link or no words left: the request was removed, and only its audit row stays.
         if (!link || !words.length) continue;
         const text = words.join('\n\n').slice(0, 8000);
-        const runs = Array.isArray(parse(r.tasks)) ? parse(r.tasks) : (r.task_id ? [{ repo: null, task_id: r.task_id }] : []);
-        out.push({ id: r.id, agent_id: r.agent_id, agent_name: r.agent_name, at: r.created_at, link, text, task_id: r.task_id || null, suggested: reposIn(text), runs });
+        out.push({ id: String(record.id), agent_id: agentId, agent_name: agents.get(agentId).name, at: record.at, seq: Number(record.seq) || 0, link, text, task_id: null, suggested: reposIn(text), runs: [] });
     }
+    // Which were approved is read for every held request before any is cut: a page of newer approved ones never
+    // hides an older request that still waits.
+    if (out.length) {
+        const approved = new Map((await s.db.many(`SELECT agent_id, observe_id, task_id, tasks FROM actor_feed_approvals
+            WHERE owner = $1 AND agent_id = ANY($2::text[]) AND observe_id = ANY($3::text[])`,
+        [owner, [...new Set(out.map((r) => r.agent_id))], [...new Set(out.map((r) => r.id))]])).map((r) => [key(r.agent_id, r.observe_id), r]));
+        for (const f of out) {
+            const row = approved.get(key(f.agent_id, f.id));
+            if (!row) continue;
+            const tasks = parse(row.tasks);
+            f.task_id = row.task_id || null;
+            // A claim with no task written down yet (an approve cut off, or one still starting): it still waits, and the
+            // next approve finishes it with the repositories it named.
+            if (!f.task_id) { const named = claimedRepos(tasks); if (named.length) f.suggested = named; continue; }
+            f.runs = Array.isArray(tasks) ? tasks : [{ repo: null, task_id: row.task_id }];
+        }
+    }
+    const newest = (a, b) => (String(b.at || '') > String(a.at || '') ? 1 : String(b.at || '') < String(a.at || '') ? -1 : b.seq - a.seq);
+    out.sort((a, b) => (a.task_id ? 1 : 0) - (b.task_id ? 1 : 0) || newest(a, b));
+    const shown = out.slice(skip, skip + max).map(({ seq, ...r }) => r);
     // Each started task's progress: its state now, read from the owner's own tasks only, and what its result says
     // about the work (a hand-off still on the machine, an approval still pending).
-    const ids = out.flatMap((f) => f.runs.map((x) => x.task_id)).filter(Boolean);
+    const ids = shown.flatMap((f) => f.runs.map((x) => x.task_id)).filter(Boolean);
     const taskRows = new Map(ids.length ? (await s.db.many('SELECT id, state, result, error_code FROM tasks WHERE requester = $1 AND id = ANY($2::text[])', [owner, ids])).map((t) => [t.id, t]) : []);
-    const askIds = [...new Set([...taskRows.values()].map((t) => (parse(t.result).approval || {}).id).filter((id) => APPROVAL.test(String(id))))];
+    const askIds = [...new Set([...taskRows.values()].map((t) => (parse(t.result).approval || {}).id).filter((a) => APPROVAL.test(String(a))))];
     const asked = new Map(askIds.length ? (await s.db.many('SELECT id, state FROM actor_approvals WHERE owner = $1 AND id = ANY($2::text[])', [owner, askIds])).map((a) => [a.id, a.state]) : []);
-    for (const f of out) f.runs = f.runs.map((x) => ({ repo: x.repo || null, task_id: x.task_id, taken_over_at: x.taken_over_at || null, ...progressOf(taskRows.get(x.task_id), asked) }));
-    return out;
+    for (const f of shown) f.runs = f.runs.map((x) => ({ repo: x.repo || null, task_id: x.task_id, taken_over_at: x.taken_over_at || null, ...progressOf(taskRows.get(x.task_id), asked) }));
+    return shown;
 }
 
 /**
@@ -121,20 +192,37 @@ function workOf(request, repo) {
     return `Repository: ${repo}\n\n${request.text}\n\n(A request from the Feed post ${request.link.replace(/^https:\/\//, '')}, which I read and approved.)`;
 }
 
-async function approve(ctx, owner, observeId, { repos: input = '' } = {}) {
+/**
+ * One task's idempotency key: the request (its agent and record) and the repository. However often the approve is sent
+ * or retried, each repository of a request starts one task (tasks/create.js replayTask). The key allows only
+ * [A-Za-z0-9._:-], so the repository's address is hashed.
+ */
+const approvalKey = (agentId, observeId, repo) => `feed-approve:${crypto.createHash('sha256').update(`${agentId}\n${observeId}\n${repo}`).digest('hex').slice(0, 48)}`;
+
+async function approve(ctx, owner, agentId, observeId, { repos: input = '' } = {}) {
     const { s, config, engine, webhooks } = ctx;
-    const [request] = await list(s, owner, { id: String(observeId || '').slice(0, 120), limit: 1 });
+    const agent = String(agentId || ''), id = String(observeId || '');
+    const [request] = NAME.test(agent) && NAME.test(id) ? await list(s, owner, { agent, id, limit: 1 }) : [];
     if (!request) return { error: 'No such Feed request of yours, or it was removed.', status: 404 };
     if (request.task_id) return { error: 'You already approved this request.', status: 409, task_id: request.task_id };
     const named = parseRepos(input);
     if (named.error) return { error: named.error, status: 422 };
-    // The claim comes first, so two clicks start one set of tasks.
-    const claimed = await s.db.maybe(`INSERT INTO actor_feed_approvals (owner, observe_id, agent_id, approved_at) VALUES ($1, $2, $3, $4)
-        ON CONFLICT (owner, observe_id) DO NOTHING RETURNING observe_id`, [owner, request.id, request.agent_id, s.iso()]);
-    if (!claimed) return { error: 'You already approved this request.', status: 409 };
+    // The claim comes first, so two clicks start one set of tasks, and it keeps the repositories it named. A claim with
+    // no task written down is an approve that was cut off after its tasks began (a deploy, a dropped connection) or one
+    // still starting them: this approve finishes it with the claim's repositories, and each task's key returns the task
+    // that already started instead of a second one on the machine.
+    let repos = named.repos;
+    const claimed = await s.db.maybe(`INSERT INTO actor_feed_approvals (owner, agent_id, observe_id, approved_at, tasks) VALUES ($1, $2, $3, $4, $5::jsonb)
+        ON CONFLICT (owner, agent_id, observe_id) DO NOTHING RETURNING observe_id`, [owner, request.agent_id, request.id, s.iso(), JSON.stringify(repos.map((repo) => ({ repo })))]);
+    if (!claimed) {
+        const prior = await s.db.maybe('SELECT task_id, tasks FROM actor_feed_approvals WHERE owner = $1 AND agent_id = $2 AND observe_id = $3', [owner, request.agent_id, request.id]);
+        if (!prior || prior.task_id) return { error: 'You already approved this request.', status: 409, task_id: prior ? prior.task_id : null };
+        const was = claimedRepos(parse(prior.tasks));
+        if (was.length) repos = was;
+    }
     const started = [];
     let failure = null;
-    for (const repo of named.repos) {
+    for (const repo of repos) {
         let out;
         try {
             // The owner just approved these exact words, so the task does not ask again (as approvals.js does for a
@@ -143,7 +231,7 @@ async function approve(ctx, owner, observeId, { repos: input = '' } = {}) {
             // straight to the Codes adapter, which takes the owner's repository (the first line); the unified loop
             // (engine.js unifiedCode, on in production) would let a model call codes_task with an instruction whose
             // first address is the one the stranger named. It also keeps the words out of the person's own text.
-            out = await createTask({ s, config, engine, webhooks, principal: { requester: owner, via: VIA, project: null }, body: { task: workOf(request, repo), agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+            out = await createTask({ s, config, engine, webhooks, principal: { requester: owner, via: VIA, project: null }, body: { task: workOf(request, repo), agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: approvalKey(request.agent_id, request.id, repo) }, ownMachine: true });
         } catch (err) {
             out = { detail: 'The task could not start.', status: 500, err };
         }
@@ -151,20 +239,21 @@ async function approve(ctx, owner, observeId, { repos: input = '' } = {}) {
         started.push({ repo, task: out.task });
     }
     if (!started.length) {
-        await s.db.query('DELETE FROM actor_feed_approvals WHERE owner = $1 AND observe_id = $2 AND task_id IS NULL', [owner, request.id]);
+        await s.db.query('DELETE FROM actor_feed_approvals WHERE owner = $1 AND agent_id = $2 AND observe_id = $3 AND task_id IS NULL', [owner, request.agent_id, request.id]);
         if (failure.err) throw failure.err;
         return { error: failure.detail || 'The task could not start.', status: failure.status || 422 };
     }
     const tasks = started.map((x) => ({ repo: x.repo, task_id: x.task.id }));
-    await s.db.query('UPDATE actor_feed_approvals SET task_id = $3, tasks = $4::jsonb WHERE owner = $1 AND observe_id = $2', [owner, request.id, tasks[0].task_id, JSON.stringify(tasks)]);
+    await s.db.query('UPDATE actor_feed_approvals SET task_id = $4, tasks = $5::jsonb WHERE owner = $1 AND agent_id = $2 AND observe_id = $3', [owner, request.agent_id, request.id, tasks[0].task_id, JSON.stringify(tasks)]);
     // A later repository that could not start is said, not hidden: the others already run.
-    const partial = failure ? `Started ${started.length} of ${named.repos.length}: ${failure.detail || 'the next task could not start.'}` : null;
+    const partial = failure ? `Started ${started.length} of ${repos.length}: ${failure.detail || 'the next task could not start.'}` : null;
     return { tasks: started.map((x) => x.task), task: started[0].task, partial };
 }
 
 /** One request's run, read again from the owner's own rows: { request, run }. */
-const runOf = async (s, owner, observeId, taskId) => {
-    const [request] = await list(s, owner, { id: String(observeId || '').slice(0, 120), limit: 1 });
+const runOf = async (s, owner, agentId, observeId, taskId) => {
+    const agent = String(agentId || ''), id = String(observeId || '');
+    const [request] = NAME.test(agent) && NAME.test(id) ? await list(s, owner, { agent, id, limit: 1 }) : [];
     return { request, run: request && request.runs.find((x) => x.task_id === String(taskId || '')) };
 };
 
@@ -181,9 +270,9 @@ function notStopped(state, url) {
  * to end, and for Codes to answer the task cancelled (engine.js stopLink, codes.js cancelTask), before it says "You took
  * it over". A Codes task that had already ended was not stopped, so it was not taken over either.
  */
-async function takeOver(ctx, owner, observeId, taskId) {
+async function takeOver(ctx, owner, agentId, observeId, taskId) {
     const { s, engine } = ctx;
-    const { request, run } = await runOf(s, owner, observeId, taskId);
+    const { request, run } = await runOf(s, owner, agentId, observeId, taskId);
     if (!run) return { error: 'No such task of this request.', status: 404 };
     if (run.taken_over_at) return { ok: true };
     if (!run.open) return { error: run.state === 'approval' ? 'This task has not started: it waits for your approval.' : 'This task has already stopped.', status: 409 };
@@ -192,7 +281,7 @@ async function takeOver(ctx, owner, observeId, taskId) {
         await engine.cancel(run.task_id, owner);
         // The runner ends after Codes has answered its cancel: only then is it known whether the machine stopped.
         if (typeof engine.settled === 'function') await engine.settled(run.task_id);
-        now = (await runOf(s, owner, observeId, taskId)).run;
+        now = (await runOf(s, owner, agentId, observeId, taskId)).run;
         if (!now) return { error: 'No such task of this request.', status: 404 };
         // A task that ended between the page's reading and this click (it succeeded or failed) was not taken over: its
         // result stands, and the page must not send the owner to redo it. One still running here could not be stopped.
@@ -208,7 +297,7 @@ async function takeOver(ctx, owner, observeId, taskId) {
             // A Stop Codes never confirmed: asked again through the task (engine.js repeatStop, as the owner), which
             // keeps what Codes now answers, so the task's own page says it too.
             await engine.cancel(run.task_id, owner);
-            const again = (await runOf(s, owner, observeId, taskId)).run;
+            const again = (await runOf(s, owner, agentId, observeId, taskId)).run;
             state = again ? again.codes_state : null;
         } else {
             const stop = ctx.adapters && ctx.adapters.stop && ctx.adapters.stop.codes;
@@ -221,9 +310,9 @@ async function takeOver(ctx, owner, observeId, taskId) {
     // before and written after would put back the other's copy without its mark). A row from before migration 0102
     // has only task_id.
     await s.db.query(`UPDATE actor_feed_approvals SET tasks = (
-            SELECT jsonb_agg(CASE WHEN e->>'task_id' = $3 AND NOT (e ? 'taken_over_at') THEN e || jsonb_build_object('taken_over_at', $4::text) ELSE e END ORDER BY n)
+            SELECT jsonb_agg(CASE WHEN e->>'task_id' = $4 AND NOT (e ? 'taken_over_at') THEN e || jsonb_build_object('taken_over_at', $5::text) ELSE e END ORDER BY n)
             FROM jsonb_array_elements(COALESCE(tasks, jsonb_build_array(jsonb_build_object('repo', NULL, 'task_id', task_id)))) WITH ORDINALITY AS x(e, n))
-        WHERE owner = $1 AND observe_id = $2`, [owner, request.id, run.task_id, s.iso()]);
+        WHERE owner = $1 AND agent_id = $2 AND observe_id = $3`, [owner, request.agent_id, request.id, run.task_id, s.iso()]);
     return { ok: true };
 }
 
@@ -239,4 +328,4 @@ async function follow(s, owner, fromTaskId, toTaskId) {
         WHERE owner = $1 AND (task_id = $2 OR (tasks IS NOT NULL AND tasks @> jsonb_build_array(jsonb_build_object('task_id', $2::text))))`, [owner, fromTaskId, toTaskId]);
 }
 
-module.exports = { list, approve, takeOver, follow, progressOf, VIA, workOf, reposIn, parseRepos, MAX_REPOS };
+module.exports = { list, approve, takeOver, follow, progressOf, VIA, workOf, reposIn, parseRepos, MAX_REPOS, REVIEW_DAYS };
