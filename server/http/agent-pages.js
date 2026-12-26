@@ -20,6 +20,7 @@ const kinds = require('../agents/kinds');
 const spend = require('../agents/spend');
 const skills = require('../skills');
 const skillDraftCard = require('./skill-draft-card');
+const expertReceipt = require('./expert-receipt');
 const teachUi = require('./teach-ui');
 const routinesUi = require('./routines-ui');
 const routines = require('../teach/routines');
@@ -575,6 +576,8 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         const channels = await channelSection.load({ s, agent: a, agentMail: ctx.agentMail });
         const mailBinding = channels.accounts.find(row => row.kind === 'mail' && row.account_id === mail.inboxId);
         const mailInbox = { address: mail.address, enabled: mail.enabled, boundTo: mailBinding?.agent_id || null };
+        // The Expert it was installed from (plan 158): the version and what the person said yes to, from the install record.
+        const fromExpert = await expertReceipt.load(s, a.owner, a.id);
                 // 12-12 (the owner's phone: "page way too long, hide in tabs"): one part at a time, under the shared kit tabs.
         // ?tab= opens one on the server (no script needed); agents.js switches at once and follows a #section link
         // (a form's redirect, a glance tile) to the tab that holds it.
@@ -583,6 +586,7 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         page(req, res, a.name, html`<p class="crumbs"><a href="/me/agents">Your agents</a></p>
 <header class="pa-head ac-sheet-head">${ui.face(contact, 64)}<div><h1>${a.name}</h1><p class="ac-sheet-uses">${ui.usesLine(contact)}</p>
 <p class="pa-lede">${ui.levelChip(contact.level)} <span class="pill ${a.status === 'paused' ? 'pill-failed' : 'pill-succeeded'}">${a.status === 'paused' ? 'Paused' : 'Active'}</span> ${when(a)}${a.next_run_at && a.status !== 'paused' && a.schedule !== 'off' ? html` · next ${time(a.next_run_at)}` : ''}</p></div></header>
+${req.query.installed === '1' ? expertReceipt.notice(fromExpert) : ''}
 ${a.last_skip_reason ? html`<p class="notice" role="status">The last scheduled run was skipped: ${a.last_skip_reason}</p>` : ''}
 <form method="post" action="/me/agents/${a.id}/run" class="pa-runbar"><label class="pa-runbar-in"><span class="sr-only">Anything this run should also consider (optional)</span><textarea name="input" maxlength="8000" rows="1" placeholder="Anything to add? (optional)"></textarea></label><button type="submit" class="pa-btn pa-primary pa-run-btn">${raw(kit.icon('play'))}<span>Run now</span></button></form>
 <ul class="pa-glance" aria-label="At a glance">
@@ -610,7 +614,7 @@ ${routinesUi.section(a, routineList)}
 ${installed.some((k) => k.own) ? teachUi.improveSwitch(a) : ''}
 ${installed.length ? html`<ul class="pa-notes">${installed.map((k) => teachUi.skillItem(a, k, skillChanges))}</ul>` : raw(kit.empty({ icon: 'grid', title: 'No skills yet', text: 'Teach it a task above, or add a how-to from the skills registry.', action: { href: '#teach', label: 'Teach it a task', icon: 'grid' } }))}
 <p class="pa-hint"><a href="/skills">The skills registry</a></p></section></div>
-<div class="pa-tabpanel" id="pa-tab-trust" role="tabpanel" data-pa-tab="trust"${tabHidden('trust')}><section class="pa-panel" id="level" aria-labelledby="ac-level-h"><h2 id="ac-level-h">How much it may do on its own</h2>${ui.levelPicker(contact)}</section>
+<div class="pa-tabpanel" id="pa-tab-trust" role="tabpanel" data-pa-tab="trust"${tabHidden('trust')}>${expertReceipt.panel(fromExpert, time)}<section class="pa-panel" id="level" aria-labelledby="ac-level-h"><h2 id="ac-level-h">How much it may do on its own</h2>${ui.levelPicker(contact)}</section>
 <div class="pa-grid">
 <section class="pa-panel" id="always" aria-labelledby="pa-always-h"><h2 id="pa-always-h">What it may always do</h2>
 <p class="pa-hint">Each "always allow" you gave: one kind of step on one target. Revoke one and it asks again. Money, passwords, deletions and new recipients always ask.</p>

@@ -1689,6 +1689,7 @@ ${a.refused ? html`<details class="refused"><summary>See the answer that didn't 
         if (e.step === 'answer') return html`<li class="tl-item tl-answer"><span class="tl-k">You said</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'resume') return html`<li class="tl-item tl-resume"><span class="tl-k">Resumed</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'fork') return html`<li class="tl-item tl-fork"><span class="tl-k">Forked</span><span class="tl-v">${e.text}</span></li>`;
+        if (e.step === 'answer_room') return html`<li class="tl-item tl-say${e.answered ? '' : ' tl-err'}"><span class="tl-k">${e.answered ? 'More room' : 'No answer'}</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'escalation') return html`<li class="tl-item tl-esc"><span class="tl-k">Escalated</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'challenge') return html`<li class="tl-item tl-challenge"><span class="tl-k">Challenged</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'tool_call') return html`<li class="tl-item tl-tool"><span class="tl-k">Used</span><span class="tl-v"><code>${e.tool}</code> ${e.input || ''}</span></li>`;
