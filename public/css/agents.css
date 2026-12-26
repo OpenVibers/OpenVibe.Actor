@@ -299,3 +299,7 @@ html[data-ov-motion="off"] .tc-way:active { transform: none; }
 /* min-width too: a short agent name ("Al") is a link as well, and a narrow one is a miss on a phone. */
 .pa-feed .pa-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; color: var(--accent-light, #60a5fa); text-decoration: underline; text-underline-offset: .18em; }
 .pa-feed .pa-btn { min-height: 44px; min-width: 44px; }
+/* A Feed request's started tasks: one row per repository, its progress, See the task and Take over (plan new 124). */
+.pa-feed-runs { list-style: none; padding: 0; margin: .25rem 0 0; display: grid; gap: .25rem; }
+.pa-feed-runs > li { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; min-width: 0; overflow-wrap: anywhere; }
+.pa-feed-runs form { margin: 0; }
