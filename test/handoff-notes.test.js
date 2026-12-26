@@ -19,9 +19,11 @@
  *                        Action Center, the Dock and a conversation's card show the task alone, so they cannot); a
  *                        yes there is still the asking conversation's next turn
  *   page-yes-chosen-level  a page yes with no note is a conversation of its own, lending its access to nothing; a level
- *                        the person then sets for it holds, whichever it is
+ *                        the person then sets for it holds, whichever it is, also one saved before the upgrade
  *   shared-reader-page-yes  a coding task approved on the page joins the shared conversation that asked, but a reader
  *                        sees its answer only when its own Share lets them
+ *   shared-reader-before-private  a turn shared after the private one shows without it and without a later turn that
+ *                        repeats its answer
  *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
  *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
@@ -712,6 +714,16 @@ function fakeCodes(start) {
                 assert.strictEqual(set.json().level.now, level, `the person's ${level} is what the next turn runs at`);
                 assert.strictEqual(await levelNow(), level);
             }
+            // Born before level_chosen: the release before it saved the person's choice on the approved row without the
+            // mark (the migration reads every older row as unchosen). A level other than the yes's own full access can
+            // only be the person's (only that PATCH writes a task's level after it is made): it still holds. A full saved
+            // then cannot be told from the yes's, and lends nothing: the next turn asks, never more access.
+            await t.ctx.s.db.query("UPDATE tasks SET level = 'auto-edits', level_chosen = false WHERE id = $1", [begun]);
+            assert.strictEqual(await levelNow(), 'auto-edits', 'a choice saved before the upgrade is still the person\'s');
+            await t.ctx.s.db.query('UPDATE tasks SET level = \'auto-edits\', level_chosen = NULL WHERE id = $1', [begun]);
+            assert.strictEqual(await levelNow(), 'auto-edits', 'a row copied in whole (level_chosen null) too');
+            await t.ctx.s.db.query("UPDATE tasks SET level = 'full', level_chosen = false WHERE id = $1", [begun]);
+            assert.strictEqual(await levelNow(), 'ask', 'the yes\'s own full access still lends nothing');
         });
 
         await check('shared-reader-page-yes', async () => {
@@ -755,6 +767,63 @@ function fakeCodes(start) {
             await shareOf(begun, 'link');
             const now = await t.get(`/chat/${a.task_id}`, { as: reader });
             assert.ok(now.text.includes(ANSWER), 'shared itself, it shows');
+        });
+
+        await check('shared-reader-before-private', async () => {
+            // Share root A, approve its private coding task B on the page (B joins A), let follow-up C repeat B's answer,
+            // then share a benign later turn D. A reader of D sees D and what came before B, never B nor C (C answers
+            // from B and repeats it): the private turn cuts the conversation wherever the shared turn stands.
+            const mo = t.network.addUser('mo');
+            const moOwner = `user:${mo.subject}`;
+            const { result } = await story(await start('Compare the GPU rentals listed at https://rentals.example/mo/shown', mo));
+            const a = await approvals.get(t.ctx.s, moOwner, result.approval.id);
+            assert.ok(approvals.noteOf(a, t.config), 'a note goes with it');
+            const shareOf = async (id, audience) => {
+                const url = `/api/v1/run/${encodeURIComponent(id)}/share`;
+                const hdr = { 'x-requested-with': 'ov-share' };
+                const first = await t.get(url, { as: mo, headers: hdr });
+                assert.strictEqual(first.status, 200, first.text);
+                const put = await t.get(url, { as: mo, method: 'PUT', json: { audience }, headers: { ...hdr, 'if-match': first.headers.get('etag') } });
+                assert.strictEqual(put.status, 200, put.text);
+            };
+            await shareOf(a.task_id, 'link');
+            const yes = await onPage(a.id, 'approve', mo);
+            assert.strictEqual(yes.status, 303, yes.text);
+            const turnB = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(turnB);
+            const ANSWER = 'Three GPU rentals: A, B, C.';
+            const bearer = { authorization: `Bearer ${t.network.userToken(mo)}` };
+            const canvases = require('../server/canvases');
+            const follow = async (text) => {
+                const next = await t.get(`/api/v1/runs/${a.task_id}/messages`, { method: 'POST', headers: bearer, json: { text } });
+                assert.strictEqual(next.status, 202, next.text);
+                const id = (await canvases.latestForThread(t.ctx.s, await canvases.threadForTask(t.ctx.s, a.task_id))).id;
+                await story(id);
+                return id;
+            };
+            // C: the stand-in Codes answers it with B's words, as a follow-up that repeats the private answer would.
+            const turnC = await follow('Say that list again');
+            const BENIGN = 'The weather in Lisbon is sunny today.';
+            codesAnswer = () => ({ text: BENIGN, sources: [], model: 'claude-code' });
+            let turnD;
+            try { turnD = await follow('What is the weather in Lisbon'); } finally { codesAnswer = null; }
+            const chain = await t.ctx.s.db.many('SELECT id, parent_id FROM tasks WHERE id = ANY($1::text[])', [[turnB, turnC, turnD]]);
+            const parentOf = Object.fromEntries(chain.map((r) => [r.id, r.parent_id]));
+            assert.deepStrictEqual([parentOf[turnB], parentOf[turnC], parentOf[turnD]], [a.task_id, turnB, turnC], 'A, B, C, D in one conversation');
+            const own = await t.get(`/chat/${turnD}`, { as: mo });
+            assert.ok(own.text.includes(ANSWER) && own.text.includes(BENIGN), 'the owner sees every turn');
+            await shareOf(turnD, 'link');
+            const reader = t.network.addUser('mo-reader');
+            for (const as of [undefined, reader]) {
+                const page = await t.get(`/chat/${turnD}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(BENIGN), 'the shared turn is there');
+                assert.ok(page.text.includes('https://rentals.example/mo/shown'), 'and the turn before the private one');
+                assert.ok(!page.text.includes(ANSWER), 'never the private answer, nor a later turn\'s copy of it');
+                assert.ok(!page.text.includes(`data-task="${turnB}"`) && !page.text.includes(`data-task="${turnC}"`), 'nor their turns');
+                const root = await t.get(`/chat/${a.task_id}`, as ? { as } : {});
+                assert.ok(!root.text.includes(ANSWER) && !root.text.includes(BENIGN), 'opening A shows A alone');
+            }
         });
 
         await check('timed-out-later-turn-refresh', async () => {

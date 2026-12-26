@@ -290,7 +290,11 @@ async function agentForTask(s, config, task) {
  * A parent an approval started (agents/approvals.js decide: a coding task at full access) lends no level: the yes was
  * consent to that one task, so the conversation it joined goes on at its own level and its next edit still asks. A level
  * the person set for the conversation afterwards (runs-api PATCH, tasks.level_chosen) is theirs and lends as any turn's.
+ * So is any level such a turn holds other than the one the yes gave it: only that PATCH writes a task's level after it
+ * is made, so a turn the release before level_chosen saved at another level (a saved `auto-edits`) is the person's too.
+ * A `full` saved then cannot be told from the yes's own, and lends nothing: the next turn asks, never more access.
  */
+const APPROVED_LEVEL = 'full'; // agents/approvals.js decide: the level an approved coding task is made at
 async function effectiveLevelFor(s, task, agent = null) {
     let out = levels.maxLevel(agent && agent.level, task && task.level);
     let at = task && task.parent_id;
@@ -301,7 +305,7 @@ async function effectiveLevelFor(s, task, agent = null) {
             EXISTS (SELECT 1 FROM actor_approvals a WHERE a.result_task_id = t.id AND a.owner = t.requester) AS approved_once
             FROM tasks t WHERE t.id = $1`, [at]);
         if (!parent || !task || parent.requester !== task.requester) break;
-        if (!parent.approved_once || parent.level_chosen === true) out = levels.maxLevel(out, parent.level);
+        if (!parent.approved_once || parent.level_chosen === true || parent.level !== APPROVED_LEVEL) out = levels.maxLevel(out, parent.level);
         at = parent.parent_id;
     }
     return out;

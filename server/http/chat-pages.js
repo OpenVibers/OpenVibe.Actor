@@ -1041,14 +1041,15 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      * The turns a reader the chat was shared with sees. A coding task approved on the approvals page carries the earlier
      * run's note (tasks.handoff_note) and joins the conversation that asked (agents/approvals.js decide), but the yes was
      * given away from it: it is the owner's own run, shown only as its own Share says. A reader who may not see it sees
-     * neither it nor a turn after it (a later turn answers from it); the turn they were given is always theirs.
+     * neither it nor a turn after it (a later turn answers from it, and can repeat its answer), wherever the turn they
+     * were given stands: before it or after it. The turn they were given is always theirs, the one its owner shared.
+     * A share that cannot be read counts as not shared.
      */
     async function sharedTurns(req, row, turns) {
-        const at = turns.findIndex((t) => t.id === row.id);
         const hidden = await Promise.all(turns.map(async (t) => t.id !== row.id && t.handoff_note != null
             && !(sharing ? await sharing.canView(req.viewer, t.id).catch(() => false) : false)));
-        const cut = hidden.findIndex((h, i) => h && i > at);
-        return turns.filter((t, i) => !hidden[i] && (cut < 0 || i < cut));
+        const cut = hidden.indexOf(true);
+        return turns.filter((t, i) => t.id === row.id || (cut < 0 || i < cut));
     }
 
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
