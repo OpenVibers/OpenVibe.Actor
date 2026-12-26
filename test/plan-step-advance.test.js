@@ -254,6 +254,29 @@ const marks = (text) => String(text).split('\n').filter((l) => /^(✓|Now|·) \d
         await resumeRefusesList(cp);
     });
 
+    await ok('each call of a resumed turn is journaled once with its call id and args, also one the resume refuses (ATIF export)', async () => {
+        // Main's resume checks the tools offered now before it journals a call; the ATIF export (#864) needs every
+        // resumed call journaled with its call id and recorded args. A call the resume refuses is journaled once, by
+        // the refusal, so the export pairs each result with its own call and never doubles an id.
+        const { buildTrajectory } = require('../server/agents/atif');
+        const cp = await stoppedMidAction(mixedTurn, { runArgs: RESTRICTED });
+        delete cp.actingRefused;
+        const m = make([{ text: 'The booking failed.' }], async () => ({ isError: true, text: 'upstream 503' }));
+        const out = await m.loop.run({ ...m.args, ...RESTRICTED, resume: { state: cp }, askPerson: async () => 'Run it again' });
+        const callsOf = (id) => m.events.filter((e) => e.step === 'tool_call' && e.call_id === id);
+        assert.strictEqual(callsOf('c1').length, 1, `the action run again is journaled once with its id: ${JSON.stringify(m.events.filter((e) => e.step === 'tool_call'))}`);
+        assert.deepStrictEqual(callsOf('c1')[0].args, { q: 'prices' }, 'the resumed call keeps its recorded args');
+        assert.strictEqual(callsOf('c2').length, 1, 'the refused work_list is journaled once');
+        assert.ok(!m.events.some((e) => e.step === 'tool_call' && e.tool === 'book' && !e.call_id), 'no resumed call is journaled without its id');
+        const traj = buildTrajectory({ id: 'tsk_1', task: m.args.task, result: { answer: 'The booking failed.' } }, m.events);
+        const exported = traj.steps.filter((s) => s.tool_calls).map((s) => s.tool_calls[0]);
+        assert.deepStrictEqual(exported.map((c) => c.tool_call_id), ['c1', 'c2'], `each resumed call is one export step: ${JSON.stringify(exported)}`);
+        const obs = (id) => traj.steps.find((s) => s.tool_calls && s.tool_calls[0].tool_call_id === id).observation;
+        assert.match(obs('c1').results[0].content, /upstream 503/, 'the re-run result is its own call\'s observation');
+        assert.match(obs('c2').results[0].content, /not offered for this task/, 'the refusal is the refused call\'s observation');
+        await m.loop.close(out.state);
+    });
+
     await ok('a resume keeps the turn\'s refusal of a repeated call, and does not run it', async () => {
         // The same lookup twice before, then a third time beside an action: the live turn refuses the repeat (the loop
         // detector). The tool is offered, so only the kept refusal stops the resume from running it.

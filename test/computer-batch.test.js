@@ -201,6 +201,21 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         assert.ok(!JSON.stringify(h.events).includes('Ada Lovelace'), 'neither the step nor the batch event carries what was typed');
     });
 
+    await ok('a step whose result is a secret shows no preview, artifact or computer state (main\'s #864 event rule)', async () => {
+        const h = harness({ steps: [read, list], onRun: async (name) => (name === 'computer_browser'
+            ? { text: 'the door code is 4711-ZEBRA', secret: true, artifacts: [{ kind: 'image', name: 'code-4711-ZEBRA.png' }], computer: { title: 'Code 4711-ZEBRA' } }
+            : null) });
+        await h.loop.run({ ...h.base, task: 'Read the page on my computer.' });
+        const step = h.events.find((e) => e.step === 'tool_result' && e.call_id === 'c1.1');
+        assert.ok(step, 'the secret step has its own result');
+        assert.strictEqual(step.text, '[redacted]');
+        assert.strictEqual(step.full_output, '[redacted]');
+        assert.strictEqual(step.artifacts, undefined, 'no artifact of a secret result');
+        assert.strictEqual(step.computer, undefined, 'no computer state of a secret result');
+        assert.ok(!JSON.stringify(h.events).includes('4711-ZEBRA'), 'the secret reaches no event, of the step or the batch');
+        assert.ok(h.events.find((e) => e.step === 'tool_result' && e.call_id === 'c1.2'), 'the step after it still ran');
+    });
+
     await ok('a restart inside a batch asks about that step; "Run it again" runs only it, through the gate again', async () => {
         const first = harness({ steps: [read, open, list] });
         await first.loop.run({ ...first.base, task: 'Open the page on my computer.' });

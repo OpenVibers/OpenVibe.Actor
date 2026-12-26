@@ -31,6 +31,7 @@ const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
 const { heuristic } = require('../agents/classify');
@@ -58,6 +59,7 @@ const replay = require('../tasks/replay');
 const { actionTrajectory } = require('../tasks/trajectory');
 const teach = require('../teach');
 const recorder = require('../teach/recorder');
+const routines = require('../teach/routines');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
@@ -782,6 +784,42 @@ function createApi(ctx) {
         const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
         res.json({ lessons: (await teach.sessionsOf(s, row.owner, row.id, limit)).map(lessonOf) });
     });
+    // Approved routines (plan item 310, teach/routines.js): every version the agent's Link may replay, kept for good.
+    // Approving a version and repairing a step are the person's own: a service or an app may record and report only.
+    const routineFailed = (req, res, out) => problem(req, res, out.status, { 404: 'actor.routine.not_found', 409: 'actor.routine.conflict' }[out.status] || 'actor.routine.invalid', out.error);
+    const routineVersion = (req) => ({ name: String(req.params.name), version: /^[1-9][0-9]{0,6}$/.test(req.params.version) ? Number(req.params.version) : 0 });
+    r.post('/me/agents/:id/routines', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.record(s, { owner: row.owner, agentId: row.id, routine: (req.body || {}).routine });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(out.created ? 201 : 200).json(routines.wire(out.row));
+    });
+    r.get('/me/agents/:id/routines/:name', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.list(s, row.owner, row.id, String(req.params.name));
+        if (!out.versions.length) return problem(req, res, 404, 'actor.routine.not_found', 'No such routine.');
+        res.json(out);
+    });
+    r.post('/me/agents/:id/routines/:name/:version/approve', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const out = await routines.approve(s, { owner: row.owner, agentId: row.id, ...routineVersion(req) });
+        if (out.error) return routineFailed(req, res, out);
+        res.json(routines.wire(out.row));
+    });
+    r.post('/me/agents/:id/routines/:name/:version/receipt', principal.requireCapability('actor.agent.manage'), owner, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const { name, version } = routineVersion(req);
+        const out = await routines.report(s, { owner: row.owner, agentId: row.id, receipt: { ...(req.body || {}), routine: name, version } });
+        if (out.error) return routineFailed(req, res, out);
+        res.json({ version: routines.wire(out.row), repair: out.repair });
+    });
+    r.post('/me/agents/:id/routines/:name/:version/repair', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), async (req, res) => {
+        const row = await loadAgent(req, res); if (!row) return;
+        const b = req.body || {};
+        const out = await routines.repair(s, { owner: row.owner, agentId: row.id, ...routineVersion(req), step: String(b.step || ''), match: b.match });
+        if (out.error) return routineFailed(req, res, out);
+        res.status(out.created ? 201 : 200).json({ version: routines.wire(out.row), change: out.change });
+    });
     // Suggestions the agent made for its instructions (agents/personal.js): list, then apply, dismiss or undo one.
     r.get('/me/agents/:id/suggestions', principal.requireCapability('actor.agent.manage'), owner, limits.reads('actor.agent.manage'), async (req, res) => {
         const row = await personal.get(s, req.principal.requester, req.params.id);
@@ -1002,6 +1040,20 @@ function createApi(ctx) {
         const computer = await store.taskComputer(s, row);
         if (computer) out.computer = { ...computer, driving: driving.is(row.id, s.now()) };
         res.json(out);
+    });
+
+    // The task's journal as an ATIF trajectory (item 90): owner-only in the strict sense — the person
+    // themselves (a user principal whose requester is the task's requester). A Dock sign-in never reaches the
+    // handler: requireCapability refuses it (403 scope.denied), as on every capability-guarded route. Project
+    // and delegated readers who may read the task itself are refused here: an export is a training handoff,
+    // not a read. Reads the detailed journal (call ids, args and the stored safe observations).
+    r.get('/tasks/:id/atif', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
+        if (!TASK_ID.test(req.params.id)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        const row = await store.getTask(s, req.params.id);
+        const p = req.principal;
+        if (!row || !p || p.kind !== 'user' || p.requester !== row.requester) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        res.set('Content-Disposition', `attachment; filename="${row.id}.atif.json"`);
+        res.json(atif.buildTrajectory(row, await store.eventsDetailed(s, row.id, 0, { observations: true }), { agentVersion: require('../../package.json').version }));
     });
 
     // Only the task owner's own Bearer may mint a view ticket. A session or delegated token cannot.
