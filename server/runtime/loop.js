@@ -42,12 +42,13 @@ const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledg
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
 const { shortlistTools } = require('./brain/shortlist');
 const { createEscalations } = require('./brain/escalate');
-const { snapshot: snapshotState, restore: restoreState, noteSeen, seenAccount, ownerOf, reconcileActing } = require('./checkpoint-state');
+const { snapshot: snapshotState, restore: restoreState, noteSeen, seenAccount, ownerOf, reconcileActing, recordId } = require('./checkpoint-state');
 const { stripSecrets, redactText } = require('./checkpoints');
 const learn = require('./brain/learn');
 const skillTools = require('../skills/tools');
 // Code mode (plan §AD.26): the read-only tools behind tools_search and tools_code, run in a sandbox.
 const CODE_MODE = require('./code-mode');
+const BATCH = require('./computer-batch');
 const { contextView } = require('./context-edit');
 const levels = require('../agents/levels');
 const { stepRecorder, liveBoard, reportText } = require('./subagent');
@@ -346,6 +347,10 @@ function toolArgs(raw) {
 
 /** The args an event may carry: credentials stripped, and what a person or agent typed never stored verbatim. */
 function eventArgs(name, args) {
+    // A batch's steps are redacted as if each were its own call: typed text never rides along inside a batch.
+    if (name === BATCH.NAME && args && Array.isArray(args.steps)) {
+        return { steps: args.steps.map((s) => (s && typeof s === 'object' ? { tool: s.tool, input: eventArgs(s.tool, s.input) } : s)) };
+    }
     const safe = stripSecrets(args);
     if (safe && typeof safe === 'object' && !Array.isArray(safe)) {
         if (name === 'computer_input' && safe.action === 'type') safe.text = '[redacted: typed on the desk]';
@@ -533,6 +538,78 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const body = ran.ok ? { result: ran.value, logs: ran.logs, tool_calls: ran.calls, evidence: used } : { error: ran.error, logs: ran.logs, tool_calls: ran.calls, evidence: used };
         return { text: JSON.stringify(body), isError: !ran.ok, sources: [], data: null };
     }
+    /**
+     * computer_batch (plan 255): its steps in order, each one the same registry.run a direct call makes (rules, day
+     * guard, chat card, approval gate, daily count). Before an acting step its own started mark is checkpointed, so a
+     * restart asks the person about that step and never runs the batch again. Each step is shown and kept as evidence;
+     * the first one that fails, is refused or waits for the person ends the batch, and the rest do not run.
+     */
+    async function runBatch(state, ctx, p) {
+        const fail = (text) => ({ text: JSON.stringify({ error: text }), isError: true, sources: [], data: null });
+        const offered = new Set([...(state.allow || []), ...(state.codeTools || []).map((d) => d.function.name)]);
+        const problem = BATCH.stepsProblem(p.args, offered);
+        if (problem) return fail(problem);
+        const steps = p.args.steps;
+        const each = Math.max(400, Math.floor(resultChars / steps.length));
+        const done = [];
+        for (let n = 1; n <= steps.length; n++) {
+            // A Stop between steps ends the batch here: the next step never starts.
+            if (state.signal && state.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+            const { tool: name, input } = steps[n - 1];
+            const callId = `${p.call.id}.${n}`;
+            const shownArgs = eventArgs(name, input);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: callId, args: shownArgs, input: summarize(shownArgs) });
+            // The loop detector and a down tool hold inside a batch as they do for a direct call.
+            const key = `${name}|${JSON.stringify(input)}`;
+            const seenTimes = (state.counts.get(key) || 0) + 1;
+            state.counts.set(key, seenTimes);
+            const refused = seenTimes >= 3 ? 'the same tool and input were already called twice'
+                : state.downTools && state.downTools[name] ? `${name} failed twice the same way, so it is down for this task`
+                    : state.brain && state.brain.withheld === name ? 'that tool is not making progress; use another tool for this step' : null;
+            if (refused) {
+                await ctx.emit({ step: 'tool_result', tool: name, call_id: callId, text: refused, is_error: true });
+                done.push({ step: n, tool: name, ok: false, result: refused });
+                break;
+            }
+            const acts = isActing(name, ctx);
+            if (acts) {
+                const by = state.seenBy || ownerOf(state.taskId, null);
+                // The step's result is written under its own id (step_call_id), and only one after where the log stands
+                // now counts as its (after_seq), as for a direct call's mark (plan AW-06).
+                const afterSeq = await eventSeq(state);
+                const mark = { call_id: p.call.id, step_call_id: callId, tool: name, input, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt, batch_step: n, batch_done: done.map((d) => d.step), ...(afterSeq != null ? { after_seq: afterSeq } : {}) };
+                state.acting = (Array.isArray(state.acting) ? state.acting : []).filter((x) => String(x.call_id) !== String(p.call.id)).concat([mark]);
+                await saveCheckpoint(state, ctx);
+            }
+            const startedAt = now();
+            let out;
+            try {
+                out = await registry.run(name, input, ctx);
+            } catch (err) {
+                await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
+                throw err;
+            }
+            const o = out || {};
+            await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !o.isError, errorCode: o.isError ? 'actor.tool.failed' : null, step: state.calls });
+            const shown = displayName(name, ctx);
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
+            noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: acts ? 'action' : 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: callId, outcome: outcomeOf(o), full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: o.secret ? '[redacted]' : clip(o.text, 600), is_error: o.isError || undefined, ...(o.refused ? { refused_connector: o.refused } : {}), ...(!o.secret && o.artifacts && o.artifacts.length ? { artifacts: o.artifacts } : {}), ...(!o.secret && o.computer !== undefined ? { computer: o.computer } : {}) });
+            if (state.brain) { state.brain.tools.add(name); state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: name, ok: !o.isError }); }
+            done.push({ step: n, tool: shown, evidence: item.id, ok: !o.isError, result: o.secret === true ? '[a secret: not repeated here]' : clip(o.text, resultChars) });
+            if (o.isError) { noteFailure(state, name, o.text); break; }
+        }
+        const last = done[done.length - 1];
+        const stopped = last && !last.ok ? `stopped at step ${last.step}${last.step < steps.length ? `: steps ${last.step + 1} to ${steps.length} did not run` : ''}` : null;
+        // The model reads this answer clipped to resultChars, and a step's text grows when it is quoted (a JSON output
+        // doubles its quotes). So where it stopped comes first, and each step's text is cut until the whole answer fits:
+        // every step's outcome and evidence id, and the failed step's own words, always reach the model.
+        const compose = (limit) => JSON.stringify({ ran: done.filter((d) => d.ok).length, of: steps.length, ...(stopped ? { stopped } : {}), steps: done.map((d) => ({ ...d, result: clip(d.result, limit) })) });
+        let limit = each;
+        let text = compose(limit);
+        while (text.length >= resultChars && limit > 40) { limit = Math.floor(limit / 2); text = compose(limit); }
+        return { text, isError: Boolean(stopped), sources: [], data: null };
+    }
     async function specialistBrief(name) {
         if (!name || !specialists) return '';
         try { const b = await specialists.brief(name); return b ? `\n\n${b}` : ''; } catch { return ''; }
@@ -565,6 +642,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     const resultChars = loopCfg.toolResultChars || 6000;
     const contextOpts = { triggerChars: loopCfg.contextTriggerChars == null ? 60000 : loopCfg.contextTriggerChars, keepRecent: loopCfg.contextKeepTools || 8 };
     const maxCalls = loopCfg.maxToolCallsPerTurn || 8;
+    const batchOn = (day) => loopCfg.computerBatch === true && !day;
+    // With compact desk tools (plan 255) and tool_details beside it, the batch tells the model to load a step's tool first.
+    const batchDef = (tools, ctx) => BATCH.definition(toolDetails.compactOn(ctx) && tools.some((d) => d && d.function && d.function.name === TOOL_DETAILS));
     const selfReflections = loopCfg.selfReflections == null ? 1 : loopCfg.selfReflections;
 
     /** The plan: a fast-tier call when one is available, else one honest step from the task itself. */
@@ -918,6 +998,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 return { text: JSON.stringify(found.length ? { tools: found } : { tools: [], note: 'nothing matches: try other words' }), sources: [], data: null };
             }
             if (p.name === CODE_MODE.CODE_DEF.function.name) return runScript(state, ctx, p);
+            if (p.name === BATCH.NAME) return runBatch(state, ctx, p);
             // tool_details (plan 255) describes only a tool this run offers: its lane, its turn's allow-list, its pick.
             if (p.name === TOOL_DETAILS && state.allow) {
                 const want = String((p.args && p.args.tool) || '').trim();
@@ -994,7 +1075,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const shown = displayName(p.name, ctx);
             const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
-            noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
+            // A batch's steps were each noted as they ran; the batch itself is not one more action.
+            if (p.name !== BATCH.NAME) noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
             // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
@@ -1517,6 +1599,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function isActing(name, ctx = null) {
+        // A batch may hold an acting step, so it is one: a barrier in its turn, with a started mark before it begins.
+        if (name === BATCH.NAME) return true;
         // A connector tool (stage V2-11) is not in the registry: it is built for this run, and the run's own map
         // says whether it acts.
         const dynamic = ctx && ctx.dynamicTools ? ctx.dynamicTools.get(name) : null;
@@ -1587,7 +1671,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         try {
             const all = await require('../tasks/store').actionOutcomes(store, state.taskId, pending);
             const { confirmed, refused } = reconcileActing({ acting: pending.map((p) => ({ ...p, tool: p.tool || 'tool' })) }, all);
-            return new Map([...confirmed, ...refused].map((a) => [String(a.call_id), all.get(String(a.call_id))]));
+            // A batch step's outcome is read under the step's own id; the choice is kept under the batch call the turn names.
+            return new Map([...confirmed, ...refused].map((a) => [String(a.call_id), all.get(recordId(a))]));
         } catch (err) {
             if (log && log.warn) log.warn('[Actor] the task\'s recorded results could not be read; every open action is asked:', (err && err.message) || err);
             return new Map();
@@ -1615,7 +1700,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const label = String(intent.tool || 'a tool').replace(/_/g, ' ');
             const what = actingSummary(intent.input);
             const secret = /\[redacted|\[not stored/.test(JSON.stringify(intent.input || {}));
-            const text = `Actor was stopped while it was ${label}${what ? ` (${what})` : ''}. It may or may not have happened. Check, then choose.${secret ? ' Its input had a secret that is not stored, so it cannot be run again from here.' : ''}`;
+            const inBatch = Number.isInteger(intent.batch_step) ? ` It was step ${intent.batch_step} of a batch; the steps after it did not run.` : '';
+            const text = `Actor was stopped while it was ${label}${what ? ` (${what})` : ''}. It may or may not have happened.${inBatch} Check, then choose.${secret ? ' Its input had a secret that is not stored, so it cannot be run again from here.' : ''}`;
             const answer = await askPerson({ text: clip(text, 300), options: ['Run it again', 'It happened, go on', 'Stop the task'], task: state.task, questionKind: 'acting', tool: label, input: what });
             if (answer == null) throw Object.assign(new Error('the person did not answer before the task had to stop; the action was not run again'), { code: 'actor.acting.unresolved' });
             const choice = actingChoice(answer);
@@ -1634,14 +1720,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (name) state.brain.tools.add(name);
             state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: name || null, ok });
         };
-        const record = async (name, args, out, id, startedAt) => {
+        const record = async (name, args, out, id, startedAt, eventId = id) => {
             const shown = displayName(name, ctx);
             const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: eventId, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
+        };
+        // What a batch's resume says about the steps around the one it asked about: which ran before it, and which never ran.
+        const batchAround = (intent, args) => {
+            const n = intent.batch_step;
+            const total = args && Array.isArray(args.steps) ? args.steps.length : n;
+            const ran = Array.isArray(intent.batch_done) ? intent.batch_done : [];
+            const before = ran.length ? ` ${ran.length === 1 ? 'Step' : 'Steps'} ${ran.join(', ')} had run before it.` : '';
+            const after = n + 1 === total ? ` Step ${total} of the batch did not run.` : n < total ? ` Steps ${n + 1} to ${total} of the batch did not run.` : ' It was the last step of the batch.';
+            return `${before}${after}`;
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
@@ -1701,30 +1796,61 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const owner = ownerOf(intent.task_id, intent.attempt);
                 const was = clip(String((logged.get(id) || {}).text || ''), 300);
                 const done = choice === 'confirmed';
+                // A batch's mark names one step, and the record is that step's own: the model is told which step it was
+                // and that the steps after it did not run, so it never takes the whole batch as done (plan 255).
+                const step = name === BATCH.NAME && Number.isInteger(intent.batch_step) ? intent.batch_step : null;
+                const tool = step ? String(intent.tool) : name;
+                const which = step ? `Step ${step} of the batch (${tool})` : null;
                 const text = redactText(done
-                    ? `It finished before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}`
-                    : `Actor refused it before it ran, so it did not happen.${was ? ` ${was}` : ''}`);
+                    ? `${which ? `${which} finished` : 'It finished'} before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}${step ? batchAround(intent, args) : ''}`
+                    : `Actor refused ${which ? which.replace(/^S/, 's') : 'it'} before it ran, so it did not happen.${was ? ` ${was}` : ''}${step ? batchAround(intent, args) : ''}`);
                 // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
-                const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
+                const item = state.ledger.add({ tool: displayName(tool, ctx), input: step ? intent.input : args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
-                if (done) noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'done', evidence: item.id, owner });
-                await ctx.emit({ step: 'tool_result', tool: name, call_id: id, outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
-                note(name, done);
+                if (done) noteSeen(state, { call_id: id, step: intent.step, tool, kind: 'action', outcome: 'done', evidence: item.id, owner });
+                await ctx.emit({ step: 'tool_result', tool, call_id: recordId(intent), outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
+                note(tool, done);
             } else if (choice === 'happened') {
-                const text = 'The person said it happened; Actor did not run it again.';
-                const item = state.ledger.add({ tool: name, input: args, text, data: { confirmed_by_person: true } });
+                const intent = byCall.get(id);
+                // A batch's card named one step: the person confirmed that step, not the batch. The model is told which
+                // step happened and that the steps after it never ran, so it does not take the whole batch as done.
+                const step = name === BATCH.NAME && Number.isInteger(intent.batch_step) ? intent.batch_step : null;
+                const tool = step ? String(intent.tool) : name;
+                const text = step
+                    ? `The person said step ${step} of the batch (${tool}) happened; Actor did not run it again.${batchAround(intent, args)}`
+                    : 'The person said it happened; Actor did not run it again.';
+                const item = state.ledger.add({ tool, input: step ? intent.input : args, text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
                 // The action belongs to the task and attempt that started it, not to this one that only asked. An
                 // intent from before AW-06 names neither, and one may name only its task: what it does not name stays
                 // unknown, never this attempt's and never attempt 0.
-                const intent = byCall.get(id);
                 const owner = ownerOf(intent.task_id, intent.attempt);
-                noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'confirmed', evidence: item.id, owner });
+                noteSeen(state, { call_id: id, step: intent.step, tool, kind: 'action', outcome: 'confirmed', evidence: item.id, owner });
                 // With its call id, like any recorded result: a restart before the next checkpoint knows it was settled.
-                await ctx.emit({ step: 'tool_result', tool: name, call_id: id, outcome: 'confirmed', text, seen_by: owner });
-                note(name, true);
+                // A batch step's result is written under the step's own id, where a restart looks for it.
+                await ctx.emit({ step: 'tool_result', tool, call_id: recordId(intent), outcome: 'confirmed', text, seen_by: owner });
+                note(tool, true);
             } else if (choice === 'again' && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
+            } else if (choice === 'again' && name === BATCH.NAME) {
+                // "Run it again" is about the one step the card named: only that step runs, through the gate again. A
+                // batch stopped before its first action is never run again from here.
+                const intent = byCall.get(id);
+                const offered = new Set([...(state.allow || []), ...(state.codeTools || []).map((d) => d.function.name)]);
+                if (!Number.isInteger(intent.batch_step)) {
+                    await recordError(name, args, id, 'the batch was stopped before it changed anything, so Actor did not run it again: look, then do its steps.');
+                } else if (!BATCH.batchable(intent.tool, offered)) {
+                    await recordError(name, args, id, `${String(intent.tool).slice(0, 64)} is no longer offered for this task, so Actor did not run that step again.`);
+                } else {
+                    try {
+                        const out = await registry.run(intent.tool, intent.input, ctx);
+                        // Its result is written under the step's own id, where a restart before the next checkpoint looks for it.
+                        await record(intent.tool, intent.input, { ...out, text: `Step ${intent.batch_step} of the batch (${intent.tool}) was run again after a stop: ${out.text}${batchAround(intent, args)}` }, id, startedAt, recordId(intent));
+                    } catch (err) {
+                        await spanCall(ctx.trace, { kind: 'tool', name: intent.tool, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
+                        await recordError(name, args, id, `the tool failed: ${(err && err.message) || err}`);
+                    }
+                }
             } else if (!choice && isActing(name, ctx)) {
                 // The safety net: an acting call with no recorded choice is never run on a resume.
                 await recordError(name, args, id, 'this action had no answer recorded, so Actor did not run it; check it yourself.');
@@ -1855,6 +1981,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
+        // computer_batch (plan 255) only where the run had it, the switch is still on, a fork did not take it off and a
+        // computer tool is still offered.
+        const batchTaken = fork && fork.change && fork.change.kind === 'tool' && fork.change.tool === BATCH.NAME;
+        if (savedNames.includes(BATCH.NAME) && !batchTaken && batchOn(day) && BATCH.offerable(state.tools)) state.tools.push(batchDef(state.tools, ctx));
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
         // The reads come back only within what the run had: the checkpoint's own list (an older checkpoint has none),
@@ -2116,6 +2246,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // product turn that named its tools (the caller's allow-list is never widened).
             if (!allowedTools && !(config.loop && config.loop.workList === false)) {
                 state.tools = state.tools.concat([WORK_LIST]);
+                state.allow = new Set(state.tools.map((t) => t.function.name));
+            }
+            // computer_batch (plan 255, off by default): beside the computer tools it may call, never on a turn that named
+            // its tools or in a day lane (whose list is its own), and never for a sub-agent (it gets no acting tool).
+            if (!allowedTools && batchOn(day) && BATCH.offerable(state.tools)) {
+                state.tools = state.tools.concat([batchDef(state.tools, ctx)]);
                 state.allow = new Set(state.tools.map((t) => t.function.name));
             }
             const coded = codeMode ? applyCodeMode(state, ctx, state.tools) : false;

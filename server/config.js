@@ -339,6 +339,9 @@ function load(env = process.env) {
             subAgents: env.ACTOR_LOOP_SUB_AGENTS !== '0',
             subAgentShare: Math.min(0.5, Math.max(0.05, Number(env.ACTOR_LOOP_SUB_AGENT_SHARE) || 0.25)),
             subAgentCalls: Math.max(1, int(env.ACTOR_LOOP_SUB_AGENT_CALLS, 8)),
+            // computer_batch (plan 255): a few computer steps in one turn, each through the gate and its checkpoint.
+            // Off unless ACTOR_COMPUTER_BATCH=1.
+            computerBatch: env.ACTOR_COMPUTER_BATCH === '1',
             // Plan 255 (off by default): the computer_* tools go to the model as one short line each, and tool_details
             // loads one tool's input, permission rules and what is kept when it is about to be used.
             compactDeskTools: env.ACTOR_DESK_TOOLS_COMPACT === '1',

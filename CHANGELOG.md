@@ -138,6 +138,27 @@
   failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
   holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
+## Unreleased — computer_batch: a few computer steps in one turn, off by default (plan 255)
+
+- **One turn, one answer:** with `ACTOR_COMPUTER_BATCH=1` (off by default; nothing is on in production) the agent loop
+  offers `computer_batch` beside the computer tools. It runs up to 6 steps with the task's own `computer_*` tools in
+  order and answers once with every step's result and evidence id, so a short known run (open, read, click, read) costs
+  one model turn instead of four. Each step is the same registry call a direct call makes: the run's rules, the chat
+  card, the approval gate and the connector's daily count. Each acting step gets its own started mark and checkpoint
+  before it starts. The first step that fails, is refused or waits for the person ends the batch, and the steps after
+  it do not run. A Stop between steps ends it there. The loop detector and a tool marked down hold inside a batch.
+  Typed text is redacted from a step's event as it is for a direct call.
+- **Restarts:** a restart inside a batch asks the person about the one step that had started, unless the task's own log
+  already holds that step's result (plan AW-06): each step's result carries its outcome under the step's own call id,
+  and both the resume and boot recovery at the cap read it there, so a finished step is settled and never asked about
+  again. "Run it again" runs only
+  that step, through the gate again; the batch itself is never run again. It is not offered to sub-agents, in a day
+  lane, on a turn that named its tools, after a fork that took it off, or on a resume once the switch is off.
+- **With compact desk tools** (`ACTOR_DESK_TOOLS_COMPACT=1`, also off by default): a computer tool's input comes only
+  from `tool_details`, so where `tool_details` is offered the batch tells the model to load each step's tool with it
+  first, on a fresh run and on a resume.
+  Test: `test/computer-batch.test.js`.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
