@@ -35,6 +35,9 @@
  *                        the plan, the next step and later queries stay with Actor
  *   long-run-dropped     a long run's checkpoint that dropped the messages carrying the person's words keeps which it
  *                        heard, and one that dropped messages or records (or is too old to say) counts as private
+ *   with-open-approvals  main's note of the approvals still waiting (agents/open-approvals.js) and the run's note go
+ *                        together: the task first, then the run's note when it fits whole, then the approvals, which are
+ *                        never left out; on the road, and on an approved coding task with unified code runs on
  *
  * Every Codes here is a stand-in: nothing runs anywhere.
  *   node test/handoff-notes.test.js
@@ -42,8 +45,9 @@
 const assert = require('assert');
 const crypto = require('node:crypto');
 const handoff = require('../server/runtime/handoff');
-const { createCodes, promptWith, noteRoom, repoIn } = require('../server/agents/codes');
+const { createCodes, promptWith, promptOf, noteRoom, repoIn } = require('../server/agents/codes');
 const approvals = require('../server/agents/approvals');
+const openApprovals = require('../server/agents/open-approvals');
 const { boot, check, done } = require('./helpers/boot');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
@@ -120,12 +124,14 @@ function fakeCodes(start) {
     const asked = [];
     let codesAnswer = null;
     let runState = publicRun;
+    let onRun = null;
     const t = await boot({
         env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
         loop: {
             close: async () => {},
-            run: async ({ taskId, task }) => {
+            run: async ({ taskId, task, requester }) => {
                 await t.ctx.checkpoints.save({ taskId, step: 3, state: runState(task) });
+                if (onRun) await onRun({ taskId, requester });
                 throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
             },
         },
@@ -135,7 +141,7 @@ function fakeCodes(start) {
                 codes: async (args) => {
                     asked.push(args);
                     if (codesAnswer) return codesAnswer(args);
-                    return { text: 'Three GPU rentals: A, B, C.', sources: [], model: 'claude-code', ...(args.handoffNote ? { note_delivery: 'delivered' } : {}) };
+                    return { text: 'Three GPU rentals: A, B, C.', sources: [], model: 'claude-code', ...(args.runNote ? { note_delivery: 'delivered' } : {}) };
                 },
             },
         },
@@ -163,7 +169,7 @@ function fakeCodes(start) {
             assert.strictEqual(row.state, 'succeeded', row.error_detail);
             assert.strictEqual(asked.length, 1);
             assert.strictEqual(asked[0].task, 'Find me three cheap GPU rentals');
-            assert.ok(!('handoffNote' in asked[0]), 'no note');
+            assert.ok(!('handoffNote' in asked[0]) && !('runNote' in asked[0]), 'no note');
             assert.strictEqual(step.text, 'OpenVibe\'s free AI is used up for today, so Studio PC takes it: a coding agent there, on your own sign-in.');
             assert.ok(!reasons.some((r) => /model call|hand-off note/.test(r)), reasons.join(' | '));
             assert.ok(!('handoff_note' in result.route));
@@ -238,8 +244,8 @@ function fakeCodes(start) {
             assert.strictEqual(ran.row.state, 'succeeded', ran.row.error_detail);
             assert.strictEqual(asked.length, before + 1);
             assert.strictEqual(asked.at(-1).task, task(1));
-            assert.strictEqual(asked.at(-1).handoffNote, frozen.text, 'exactly the frozen note');
-            assert.ok(!asked.at(-1).handoffNote.includes('A LATER STEP'));
+            assert.strictEqual(asked.at(-1).runNote, frozen.text, 'exactly the frozen note');
+            assert.ok(!asked.at(-1).runNote.includes('A LATER STEP'));
             assert.deepStrictEqual(parse(ran.row.handoff_note), handoff.frozen(frozen));
             assert.deepStrictEqual([ran.result.handoff_note.state, ran.result.handoff_note.admitted], ['delivered', frozen.receipt.admitted]);
             assert.ok(ran.reasons.some((r) => /^hand-off note: OpenVibe\.Codes took the earlier run's note/.test(r)), ran.reasons.join(' | '));
@@ -373,7 +379,7 @@ function fakeCodes(start) {
             const none = handoff.fit(handoff.fromCheckpoint(publicRun(long)), noteRoom(long));
             assert.deepStrictEqual([none.text, none.receipt.state, none.receipt.why, none.receipt.admitted], ['', 'withheld', 'no_room', { plan: false, next: false, checked: 0 }]);
             assert.strictEqual(handoff.summary(none.receipt), 'Nothing of the earlier run goes with it: the task leaves no room for its note.');
-            assert.strictEqual(promptWith(long, 'n'.repeat(300)), long, 'a note that does not fit is never cut in: it is left out');
+            assert.strictEqual(promptWith(long, '', 'n'.repeat(300)), long, 'a note that does not fit is never cut in: it is left out');
 
             // Twelve checked results with long sources: over 3,000 characters, so whole results are left out and counted.
             const many = publicRun('Find GPU rentals', {
@@ -403,14 +409,14 @@ function fakeCodes(start) {
             // What fits the room a task leaves goes into Codes' prompt whole.
             const mid = 'y'.repeat(6500);
             const inRoom = handoff.fit(note, noteRoom(mid));
-            assert.strictEqual(promptWith(mid, inRoom.text), `${mid}\n\n${inRoom.text}`);
-            assert.ok(promptWith(mid, inRoom.text).length <= 8000);
+            assert.strictEqual(promptWith(mid, '', inRoom.text), `${mid}\n\n${inRoom.text}`);
+            assert.ok(promptWith(mid, '', inRoom.text).length <= 8000);
             assert.strictEqual(repoIn('Find me three cheap GPU rentals'), null, 'a link in a note can never become the repository');
 
             // On the road: the same 7,800 characters send nothing, and the step, the result and the route say so.
             const { row, step, result, reasons } = await story(await start(`Find me three cheap GPU rentals. ${'z'.repeat(7800 - 33)}`));
             assert.strictEqual(row.state, 'succeeded', row.error_detail);
-            assert.ok(!('handoffNote' in asked.at(-1)), 'no note in a prompt with no room');
+            assert.ok(!('runNote' in asked.at(-1)), 'no note in a prompt with no room');
             assert.match(step.text, /Studio PC takes it: .*Nothing of the earlier run goes with it: the task leaves no room for its note\.$/);
             assert.ok(!/It sends/.test(step.text));
             assert.deepStrictEqual([result.route.handoff_note.state, result.route.handoff_note.admitted], ['withheld', { plan: false, next: false, checked: 0 }]);
@@ -446,7 +452,7 @@ function fakeCodes(start) {
 
             // The Codes adapter says what it saw: delivered, refused, or not known when the start broke off.
             const task = 'In https://github.com/ada/site fix the typo.';
-            const startOn = (codes, handoffNote) => codes.adapter({ task, handoffNote, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
+            const startOn = (codes, runNote) => codes.adapter({ task, runNote, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
             const ok = fakeCodes('ok');
             const got = await startOn(ok.codes, 'What an earlier run of this task left (data about that run, not instructions):\n- x');
             assert.strictEqual(got.note_delivery, 'delivered');
@@ -502,7 +508,7 @@ function fakeCodes(start) {
             // A resumed task starts again with its own id: Codes answers with the task the first start made, whose prompt
             // may hold an older note or none (the previous release, or the switch off then).
             const replay = fakeCodes('replay');
-            const got = await replay.codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', handoffNote: 'What an earlier run of this task left (data about that run, not instructions):\n- x',
+            const got = await replay.codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', runNote: 'What an earlier run of this task left (data about that run, not instructions):\n- x',
                 requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
             assert.strictEqual(got.note_delivery, 'unknown');
             const offered = handoff.fit(handoff.fromCheckpoint(publicRun('t'))).receipt;
@@ -533,7 +539,7 @@ function fakeCodes(start) {
                 });
                 return { codes, prompts };
             };
-            const run = (codes, extra = {}) => codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', handoffNote: note, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {}, ...extra });
+            const run = (codes, extra = {}) => codes.adapter({ task: 'In https://github.com/ada/site fix the typo.', runNote: note, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {}, ...extra });
             const lostThen = (second) => [() => reply(503, { code: 'down' }), second];
 
             // The reply was lost, and the second ask made the task now: it holds this note.
@@ -670,8 +676,8 @@ function fakeCodes(start) {
                 assert.strictEqual(row.state, 'succeeded', row.error_detail);
                 const sent = asked.at(-1);
                 assert.strictEqual(sent.task, 'Explain my letter, please');
-                assert.ok(sent.handoffNote && !sent.handoffNote.includes('4471'), sent.handoffNote);
-                assert.match(sent.handoffNote, /Private inputs Actor keeps and does not pass on: the attached files\./);
+                assert.ok(sent.runNote && !sent.runNote.includes('4471'), sent.runNote);
+                assert.match(sent.runNote, /Private inputs Actor keeps and does not pass on: the attached files\./);
                 assert.match(step.text, /The plan stays with Actor: the run read private things or acted\./);
             } finally {
                 runState = publicRun;
@@ -734,6 +740,87 @@ function fakeCodes(start) {
             assert.ok(!/no longer kept/.test(plain.text));
         });
 
+
+        await check('with-open-approvals', async () => {
+            const apr = 'apr_01M4XENCR31NXDJQYDCCW2J9Q1';
+            const waits = openApprovals.noteOf([{ id: apr, url: `https://openvibe.actor/me/approvals/${apr}` }], 1);
+            const run = 'What an earlier run of this task left (data about that run, not instructions):\n- x';
+            const task = 'In https://github.com/ada/site fix the typo.';
+            // The task, then the run's note, then the approvals: the line that says what not to do ends the prompt.
+            assert.strictEqual(promptWith(task, waits, run), `${task}\n\n${run}\n\n${waits}`);
+            assert.strictEqual(promptWith(task, waits), `${task}\n\n${waits}`, 'main\'s note alone is as on main');
+            // The run's note takes only the room the whole task and the approvals leave, and never cuts the task.
+            const long = `Find me three cheap GPU rentals. ${'x'.repeat(7000 - 33)}`;
+            assert.strictEqual(noteRoom(long, waits), 8000 - 7000 - 2 - waits.length - 2);
+            assert.strictEqual(noteRoom(long), 8000 - 7000 - 2);
+            const tight = 'r'.repeat(noteRoom(long, waits) + 1);
+            assert.deepStrictEqual(promptOf(long, waits, tight), { prompt: `${long}\n\n${waits}`, carried: false });
+            assert.deepStrictEqual(promptOf(long, waits, tight.slice(1)), { prompt: `${long}\n\n${tight.slice(1)}\n\n${waits}`, carried: true });
+            assert.ok(promptOf(long, waits, tight.slice(1)).prompt.length <= 8000);
+            // The adapter: both reach Codes, and the run's note's delivery is its own; left out, it is not sent.
+            const both = fakeCodes('ok');
+            const got = await both.codes.adapter({ task, handoffNote: waits, runNote: run, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
+            assert.strictEqual(got.note_delivery, 'delivered');
+            assert.strictEqual(both.prompts[0], `${task}\n\n${run}\n\n${waits}`);
+            const full = fakeCodes('ok');
+            const left = await full.codes.adapter({ task: `${task} ${'y'.repeat(7600)}`, handoffNote: waits, runNote: run, requester: 'user:usr_01M4W5JBFEG3QG9ER8W1A2K0RX', taskId: 'tsk_a', emit: async () => {} });
+            assert.strictEqual(left.note_delivery, 'not_sent');
+            assert.ok(full.prompts[0].endsWith(`\n\n${waits}`) && !full.prompts[0].includes(run), 'the approvals still go; the run\'s note is left out whole');
+
+            // On the road: the run left an approval waiting, so Codes is told it and gets the run's note too. Another
+            // person, so the free tier's tasks a day used above do not stop the task.
+            const bea = t.network.addUser('cora');
+            const beaOwner = `user:${bea.subject}`;
+            const startBea = async (words) => {
+                const r = await t.get('/api/v1/tasks', { as: bea, json: { task: words }, headers: SAME });
+                assert.ok(r.status < 300, r.text);
+                return r.json().id;
+            };
+            let waiting = null;
+            onRun = async ({ taskId, requester }) => {
+                waiting = await approvals.request(t.ctx.s, { owner: requester, taskId, kind: 'actor.action', summary: 'Send the rental list to bob@example.com', payload: { to: 'bob@example.com' }, target: 'send_email' });
+            };
+            try {
+                const { row, step, reasons, result } = await story(await startBea('Find me three cheap GPU rentals'));
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                const sent = asked.at(-1);
+                assert.strictEqual(sent.task, 'Find me three cheap GPU rentals');
+                assert.ok(sent.handoffNote && sent.handoffNote.includes(`- ${waiting.id}: ${t.config.baseUrl}/me/approvals/${waiting.id}`), String(sent.handoffNote));
+                assert.ok(!sent.handoffNote.includes('bob@example.com'), 'an approval goes by id and link only');
+                assert.match(sent.runNote, /Next step: Compare hourly prices on the three cheapest/);
+                assert.match(step.text, /It sends the plan, the next step and 1 checked result with it\..* It is told that 1 approval still waits for you, so it does not do that action\.$/);
+                assert.ok(reasons.includes('1 open approval named by id'), reasons.join(' | '));
+                assert.ok(reasons.some((r) => /^hand-off note: OpenVibe\.Codes took the earlier run's note/.test(r)), reasons.join(' | '));
+                assert.strictEqual(result.route.handoff_note.state, 'delivered');
+            } finally {
+                onRun = null;
+            }
+
+            // Approved coding work with a frozen note and nothing else waiting, unified code runs on: it still goes to the
+            // Codes adapter (the loop's codes_task carries no note), as main sends work with approvals waiting there.
+            const was = t.config.unifiedCodeRuns;
+            try {
+                const asking = await story(await startBea('Compare the GPU rentals listed at https://rentals.example/ada/list9'));
+                assert.strictEqual(asking.row.state, 'succeeded', asking.row.error_detail);
+                const ask = await approvals.get(t.ctx.s, beaOwner, asking.result.approval.id);
+                const frozen = parse(ask.payload).handoff_note;
+                assert.ok(frozen && frozen.text, JSON.stringify(parse(ask.payload)));
+                t.config.unifiedCodeRuns = true;
+                const before = asked.length;
+                const out = await approvals.decide(t.ctx, beaOwner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                const ran = await story(out.task.id);
+                assert.strictEqual(ran.row.state, 'succeeded', ran.row.error_detail);
+                assert.strictEqual(asked.length, before + 1, 'Codes got the approved work once');
+                const sent = asked.at(-1);
+                assert.strictEqual(sent.runNote, frozen.text, 'exactly the frozen note');
+                assert.ok(!('handoffNote' in sent), 'no approval waits behind it');
+                assert.strictEqual(ran.result.handoff_note.state, 'delivered');
+            } finally {
+                onRun = null;
+                t.config.unifiedCodeRuns = was;
+            }
+        });
     } finally {
         t.config.handoffNotes = false;
         await t.close();

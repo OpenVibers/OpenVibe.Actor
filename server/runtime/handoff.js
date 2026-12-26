@@ -10,6 +10,7 @@
  *   summary(receipt)      // one plain line for the task's hand-off step: what goes, what is left out, what stays
  *   settle(receipt, { delivery, state })                  // the receipt once Codes answered (stable, see below)
  *   reason(receipt)       // the same receipt as a route reason
+ *   withhold(receipt)     // the same note's receipt when it is not sent for room (a frozen note is never fitted again)
  *   frozen(value)         // a { text, receipt } read back from an approval, checked again; null when it is not one
  *
  * What is described as checked: only a public tool's result that the run's own record (`seen`, AW-06) says finished
@@ -358,6 +359,18 @@ function settle(receipt, { delivery = 'unknown', state = null } = {}) {
     return receipt.state === 'unknown' ? receipt : { ...receipt, state: 'unknown' };
 }
 
+/**
+ * An offered note's receipt once it cannot go for room (a frozen note beside the approvals still waiting is never fitted
+ * again, agents/codes.js promptOf): withheld, with what it would have carried counted as left out.
+ */
+function withhold(receipt) {
+    if (!receipt || receipt.state !== 'offered') return receipt || null;
+    const a = receipt.admitted || {};
+    const o = receipt.omitted || {};
+    return { ...receipt, state: 'withheld', why: 'no_room', admitted: { plan: false, next: false, checked: 0 },
+        omitted: { plan: Boolean(o.plan || a.plan), next: Boolean(o.next || a.next), checked: count(o.checked) + count(a.checked) }, chars: 0 };
+}
+
 /** The receipt as one route reason. */
 function reason(receipt) {
     if (!receipt) return null;
@@ -401,4 +414,4 @@ function frozen(value) {
     };
 }
 
-module.exports = { fromCheckpoint, fit, text, summary, settle, reason, frozen, heardOf, PUBLIC_TOOLS, MAX_TEXT, PERSON_SAID };
+module.exports = { fromCheckpoint, fit, text, summary, settle, reason, withhold, frozen, heardOf, PUBLIC_TOOLS, MAX_TEXT, PERSON_SAID };

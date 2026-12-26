@@ -213,7 +213,9 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // the person's machine, and the task the approval links is the only one that runs. The yes is also taken once: the
     // request is claimed, its standing permission made and the task inserted in one transaction (tasks/create.js
     // beforeInsert/afterInsert), so a decline that came first finds the request no longer pending and starts nothing;
-    // a task that cannot start leaves it pending.
+    // a task that cannot start leaves it pending. The task is linked to this request in that same insert, before the
+    // engine can start it: with hand-off notes on, the engine reads the asking task's approvals still waiting through
+    // that link and tells Codes about them (agents/open-approvals.js).
     // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
     // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
     // request, so the owner keeps seeing its progress there.

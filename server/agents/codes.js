@@ -8,7 +8,7 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, handoffNote? })
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote?, runNote? })
  *       → { text, sources, model, handoff, note_delivery? }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
@@ -27,11 +27,15 @@
  * every stop, and every error about a task Codes took or may have taken carries `handoff`
  * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
- * `handoffNote` is an earlier run's note (runtime/handoff.js): it follows the task in the prompt only, whole or not at
- * all, and `note_delivery` (also on a thrown error) says whether it reached Codes: 'delivered', 'refused', 'not_sent' or
- * 'unknown' (the start may have reached it, or Codes answered a task an earlier start made).
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
+ * `handoffNote` is what an earlier run of the same task leaves for Codes that it must not miss (today: its approvals
+ * still waiting for the person, agents/open-approvals.js): it follows the task in the prompt only, whole and never left
+ * out (promptWith).
+ * `runNote` is an earlier run's note of its work (runtime/handoff.js: plan, next step, checked public results): it
+ * follows the task in the prompt only, whole or not at all, in the room the task and `handoffNote` leave (it never cuts
+ * the task), and `note_delivery` (also on a thrown error) says whether it reached Codes: 'delivered', 'refused',
+ * 'not_sent' or 'unknown' (the start may have reached it, or Codes answered a task an earlier start made).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -68,18 +72,40 @@ function repoIn(text) {
 }
 
 const PROMPT_MAX = 8000;
-/** The characters a hand-off note may use after `task` in the prompt (the task always comes first, whole). */
-const noteRoom = (task) => Math.max(0, PROMPT_MAX - String(task).slice(0, PROMPT_MAX).length - 2);
+/** The note that must go (`handoffNote`), or '' for none or one that could never fit (not one this server writes). */
+const mustOf = (note) => (typeof note === 'string' && note && note.length + 2 < PROMPT_MAX ? note : '');
+/**
+ * The characters an earlier run's work note (`runNote`) may use in the prompt: what the whole task and the note that
+ * must go (`note`, the approvals still waiting) leave. The run's note never cuts the task.
+ */
+const noteRoom = (task, note = '') => {
+    const must = mustOf(note);
+    return Math.max(0, PROMPT_MAX - String(task).slice(0, PROMPT_MAX).length - 2 - (must ? must.length + 2 : 0));
+};
 
 /**
- * The prompt Codes gets: the task first, whole, then an earlier run's hand-off note (runtime/handoff.js) when it fits
- * whole. A note is never cut (a cut note could lose the lines that say what is not known). The note is never part of
- * the task text the repository is read from, so a link in it never picks the repo.
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then an earlier run's
+ * work note (runtime/handoff.js) when it fits whole beside the whole task, then the note that must go. That last note
+ * is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long for
+ * both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds at
+ * most ten ids and links, so not one this server writes) is left out. The run's note is never cut either (a cut note
+ * could lose the lines that say what is not known), and never takes room from the task: without room it is left out.
+ * The repository is read from the task alone, never from a note, so a link in a note never picks the repository.
+ * `carried` says whether the run's note is in the prompt.
  */
-function promptWith(task, note) {
-    const base = String(task).slice(0, PROMPT_MAX);
-    const add = typeof note === 'string' ? note : '';
-    return add && add.length <= noteRoom(task) ? `${base}\n\n${add}` : base;
+function promptOf(task, note, runNote = null) {
+    const must = mustOf(note);
+    const run = typeof runNote === 'string' ? runNote : '';
+    if (run && run.length <= noteRoom(task, must)) {
+        return { prompt: [String(task).slice(0, PROMPT_MAX), run, ...(must ? [must] : [])].join('\n\n'), carried: true };
+    }
+    if (!must) return { prompt: String(task).slice(0, PROMPT_MAX), carried: false };
+    return { prompt: `${String(task).slice(0, PROMPT_MAX - 2 - must.length)}\n\n${must}`, carried: false };
+}
+
+/** The prompt alone (promptOf). */
+function promptWith(task, note, runNote = null) {
+    return promptOf(task, note, runNote).prompt;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -219,8 +245,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     }
 
     async function adapter(args) {
-        // Whether an earlier run's note reached Codes rides on the answer and on any error (engine.js settles its receipt).
-        const note = typeof args.handoffNote === 'string' && args.handoffNote ? args.handoffNote : null;
+        // Whether an earlier run's work note reached Codes rides on the answer and on any error (engine.js settles its
+        // receipt). The approvals note (`handoffNote`) always goes with the prompt, so it has no delivery of its own.
+        const note = typeof args.runNote === 'string' && args.runNote ? args.runNote : null;
         const seen = { delivery: note ? 'not_sent' : null };
         try {
             const out = await run(args, note, seen);
@@ -231,7 +258,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         }
     }
 
-    async function run({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null }, note, seen) {
+    async function run({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }, note, seen) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -259,8 +286,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
         // A Stop given while that step was being written: nothing has been sent, and nothing may be.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        const prompt = promptWith(task, note);
-        const sends = Boolean(note) && prompt.length > String(task).slice(0, PROMPT_MAX).length;
+        const { prompt, carried } = promptOf(task, handoffNote, note);
+        const sends = Boolean(note) && carried;
         const startBody = { repo, prompt, ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
@@ -393,4 +420,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, noteRoom, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, promptOf, noteRoom, personOf, sessionEventsOf, harnessSetup };
