@@ -16,10 +16,13 @@
  *                        stable receipt, in the result and in the route reason
  *   failed-batch-read    a read_pages call that read none of its pages is a failed call: not checked, never "1 checked"
  *   approval-shows-note  the approval page shows the note a yes sends, whole; only a yes from there sends it (the
- *                        Action Center, the Dock and a conversation's card show the task alone, so they cannot)
+ *                        Action Center, the Dock and a conversation's card show the task alone, so they cannot); a
+ *                        yes there is still the asking conversation's next turn
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
  *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
  *                        the receipt and its route reason on with the link
+ *   timed-out-late-codes-state  a hand-off Actor stopped following at its time limit (no Stop passed on): the owner's
+ *                        Stop reaches it, and a Codes task that ended meanwhile moves the receipt and its reason on
  *   after-private-sources  a public read after a private one passes neither its query nor its sources (a page's
  *                        address is the model's own words, and can carry what it read)
  *   lost-start-reply     a start asked again after a lost reply, or never sent, settles the note as what the last
@@ -134,6 +137,7 @@ function fakeCodes(start) {
     const asked = [];
     let codesAnswer = null;
     let codesStopSays = 'queued';
+    const stopAsks = [];
     let runState = publicRun;
     let onRun = null;
     const t = await boot({
@@ -148,7 +152,7 @@ function fakeCodes(start) {
         },
         adapters: {
             // A Stop asked again of a Codes task (engine.js repeatStop): what Codes answers now.
-            stop: { codes: async () => ({ state: codesStopSays }) },
+            stop: { codes: async (args) => { stopAsks.push(args); return { state: codesStopSays }; } },
             checkers: { local: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }), openai: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }) },
             run: {
                 codes: async (args) => {
@@ -614,9 +618,18 @@ function fakeCodes(start) {
             // From the page that showed it: exactly that note goes.
             const yes = await onPage(a.id, 'approve', dee);
             assert.strictEqual(yes.status, 303, yes.text);
-            await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1]);
+            const begun = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(begun);
             assert.strictEqual(asked.length, before + 1);
             assert.strictEqual(asked.at(-1).runNote, note.text);
+            // The card sent the person here, so the yes here is still the conversation's: the coding task is its next
+            // turn (the newest turn's follow-up, as a yes on the card makes it), and its answer shows where they asked.
+            assert.strictEqual((await t.ctx.s.db.one('SELECT parent_id FROM tasks WHERE id = $1', [begun])).parent_id, a.task_id);
+            const canvases = require('../server/canvases');
+            assert.strictEqual((await canvases.latestForThread(t.ctx.s, await canvases.threadForTask(t.ctx.s, a.task_id))).id, begun);
+            const thread = (await t.get(`/api/v1/runs/${a.task_id}/steps?conversation=1`, { as: dee })).json().steps || [];
+            assert.ok(!steps.some((x) => /Three GPU rentals: A, B, C\./.test(x.text || '')), 'not in the conversation before the yes');
+            assert.ok(thread.some((x) => /Three GPU rentals: A, B, C\./.test(x.text || '')), JSON.stringify(thread.map((x) => [x.kind, x.text])));
         });
 
         await check('codes-ended-after-taking-note', async () => {
@@ -672,6 +685,53 @@ function fakeCodes(start) {
                 assert.deepStrictEqual([res.handoff_note.state, res.handoff_note.codes_state], ['delivered', 'succeeded']);
                 assert.deepStrictEqual((parse(later.explanation) || []).flatMap((e) => e.reasons || []).filter((r) => r.startsWith('hand-off note: ')),
                     ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended succeeded']);
+            } finally {
+                codesAnswer = null;
+                codesStopSays = 'queued';
+            }
+        });
+
+        await check('timed-out-late-codes-state', async () => {
+            // Actor's own time limit came while the machine still worked on it: the task ended not finished, its link
+            // and the note's receipt saying running, and no Stop was passed on. The person's Stop reaches that Codes task
+            // (only theirs); what Codes answers is kept, and its later end moves the receipt and its route reason on.
+            const gus = t.network.addUser('gus');
+            const CODES_ID = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const url = `https://openvibe.codes/run/tasks/${CODES_ID}`;
+            codesAnswer = () => ({ text: 'Your machine is still working on it.', sources: [], model: 'openvibe-codes', note_delivery: 'delivered', handoff: { state: 'running', task_id: CODES_ID, url } });
+            try {
+                const { row, result } = await story(await start('Find me three cheap GPU rentals, then run out of time', gus));
+                assert.strictEqual(row.state, 'succeeded', row.error_detail);
+                assert.deepStrictEqual([result.unfinished, result.handoff.state, result.handoff.stop], [true, 'running', undefined]);
+                assert.deepStrictEqual([result.route.handoff_note.state, result.route.handoff_note.codes_state], ['delivered', 'running']);
+                const reasonsOf = async () => (parse((await t.ctx.s.db.one('SELECT explanation FROM tasks WHERE id = $1', [row.id])).explanation) || [])
+                    .flatMap((e) => e.reasons || []).filter((r) => r.startsWith('hand-off note: '));
+                stopAsks.length = 0;
+                // Somebody else's Stop asks nothing of Codes and changes nothing.
+                const ada2 = await t.ctx.engine.cancel(row.id, owner);
+                assert.strictEqual(parse(ada2.result).handoff.state, 'running');
+                assert.strictEqual(stopAsks.length, 0, 'nothing is passed on for somebody else');
+                // The owner's Stop, which Codes does not confirm: asked once, and the link says a Stop was asked.
+                codesStopSays = 'running';
+                const first = await t.get(`/api/v1/tasks/${row.id}/cancel`, { as: gus, method: 'POST', headers: SAME });
+                assert.strictEqual(first.status, 200, first.text);
+                assert.deepStrictEqual(stopAsks.map((a) => a.taskId), [CODES_ID], 'Codes was asked');
+                const asked1 = parse((await t.ctx.s.db.one('SELECT result FROM tasks WHERE id = $1', [row.id])).result);
+                assert.deepStrictEqual([asked1.handoff.state, asked1.handoff.stop, asked1.unfinished], ['running', true, true]);
+                assert.strictEqual(asked1.route.handoff_note.codes_state, 'running');
+                // Asked again, Codes says the task ended meanwhile: the late completion moves the receipt and its reason.
+                codesStopSays = 'succeeded';
+                const again = await t.get(`/api/v1/tasks/${row.id}/cancel`, { as: gus, method: 'POST', headers: SAME });
+                assert.strictEqual(again.status, 200, again.text);
+                assert.strictEqual(stopAsks.length, 2);
+                const res = parse((await t.ctx.s.db.one('SELECT result FROM tasks WHERE id = $1', [row.id])).result);
+                assert.strictEqual(res.handoff.state, 'succeeded');
+                assert.deepStrictEqual([res.route.handoff_note.state, res.route.handoff_note.codes_state], ['delivered', 'succeeded']);
+                assert.deepStrictEqual(await reasonsOf(),
+                    ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended succeeded']);
+                // Ended: nothing more is asked.
+                await t.get(`/api/v1/tasks/${row.id}/cancel`, { as: gus, method: 'POST', headers: SAME });
+                assert.strictEqual(stopAsks.length, 2, 'once Codes said it ended, nothing more is asked');
             } finally {
                 codesAnswer = null;
                 codesStopSays = 'queued';

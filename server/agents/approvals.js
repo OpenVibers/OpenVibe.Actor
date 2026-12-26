@@ -130,6 +130,13 @@ function floorOf(row) {
     return [...floor];
 }
 
+/** The newest turn of the conversation `taskId` belongs to, when that turn is `owner`'s own: → its id, or null. */
+async function newestTurnOf(s, owner, taskId) {
+    const canvases = require('../canvases');
+    const latest = await canvases.latestForThread(s, await canvases.threadForTask(s, taskId));
+    return latest && latest.requester === owner ? latest.id : null;
+}
+
 /**
  * The person decides. Approving a codes.task starts it as their own task, routed to the codes agent.
  * `approve_always` is approving plus a standing permission for this exact kind and target of this agent; it is
@@ -231,6 +238,10 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // card show the task alone: their yes is refused, the request stays pending and the person is told where to read
     // it. Nothing starts without the note either: that would not be the work the run asked for.
     if (note && (typeof noteShown !== 'string' || noteShown !== noteSeal(note))) return { error: NOTE_UNSEEN, status: 409, pending: true };
+    // The conversation's card sends such a request to its page, which names no conversation: the approved task is still
+    // the next turn of the conversation that asked (its newest turn, the owner's own), as a yes on the card would make it,
+    // so its answer shows where the person asked rather than in a task of its own.
+    if (note && !parentId && row.task_id) parentId = await newestTurnOf(s, owner, row.task_id);
     // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
     // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
     // the person's machine, and the task the approval links is the only one that runs. The yes is also taken once: the

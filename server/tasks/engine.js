@@ -1693,9 +1693,19 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const result = store.parseJson(row.result);
         const link = result && result.handoff;
         const stopped = row.state === 'cancelled' || (row.state === 'succeeded' && result && result.unfinished === true);
-        if (!stopped || !link || link.stop !== true || !link.task_id || !handoffs.isOpen(link)) return row;
+        // A hand-off Actor stopped following at its own time limit (the machine still on it, no Stop passed on yet) is
+        // the same: the person's first Stop reaches it, and what Codes answers (stopped, or ended meanwhile) is kept.
+        const unstopped = row.state === 'succeeded' && result && result.unfinished === true && link && link.stop !== true
+            && Boolean(adapters.stop && adapters.stop.codes);
+        if (!stopped || !link || (link.stop !== true && !unstopped) || !link.task_id || !handoffs.isOpen(link)) return row;
         if (!by || by !== row.requester || !String(row.requester).startsWith('user:')) return row;
         const now2 = await passStop(row, link);
+        // Asked, and Codes answered nothing new: a link a Stop was not yet passed on to now says it was asked.
+        if (now2 && now2.state === link.state && unstopped) {
+            await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text: `Asked your machine to stop. OpenVibe.Codes has not confirmed it stopped yet: ${now2.url}`, is_error: true });
+            await store.updateTask(s, row.id, { result: { ...result, handoff: now2 } });
+            return store.getTask(s, row.id);
+        }
         if (!now2 || now2.state === link.state) return row;
         const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
         await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' ? {} : { is_error: true }) });
