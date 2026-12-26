@@ -17,13 +17,14 @@ const store = require('../server/tasks/store');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 
 (async () => {
-    const state = { hang: false, probe: null };
+    const state = { hang: false, probe: null, entered: null };
     const t = await boot({
         loop: {
             close: async () => {},
             run: async (args) => {
                 if (state.probe) { const probe = state.probe; state.probe = null; await probe(args); }
                 if (state.hang) {
+                    if (state.entered) { const entered = state.entered; state.entered = null; entered(); }
                     return new Promise((resolve, reject) => {
                         const stop = () => reject(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' }));
                         if (args.signal.aborted) return stop();
@@ -220,8 +221,12 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
 
         await check('budget-sibling-reservations: an omitted budget is one concrete cap, and open siblings never hold more than the root has left', async () => {
             state.hang = true;
+            const inLoop = new Promise((ok) => { state.entered = ok; });
             const r = await create({ task: 'Money work', level: 'ask' });
             const row = await t.waitFor(r.json().id, ['running']);
+            // The task is running before its classify step meters (engine.js meter writes the run's own total): the
+            // spend below is set once the loop runs, or that write puts the classify cost back over it.
+            await inLoop;
             const root = await rootOf(row.id);
             await s.db.query('UPDATE actor_assignments SET budget_usd = 0.05 WHERE id = $1', [root.id]);
             await s.db.query('UPDATE tasks SET cost_usd = 0.03 WHERE id = $1', [row.id]);
