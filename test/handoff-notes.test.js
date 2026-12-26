@@ -583,6 +583,11 @@ function fakeCodes(start) {
             const list = await t.get(`/api/v1/actions?subject=${dee.subject}`, { bearer: tokenFor(['actor.actions.read']) });
             assert.strictEqual(list.status, 200, list.text);
             assert.deepStrictEqual(list.json().items.find((i) => i.id === a.id).actions, ['open', 'decline']);
+            // The task stopped at this request (it says succeeded, nothing ran): it is listed once, as the request,
+            // carrying the step it stopped at, and the note still keeps its yes on the page.
+            const ask = list.json().items.find((i) => i.id === a.id);
+            assert.ok(!list.json().items.some((i) => i.id === a.task_id), 'the stopped task is not also a done item');
+            assert.deepStrictEqual([ask.bucket, ask.step], ['waiting', 'Stopped at: Start a coding task on your machine in https://rentals.example/dee/shown. Nothing has run yet.']);
             const svc = await t.get(`/api/v1/approvals/${a.id}/decide`, { method: 'POST', bearer: tokenFor(['actor.approval.decide']), json: { decision: 'approve' }, headers: { 'X-OV-Subject': dee.subject } });
             assert.strictEqual(svc.status, 409, svc.text);
             assert.match(svc.json().detail, /Open the request on Actor's approvals page/);
