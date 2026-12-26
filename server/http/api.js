@@ -1168,6 +1168,9 @@ function createApi(ctx) {
     async function handoff(req, res, { take, deskId = null, note = null }) {
         const row = await load(req, res);
         if (!row) return;
+        // The desk is the person's own: the person themselves (their session or their own token), never a service or
+        // app acting for them, even one that started this task. It would take or free their Run lease and steer the task.
+        if (!req.principal || req.principal.kind !== 'user' || req.principal.requester !== row.requester) return problem(req, res, 403, 'actor.task.person_only', 'Only the person whose task this is can take over its desk or hand it back.');
         if (!store.OPEN.includes(row.state)) return problem(req, res, 409, 'actor.task.ended', 'This task has ended: its Computer is gone.');
         const computer = await store.taskComputer(s, row);
         const desk = await store.taskDesk(s, row);
@@ -1184,14 +1187,29 @@ function createApi(ctx) {
         }
         const at = s.iso();
         const now = take ? (driving.take(row.id, s.now()), true) : (driving.give(row.id), false);
+        // The same call again (a double click, a retry, a replay) changes nothing more: one step per hand-off, and a
+        // hand-back steers the task once. The lease above is idempotent and stays. The task's row is locked while the
+        // newest hand-off is read and the new one written, so two calls at once are one after the other: the second
+        // sees the first's step. Only the call that wrote it steers.
+        const event = await s.tx(async () => {
+            await s.db.query('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            const last = await store.lastHandoff(s, row.id);
+            if (take ? last === 'take' : last !== 'take') return null;
+            return store.appendEvent(s, row.id, {
+                at, kind: 'output', step: 'handoff',
+                text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
+                ...(computer ? { computer } : {}),
+            });
+        });
+        if (!event) {
+            const same = await wireTask(row);
+            if (computer) same.computer = { ...computer, driving: Boolean(now) };
+            if (desk) same.desk = desk;
+            return res.json(same);
+        }
         if (!take && typeof note === 'string' && note.trim()) {
             await engine.steer(row.id, note.trim().slice(0, 1000)).catch(() => null);
         }
-        const event = await store.appendEvent(s, row.id, {
-            at, kind: 'output', step: 'handoff',
-            text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
-            ...(computer ? { computer } : {}),
-        });
         stream.publish(row.id, event);
         try {
             await timeline.upsert(s, row.requester, {
