@@ -3,7 +3,7 @@
 /**
  * Actor's Action Center items (plan 2026-10-28 §3.10, common.action-item@1): the person's tasks, the approvals
  * waiting on them, and their personal agents' next scheduled runs. The mapping from Actor's own states to the five
- * Action Center buckets lives in bucketFor(), so the table can be tested on its own.
+ * Action Center buckets lives in bucketFor(), so the table can be tested on its own; byStage() is the list's order.
  */
 
 const PUBLIC_ORIGIN = 'https://openvibe.actor';
@@ -32,6 +32,33 @@ const STATE_BUCKET = Object.freeze({
 function bucketFor(state, { needsYou = false } = {}) {
     if (needsYou && OPEN.includes(state)) return 'waiting';
     return STATE_BUCKET[state] || 'failed';
+}
+
+// The order a person reads the list in (plan 61): what waits on them first, then what is running, then what failed or
+// was interrupted (a stop or a deploy records a task as failed), then what is coming up, then what is done.
+const STAGE_ORDER = Object.freeze(['waiting', 'running', 'failed', 'scheduled', 'done']);
+
+function stageRank(bucket) {
+    const i = STAGE_ORDER.indexOf(bucket);
+    return i < 0 ? STAGE_ORDER.length : i;
+}
+
+function ms(value) {
+    const n = value instanceof Date ? value.getTime() : Date.parse(String(value || ''));
+    return Number.isFinite(n) ? n : 0;
+}
+
+/** Sort items by stage; inside a stage the newest first, and an upcoming run the soonest first. */
+function byStage(a, b) {
+    const rank = stageRank(a.bucket) - stageRank(b.bucket);
+    if (rank) return rank;
+    if (a.bucket === 'scheduled') {
+        const next = ms(a.next_run_at) - ms(b.next_run_at);
+        if (next) return next;
+    }
+    const newer = ms(b.updated_at) - ms(a.updated_at);
+    if (newer) return newer;
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
 /** What the person may do from the list (common.action-item@1.actions). */
@@ -198,4 +225,4 @@ function scheduledItem(agent) {
     };
 }
 
-module.exports = { PUBLIC_ORIGIN, OPEN, bucketFor, actionsFor, plain, needsYou, waitLineOf, taskItem, approvalItem, deviceNotice, scheduledItem };
+module.exports = { PUBLIC_ORIGIN, OPEN, STAGE_ORDER, bucketFor, byStage, actionsFor, plain, needsYou, waitLineOf, taskItem, approvalItem, deviceNotice, scheduledItem };

@@ -42,7 +42,7 @@
   Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
   worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
   routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
-- **Migration renumbered** from `0092_actor_routines` to `0103_actor_routines`: main already has a `0092`
+- **Migration renumbered** from `0092_actor_routines` to `0104_actor_routines`: main already has a `0092`
   (`task_model_source`), `0097` to `0099` (`actor_spans_answer_room`, `actor_day_usage_counts`,
   `actor_day_ask_answering`) and `0100` to `0102` (`assignment_grants`, `actor_feed_approvals`,
   `actor_feed_approval_tasks`), and the migration runner refuses two migrations with one number.
@@ -62,7 +62,7 @@
 - **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
   repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
   only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
-  itself. Migration `0103_actor_routines`; the rows go with the person's export and deletion.
+  itself. Migration `0104_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
@@ -99,6 +99,22 @@
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
 
+## Unreleased — pick up a desk run on another placement (plan 129)
+
+- **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
+  shows "Pick up this desk run": Resume goes on from the newest saved step that did not stop mid-action, Fork starts
+  from the step picked. Either one is a new task with its own budget; the old task stays as it is. A placement picker
+  lists the seven typed placements (a browser, apps, a whole desktop, an app you have open, a terminal, no computer,
+  another agent's computer). The one the run had is picked; one the run had no tool for is greyed out with the reason,
+  and "an app you have open" and "another agent's computer" say "Not here yet." A placement only takes tools away
+  (a terminal drops the desk tools, no computer drops every computer tool) and the new run is told where to go on.
+  Owner-only, same-origin, a plain form. Off unless `ACTOR_DESK_PICKUP=1`, and it needs checkpoints. Test:
+  `test/desk-pickup.test.js`.
+- **Before a run that can act again:** when an action was done after the chosen step, or was still running when the
+  run stopped, Resume and Fork first list those actions and start only on "Start it anyway", as the fork dialog warns
+  (which now lists a running action too). A saved step that cannot be read refuses (503) instead of falling back to an
+  older one, and the same pick-up or fork form sent twice starts one run.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
@@ -126,6 +142,19 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
+
+## Unreleased — computer tools in one line, their details on demand (plan 255)
+
+- **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
+  model as one short line each, without their input schemas, plus `tool_details`, which loads one of them just before
+  it is used: its full input, the approval gate's answer for each of its actions (read from `agents/actions.js`, with
+  whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
+  this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
+  keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
+  Test: `test/desk-tool-details.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
@@ -156,6 +185,15 @@
   order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
   The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
   Nothing is switched on. Test: `test/receipt-fold.test.js`.
+
+## Unreleased — the Action Center list in order of what needs you (plan 61)
+
+- **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
+  approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
+  scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. A task asking its one
+  question (stored as `needs_you`) and a running task whose newest line is "Needs you:" are read before every other
+  task, so they are not cut behind newer running or done work either. Nothing to turn on. Test: `test/actions.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 
