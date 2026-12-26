@@ -240,6 +240,21 @@
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
 
+## Unreleased — a deleted memory takes the tidy's words with it (plan 19)
+
+- **Forget means forgotten:** deleting a note (on `/memory`, on an agent's page, by the token API, or with "Forget
+  everything") now also clears what the night's tidy kept about it (the merged text or the retire reason in
+  `actor_memory_changes.detail`, which is in the account export), in one place (`memory.forget`) for every path. A
+  change whose note was deleted says so and offers no Undo, and `tidy.undo` refuses it: before, it dropped the merged
+  note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
+  note. `migrations/0106_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
+  `test/memory-forget.test.js`.
+- **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
+  as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
+  written over a note deleted or rewritten meanwhile. Forget everything and the night take the agent's lock, so a
+  merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
+  words of notes the previous release deleted while it ran beside this one, or after a rollback.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
