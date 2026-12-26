@@ -13,6 +13,7 @@ const path = require('path');
 const vm = require('vm');
 const { createLoop, planText } = require('../server/runtime/loop');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 const taskEvents = require('../public/js/task-events');
 const { stepOf } = require('../server/http/runs-api');
 const { line } = require('../server/agent-ui/actor');
@@ -34,7 +35,8 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 function loopWith(smart, checkpoints = null) {
     let n = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+        // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
+        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             const sys = String((req.messages[0] || {}).content || '');
             if (/You read one task before an agent runs it/.test(sys)) return reply({ text: JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }) });
