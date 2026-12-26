@@ -13,6 +13,8 @@
  *   compare(rowA, rowB, { spansA, spansB, offerA, offerB, now }) → { a, b, claims }
  */
 
+const { reliabilityOf } = require('./reliability');
+
 const parse = (value) => (value == null ? null : typeof value === 'string' ? JSON.parse(value) : value);
 const ms = (row, now) => {
     const start = Date.parse(row.created_at);
@@ -49,6 +51,8 @@ function summary(row, { spans = [], offer = null, now = Date.now() } = {}) {
             grounded: Number(checked.grounded) || 0,
             by: checked.by || null,
             cross_family: !!checked.cross_family,
+            // Plan 258: the counts are said only when a passed check had tool results to read the claims against.
+            reliable: reliabilityOf(result).show,
         },
         claims: claimsOf(row),
         bench: offer ? { offered: true, at: offer.offered_at || null } : { offered: false, at: null },

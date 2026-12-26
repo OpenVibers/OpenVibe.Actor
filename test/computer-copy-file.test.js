@@ -238,5 +238,23 @@ const run = async (bot, args, opts) => {
         assert.strictEqual(stepFor('computer_copy_file', { from: LAPTOP, to: DESKTOP }).target, null, 'no paths, no standing permission');
     });
 
+    await check('with compact desk tools on (plan 255), it is one short line and tool_details tells its approval and what is kept', async () => {
+        const bot = fakeBot({ files: { '/home/me/report.pdf': Buffer.from('x') } });
+        const ctx = { ...ctxFor(bot), config: { ...configOf(true), loop: { compactDeskTools: true } } };
+        const short = registry.definitions(ctx).find((d) => d.function.name === 'computer_copy_file');
+        assert.deepStrictEqual(short.function.parameters, { type: 'object', properties: {}, additionalProperties: true });
+        assert.match(short.function.description, /^Copy one file \(at most 256 KB\) from one of the person's computers to another, never replacing a file\. Call tool_details first/);
+        const out = await registry.run('tool_details', { tool: 'computer_copy_file' }, ctx);
+        assert.ok(!out.isError, out.text);
+        const data = JSON.parse(out.text);
+        assert.deepStrictEqual(data.input, registry.get('computer_copy_file').input);
+        assert.deepStrictEqual(data.permission.approval, [{ asks: true, what: data.permission.approval[0].what, always_allow: true }], 'one exact copy may be allowed for good, as the gate says');
+        assert.match(data.kept, /never reaches a model/);
+        assert.match(data.kept, /stays on the other computer/);
+        // The switch off: tool_details does not describe it either.
+        const offCtx = { ...ctx, config: { ...configOf(false), loop: { compactDeskTools: true } } };
+        assert.strictEqual((await registry.run('tool_details', { tool: 'computer_copy_file' }, offCtx)).isError, true);
+    });
+
     done();
 })();
