@@ -138,21 +138,25 @@ function fakeCodes(start) {
     let codesAnswer = null;
     let codesStopSays = 'queued';
     const stopAsks = [];
+    // A read of a Codes task later (engine.js refreshHandoff): what Codes says it stands at now.
+    let codesLookSays = 'running';
+    const lookAsks = [];
     let runState = publicRun;
     let onRun = null;
     const t = await boot({
         env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_CODES_URL: 'http://127.0.0.1:9', ACTOR_UNIFIED_CODE_RUNS: '0' },
         loop: {
             close: async () => {},
-            run: async ({ taskId, task, requester }) => {
+            run: async ({ taskId, task, requester, requestApproval }) => {
                 await t.ctx.checkpoints.save({ taskId, step: 3, state: runState(task) });
-                if (onRun) await onRun({ taskId, requester });
+                if (onRun) await onRun({ taskId, requester, requestApproval });
                 throw Object.assign(new Error(SPENT), { status: 402, code: 'actor.provider.error' });
             },
         },
         adapters: {
             // A Stop asked again of a Codes task (engine.js repeatStop): what Codes answers now.
             stop: { codes: async (args) => { stopAsks.push(args); return { state: codesStopSays }; } },
+            look: { codes: async (args) => { lookAsks.push(args); return { state: codesLookSays }; } },
             checkers: { local: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }), openai: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }) },
             run: {
                 codes: async (args) => {
@@ -632,6 +636,43 @@ function fakeCodes(start) {
             assert.ok(thread.some((x) => /Three GPU rentals: A, B, C\./.test(x.text || '')), JSON.stringify(thread.map((x) => [x.kind, x.text])));
         });
 
+        await check('page-yes-keeps-level', async () => {
+            // A yes on the page is consent to that one coding task: the task runs at full access so Codes is not asked
+            // again, but the conversation it joins stays at its own level. The next unrelated edit still asks first.
+            const ivy = t.network.addUser('ivy');
+            const ivyOwner = `user:${ivy.subject}`;
+            const { result } = await story(await start('Compare the GPU rentals listed at https://rentals.example/ivy/shown', ivy));
+            const a = await approvals.get(t.ctx.s, ivyOwner, result.approval.id);
+            const yes = await onPage(a.id, 'approve', ivy);
+            assert.strictEqual(yes.status, 303, yes.text);
+            const begun = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(begun);
+            const turn = await t.ctx.s.db.one('SELECT parent_id, level FROM tasks WHERE id = $1', [begun]);
+            assert.deepStrictEqual([turn.parent_id, turn.level], [a.task_id, 'full'], 'the approved task is the next turn, at full access itself');
+            const bearer = { authorization: `Bearer ${t.network.userToken(ivy)}` };
+            // What the conversation says its next turn runs at: its own level, not the approved task's.
+            const view = await t.get(`/api/v1/runs/${a.task_id}?shape=agents.run@1&conversation=1`, { headers: bearer });
+            assert.strictEqual(view.status, 200, view.text);
+            const shownLevel = view.json().level;
+            let gate = null;
+            onRun = async ({ requestApproval }) => {
+                onRun = null;
+                gate = await requestApproval({ kind: 'computer.write', summary: 'Edit README.md on Studio PC', payload: { path: 'README.md' }, act: 'edit', target: 'dev_1' });
+            };
+            try {
+                const next = await t.get(`/api/v1/runs/${a.task_id}/messages`, { method: 'POST', headers: bearer, json: { text: 'Now tidy up my README' } });
+                assert.strictEqual(next.status, 202, next.text);
+                const latest = await require('../server/canvases').latestForThread(t.ctx.s, await require('../server/canvases').threadForTask(t.ctx.s, a.task_id));
+                await t.waitFor(latest.id);
+                const read = await t.get(`/api/v1/tasks/${latest.id}`, { as: ivy, headers: SAME });
+                assert.ok(gate && gate.pending === true, `the unrelated edit asks first: ${JSON.stringify(gate)}`);
+                assert.strictEqual(read.json().effective_level, 'ask', 'the next turn does not borrow the approved task\'s full access');
+                assert.strictEqual(shownLevel.now, 'ask', JSON.stringify(shownLevel));
+            } finally {
+                onRun = null;
+            }
+        });
+
         await check('codes-ended-after-taking-note', async () => {
             // The real Codes adapter: Codes takes the task (and the note in its prompt), then the task fails on the
             // machine. The note was delivered and the task ended failed: never "not known", and the end is kept.
@@ -729,12 +770,58 @@ function fakeCodes(start) {
                 assert.deepStrictEqual([res.route.handoff_note.state, res.route.handoff_note.codes_state], ['delivered', 'succeeded']);
                 assert.deepStrictEqual(await reasonsOf(),
                     ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended succeeded']);
+                // Codes confirmed it finished: the result is no longer "not finished", and the task page says so.
+                assert.strictEqual(res.unfinished, undefined, 'a hand-off Codes says finished is not unfinished');
+                const page = await t.get(`/tasks/${row.id}?view=details`, { as: gus });
+                assert.strictEqual(page.status, 200);
+                assert.ok(!/Not finished/.test(page.text), 'the task page does not say "Not finished"');
+                assert.match(page.text, /Your machine finished it\./);
                 // Ended: nothing more is asked.
                 await t.get(`/api/v1/tasks/${row.id}/cancel`, { as: gus, method: 'POST', headers: SAME });
                 assert.strictEqual(stopAsks.length, 2, 'once Codes said it ended, nothing more is asked');
             } finally {
                 codesAnswer = null;
                 codesStopSays = 'queued';
+            }
+        });
+
+        await check('timed-out-refresh', async () => {
+            // Actor's time limit came while the machine still worked on it, and Codes finished it later. The owner only
+            // reads the task again (no Stop): Actor asks Codes where it stands, read only, and the read shows the end,
+            // with the note's receipt and route reason moved on. Nobody else's read asks Codes anything.
+            const hal = t.network.addUser('hal');
+            const CODES_ID = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const url = `https://openvibe.codes/run/tasks/${CODES_ID}`;
+            codesAnswer = () => ({ text: 'Your machine is still working on it.', sources: [], model: 'openvibe-codes', note_delivery: 'delivered', handoff: { state: 'running', task_id: CODES_ID, url } });
+            try {
+                const { row, result } = await story(await start('Find me three cheap GPU rentals, then run out of time again', hal));
+                assert.deepStrictEqual([row.state, result.unfinished, result.handoff.state], ['succeeded', true, 'running']);
+                lookAsks.length = 0;
+                stopAsks.length = 0;
+                codesLookSays = 'succeeded';
+                // Somebody else: not their task, and Codes is asked nothing.
+                assert.strictEqual((await t.get(`/api/v1/tasks/${row.id}`, { as: ada, headers: SAME })).status, 404);
+                assert.strictEqual(parse((await t.ctx.engine.refreshHandoff(row, owner)).result).handoff.state, 'running');
+                assert.strictEqual(lookAsks.length, 0, 'nothing is read for somebody else');
+                // The owner refreshes: the Codes task's end is read and kept.
+                const read = await t.get(`/api/v1/tasks/${row.id}`, { as: hal, headers: SAME });
+                assert.strictEqual(read.status, 200, read.text);
+                assert.deepStrictEqual(lookAsks.map((a) => a.taskId), [CODES_ID]);
+                assert.strictEqual(stopAsks.length, 0, 'a read stops nothing');
+                const res = parse((await t.ctx.s.db.one('SELECT result FROM tasks WHERE id = $1', [row.id])).result);
+                assert.deepStrictEqual([res.handoff.state, res.unfinished], ['succeeded', undefined]);
+                assert.deepStrictEqual([res.route.handoff_note.state, res.route.handoff_note.codes_state], ['delivered', 'succeeded']);
+                const wire = read.json();
+                assert.deepStrictEqual([wire.result.handoff.state, wire.result.unfinished], ['succeeded', undefined], JSON.stringify(wire.result));
+                const reasons = (parse((await t.ctx.s.db.one('SELECT explanation FROM tasks WHERE id = $1', [row.id])).explanation) || [])
+                    .flatMap((e) => e.reasons || []).filter((r) => r.startsWith('hand-off note: '));
+                assert.deepStrictEqual(reasons, ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended succeeded']);
+                // Ended: a later read asks nothing more.
+                await t.get(`/api/v1/tasks/${row.id}`, { as: hal, headers: SAME });
+                assert.strictEqual(lookAsks.length, 1, 'once it ended, nothing more is read');
+            } finally {
+                codesAnswer = null;
+                codesLookSays = 'running';
             }
         });
 

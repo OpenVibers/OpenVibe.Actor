@@ -287,6 +287,8 @@ async function agentForTask(s, config, task) {
  * The level a task's steps run at: max(the agent's own level, the thread's level and the levels of the person's own
  * parent tasks). Only the same requester's chain is followed; another person's task ends the walk (never inherited
  * from outside work). Cycles are impossible in new tasks but a corrupted chain stops at the first repeat.
+ * A parent an approval started (agents/approvals.js decide: a coding task at full access) lends no level: the yes was
+ * consent to that one task, so the conversation it joined goes on at its own level and its next edit still asks.
  */
 async function effectiveLevelFor(s, task, agent = null) {
     let out = levels.maxLevel(agent && agent.level, task && task.level);
@@ -294,9 +296,11 @@ async function effectiveLevelFor(s, task, agent = null) {
     const seen = new Set();
     while (at && !seen.has(at)) {
         seen.add(at);
-        const parent = await s.db.maybe('SELECT id, requester, parent_id, level FROM tasks WHERE id = $1', [at]);
+        const parent = await s.db.maybe(`SELECT t.id, t.requester, t.parent_id, t.level,
+            EXISTS (SELECT 1 FROM actor_approvals a WHERE a.result_task_id = t.id AND a.owner = t.requester) AS approved_once
+            FROM tasks t WHERE t.id = $1`, [at]);
         if (!parent || !task || parent.requester !== task.requester) break;
-        out = levels.maxLevel(out, parent.level);
+        if (!parent.approved_once) out = levels.maxLevel(out, parent.level);
         at = parent.parent_id;
     }
     return out;

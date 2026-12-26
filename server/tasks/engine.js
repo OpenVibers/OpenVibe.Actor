@@ -1707,11 +1707,56 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             return store.getTask(s, row.id);
         }
         if (!now2 || now2.state === link.state) return row;
-        const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
-        await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' ? {} : { is_error: true }) });
+        return lateEnd(row, result, now2);
+    }
+
+    /**
+     * What Codes said later about a hand-off it was not seen to end (a repeat Stop, or the owner reading the task):
+     * said on the task, its note's receipt and route reason moved on (laterNote), and the link kept in that state. Work
+     * Codes says it finished is no longer "not finished": an unfinished result loses `unfinished` and answers that the
+     * machine finished it. Any other end keeps it not finished, in words that say how it ended (tasks/handoff.js words).
+     */
+    async function lateEnd(row, result, now2) {
+        const done = now2.state === 'succeeded';
+        const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}`
+            : done ? `Your machine finished it. What it did is on OpenVibe.Codes: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
+        await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' || done ? {} : { is_error: true }) });
         const later = laterNote(row, result, now2.state);
-        await store.updateTask(s, row.id, { result: { ...later.result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) }, ...(later.explanation ? { explanation: later.explanation } : {}) });
+        const next = { ...later.result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) };
+        if (done) delete next.unfinished;
+        await store.updateTask(s, row.id, { result: next, ...(later.explanation ? { explanation: later.explanation } : {}) });
         return store.getTask(s, row.id);
+    }
+
+    // When each hand-off was last read for its owner (refreshHandoff): one read of Codes per task in this window, however
+    // often the page or the API is read.
+    const looked = new Map();
+    const LOOK_EVERY_MS = 15_000;
+    /**
+     * The owner reads a task whose Codes hand-off Actor stopped following while it was still open (its own time limit
+     * came, or a Stop Codes has not confirmed): where that Codes task stands is read again, read only, and an end it has
+     * reached meanwhile is kept (lateEnd), so a refresh shows it, not "running". Only for the person the task is (`by`),
+     * only a link that is still open, and at most once a window per task. → the row as it is now.
+     */
+    async function refreshHandoff(row, by) {
+        const look = adapters.look && adapters.look.codes;
+        if (!look || !row || !by || by !== row.requester || !String(row.requester || '').startsWith('user:')) return row;
+        const result = store.parseJson(row.result);
+        const link = result && result.handoff;
+        const following = (row.state === 'succeeded' && result && result.unfinished === true) || (row.state === 'cancelled' && link && link.stop === true);
+        if (!following || !link || !link.task_id || !handoffs.isOpen(link)) return row;
+        const at = now();
+        if (looked.has(row.id) && at - looked.get(row.id) < LOOK_EVERY_MS) return row;
+        if (looked.size > 5000) looked.clear();
+        looked.set(row.id, at);
+        const said = await look({ requester: row.requester, taskId: link.task_id }).catch(() => null);
+        if (!said || !['succeeded', 'failed', 'cancelled', 'expired'].includes(said.state)) return row;
+        // Read again under the answer: a Stop or another read may have moved it on meanwhile.
+        const fresh = await store.getTask(s, row.id);
+        const freshResult = fresh ? store.parseJson(fresh.result) : null;
+        const freshLink = freshResult && freshResult.handoff;
+        if (!freshLink || freshLink.task_id !== link.task_id || !handoffs.isOpen(freshLink) || fresh.state !== row.state) return fresh || row;
+        return lateEnd(fresh, freshResult, { ...freshLink, state: said.state });
     }
 
     /**
@@ -1965,7 +2010,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, refreshHandoff, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf, RECEIPT_CALLS };

@@ -11,6 +11,8 @@
  *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote?, runNote? })
  *       → { text, sources, model, handoff, note_delivery? }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
+ *     look({ requester, taskId }) → { state } | null   where one Codes task stands now, read only (a hand-off Actor
+ *                                                    stopped following at its time limit, read again when its owner looks)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
@@ -219,6 +221,14 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!enabled || !subject || !USER_SUBJECT.test(subject) || !TASK_ID.test(String(codesTaskId))) return null;
         const state = await cancelTask(subject, codesTaskId);
         return state == null ? null : { state };
+    }
+
+    /** One Codes task as it stands now, read only (codes.task.read): → { state } | null when Codes did not answer it. */
+    async function look({ requester, taskId: codesTaskId }) {
+        const subject = personOf(requester);
+        if (!enabled || !subject || !USER_SUBJECT.test(subject) || !TASK_ID.test(String(codesTaskId))) return null;
+        const r = await call('GET', `/tasks/${codesTaskId}`, subject).catch(() => null);
+        return r && r.ok && r.data && r.data.id === codesTaskId && typeof r.data.state === 'string' ? { state: r.data.state } : null;
     }
 
     /**
@@ -433,7 +443,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     }
 
     // call: the same service token for the person, for the other /api/v1 routes a tool reaches (spare_usage).
-    return { enabled, adapter, call, stop };
+    return { enabled, adapter, call, stop, look };
 }
 
 module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, promptOf, noteRoom, personOf, sessionEventsOf, harnessSetup };

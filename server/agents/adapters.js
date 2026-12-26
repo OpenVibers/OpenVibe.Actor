@@ -226,7 +226,8 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
     };
 
     // stop: the Stop passed on to a Codes task the run left (a repeat Stop, a restart cut its ledger) — absent when Codes is off.
-    return { run, checkers, tools: ovTools, stop: { codes: typeof codes.stop === 'function' ? codes.stop : null } };
+    // look: where such a task stands now, read only, when its owner reads a hand-off Actor stopped following (engine.js).
+    return { run, checkers, tools: ovTools, stop: { codes: typeof codes.stop === 'function' ? codes.stop : null }, look: { codes: typeof codes.look === 'function' ? codes.look : null } };
 }
 
 module.exports = { createAdapters, MAX_TURNS, journalArgs };

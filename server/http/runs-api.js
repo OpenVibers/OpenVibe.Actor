@@ -392,7 +392,9 @@ async function levelOf(s, config, turns) {
     const last = turns[turns.length - 1];
     try {
         const agent = await contacts.agentForTask(s, config, last);
-        const now = await contacts.effectiveLevelFor(s, last, agent);
+        // The next turn's, as the messages route makes it (a turn of its own level that follows the newest): a newest turn
+        // an approval started runs at the access that yes gave it, which the conversation does not take on (contacts.js).
+        const now = await contacts.effectiveLevelFor(s, { requester: last.requester, level: null, parent_id: last.id }, agent);
         return { now, agent: levels.LEVELS.includes(agent && agent.level) ? agent.level : 'ask', always_asks: levels.ALWAYS_ASK.slice(), can_set: true };
     } catch { return null; }
 }

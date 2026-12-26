@@ -1271,8 +1271,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
     });
 
     r.get('/tasks/:id', async (req, res) => {
-        const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
-        const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
+        const read = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
+        const mine = Boolean(read && signedIn(req) && read.requester === requesterOf(req));
+        // Its owner looking again at a hand-off Actor stopped following: where the Codes task stands now (engine.js).
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (!row) {
             return taskGone(req, res);
         }

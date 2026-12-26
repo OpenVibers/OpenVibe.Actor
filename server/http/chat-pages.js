@@ -1359,9 +1359,11 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
     r.get('/chat/turn/:id', async (req, res) => {
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         if (!TASK_ID.test(req.params.id)) return res.status(404).end();
-        const row = await store.getTask(s, req.params.id);
-        if (!row) return res.status(404).end();
-        const mine = signedIn(req) && row.requester === requesterOf(req);
+        const read = await store.getTask(s, req.params.id);
+        if (!read) return res.status(404).end();
+        const mine = signedIn(req) && read.requester === requesterOf(req);
+        // Its owner looking again at a hand-off Actor stopped following: where the Codes task stands now (engine.js).
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (!mine) {
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (!allowed) return res.status(404).end();
@@ -1398,8 +1400,9 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
      */
     r.get('/chat/:id', async (req, res) => {
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
-        const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
-        const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
+        const read = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
+        const mine = Boolean(read && signedIn(req) && read.requester === requesterOf(req));
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (row && !mine) {
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (allowed) return render(req, res, { row, shared: true });
