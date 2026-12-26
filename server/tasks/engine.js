@@ -703,11 +703,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 if (receipt) {
                     const delivery = sendable ? (err && err.noteDelivery) || 'unknown' : 'not_sent';
                     const before = receipt.state;
-                    receipt = handoffNotes.settle(receipt, { delivery });
+                    // Codes took the task and it then ended without its work (failed, cancelled, expired) or was stopped:
+                    // the error carries where that task stands, so the receipt keeps it (delivered, and how it ended).
+                    const linked = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff.state : null;
+                    receipt = handoffNotes.settle(receipt, { delivery, ...(typeof linked === 'string' ? { state: linked } : {}) });
                     await write().catch(() => {});
                     // The settled receipt rides on the error: a hand-off left open (endOpen) keeps it in its result.
                     if (err && typeof err === 'object') err.noteReceipt = receipt;
-                    if (before === 'offered' && receipt.state !== 'offered') {
+                    // Only what is in doubt is said here: a note Codes took is in the route reason, never "not known".
+                    if (before === 'offered' && (receipt.state === 'not_delivered' || receipt.state === 'unknown')) {
                         await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: receipt.state === 'not_delivered' ? 'The earlier run\'s note did not reach OpenVibe.Codes.' : 'It is not known whether the earlier run\'s note reached OpenVibe.Codes.' }).catch(() => {});
                     }
                 }
@@ -731,9 +735,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
          * Actor's task ends cancelled with the link. Never failed, and never handed to another agent, which would start
          * again the work someone stopped.
          */
-        async function endCancelled(link, { agent }) {
+        async function endCancelled(link, { agent, note = null }) {
             await emit(id, { kind: 'output', step: 'text', agent, text: `The task was cancelled on OpenVibe.Codes, so nothing more runs for it: ${link.url}`.slice(0, 2000) });
-            return await setState(id, 'cancelled', { result: { handoff: link }, finished_at: iso() });
+            // The hand-off note's receipt (delivered, and the task ended cancelled) stays beside the link.
+            return await setState(id, 'cancelled', { result: { handoff: link, ...(note ? { handoff_note: note } : {}) }, finished_at: iso() });
         }
         async function ownComputerRoad(err, { cls, fromChat }) {
             if (fromChat || row.mode === 'private' || !String(row.requester || '').startsWith('user:')) return null;
@@ -783,7 +788,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const open = handoffs.openOf(e2);
                 if (open) return await endOpen(e2, open, { agent: 'codes', cls, route: { road: 'own-computer', where, because: 'the free AI was used up', ...(e2 && e2.noteReceipt ? { handoff_note: e2.noteReceipt } : {}) } });
                 const stoppedThere = handoffs.cancelledOf(e2);
-                if (stoppedThere) return await endCancelled(stoppedThere, { agent: 'codes' });
+                if (stoppedThere) return await endCancelled(stoppedThere, { agent: 'codes', note: e2 && e2.noteReceipt ? e2.noteReceipt : null });
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
@@ -1512,7 +1517,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (open) return await endOpen(err, open, { agent: agentId, cls, note: sendCarry && err && err.noteReceipt ? err.noteReceipt : null });
                     // Cancelled on the machine: stopped work is never handed to another agent to start again.
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
-                    if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
+                    if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId, note: sendCarry && err && err.noteReceipt ? err.noteReceipt : null });
                     const why = (err && err.message) || String(err);
                     const end = attemptEnd.ofError(err);
                     await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
@@ -1578,13 +1583,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 if (signal.reason === 'shutdown') return undefined;    // stop() records it as interrupted
                 // The Stop reached a Codes task: the row keeps its link, in the state Codes left it (cancelled only when confirmed).
                 const link = await stopLink(row, err);
-                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
+                // The hand-off note's receipt (settled as the adapter stopped) stays with the link, so a repeat Stop that
+                // later hears how the Codes task ended moves it on (repeatStop).
+                const kept = link && err && typeof err === 'object' && err.noteReceipt ? { handoff_note: err.noteReceipt } : {};
+                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link, ...kept } } : {}) });
                 const seconds = Math.round(timeoutMs / 1000);
                 // Said as stopped only where nothing can still be running: no Codes task, or one Codes confirmed ended.
                 if (link && handoffs.isOpen(link)) {
                     const answer = `The task ran longer than ${seconds} seconds. Actor asked your machine to stop it, but OpenVibe.Codes has not confirmed that it stopped, so it may still be running: ${link.url}`;
                     await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: answer, is_error: true });
-                    return await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link }, finished_at: iso() });
+                    return await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link, ...kept }, finished_at: iso() });
                 }
                 const endNote = link ? ` Its OpenVibe.Codes task ${link.state === 'cancelled' ? 'was cancelled on your machine' : `had ended (${link.state})`}: ${link.url}` : '';
                 return await setState(id, 'failed', { error_code: 'actor.task.timeout', error_detail: `The task ran longer than ${seconds} seconds and was stopped.${endNote}`.slice(0, 2000), finished_at: iso() });
@@ -1654,8 +1662,31 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (!now2 || now2.state === link.state) return row;
         const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
         await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' ? {} : { is_error: true }) });
-        await store.updateTask(s, row.id, { result: { ...result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) } });
+        const later = laterNote(row, result, now2.state);
+        await store.updateTask(s, row.id, { result: { ...later.result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) }, ...(later.explanation ? { explanation: later.explanation } : {}) });
         return store.getTask(s, row.id);
+    }
+
+    /**
+     * A Codes state heard after the task ended (a repeat Stop): the hand-off note's receipt the result keeps (on the road,
+     * on an approved coding task, or beside a stopped link) and its route reason move with it, open to ended and never
+     * back (runtime/handoff.js settle). Only a note Codes is known to hold: a start whose delivery was not known stays so,
+     * since the task Codes answers may be one an earlier start made. → { result, explanation | null }
+     */
+    function laterNote(row, result, state) {
+        const move = (r) => (r && r.state === 'delivered' ? handoffNotes.settle(r, { delivery: 'delivered', state }) : r);
+        const out = { ...result };
+        let moved = null;
+        if (out.handoff_note && move(out.handoff_note) !== out.handoff_note) out.handoff_note = moved = move(out.handoff_note);
+        if (out.route && out.route.handoff_note && move(out.route.handoff_note) !== out.route.handoff_note) {
+            moved = move(out.route.handoff_note);
+            out.route = { ...out.route, handoff_note: moved };
+        }
+        if (!moved) return { result: out, explanation: null };
+        const said = `hand-off note: ${handoffNotes.reason(moved)}`;
+        const explanation = (store.parseJson(row.explanation) || []).map((p) => (p && Array.isArray(p.reasons) && p.reasons.some((r) => String(r).startsWith('hand-off note: '))
+            ? { ...p, reasons: p.reasons.map((r) => (String(r).startsWith('hand-off note: ') ? said : r)) } : p));
+        return { result: out, explanation };
     }
 
     /** The task ends cancelled; a Codes task its events name gets the Stop, and the row keeps its link. */

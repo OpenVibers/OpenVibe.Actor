@@ -143,6 +143,17 @@ function inputOf(input) {
     return '';
 }
 
+/**
+ * A result the call itself says failed, whatever the run's record says of how it ended: the ledger marked it an error (a
+ * tool's own error, or a service's `{ error }`, evidence.js), or a batch read none of its pages (read_pages answers each
+ * page under its address, so a batch whose every page failed still returns normally).
+ */
+function readFailed(e) {
+    if (e.error === true) return true;
+    const pages = e.data && typeof e.data === 'object' && Array.isArray(e.data.pages) ? e.data.pages : null;
+    return Boolean(pages && !pages.some((p) => p && typeof p === 'object' && !p.error));
+}
+
 function fromCheckpoint(snap, { because = '' } = {}) {
     if (!snap || typeof snap !== 'object') return null;
     const ledger = Array.isArray(snap.ledger) ? snap.ledger : [];
@@ -181,7 +192,7 @@ function fromCheckpoint(snap, { because = '' } = {}) {
             held.push({ id: e.id, tool });
             continue;
         }
-        if (!rec || rec.outcome !== 'done') {
+        if (!rec || rec.outcome !== 'done' || readFailed(e)) {
             unverified.push({ id: e.id, tool });
             continue;
         }
@@ -371,6 +382,17 @@ function withhold(receipt) {
         omitted: { plan: Boolean(o.plan || a.plan), next: Boolean(o.next || a.next), checked: count(o.checked) + count(a.checked) }, chars: 0 };
 }
 
+/**
+ * Where the Codes task stood, as the receipt knows it: an end is final; an open state is only what Actor saw when it last
+ * looked (Actor stops following a task its time ran out on, so a later end reaches the receipt only when Actor hears it).
+ */
+function codesWords(state) {
+    if (!state) return '';
+    if (CODES_TERMINAL.has(state)) return `; its task ended ${state}`;
+    if (state === 'unknown') return '; where its task stood was not known when Actor last looked';
+    return `; its task was ${state} when Actor last looked`;
+}
+
 /** The receipt as one route reason. */
 function reason(receipt) {
     if (!receipt) return null;
@@ -384,7 +406,7 @@ function reason(receipt) {
     switch (receipt.state) {
         case 'withheld': return 'the earlier run\'s note was not sent: the task left no room for it';
         case 'offered': return `the earlier run's note goes with the task (${carried}${tail})`;
-        case 'delivered': return `OpenVibe.Codes took the earlier run's note with the task (${carried}${tail})${receipt.codes_state ? `; its task is ${receipt.codes_state}` : ''}`;
+        case 'delivered': return `OpenVibe.Codes took the earlier run's note with the task (${carried}${tail})${codesWords(receipt.codes_state)}`;
         case 'not_delivered': return 'the earlier run\'s note did not reach OpenVibe.Codes: it did not take the task';
         default: return 'it is not known whether the earlier run\'s note reached OpenVibe.Codes';
     }

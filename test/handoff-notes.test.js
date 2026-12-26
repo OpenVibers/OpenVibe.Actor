@@ -14,6 +14,12 @@
  *                        3,000 characters leaves whole parts out and says how many, never the lines that carry doubt
  *   receipt-settlement   a refusal, an unknown start, a task still running and a late completion each settle one
  *                        stable receipt, in the result and in the route reason
+ *   failed-batch-read    a read_pages call that read none of its pages is a failed call: not checked, never "1 checked"
+ *   approval-shows-note  the approval page shows the note a yes sends, whole; only a yes from there sends it (the
+ *                        Action Center, the Dock and a conversation's card show the task alone, so they cannot)
+ *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
+ *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
+ *                        the receipt and its route reason on with the link
  *   after-private-sources  a public read after a private one passes neither its query nor its sources (a page's
  *                        address is the model's own words, and can carry what it read)
  *   lost-start-reply     a start asked again after a lost reply, or never sent, settles the note as what the last
@@ -48,6 +54,7 @@ const handoff = require('../server/runtime/handoff');
 const { createCodes, promptWith, promptOf, noteRoom, repoIn } = require('../server/agents/codes');
 const approvals = require('../server/agents/approvals');
 const openApprovals = require('../server/agents/open-approvals');
+const { serviceAuth } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/boot');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
@@ -110,7 +117,10 @@ function fakeCodes(start) {
             if (start === 'replay') return reply(200, { task: { id, state: 'running', url }, created: false });
             return reply(201, { task: { id, state: 'queued', url } });
         }
-        if (path === `/api/v1/tasks/${id}`) return reply(200, { id, state: 'succeeded', url, result: { ok: true, agents: ['claude-code'], summary: 'Done.' } });
+        if (path === `/api/v1/tasks/${id}`) {
+            if (start === 'fails') return reply(200, { id, state: 'failed', url, error: 'the tests did not pass' });
+            return reply(200, { id, state: 'succeeded', url, result: { ok: true, agents: ['claude-code'], summary: 'Done.' } });
+        }
         return reply(404, { code: 'not_found' });
     };
     const codes = createCodes({
@@ -123,6 +133,7 @@ function fakeCodes(start) {
 (async () => {
     const asked = [];
     let codesAnswer = null;
+    let codesStopSays = 'queued';
     let runState = publicRun;
     let onRun = null;
     const t = await boot({
@@ -136,6 +147,8 @@ function fakeCodes(start) {
             },
         },
         adapters: {
+            // A Stop asked again of a Codes task (engine.js repeatStop): what Codes answers now.
+            stop: { codes: async () => ({ state: codesStopSays }) },
             checkers: { local: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }), openai: async () => ({ text: '{"ok":true,"reason":"answers"}', cost_usd: 0 }) },
             run: {
                 codes: async (args) => {
@@ -151,8 +164,8 @@ function fakeCodes(start) {
         const ada = t.network.addUser('ada');
         const owner = `user:${ada.subject}`;
         const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
-        const start = async (task) => {
-            const r = await t.get('/api/v1/tasks', { as: ada, json: { task }, headers: SAME });
+        const start = async (task, as = ada) => {
+            const r = await t.get('/api/v1/tasks', { as, json: { task }, headers: SAME });
             assert.ok(r.status < 300, r.text);
             return r.json().id;
         };
@@ -162,6 +175,19 @@ function fakeCodes(start) {
             const explanation = parse(row.explanation) || [];
             return { row, result: parse(row.result), events, step: events.find((e) => e.step === 'handoff'), reasons: explanation.flatMap((e) => e.reasons || []) };
         };
+        // The approval page as the person opens it, and a yes from its form: the form sends back the fingerprint of the
+        // earlier run's note the page showed (agents/approvals.js noteSeal), and only that yes sends the note.
+        const opened = async (id, as = ada) => {
+            const r = await t.get(`/me/approvals/${id}`, { as });
+            assert.strictEqual(r.status, 200, r.text);
+            const m = /name="note_seal" value="([0-9a-f]{64})"/.exec(r.text);
+            return { html: r.text, seal: m ? m[1] : null };
+        };
+        const onPage = async (id, decision = 'approve', as = ada) => {
+            const { seal } = await opened(id, as);
+            return t.get(`/me/approvals/${id}`, { as, form: { decision, ...(seal ? { note_seal: seal } : {}) }, headers: { 'sec-fetch-site': 'same-origin' } });
+        };
+        const sealOf = async (id, o = owner) => approvals.noteSeal(approvals.noteOf(await approvals.get(t.ctx.s, o, id), t.config));
 
         await check('inert short task: off by default, the computer gets the task\'s words alone, as before', async () => {
             assert.strictEqual(t.config.handoffNotes, false);
@@ -237,7 +263,7 @@ function fakeCodes(start) {
             assert.strictEqual(frozen.receipt.state, 'offered');
             // The run's checkpoint changes after the ask: the approved work still carries what the person approved.
             await t.ctx.checkpoints.save({ taskId: one.a.task_id, step: 4, state: publicRun(task(1), { brain: { progress: { next: 'A LATER STEP NOBODY APPROVED' } } }) });
-            const yes = await t.get(`/me/approvals/${one.a.id}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            const yes = await onPage(one.a.id);
             assert.strictEqual(yes.status, 303, yes.text);
             const ranId = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
             const ran = await story(ranId);
@@ -306,7 +332,9 @@ function fakeCodes(start) {
             // A double click on the page: two posts of the same approval at once.
             const one = await pending(1);
             const before = asked.length;
-            const post = () => t.get(`/me/approvals/${one}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            const seal1 = (await opened(one)).seal;
+            assert.ok(seal1, 'the page shows the note and seals it');
+            const post = () => t.get(`/me/approvals/${one}`, { as: ada, form: { decision: 'approve', note_seal: seal1 }, headers: { 'sec-fetch-site': 'same-origin' } });
             const answers = await Promise.all([post(), post()]);
             const started = await tasksOf(1);
             assert.strictEqual(started.length, 1, `one task, not ${started.length}`);
@@ -322,7 +350,8 @@ function fakeCodes(start) {
             // The JSON route (idempotent) at once with the page: one task; the other answers the request as it now is.
             const two = await pending(2);
             const ctx = { ...t.ctx, config: t.config };
-            const both = await Promise.all([approvals.decide(ctx, owner, two, 'approve', { idempotent: true }), approvals.decide(ctx, owner, two, 'approve')]);
+            const seal2 = await sealOf(two);
+            const both = await Promise.all([approvals.decide(ctx, owner, two, 'approve', { idempotent: true, noteShown: seal2 }), approvals.decide(ctx, owner, two, 'approve', { noteShown: seal2 })]);
             const made = await tasksOf(2);
             assert.strictEqual(made.length, 1, `one task, not ${made.length}`);
             const answered = both.filter((o) => o.task);
@@ -331,7 +360,8 @@ function fakeCodes(start) {
             await t.waitFor(made[0]);
             // Declined while the yes was on its way: nothing starts.
             const three = await pending(3);
-            const race = await Promise.all([approvals.decide(ctx, owner, three, 'decline'), approvals.decide(ctx, owner, three, 'approve')]);
+            const seal3 = await sealOf(three);
+            const race = await Promise.all([approvals.decide(ctx, owner, three, 'decline'), approvals.decide(ctx, owner, three, 'approve', { noteShown: seal3 })]);
             const after = await tasksOf(3);
             const final = await approvals.get(t.ctx.s, owner, three);
             assert.strictEqual(after.length, final.state === 'approved' ? 1 : 0, `${final.state}: ${after.length} tasks`);
@@ -447,7 +477,7 @@ function fakeCodes(start) {
             for (const r of [refused, unknown, running, late]) assert.deepStrictEqual(fixed(r), fixed(offered), 'what went never changes');
             const withheld = handoff.fit(handoff.fromCheckpoint(publicRun('t')), 10).receipt;
             assert.strictEqual(handoff.settle(withheld, { delivery: 'delivered', state: 'succeeded' }), withheld);
-            assert.match(handoff.reason(late), /^OpenVibe\.Codes took the earlier run's note with the task \(plan, next step, 1 checked result\); its task is succeeded$/);
+            assert.match(handoff.reason(late), /^OpenVibe\.Codes took the earlier run's note with the task \(plan, next step, 1 checked result\); its task ended succeeded$/);
             assert.strictEqual(handoff.reason(refused), 'the earlier run\'s note did not reach OpenVibe.Codes: it did not take the task');
 
             // The Codes adapter says what it saw: delivered, refused, or not known when the start broke off.
@@ -473,7 +503,7 @@ function fakeCodes(start) {
             assert.strictEqual(open.result.unfinished, true);
             assert.deepStrictEqual([open.result.route.handoff_note.state, open.result.route.handoff_note.codes_state], ['delivered', 'running']);
             assert.match(open.step.text, /It sends the plan, the next step and 1 checked result with it\. 1 result that is not checked is named as not checked\.$/);
-            assert.deepStrictEqual(open.reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task is running']);
+            assert.deepStrictEqual(open.reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task was running when Actor last looked']);
             assert.match(open.reasons.find((r) => /the free AI was used up/.test(r)), /after 3 model calls on deepseek-chat, and Studio PC is online/);
 
             codesAnswer = () => { throw Object.assign(new Error('Before Actor can send coding work to your machine: add the machine.'), { code: 'actor.agent.unavailable', noteDelivery: 'refused' }); };
@@ -482,6 +512,165 @@ function fakeCodes(start) {
             assert.ok(no.events.some((e) => e.text === 'The earlier run\'s note did not reach OpenVibe.Codes.'));
             assert.deepStrictEqual(no.reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: the earlier run\'s note did not reach OpenVibe.Codes: it did not take the task']);
             codesAnswer = null;
+        });
+
+        await check('failed-batch-read', async () => {
+            // read_pages answers each page under its address: a batch whose every page failed is a failed call, so the
+            // loop's record says it errored and the note names it as not checked, never as a checked result.
+            const readPages = require('../server/runtime/tools/read_pages');
+            const { normalize } = require('../server/runtime/tools');
+            const { createLedger } = require('../server/runtime/evidence');
+            const { noteSeen } = require('../server/runtime/checkpoint-state');
+            const reader = { runTool: async (_id, input) => {
+                if (input.url.includes('down')) throw new Error('the site did not answer');
+                return { title: 'Rates', text: 'GPU A: 1 USD an hour' };
+            } };
+            const ctx = { service: reader, config: { services: { toolsUrl: 'http://tools.test' } } };
+            // The way the loop records a call (runtime/loop.js: the ledger item, then the run's own record of it).
+            const record = async (calls) => {
+                const ledger = createLedger();
+                const state = { seen: [], taskId: 'tsk_x' };
+                for (const [n, urls] of calls.entries()) {
+                    const out = normalize(await readPages.run({ urls }, ctx));
+                    const item = ledger.add({ tool: 'read_pages', input: { urls }, text: out.text, data: out.data, sources: out.sources, error: !!out.isError });
+                    noteSeen(state, { call_id: `c${n}`, step: n + 1, tool: 'read_pages', kind: 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
+                }
+                return handoff.fit(handoff.fromCheckpoint({ model: 'deepseek-chat', provider: 'deepseek', calls: calls.length, plan: { steps: [] }, acting: [], ledger: ledger.items, seen: state.seen }));
+            };
+            const none = await record([['https://down.example/1']]);
+            assert.strictEqual(JSON.parse(normalize(await readPages.run({ urls: ['https://down.example/1'] }, ctx)).text).read, 0);
+            assert.deepStrictEqual([none.receipt.admitted.checked, none.receipt.not_checked], [0, 1], JSON.stringify(none.receipt));
+            assert.ok(!/Checked so far/.test(none.text), none.text);
+            assert.match(none.text, /Not checked[^:]*: E1 \(read_pages\)\./);
+            assert.ok(!/checked result/.test(handoff.summary(none.receipt)), handoff.summary(none.receipt));
+            // One page read: the call is a result, and only the page that was read is named under it.
+            const some = await record([['https://rates.example/a', 'https://down.example/2']]);
+            assert.deepStrictEqual([some.receipt.admitted.checked, some.receipt.not_checked], [1, 0]);
+            assert.match(some.text, /- E1 read_pages: https:\/\/rates\.example\/a\n/);
+            assert.ok(!some.text.includes('down.example'), some.text);
+            // A checkpoint whose record says done for a batch that read nothing (or an item the ledger marked failed) is
+            // still not checked.
+            const vouched = (e) => handoff.fromCheckpoint({ calls: 1, plan: { steps: [] }, ledger: [e], seen: [seen('E1', e.tool)] });
+            assert.strictEqual(vouched({ id: 'E1', tool: 'read_pages', data: { pages: [{ url: 'https://down.example/3', error: 'it could not be read' }] }, sources: [] }).unverifiedTotal, 1);
+            assert.strictEqual(vouched({ id: 'E1', tool: 'search_web', error: true, sources: [{ url: 'https://x.example/' }] }).unverifiedTotal, 1);
+        });
+
+        await check('approval-shows-note', async () => {
+            // The yes sends the note too, so the page shows it whole, exactly as it goes, and only a yes from there sends
+            // it. Every surface that shows the task alone (the Action Center, the Dock, a conversation's card) cannot.
+            const unescape = (x) => x.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+                .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+            // A person of their own: the free tier's daily task count stays the other checks'.
+            const dee = t.network.addUser('dee');
+            const deeOwner = `user:${dee.subject}`;
+            const task = 'Compare the GPU rentals listed at https://rentals.example/dee/shown';
+            const { result } = await story(await start(task, dee));
+            const a = await approvals.get(t.ctx.s, deeOwner, result.approval.id);
+            const note = handoff.frozen(parse(a.payload).handoff_note);
+            assert.ok(note && note.text);
+            const page = await opened(a.id, dee);
+            assert.match(page.html, /What goes with it from the earlier run/);
+            const shown = /<pre[^>]*data-handoff-note[^>]*>([\s\S]*?)<\/pre>/.exec(page.html);
+            assert.ok(shown, 'the note is on the page');
+            assert.strictEqual(unescape(shown[1]), note.text, 'the whole note, exactly as it goes');
+            assert.match(page.html, /It sends the plan, the next step and 1 checked result with it\./);
+            assert.strictEqual(page.seal, approvals.noteSeal(note));
+            const before = asked.length;
+            const still = async () => assert.strictEqual((await approvals.get(t.ctx.s, deeOwner, a.id)).state, 'pending');
+            // The Action Center: open or decline, never approve; its service's yes is refused and nothing starts.
+            const now = Math.floor(Date.now() / 1000);
+            const tokenFor = (cap) => serviceAuth.signServiceToken({ iss: t.network.url, sub: 'svc:network', actor_type: 'service', aud: ['openvibe.actor'], cap, iat: now, exp: now + 300, jti: crypto.randomUUID() }, t.network.privatePem);
+            const list = await t.get(`/api/v1/actions?subject=${dee.subject}`, { bearer: tokenFor(['actor.actions.read']) });
+            assert.strictEqual(list.status, 200, list.text);
+            assert.deepStrictEqual(list.json().items.find((i) => i.id === a.id).actions, ['open', 'decline']);
+            const svc = await t.get(`/api/v1/approvals/${a.id}/decide`, { method: 'POST', bearer: tokenFor(['actor.approval.decide']), json: { decision: 'approve' }, headers: { 'X-OV-Subject': dee.subject } });
+            assert.strictEqual(svc.status, 409, svc.text);
+            assert.match(svc.json().detail, /Open the request on Actor's approvals page/);
+            await still();
+            // The Dock and a conversation call decide() without the page's fingerprint; one of another note is no better.
+            const ctx = { ...t.ctx, config: t.config };
+            const blind = await approvals.decide(ctx, deeOwner, a.id, 'approve');
+            assert.deepStrictEqual([blind.status, blind.pending], [409, true]);
+            assert.strictEqual((await approvals.decide(ctx, deeOwner, a.id, 'approve', { noteShown: approvals.noteSeal({ text: 'another note' }) })).status, 409);
+            // The conversation's card: Decline only, and where to read the note and approve it.
+            const steps = (await t.get(`/api/v1/runs/${a.task_id}/steps?conversation=1`, { as: dee })).json().steps || [];
+            const card = steps.find((x) => x.kind === 'approval' && x.result && x.result.approval === a.id);
+            assert.ok(card, JSON.stringify(steps.map((x) => x.kind)));
+            assert.deepStrictEqual(card.result.options.map((o) => o.id), ['decline']);
+            assert.ok(card.text.endsWith(`Read it and approve on its page: ${t.config.baseUrl}/me/approvals/${a.id}`), card.text);
+            const said = await t.get(`/api/v1/runs/${a.task_id}/approvals/${a.id}`, { headers: { authorization: `Bearer ${t.network.userToken(dee)}` }, method: 'POST', json: { answer: 'approve' } });
+            assert.strictEqual(said.status, 409, said.text);
+            // A page form sent without the fingerprint (a form from before the note) shows the card again with why.
+            const bare = await t.get(`/me/approvals/${a.id}`, { as: dee, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            assert.strictEqual(bare.status, 200, bare.text);
+            assert.match(bare.text, /Open the request on Actor&#39;s approvals page|Open the request on Actor's approvals page|Open the request on Actor&#x27;s approvals page/);
+            await still();
+            assert.strictEqual(asked.length, before, 'nothing reached Codes');
+            // From the page that showed it: exactly that note goes.
+            const yes = await onPage(a.id, 'approve', dee);
+            assert.strictEqual(yes.status, 303, yes.text);
+            await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1]);
+            assert.strictEqual(asked.length, before + 1);
+            assert.strictEqual(asked.at(-1).runNote, note.text);
+        });
+
+        await check('codes-ended-after-taking-note', async () => {
+            // The real Codes adapter: Codes takes the task (and the note in its prompt), then the task fails on the
+            // machine. The note was delivered and the task ended failed: never "not known", and the end is kept.
+            // A person of their own: the free tier's daily task count stays the other checks'.
+            const eve = t.network.addUser('eve');
+            const failing = fakeCodes('fails');
+            // Named the way a restarted follow names it (sentRepo), so no scratch repository is made for it here.
+            codesAnswer = (args) => failing.codes.adapter({ ...args, repo: 'https://github.com/ada/site' });
+            try {
+                const { row, events, reasons } = await story(await start('Find me three cheap GPU rentals, then fail', eve));
+                assert.strictEqual(row.state, 'failed');
+                assert.ok(failing.prompts[0].includes('What an earlier run of this task left'), 'the note was in the prompt');
+                assert.ok(!events.some((e) => /not known whether the earlier run's note/.test(e.text || '')), events.map((e) => e.text).filter(Boolean).join(' | '));
+                assert.deepStrictEqual(reasons.filter((r) => r.startsWith('hand-off note: ')), ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended failed']);
+            } finally {
+                codesAnswer = null;
+            }
+        });
+
+        await check('late-codes-state', async () => {
+            // A Stop while Codes works on it, which Codes does not confirm: the stopped task keeps the link and the
+            // note's receipt (delivered, queued when Actor last looked). Asked again later, Codes says the task had
+            // ended: the receipt and its route reason move on with the link, not only the link.
+            const fay = t.network.addUser('fay');
+            const CODES_ID = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const url = `https://openvibe.codes/run/tasks/${CODES_ID}`;
+            let reached;
+            const inCodes = new Promise((ok) => { reached = ok; });
+            codesAnswer = (args) => new Promise((_ok, fail) => {
+                const stop = () => fail(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', noteDelivery: 'delivered', handoff: { state: 'queued', task_id: CODES_ID, url } }));
+                if (args.signal.aborted) stop(); else args.signal.addEventListener('abort', stop, { once: true });
+                reached();
+            });
+            try {
+                const id = await start('Find me three cheap GPU rentals, then stop', fay);
+                await inCodes;
+                const stopped = await t.get(`/api/v1/tasks/${id}/cancel`, { as: fay, method: 'POST', headers: SAME });
+                assert.strictEqual(stopped.status, 202, stopped.text);
+                const row = await t.waitFor(id, ['cancelled']);
+                const first = parse(row.result);
+                assert.deepStrictEqual([first.handoff.state, first.handoff.stop], ['queued', true]);
+                assert.deepStrictEqual([first.handoff_note.state, first.handoff_note.codes_state], ['delivered', 'queued']);
+                const events = (await t.ctx.s.db.many('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [id])).map((e) => parse(e.body));
+                assert.ok(!events.some((e) => /not known whether the earlier run's note/.test(e.text || '')), 'a note Codes took is never said "not known"');
+                codesStopSays = 'succeeded';
+                const again = await t.get(`/api/v1/tasks/${id}/cancel`, { as: fay, method: 'POST', headers: SAME });
+                assert.strictEqual(again.status, 200, again.text);
+                const later = await t.ctx.s.db.one('SELECT result, explanation FROM tasks WHERE id = $1', [id]);
+                const res = parse(later.result);
+                assert.strictEqual(res.handoff.state, 'succeeded');
+                assert.deepStrictEqual([res.handoff_note.state, res.handoff_note.codes_state], ['delivered', 'succeeded']);
+                assert.deepStrictEqual((parse(later.explanation) || []).flatMap((e) => e.reasons || []).filter((r) => r.startsWith('hand-off note: ')),
+                    ['hand-off note: OpenVibe.Codes took the earlier run\'s note with the task (plan, next step, 1 checked result); its task ended succeeded']);
+            } finally {
+                codesAnswer = null;
+                codesStopSays = 'queued';
+            }
         });
 
         await check('after-private-sources', async () => {
@@ -592,7 +781,7 @@ function fakeCodes(start) {
                 const a = await approvals.get(t.ctx.s, owner, result.approval.id);
                 assert.match(parse(a.payload).handoff_note.text, /delete/);
                 assert.deepStrictEqual(approvals.floorOf(a), [], 'the hidden note adds no always-ask category');
-                const always = await t.get(`/me/approvals/${a.id}`, { as: ada, form: { decision: 'approve_always' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                const always = await onPage(a.id, 'approve_always');
                 assert.strictEqual(always.status, 303, always.text);
             } finally {
                 runState = publicRun;
@@ -607,7 +796,7 @@ function fakeCodes(start) {
             const a1 = await approvals.get(t.ctx.s, owner, first.result.approval.id);
             const frozen = parse(a1.payload).handoff_note;
             assert.ok(frozen && frozen.text);
-            const yes1 = await t.get(`/me/approvals/${a1.id}`, { as: ada, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            const yes1 = await onPage(a1.id);
             assert.strictEqual(yes1.status, 303, yes1.text);
             const second = await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes1.headers.get('location'))[1]);
             assert.ok(second.result.approval, 'the floor asks again');
@@ -634,7 +823,7 @@ function fakeCodes(start) {
             assert.strictEqual(a.target, null);
             const frozen = parse(a.payload).handoff_note;
             assert.ok(frozen && frozen.text && frozen.receipt.state === 'offered');
-            const yes = await t.get(`/me/approvals/${a.id}`, { as: bea, form: { decision: 'approve' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            const yes = await onPage(a.id, 'approve', bea);
             assert.strictEqual(yes.status, 303, yes.text);
             const next = await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1]);
             assert.deepStrictEqual(parse(next.row.handoff_note), handoff.frozen(frozen), 'the approved task holds the frozen note');
@@ -807,7 +996,7 @@ function fakeCodes(start) {
                 assert.ok(frozen && frozen.text, JSON.stringify(parse(ask.payload)));
                 t.config.unifiedCodeRuns = true;
                 const before = asked.length;
-                const out = await approvals.decide(t.ctx, beaOwner, ask.id, 'approve');
+                const out = await approvals.decide(t.ctx, beaOwner, ask.id, 'approve', { noteShown: await sealOf(ask.id, beaOwner) });
                 assert.ok(out.task, JSON.stringify(out));
                 const ran = await story(out.task.id);
                 assert.strictEqual(ran.row.state, 'succeeded', ran.row.error_detail);

@@ -59,6 +59,22 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
 const DROP_NOTE = "CASE WHEN jsonb_typeof(payload) = 'object' THEN payload - 'handoff_note' ELSE payload END";
 
 /**
+ * The earlier run's note a coding request holds ({ text, receipt }, runtime/handoff.js frozen), or null. With `config`,
+ * only the note approving it would send: hand-off notes on (ACTOR_HANDOFF_NOTES=1). Its text is what the approval page
+ * shows, and only a yes given there sends it (decide `noteShown`): every other surface shows the task alone.
+ */
+function noteOf(row, config = null) {
+    if (!row || row.kind !== 'codes.task') return null;
+    if (config && config.handoffNotes !== true) return null;
+    let payload = null;
+    try { payload = typeof row.payload === 'string' ? JSON.parse(row.payload || '{}') : row.payload; } catch { payload = null; }
+    return payload && typeof payload === 'object' ? require('../runtime/handoff').frozen(payload.handoff_note) : null;
+}
+/** The note's fingerprint: the approval page sends it back with the yes, so the note sent is the note it showed. */
+const noteSeal = (note) => (note && typeof note.text === 'string' ? require('crypto').createHash('sha256').update(note.text).digest('hex') : null);
+const NOTE_UNSEEN = 'An earlier run\'s note goes with this coding task. Open the request on Actor\'s approvals page to read what goes, and approve it there.';
+
+/**
  * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
  * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
  * Only an exact match is the same request (owner, agent, task, kind, target, words and input); anything else asks anew.
@@ -125,7 +141,7 @@ function floorOf(row) {
  * and only from the person's own session. A service that decides for them (the Action Center) never pays: there is
  * no person behind the service token, and the approval stays pending until the person approves it themselves.
  */
-async function decide(ctx, owner, id, decision, { idempotent = false, personToken = null, parentId = null } = {}) {
+async function decide(ctx, owner, id, decision, { idempotent = false, personToken = null, parentId = null, noteShown = null } = {}) {
     const { s, config, engine, webhooks } = ctx;
     const row = await get(s, owner, id);
     if (!row) return { error: 'No such request of yours.', status: 404 };
@@ -209,7 +225,12 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // shows where the person said yes.
     // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
     // checks its shape again), and only while hand-off notes are on; nothing is read again from the stopped run.
-    const note = config.handoffNotes === true ? require('../runtime/handoff').frozen(payload && payload.handoff_note) : null;
+    const note = noteOf(row, config);
+    // Approving sends the note too, so only a yes given where its text was shown sends it: the approval page sends back
+    // the fingerprint of the note it showed (`noteShown`, noteSeal). The Action Center, the Dock and a conversation's
+    // card show the task alone: their yes is refused, the request stays pending and the person is told where to read
+    // it. Nothing starts without the note either: that would not be the work the run asked for.
+    if (note && (typeof noteShown !== 'string' || noteShown !== noteSeal(note))) return { error: NOTE_UNSEEN, status: 409, pending: true };
     // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
     // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
     // the person's machine, and the task the approval links is the only one that runs. The yes is also taken once: the
@@ -484,4 +505,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, revokeAnswer, screenWake, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, revokeAnswer, screenWake, pay, floorOf, codesWork, noteOf, noteSeal, KINDS, EXPIRES_DAYS };
