@@ -120,6 +120,14 @@ const waitFor = async (fn, ms = 5000) => {
         assert.match(line.text, /Done before it, and not run again: 1 action and 1 read\./);
     });
 
+    await ok('resume from a record that lost older entries: the line says at least, never the whole', async () => {
+        const cut = { ...JSON.parse(JSON.stringify(afterAction.state)), seen_partial: true };
+        const events = [];
+        await loopWith([{ text: 'The note went to Sam at 1 Main St [E1].' }], checkpointStore()).run(args(events, { attempt: 1, resume: { step: afterAction.step, state: cut } }));
+        assert.strictEqual(world.sent, 1, 'no second note');
+        assert.match(events.find((e) => e.step === 'resume').text, /Done before it, and not run again: at least 1 action and 1 read\./);
+    });
+
     await ok('a retry of the old checkpoint (attempt 2 after attempt 1 left none) keeps attempt 0 and adds only its own work', async () => {
         const cps = checkpointStore();
         const loop = loopWith([{ tools: [call('lookup', { q: 'postcode' }, 'p2')] }, { text: 'Sent [E1], postcode [E3].' }], cps);

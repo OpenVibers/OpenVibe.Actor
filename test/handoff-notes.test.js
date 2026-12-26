@@ -1189,8 +1189,13 @@ function fakeCodes(start) {
             const many = liveState([early[0], { role: 'user', content: 'Explain lab codes' }], { seen: [] });
             for (let i = 0; i <= cs.MAX_SEEN; i++) cs.noteSeen(many, { call_id: `c${i}`, step: i, tool: 'search_web', evidence: i ? `E${i + 100}` : 'E1' });
             const recs = cs.snapshot(many);
-            assert.deepStrictEqual([recs.seen.length, recs.seenTrimmed], [cs.MAX_SEEN, true]);
+            assert.deepStrictEqual([recs.seen.length, recs.seen_partial], [cs.MAX_SEEN, true]);
             leaks(handoff.fit(handoff.fromCheckpoint(recs)), 'dropped records');
+            // Main's one mark of a record that may lack older work (AW-06, seen_partial) is enough on its own: a run
+            // picked up again whose record began late holds few records, yet what it did first is not known.
+            const late = cs.snapshot(liveState([early[0], { role: 'user', content: 'Explain lab codes' }], { seenPartial: true }));
+            assert.deepStrictEqual([late.seen.length, late.seen_partial], [1, true]);
+            leaks(handoff.fit(handoff.fromCheckpoint(late)), 'a record that began late');
 
             // A run that dropped nothing and heard nothing private is as before.
             const plain = handoff.fit(handoff.fromCheckpoint(cs.snapshot(liveState([early[0], { role: 'user', content: 'Explain lab codes' }, ...filler(cs.MAX_MESSAGES - 3)]))));

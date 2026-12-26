@@ -126,10 +126,11 @@ function privateInputsOf(snap) {
     const stepsEdited = (typeof snap.planNote === 'string' && snap.planNote.trim() !== '') || count(snap.planEdits) > 0;
     if (stepsEdited || heard.has('plan')) out.push(HEARD.plan);
     // A long run's checkpoint dropped its oldest messages or records: what they said is not known any more (one written
-    // before `heard` was kept says nothing of them), so it counts as private, whatever is still there.
+    // before `heard` was kept says nothing of them), so it counts as private, whatever is still there. The record's own
+    // mark is checkpoint-state's `seen_partial` (AW-06): it also covers a run picked up again whose record began late.
     const messages = Array.isArray(snap.messages) ? snap.messages.length : 0;
     const records = Array.isArray(snap.seen) ? snap.seen.length : 0;
-    if (snap.messagesTrimmed === true || snap.seenTrimmed === true || messages >= KEPT_MESSAGES || records >= KEPT_SEEN) out.push('the earlier steps of a long run, no longer kept');
+    if (snap.messagesTrimmed === true || snap.seen_partial === true || messages >= KEPT_MESSAGES || records >= KEPT_SEEN) out.push('the earlier steps of a long run, no longer kept');
     return out;
 }
 
