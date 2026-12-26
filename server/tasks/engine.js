@@ -48,6 +48,8 @@ const { recoveryDetail } = require('../runtime/checkpoint-state');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
 const handoffs = require('./handoff');
+// Why each agent's attempt ended (plan 249).
+const attemptEnd = require('../agents/attempt-end');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
 const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
@@ -107,6 +109,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
+    const finished = new Map();     // id → the promise of its run, until the run has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -367,9 +370,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            execute(id, ac.signal)
+            const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); pump(); });
+                .finally(() => { running.delete(id); finished.delete(id); pump(); });
+            finished.set(id, run);
         }
     }
 
@@ -595,7 +599,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
             const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
-            const ask = await approvals.request(s, { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget, categories });
+            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget };
+            // The same step of this task already waits for the person (the model tried it again, or a resumed turn after
+            // a restart did): that card is the answer, so the person never gets a second one, nor a second notice.
+            const waiting = await approvals.pendingSame(s, asking);
+            if (waiting) return { asked: true, decision, ask: waiting, url: `${config.baseUrl}/me/approvals/${waiting.id}` };
+            const ask = await approvals.request(s, { ...asking, categories });
             const url = `${config.baseUrl}/me/approvals/${ask.id}`;
             const shown = money ? money.summary : summary;
             await emit(id, { kind: 'output', step: 'text', agent, ui_approval: { id: ask.id, question: String(shown), actions: [{ id: 'review', label: 'Review approval', url }] }, text: `Your agent wants to ${String(shown).toLowerCase()} Nothing runs until you approve it: ${url}` });
@@ -1250,6 +1259,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // own paired machine, unless the task already names its agent.
             const pinnedAgent = row.agent || (runsOn === 'computer' && cls === 'code' ? 'codes' : null);
             let noneLeft = null;   // the router's answer when nothing else could take the task after a failure
+            // Each attempt that ended without delivering (plan 249): why it ended, named on its own placement in the
+            // explanation. Only the reason: nothing of the attempt is passed to the next agent.
+            const endings = [];
+            const endAttempt = async (placement, end) => {
+                endings.push(end);
+                placement.reasons = [...(placement.reasons || []), `this attempt ended: ${end.label}`];
+                await store.updateTask(s, id, { explanation });
+            };
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 const placement = route({ cls, mode: row.mode, agent: pinnedAgent, budgetUsd: Math.max(0, budgetLeft()), config, tried, now: now(), floor: row.mode === 'private' ? null : floor });
                 explanation.push(placement);
@@ -1270,7 +1287,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const paused = await askBeforeCodesTask(agentId, cls);
                     if (paused) return paused;
                 }
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.` });
+                const lastEnd = endings.length ? endings[endings.length - 1] : null;
+                const endWords = lastEnd ? ` The last attempt ended with ${lastEnd.reason === 'error' ? 'an error' : `a ${lastEnd.label}`}.` : '';
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}` });
                 let out;
                 try {
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
@@ -1287,10 +1306,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
                     if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
                     const why = (err && err.message) || String(err);
-                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped: ${why}`.slice(0, 2000), is_error: true });
+                    const end = attemptEnd.ofError(err);
+                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
                     if (err && err.code === 'actor.budget.exceeded') {
                         return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: `The task used its whole $${budget.toFixed(3)} budget before an agent finished.`, finished_at: iso() });
                     }
+                    await endAttempt(placement, end);
                     tried.set(agentId, why);
                     raise(agent);
                     continue;
@@ -1325,6 +1346,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 }
                 // The refused answer, right after its failed check: the task page shows it folded away, never as the answer.
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: out.text.slice(0, 8000), is_error: true });
+                await endAttempt(placement, attemptEnd.ofAnswer(out));
                 tried.set(agentId, `its answer failed the check: ${verdict.reason}`);
                 raise(agent);
                 await setState(id, 'running');
@@ -1336,9 +1358,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const checkFailed = !!last && /^its answer failed the check/.test(String(last[1]));
             const overBudget = !!noneLeft && (noneLeft.candidates || []).some((c) => /over \$/.test(c.excluded_because || ''));
             const lastName = last ? ((catalog.byId(last[0]) || {}).name || last[0]) : '';
+            const lastStop = endings.length ? endings[endings.length - 1] : null;
+            const stopTag = lastStop && lastStop.reason !== 'error' ? ` (${lastStop.label})` : '';
             const detail = !last || checkFailed
                 ? `No agent finished this task with an answer that passed its check${last ? ` (last: ${last[0]}, ${last[1]})` : ''}.`
-                : `${lastName} stopped before it answered: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
+                : `${lastName} stopped before it answered${stopTag}: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
             return await setState(id, 'failed', { error_code: 'actor.agents.exhausted', error_detail: detail.slice(0, 2000), finished_at: iso() });
         } catch (err) {
             if (signal.aborted) {
@@ -1365,6 +1389,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
+
+    /** The end of a task's run in this process: resolved when it is over (at once for a task that is not running here). */
+    const settled = (id) => finished.get(id) || Promise.resolve();
 
     /** The public base of OpenVibe.Codes: only a page of it is kept as a link (the start's answer names the task there). */
     const codesPages = () => String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
@@ -1639,7 +1666,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
