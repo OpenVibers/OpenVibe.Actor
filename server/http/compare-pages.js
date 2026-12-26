@@ -11,6 +11,7 @@
  *   GET  /compare/:id    the sides: each way's state, answer, time, cost, model and score; the best one marked. While a
  *                        side runs, js/compare.js refreshes the page.
  */
+const crypto = require('crypto');
 const express = require('express');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
@@ -32,7 +33,7 @@ function createComparePages(ctx) {
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const requesterOf = (req) => `user:${req.viewer.subject}`;
     const page = (req, res, body, { status = 200, title = 'Compare the ways' } = {}) => send(res, status, {
-        viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/compare.css'], scripts: ['js/compare.js'],
+        viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/compare.css'], scripts: ['js/compare.js'], sharedScripts: ['ov-scroll.js'],
     });
     const usd = (n) => (n == null ? '—' : n === 0 ? 'free' : n < 0.001 ? 'under $0.001' : `$${Number(n).toFixed(n < 0.1 ? 4 : 2)}`);
     const secs = (n) => (n == null ? '—' : n < 60 ? `${n} s` : `${Math.floor(n / 60)} min ${Math.round(n % 60)} s`);
@@ -95,15 +96,23 @@ ${mine.length ? html`<section class="cmp-sec" aria-labelledby="cmp-mine-h"><h2 i
         if (!c) return page(req, res, html`<p class="cmp-empty">You have no comparison with that id. <a href="/compare">Start one</a>.</p>`, { status: 404, title: 'Not found' });
         const j = c.judged || {};
         const state = c.done ? (j.state === 'judging' ? 'judging' : 'done') : 'running';
+        // data-cmp-rev: a hash of what the server drew for the card. compare.js swaps a card only when it changes; the live
+        // card cannot be compared with the server's HTML, since Shared's scripts decorate it (ov-scroll's rail and classes,
+        // the navbar's tabindex on a box that scrolls) and every poll would rebuild it, losing its scroll and focus.
         // A side handed to the person's machine that Actor did not see end (tasks/handoff.js): "Not finished", the one
         // plain line and where to follow it, never "Done".
-        const card = (x) => html`<article class="cmp-side${x.won ? ' is-best' : ''} is-${x.unfinished ? 'unfinished' : x.state}">
+        const card = (x) => {
+            const cls = `cmp-side${x.won ? ' is-best' : ''} is-${x.unfinished ? 'unfinished' : x.state}`;
+            const inner = html`
 <header><b>${x.label}</b>${x.won ? html`<span class="cmp-best">Best</span>` : ''}<span class="cmp-state">${x.unfinished ? 'Not finished' : ({ queued: 'Waiting', running: 'Working', verifying: 'Checking', needs_you: 'Needs you', succeeded: 'Done', failed: 'Did not finish', cancelled: 'Stopped' })[x.state] || x.state}</span></header>
 ${x.score != null ? html`<p class="cmp-score cmp-score--big"><span class="cmp-bar" style="--v:${Math.round((x.score / (j.out_of || 4)) * 100)}%"></span>${x.score.toFixed(2)} <small>of ${j.out_of || 4}</small></p>` : ''}
 ${x.unfinished ? html`<div class="cmp-unfinished" role="status"><p>${handoffs.words(x.handoff)} Actor has stopped following it here.</p><a class="cmp-follow" href="${x.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div>` : ''}
-<div class="cmp-answer">${x.answer ? raw(markdown(String(x.answer).slice(0, 12000))) : x.error ? html`<p class="cmp-err">${x.error.detail || x.error.code}</p>` : html`<p class="cmp-wait">${x.state === 'succeeded' ? 'No answer.' : 'Working on it…'}</p>`}</div>
+<div class="cmp-answer" data-ov-scroll="overlay">${x.answer ? raw(markdown(String(x.answer).slice(0, 12000))) : x.error ? html`<p class="cmp-err">${x.error.detail || x.error.code}</p>` : html`<p class="cmp-wait">${x.state === 'succeeded' ? 'No answer.' : 'Working on it…'}</p>`}</div>
 <footer><span>${secs(x.seconds)}</span><span>${usd(x.cost_usd)}</span>${x.model ? html`<span>${x.model}</span>` : ''}<a href="/chat/${x.task_id}">Its steps</a></footer>
-</article>`;
+`;
+            const rev = crypto.createHash('sha256').update(`${cls}\n${inner}`).digest('hex').slice(0, 16);
+            return html`<article class="${cls}" data-cmp-rev="${rev}">${inner}</article>`;
+        };
         page(req, res, html`<header class="cmp-head"><p class="cmp-kicker"><a href="/compare">Compare</a></p><h1>${c.task.length > 140 ? `${c.task.slice(0, 140)}…` : c.task}</h1>
 <p class="cmp-lede" data-cmp-state="${state}">${state === 'running' ? `${c.sides.filter((x) => ['succeeded', 'failed', 'cancelled'].includes(x.state) && !x.unfinished).length} of ${c.sides.length} ways finished. This page updates by itself.`
         : j.state === 'judged' ? html`Graded by ${j.by}${j.calibrated ? ' (calibrated)' : ''}: 0 is wrong, ${j.out_of} is excellent.${j.tie ? ' The top two are too close to call.' : ''}`

@@ -124,6 +124,25 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.deepStrictEqual((await dockActions(id)).actions, ['open', 'retry'], 'back at its version, it is offered again');
         });
 
+        // Main's code map (#901) gives a run a restart stopped its own state, with "Retry the task." and a retry action;
+        // for a skill since taken out of the catalogue neither may stand, as the route refuses that retry.
+        await check('a skill run a restart stopped, on a skill since archived: the Dock\'s next step and action do not say retry', async () => {
+            const id = await failedRun(undefined, { code: 'actor.task.interrupted', detail: 'Actor restarted while this task was running.' });
+            const offered = await dockActions(id);
+            assert.deepStrictEqual([offered.state, offered.actions, offered.run_error.code, offered.run_error.action], ['interrupted', ['open', 'retry'], 'run.interrupted', 'retry'], 'while offered, main\'s retry stands');
+            await setCurator('archived');
+            try {
+                const item = await dockActions(id);
+                assert.strictEqual(item.state, 'interrupted', 'still its own state');
+                assert.strictEqual(item.summary, 'Actor restarted while this task was running.', 'with Actor\'s reason');
+                assert.deepStrictEqual(item.actions, ['open'], 'no Retry');
+                assert.deepStrictEqual([item.run_error.code, item.run_error.action, item.run_error.next], ['run.interrupted', 'open', 'Open the task to review it.']);
+                assert.strictEqual((await retry(id)).status, 409, 'and the route refuses it');
+            } finally {
+                await setCurator('active');
+            }
+        });
+
         // Main's rule for a stop after an action that may have happened (plan AW-06) asks the person to say they checked
         // it before a retry; that checked retry is still a retry of the skill's old words, so the catalogue decides too.
         await check('a stop after an unsure action, on a skill since archived, offers no checked retry either', async () => {

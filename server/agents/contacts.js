@@ -21,6 +21,7 @@
  */
 const levels = require('./levels');
 const soulSdk = require('openvibe-sdk/agents/soul');
+const { classifySoul, soulForWrite } = require('./soul-state');
 
 const ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ENGINE = ['runtime', 'own-keys', 'open-gpu', 'link'];
@@ -71,12 +72,13 @@ const presets = () => ({ presets: PRESETS.map((p) => ({ ...p, model: { ...p.mode
 const parse = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
 
 function wire(row) {
-    let soul = null;
+    // Same classification as the person's own agent API (soul-state.js): a stranded soul is preserved and
+    // named with soul_error here too, never silently turned into null.
+    const classified = classifySoul(row.soul);
     let soulMd = null;
-    try {
-        soul = parse(row.soul) || null;
-        if (soul) soulMd = soulSdk.toSoulMd(soul, { name: row.name });
-    } catch { soul = null; }
+    if (classified.state === 'ok') {
+        try { soulMd = soulSdk.toSoulMd(classified.parsed, { name: row.name }); } catch { soulMd = null; }
+    }
     return {
         id: row.id,
         owner: row.owner,
@@ -88,13 +90,14 @@ function wire(row) {
         apps: parse(row.apps) || [],
         memory: row.memory_scope || null,
         level: levels.LEVELS.includes(row.level) ? row.level : 'ask',
-        soul,
+        soul: classified.state === 'none' ? null : (classified.parsed ?? row.soul),
+        ...(classified.state === 'invalid' ? { soul_error: classified.error } : {}),
         ...(soulMd ? { soul_md: soulMd } : {}),
         created_at: row.created_at,
     };
 }
 
-function validate(next) {
+function validate(next, soulExplicit = false) {
     if (typeof next.name !== 'string' || !next.name.trim() || next.name.length > 60) return 'name must be 1–60 characters.';
     if (typeof next.face !== 'string' || !next.face.trim() || next.face.length > 500) return 'face must be an avatar ref of 1–500 characters.';
     if (next.voice != null && (typeof next.voice !== 'string' || next.voice.length > 80)) return 'voice must be a TTS voice id or null.';
@@ -109,9 +112,12 @@ function validate(next) {
     if (!Array.isArray(next.apps) || next.apps.length > 50 || new Set(next.apps).size !== next.apps.length) return 'apps must be an array of at most 50 distinct app ids.';
     if (next.apps.some((a) => typeof a !== 'string' || !APP.test(a))) return 'each app id must be a connect slug.';
     if (next.memory != null && (typeof next.memory !== 'string' || next.memory.length > 100)) return 'memory must be a Memory scope id or null.';
-    if (next.soul != null) {
-        const v = soulSdk.validate(next.soul);
-        if (!v.ok) return v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.errors[0].why}` : 'soul is invalid.';
+    // Only a soul being set is validated: an inherited stranded soul never blocks an unrelated edit. A write
+    // is checked by soulForWrite, not the legacy read classifier: only JSON null clears, and blank text or
+    // the text 'null' is a named 422, never a silent erase.
+    if (soulExplicit) {
+        const w = soulForWrite(next.soul);
+        if (w.error) return w.error;
     }
     if (!levels.LEVELS.includes(next.level)) return `level must be one of ${levels.LEVELS.join(', ')}.`;
     return null;
@@ -164,7 +170,7 @@ async function create(s, config, owner, input, extra = null) {
         level: body.level != null ? body.level : base.level,
         soul: body.soul !== undefined ? body.soul : null,
     };
-    const invalid = validate(next);
+    const invalid = validate(next, body.soul !== undefined);
     if (invalid) return { error: invalid };
     const instructions = body.instructions != null ? body.instructions : (base.instructions || `You are ${next.name}, one of this person's agents.`);
     // An agent made from a blueprint keeps its instructions whole (agents.blueprint@1 allows 20,000; migration 0071).
@@ -187,15 +193,37 @@ async function create(s, config, owner, input, extra = null) {
         extra && extra.voice_author_checked ? true : false,
         extra && extra.voice_source ? extra.voice_source : null,
         JSON.stringify((extra && Array.isArray(extra.suggested_apps) ? extra.suggested_apps : []).slice(0, 50)),
-        next.soul ? JSON.stringify(next.soul) : null]);
+        body.soul !== undefined && next.soul !== null ? JSON.stringify(soulForWrite(next.soul).soul) : null]);
     return { row };
 }
 
+/**
+ * Your first agent is your Actor (the owner, 11-15): a new name for one is the other's name too. Both edit paths of an
+ * agent (this API and personal.update, behind /me/agents and Settings) store the canonical (trimmed) name and sync it
+ * inside one transaction that locks the Actor row first (the order the Actor's own settings take, day/index.js), then
+ * the agent row: overlapping renames commit one after the other, and the Actor ends with the name the agent committed,
+ * never one compared against a stale read.
+ */
+const lockActor = (s, owner) => s.db.query('SELECT id FROM actors WHERE owner = $1 FOR UPDATE', [owner]);
+const renameActor = (s, owner, name) => s.db.query('UPDATE actors SET name = $2, updated_at = $3 WHERE owner = $1 AND name IS DISTINCT FROM $2', [owner, name, s.iso()]);
+
 async function update(s, config, owner, id, patch) {
-    const row = await get(s, owner, id);
-    if (!row) return null;
-    const body = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
-    if (Object.keys(body).some((k) => !ALLOWED.includes(k) || k === 'preset')) return { error: 'Unknown agent setting.' };
+    if (!ID.test(String(id || ''))) return null;
+    const raw = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    if (Object.keys(raw).some((k) => !ALLOWED.includes(k) || k === 'preset')) {
+        return (await get(s, owner, id)) ? { error: 'Unknown agent setting.' } : null;
+    }
+    const named = typeof raw.name === 'string';
+    const body = named ? { ...raw, name: raw.name.trim() } : raw;
+    return s.tx(async () => {
+        if (named) await lockActor(s, owner);
+        const row = await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [id, owner]);
+        if (!row) return null;
+        return write(s, owner, id, row, body, named);
+    });
+}
+
+async function write(s, owner, id, row, body, named) {
     const next = {
         name: body.name !== undefined ? body.name : row.name,
         face: body.face !== undefined ? body.face : row.face,
@@ -205,24 +233,29 @@ async function update(s, config, owner, id, patch) {
         apps: body.apps !== undefined ? body.apps : (parse(row.apps) || []),
         memory: body.memory !== undefined ? body.memory : row.memory_scope,
         level: body.level !== undefined ? body.level : row.level,
-        soul: body.soul !== undefined ? body.soul : parse(row.soul),
+        soul: body.soul !== undefined ? body.soul : (classifySoul(row.soul).parsed ?? row.soul),
     };
-    const invalid = validate(next);
+    const invalid = validate(next, body.soul !== undefined);
     if (invalid) return { error: invalid };
     let instructions = row.instructions;
     if (body.instructions !== undefined) {
         if (typeof body.instructions !== 'string' || !body.instructions.trim() || body.instructions.length > 4000) return { error: 'instructions must be 1–4000 characters.' };
         instructions = body.instructions;
     }
-    // Your first agent is your Actor (the owner, 11-15): a new name for one is the other's name too.
-    if (row.is_vibe && next.name !== row.name && typeof next.name === 'string' && next.name.trim()) {
-        await s.db.query('UPDATE actors SET name=$2, updated_at=$3 WHERE owner=$1', [owner, next.name.trim(), s.iso()]);
-    }
-    return { row: await s.db.maybe(`UPDATE actor_agents SET name=$3, face=$4, voice=$5, model_engine=$6, model_id=$7,
-        computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12, soul=$13::jsonb, updated_at=$14
+    // The soul column is written only when this edit sets it: an unrelated edit (name, level, instructions…)
+    // leaves the stored value untouched — no re-serialization/coercion of a legacy value, and an interleaved
+    // repair by the person's own agent edit can never be undone by this read-modify-write.
+    const soulExplicit = body.soul !== undefined;
+    const updated = await s.db.maybe(`UPDATE actor_agents SET name=$3, face=$4, voice=$5, model_engine=$6, model_id=$7,
+        computer=$8::jsonb, apps=$9::jsonb, memory_scope=$10, level=$11, instructions=$12,
+        soul = CASE WHEN $15 THEN $13::jsonb ELSE soul END, updated_at=$14
         WHERE id=$1 AND owner=$2 RETURNING *`,
     [id, owner, next.name, next.face, next.voice, next.model.engine, next.model.model, next.computer ? JSON.stringify(next.computer) : null,
-        JSON.stringify(next.apps), next.memory, next.level, instructions, next.soul ? JSON.stringify(next.soul) : null, s.iso()]) };
+        JSON.stringify(next.apps), next.memory, next.level, instructions,
+        soulExplicit && body.soul !== null ? JSON.stringify(soulForWrite(body.soul).soul) : null,
+        s.iso(), soulExplicit]);
+    if (updated && updated.is_vibe && named) await renameActor(s, owner, updated.name);
+    return { row: updated };
 }
 
 async function remove(s, owner, id) {
@@ -269,4 +302,4 @@ async function effectiveLevelFor(s, task, agent = null) {
     return out;
 }
 
-module.exports = { ID, PRESETS, PRESET_IDS: PRESETS.map((p) => p.id), ensureVibe, list, get, create, update, remove, setLevel, presets, wire, validate, agentForTask, effectiveLevelFor, maxLevel: levels.maxLevel };
+module.exports = { ID, PRESETS, PRESET_IDS: PRESETS.map((p) => p.id), ensureVibe, list, get, create, update, lockActor, renameActor, remove, setLevel, presets, wire, validate, agentForTask, effectiveLevelFor, maxLevel: levels.maxLevel };

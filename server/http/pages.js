@@ -423,7 +423,7 @@ function relatedRunsBlock(row, { forks = [], others = [] } = {}) {
 function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
     // A run handed to the person's machine that Actor did not see end: "Not finished" and where to follow it, never "Done".
     const unfinished = (run) => (run.unfinished ? html`<div class="cmp-unfinished" role="status"><p><b>Not finished.</b> ${handoffs.words(run.handoff)} Actor has stopped following it here.</p><a class="sc-btn" href="${run.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div>` : '');
-    const answer = (run) => html`${unfinished(run)}<div class="cmp-answer prose">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
+    const answer = (run) => html`${unfinished(run)}<div class="cmp-answer prose" data-ov-scroll="overlay">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
 ${run.claims.length && run.check.reliable ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
@@ -970,6 +970,7 @@ ${raw(foldBlock({
             styles: [showcase.STYLESHEET],
             css: ['css/task.css'],
             noReferrer: true,
+            sharedScripts: ['ov-scroll.js'],
             body: comparePage(rowA, rowB, cmp, { spansA, spansB }),
         });
     });
