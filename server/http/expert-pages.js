@@ -14,7 +14,8 @@
  * answers to its address and is not listed.
  *
  * One version, start to end (plan 254): ?version=N shows that published version with its own grade, and Try it, Install
- * and Remix carry N, so a person tries, agrees to and copies the version they read, never one published since.
+ * and Remix carry N, so a person tries, agrees to and copies the version they read, never one published since. With
+ * ACTOR_EXPERT_RUN_COMMAND=1 it also shows `openvibe-agent run bp_x@N`, the same version on the person's own computer.
  */
 const express = require('express');
 const { asyncRouter } = require('./router');
@@ -31,6 +32,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
+const { dollars, pricesOf, priceWire } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -85,8 +87,37 @@ function authorLine(row, doc) {
     return `By ${who} · version ${doc.version}${doc.licence ? ` · ${doc.licence}, remix it` : ''}`;
 }
 
+/** A gallery card's price (expert-price.js priceWire): one short line, or nothing when no price is known. */
+function cardPrice(p) {
+    if (!p) return '';
+    const words = p.shown == null ? 'Free on your allowance' : `About ${p.shown} a run${p.free ? ', or free on your allowance' : ''}`;
+    return html`<span class="ex-card-price">${words}</span>`;
+}
+
+/** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
+function priceLine(doc, p) {
+    if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
+    const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
+    return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
+/**
+ * Run it on your computer: the copyable `openvibe-agent run bp_x@N` for the version on the page (the SDK reads exactly
+ * that version from GET /api/v1/gallery/:id?version=N). Only a published version takes a new run, so a retired one
+ * shows none.
+ */
+function runCommand(doc, state) {
+    if ((state || doc.state) !== 'published') return '';
+    const code = `openvibe-agent run ${bp.ref(doc)}`;
+    return html`<section class="ex-sec"><h2>${raw(glyphs.svg('terminal', { size: 18 }))}<span>Run it on your computer</span></h2>
+<p class="ex-note">Version ${String(doc.version)}, exactly, with the OpenVibe SDK and your developer key. Nothing is installed here. It asks you before each tool, file change or command, and spends at most 5¢ a run unless you allow more.</p>
+${raw(kit.snippet({ code, id: 'ex-run-cmd', label: 'Copy the command' }))}</section>`;
+}
+
 function createExpertPages(ctx) {
     const { config, s, engine } = ctx;
+    // Off by default (ACTOR_EXPERT_PRICES); read at each request, so a test may put its own in ctx.
+    pricesOf(ctx);
     const r = asyncRouter();
     r.use('/experts', express.urlencoded({ extended: false, limit: '32kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
@@ -129,12 +160,16 @@ function createExpertPages(ctx) {
     });
     r.get('/experts', async (req, res) => {
         const list = await blueprints.gallery(s).catch(() => null);
+        // Plan 254 (ACTOR_EXPERT_GRADES=1): each card says the grade of the version it shows, when that version has one.
+        const grades = await checks.galleryGrades(s, config, list || []);
         const tag = /^[a-z][a-z0-9-]{0,40}$/.test(String(req.query.tag || '')) ? String(req.query.tag) : '';
         const all = (list || []).map((x) => ({ row: x.row, doc: x.doc }));
         const shown = tag ? all.filter((x) => (x.doc.tags || []).includes(tag)) : all;
         const counts = new Map();
         for (const x of all) for (const t of x.doc.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
         const tags = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8).map(([t]) => t);
+        // Each card's price is of the version the card opens (its latest), the same one the API's card carries.
+        const prices = await Promise.all(shown.map((x) => priceWire(ctx, x.doc)));
         const body = html`<header class="ex-hero">
 <h1>Experts</h1>
 <p class="ex-lede">Agents with a personality and a job. Read who each one is and what it may do, then install it as your own agent, or remix it into your own.</p>
@@ -144,15 +179,17 @@ ${tags.length ? html`<nav class="ex-tags" aria-label="Show Experts about">
 </nav>` : ''}
 ${list === null ? raw(kit.empty({ icon: 'cloud-off', title: 'The gallery could not be read', text: 'Try again in a minute.' }))
     : !shown.length ? raw(kit.empty({ icon: 'robot', title: 'No Experts here yet', text: 'Make one on Actor and share it in public.' }))
-        : html`<ul class="ex-grid">${shown.map(({ row, doc }) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
+        : html`<ul class="ex-grid">${shown.map(({ row, doc }, i) => html`<li><a class="ex-card" href="${here(req, `/experts/${row.id}`)}">
 <span class="ex-card-head">${face(doc, 44)}<span class="ex-card-name"><b>${doc.name}</b>${row.owner === 'service:actor' ? html`<span class="ex-by">OpenVibe</span>` : ''}</span></span>
 ${doc.soul && doc.soul.who ? html`<span class="ex-who">${doc.soul.who}</span>` : ''}
 <span class="ex-sum">${doc.summary}</span>
+${grades.of(row) ? html`<span class="ex-card-grade">Checked on its examples: ${grades.of(row).mean.toFixed(1)} of 5</span>` : ''}
+${cardPrice(prices[i])}
 ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spark', { size: 14 }))}<span>${doc.starters[0].label}</span></span>` : ''}
 </a></li>`)}</ul>`}
 <p class="ex-foot"><a href="/experts/new">Make your own Expert</a>: say what it is for, give it a soul (or bring a SOUL.md), and share it here. <a href="/experts/mine">Yours</a>.</p>`;
         page(req, res, {
-            title: 'Experts: agents with a personality and a job', index: true, cache: PUBLIC_CACHE, crumbs: [{ label: 'Experts' }],
+            title: 'Experts: agents with a personality and a job', index: true, cache: checks.galleryCache(grades.state), crumbs: [{ label: 'Experts' }],
             description: 'OpenVibe\'s Experts: a purchase researcher, a stream producer, a security reviewer and more. Read who each is and what it may do, then install it as your own agent.',
             body,
         });
@@ -169,12 +206,16 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
+        // A retired version takes no new run (as runCommand), so it shows no price a run.
+        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
+        const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}
 <div class="ex-head-t"><h1>${doc.name}</h1>
 ${soul.who ? html`<p class="ex-who">${soul.who}</p>` : ''}
 <p class="ex-sum">${doc.summary}</p>
 <p class="ex-meta">${authorLine(row, doc)}</p>
+${price ? priceLine(doc, price) : ''}
 ${older ? html`<p class="ex-note">An older version. Try it, Install and Remix use this one. <a href="${here(req, `/experts/${row.id}`)}">See version ${String(row.latest)}, the newest</a></p>` : ''}</div>
 <div class="ex-cta"><form method="post" action="/experts/${row.id}/try"><input type="hidden" name="starter" value="0">${pinField(doc)}<button type="submit" class="ex-btn ex-btn--primary">${raw(glyphs.svg('chat', { size: 18 }))}<span>Try it</span></button></form>
 <a class="ex-btn" href="/experts/${row.id}/install?version=${String(doc.version)}">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></a>
@@ -193,6 +234,7 @@ ${(soul.believes || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.s
 <p class="ex-note">Like every agent on OpenVibe, it always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may use</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul></section>
+${run}
 ${(doc.knows.examples || []).length ? html`<section class="ex-sec"><h2>${raw(glyphs.svg('spark', { size: 18 }))}<span>Try it with</span></h2>
 ${check ? html`<p class="ex-check"><b>Checked on these: ${check.mean.toFixed(1)} of 5</b><small>Its answers from its instructions alone, graded against what a good answer does by the Decisions API, ${new Date(check.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}.</small></p>` : ''}
 <ul class="ex-tries">${doc.knows.examples.map((e, i) => html`<li><p class="ex-ask">“${e.ask}”</p><p class="ex-good">${e.good}</p>${graded.has(i) ? html`<details class="ex-graded"><summary>${graded.get(i).level}, ${graded.get(i).score.toFixed(1)} of 5: read its answer</summary><p>${graded.get(i).answer.slice(0, 1500)}</p></details>` : ''}</li>`)}</ul></section>` : ''}
@@ -203,6 +245,8 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
             title: `${doc.name}, an Expert`, index: row.visibility === 'public' && !older, cache: PUBLIC_CACHE,
             description: String(`${doc.name}: ${doc.summary}`).slice(0, 160),
             crumbs: [{ label: 'Experts', href: here(req, '/experts') }, { label: doc.name }], body,
+            // The kit's copy button for the command (hidden where the clipboard does not work).
+            ...(run ? { sharedScripts: ['kit-web.js'] } : {}),
         });
     });
 
@@ -219,7 +263,7 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What it may do</span></h2>
 <ul class="ex-list">${asks.map((a) => html`<li>${askWords(a)}</li>`)}</ul>
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
-<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Let it do these things</span></label>
+<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Install version ${String(doc.version)} and let it do only what is listed above</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('plus', { size: 18 }))}<span>Install</span></button>
 <a class="ex-btn" href="${here(req, pinned(`/experts/${row.id}`, doc.version))}">Back</a></p>
 </form>`;
@@ -297,4 +341,4 @@ ${(doc.inputs || []).map((i) => html`<label class="ex-field"><span>${i.label || 
     return r;
 }
 
-module.exports = { createExpertPages, talks, askWords, pinOf, pinned };
+module.exports = { createExpertPages, talks, askWords, pinOf, pinned, dollars, runCommand };

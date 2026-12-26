@@ -16,6 +16,8 @@ An owner uses their `actor.agent.manage` credential:
 
 Source configuration maps instance ids to `{kind, enabled, self, scopes, receive_all}`. Chat additionally takes `mentions` (names without @); Mail takes `mail_agent`. The service stamps `owner_subject` from the authenticated owner, ignoring caller-supplied identities. Scope names are `global`, `channel:<id>`, `dm:<id>`, `inbox:<id>`, or configured time scope names. DMs must include both the bound agent identity and the owner. Mail events must name the owner's configured inbox and agent. Mail reads the original through the existing authorized Mail read client before entering the transaction, checks the server-stamped owner, inbox and sender, and groups replies by the References root. Chat room reply chains form Threads; separate top-level mentions do not share ownership. Own messages and events outside scope are dropped before domain intake. DM Events contain identifiers rather than text: the Trigger preserves these facts with a read pointer; workers must read the original through their authorized Chat connection.
 
+A Feed Source (`kind: "feed"`, scopes `feed:<site>`, e.g. `feed:community`) takes requests from OpenVibe's one Feed. While an owner has one turned on, Actor reads the public Feed from Network once a minute (`server/fabric/feed-read.js`: the configured Network base, the fixed `GET /api/v1/feed?kind=post&limit=50`, no one's token or cookie, redirects refused, 8 s and 1 MB at most, counted as the answer streams in and cancelled past the cap) and takes in valid `feed.item@1` post cards by a person (`subject` `usr_…`) in a site whose scope is in `receive_all`. Each site has its own start time (`since`, set only by the server): it starts when the owner turns the site on and starts again whenever it was off, so the backlog and anything posted while the Source or the site was off are never taken in; follower-only cards are not taken in. A post's link is kept percent-encoded; a card that no Trigger can carry (`agent.trigger@1` refuses it) is skipped on its own, so it never stops the read for other cards or owners. The Feed grants no authority, and its origin is stored with each Trigger (`review_only`), so no later Source change makes a Feed request an ordinary one. A Feed request is held for the owner's review before any model reads it: its evaluation never goes to the assessor or the router, it is never passed to a running Ticket, and it is recorded as an `ignore` decision (`review_required`) with an observe record holding `review: {source: "feed", links}` and the reason `A request from the Feed waits for your review…`, even when its lanes and the master switch are in `auto`. Nothing is launched from the Feed. Feed text is kept only while the owner takes that site in, and 14 days at most (`review_until`, swept by the fabric tick): turning the Source or the site off, removing it, or the end of the window drops its Triggers with their text, their decisions and Thread, and the link in their observe records, in the aggregate and in `actor_fabric_observe`. An account export applies the same window to both copies before it reads them, even with the fabric switch off and before any tick (`server/fabric/review-retention.js`), so it never carries a post's words or link past the window. When the window ends, the site's start time moves up to that post's time, so a post still in the Feed's newest 50 is never taken in again with a fresh window. A Feed Source keeps no cursor, so no card id stays in the Source either. A Feed request the gate refuses (a person the owner did not list) gets the same treatment: its observe record carries `review: {source: "feed", links: []}` and is trimmed the same way. What stays is a minimal audit row (`review: {source: "feed", links: [], removed: "source_turned_off"|"expired", removed_at}`, no Thread, no Trigger id, no words from the post).
+
 Policies contain `mode` (`off|observe|auto`), `rules` (`id`, `enabled`, `instruction`, optional `mode` `observe|auto`), `budget` (`usd`, `tokens`, `wall_minutes`) and `sources`. A rule without a mode is in observe: a lane never inherits autonomy from a global switch by accident. Each Source policy has `allowed`, `bots` and an `admission` table keyed by scope, with `listed_unaddressed`, `unlisted_addressed` and `unlisted_unaddressed` cells. The first and last allow `inferred|ignore`; unlisted addressed also allows `explicit`. No identities are mapped between Sources.
 
 ## Routing and workers
@@ -61,6 +63,17 @@ in words. Two things demote without the owner: a gate that cannot decide (`unava
 observe with `The gate could not decide: <reason>.`; a task report that reaches the mandate's USD budget puts the
 Ticket's matched lanes back with `The job used its whole budget of $X.` Neither cancels work already running; the owner
 re-promotes after reading the records.
+
+No new run starts on a Ticket unless its mandate still stands. This is checked when a follow-up or an `attach` would
+reopen an ended Ticket. It is checked again from fresh state right before each `launch` or `input` run starts. The
+mandate stands when it is not stopped, its USD budget is not used up and, for inferred work, every lane it matched is
+enabled and in auto. A lane in auto elsewhere does not count. A refused reopen leaves the Ticket ended, and the message
+goes through the gate as new work. A refused run is a `failed` report in words, and nothing is sent to the Source. Each
+run gets only the budget the mandate has left. A spent budget keeps holding the Ticket after the lane is promoted again.
+The check is made once more inside the run's own task insert, so a stop, a demotion or spend that lands while the run is
+being prepared refuses it, or lowers its cap, before the task commits. A run of the Ticket still going holds its whole
+cap: two runs at once never get the same budget left, and a run that would have nothing left waits for the others and
+retries with what they left.
 
 ### Endpoints for the panel
 
@@ -127,3 +140,42 @@ All are owner-only (`actor.agent.manage`); a foreign agent is 404. `GET /api/v1/
 Time belongs to `sources.js`, not assessment. A schedule is `{id, source, scope, due, text, interval_ms?}`; timestamps are epoch milliseconds. A quiet condition adds `{quiet_thread, since_trigger}`. The Source cancels it if that Thread changes before its due time. Time produces immutable system Triggers; admission requires `clock` in the Source's bot list and the scope in `receive_all`. Time never grants explicit authority. `tick` checks due conditions, expires evaluations and starts pending batches; it never sleeps or calls a model.
 
 Account export/deletion includes the fabric aggregate, the task-to-Ticket binding, the observe records and the lane changes. The expand-only migrations add no production writes during development. Tests name the corresponding rules from reference docs 001–003; `ov test test/fabric.test.js test/fabric-store.test.js test/fabric-adapters.test.js test/fabric-executors.test.js test/fabric-observe.test.js test/fabric-observe-store.test.js` exercises policy, intake, persistence, ownership, routing, delivery, adapters, observe records, promotion/demotion, the six report states and one real run on the stand-in providers without external services.
+
+## Feed requests (plan new 124)
+
+A request from a Feed Source is held as an observe record with `review: { source: "feed", links: [post] }` and never
+starts work on its own. `/me/feed-requests` (only while `ACTOR_WORK_FABRIC` is on) lists an owner's held requests,
+newest first, each with its words and its post link. **Approve and start it** starts the words as the owner's own
+coding task on the `codes` agent, once (`actor_feed_approvals`, migration 0101). A record's id is numbered per agent, so
+a request is always named by its agent and its id (`/me/feed-requests/<agent>/<record>/approve`, and `actor_feed_approvals`
+is keyed by owner, agent and record since migration 0103); the list reads the agent's aggregate and its SQL mirror, which
+drops a record whose id another agent's record already took. A request the fabric removed (its Source turned off, or its
+review window ended) is not listed and cannot be approved; one past its window (`review_until`, and never more than 14
+days after it was held) is read as removed at once, before the fabric's tick sweeps it. Requests still waiting are listed
+first, then the approved ones, 50 to a page (`?from=`).
+
+The approval names the repositories the work touches: one to three https addresses, filled in from the addresses in
+the request's words for the owner to check. Each gets its own Codes task, whose first line is that repository, so Codes
+works there and nowhere the stranger's words name. The claim is written first, with the repositories it names, so two
+clicks start one set of tasks; each task's idempotency key is the request and its repository, so an approve cut off
+after its tasks began (a deploy, a dropped connection) is finished by the next one, with the claim's repositories, and
+starts nothing twice. Each task carries `via: 'feed'`, so it goes straight to the Codes
+adapter and no model reads the stranger's words to choose the repository (the unified loop's `codes_task` would take
+the first address in the instruction it writes). The tasks are kept in `actor_feed_approvals.tasks` (migration 0102,
+`[{ repo, task_id, taken_over_at }]`). The page shows each task's progress (waiting, working, done, didn't finish) as it is
+on the owner's machine, not only as Actor's task says it: a task Actor ended while Codes still works (an unfinished
+hand-off) shows as working, and one that ended by asking its owner first shows as "Needs your approval" with a link to
+the approval, since nothing has started. Approving that ask starts the work as a new task that stays a Feed task and takes
+the old one's place in the request. While work runs, **Take over** stops it: Actor's task, and its job on the owner's
+machine. "You took it over" is said only when it did: Actor waits for the run to end, and for Codes to answer the task
+`cancelled` (the task's `result.handoff` keeps the state Codes left it in, as for any Stop; a Stop Codes did not confirm
+leaves it open, the page shows the work as still going, and Take over stays; a Codes task that had already ended was not
+taken over). Work that Actor no longer runs is stopped at Codes itself, as the owner (a stopped task through its repeat
+Stop, so its page says it too), and must be confirmed the same way. The page then points to OpenVibe.Codes (`ACTOR_CODES_PUBLIC_URL`)
+to carry on.
+
+The approved tasks run at full access, but the always-ask floor still asks for words that delete, pay, enter a password
+or write to a new recipient, whether or not the task names a repository (`tasks/engine.js` askBeforeCodesTask).
+
+Feed requests exist only because a Feed Source can be configured (`kind: "feed"`, plan new 124, #894): a post the Source
+takes in is held for review before any model reads it, and appears here.

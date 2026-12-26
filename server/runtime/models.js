@@ -43,6 +43,7 @@ let meterLib = null;
 const meterLibOf = () => (meterLib || (meterLib = require('openvibe-sdk/ai-meter')));
 const aiCatalogLib = require('./ai-catalog');
 const { allowanceSpent, autoRoute } = require('./allowance');
+const { noteCall } = require('./receipt-calls');
 
 class ModelError extends Error {
     constructor(message, { code = 'actor.model.unavailable' } = {}) { super(message); this.code = code; }
@@ -394,11 +395,11 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             const u = r.usage || {};
             const tokens = Math.max(0, Math.round(Number(u.input) || 0)) + Math.max(0, Math.round(Number(u.output) || 0));
             const p = String(provider || '').toLowerCase();
-            m.receipt.push({
+            // Past 500 calls the oldest is folded into its model's running total, not dropped (receipt-calls.js).
+            noteCall(m.receipt, {
                 rung, provider: PROVIDER_RE.test(p) ? p : null, model: String(r.resolved_model || r.model || '').slice(0, 200),
                 tokens, usd: Math.max(0, Number(r.cost_usd) || 0), ms: Math.max(0, now() - at),
             });
-            if (m.receipt.length > 500) m.receipt.shift();
         } catch { /* a receipt never fails a call */ }
     }
 
@@ -1032,7 +1033,9 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         const asked = Math.floor(Number(maxTokens)) || 0;
         const raised = answerRoomFor(first, { asked, sent: client.allowanceFor(asked) });
         if (raised == null) return first;
-        const room = { asked, raised, admitted: false, answered: false };
+        // `sent` and `sent_raised` are the limits the provider is really given (a reasoning model gets more to think
+        // in): what the task tells the person (loop.js answerRoomNotice).
+        const room = { asked, raised, admitted: false, answered: false, sent: client.allowanceFor(asked), sent_raised: client.allowanceFor(raised) };
         if (typeof admit !== 'function' || (signal && signal.aborted)) return { ...first, answer_room: room };
         let admitted;
         try {
@@ -1055,7 +1058,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             ...(answered ? {} : { text: '', message: { ...(second.message || { role: 'assistant' }), content: '' } }),
             usage: { input: (a.input || 0) + (b.input || 0), cached: (a.cached || 0) + (b.cached || 0), output: (a.output || 0) + (b.output || 0) },
             cost_usd: (Number(first.cost_usd) || 0) + (Number(second.cost_usd) || 0),
-            answer_room: { asked, raised, admitted: true, answered },
+            answer_room: { ...room, admitted: true, answered },
         };
     }
 

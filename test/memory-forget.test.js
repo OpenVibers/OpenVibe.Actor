@@ -7,7 +7,7 @@
  * "Forget everything"), those words go too, and they are no longer in the account export. A change whose note was
  * deleted is no longer undoable: an Undo would drop the note the merge made and bring nothing back. A note deleted while
  * the night's model is still thinking is not merged into a new note. Changes made before this release are cleaned once
- * by migrations/0097_actor_memory_forgotten.sql.
+ * by migrations/0106_actor_memory_forgotten.sql.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -263,7 +263,7 @@ function fakeModels() {
             await row('mch_old_result', 'merge', [kept], gone2, 'MARKER-DELTA result deleted');
             await row('mch_old_undone', 'merge', [kept], gone2, 'MARKER-ECHO undone merge', s.iso());
             await row('mch_old_fine', 'retire', [kept], null, 'MARKER-ECHO still here');
-            await s.db.query(fs.readFileSync(path.join(__dirname, '..', 'migrations', '0097_actor_memory_forgotten.sql'), 'utf8'));
+            await s.db.query(fs.readFileSync(path.join(__dirname, '..', 'migrations', '0106_actor_memory_forgotten.sql'), 'utf8'));
             const detail = async (id) => (await s.db.maybe('SELECT detail FROM actor_memory_changes WHERE id = $1', [id])).detail;
             assert.strictEqual(await detail('mch_old_source'), null);
             assert.strictEqual(await detail('mch_old_result'), null);
