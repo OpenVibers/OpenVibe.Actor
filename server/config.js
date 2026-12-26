@@ -292,6 +292,9 @@ function load(env = process.env) {
             keep: Math.max(1, int(env.ACTOR_CHECKPOINT_KEEP, 50)),
             maxResumes: Math.max(0, int(env.ACTOR_CHECKPOINT_MAX_RESUMES, 2)),
         },
+        // Pick up a desk run (plan 129): a paused or interrupted desk run's task page offers Resume and Fork with a
+        // placement picker. Off unless ACTOR_DESK_PICKUP is on; it needs checkpoints too.
+        deskPickup: bool(env.ACTOR_DESK_PICKUP),
 
         // The connections a person added (Actor v2, stage V2-11): MCP servers and A2A agents. The token of a
         // connection is sealed under ACTOR_CONNECTOR_KEY (64 hex characters); without a key no token is stored.

@@ -34,6 +34,7 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const placements = require('../agents/placements');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -1626,6 +1627,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     function forkText(fork) {
         const change = (fork && fork.change) || {};
+        // Picked up from a paused or interrupted desk run (plan 129): the placement the person chose.
+        if (change.kind === 'placement') {
+            const where = (placements.label(change.placement) || 'its placement').toLowerCase();
+            return change.from === 'resume' ? `Resumed from step ${fork.step} on ${where}.` : `Forked from step ${fork.step} to run on ${where}.`;
+        }
         const what = change.kind === 'tier' ? `a different tier (${change.tier})`
             : change.kind === 'tool' ? `one tool off the allowed list (${change.tool})`
                 : 'an edited instruction for this step';
@@ -1709,6 +1715,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let names = savedNames.filter((name) => byName.has(name) && (allowedNames.size ? allowedNames.has(name) : true));
         if (mode !== 'best') names = names.filter((name) => name !== DELEGATE.function.name);
         if (fork && fork.change && fork.change.kind === 'tool') names = names.filter((name) => name !== fork.change.tool);
+        if (fork && fork.change && fork.change.kind === 'placement') { const off = new Set(placements.drops(fork.change.placement)); names = names.filter((name) => !off.has(name)); }
         state.tools = names.map((name) => byName.get(name));
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
@@ -1754,6 +1761,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     state.messages.push({ role: 'user', content: `The person took ${change.tool} off the tools you may use from this step on. Continue without it, and do not ask for it.` });
                 } else if (change.kind === 'instruction') {
                     state.messages.push({ role: 'user', content: `${PERSON_SAID.step}${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
+                } else if (change.kind === 'placement' && placements.instruction(change.placement)) {
+                    state.messages.push({ role: 'user', content: `${placements.instruction(change.placement)}\nThe desk the run had before is gone: start a new one if this placement needs one, and continue from here.` });
                 }
                 await ctx.emit({ step: 'fork', text: forkText(fork) });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
