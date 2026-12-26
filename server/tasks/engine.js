@@ -44,9 +44,10 @@ const assignments = require('../agents/assignments');
 const runTokens = require('../triggers/tokens');
 const levels = require('../agents/levels');
 const runPolicy = require('../runtime/run-policy');
+const handoffNotes = require('../runtime/handoff');
 const { recoveryDetail } = require('../runtime/checkpoint-state');
 const spend = require('../agents/spend');
-const { repoIn: codesRepoIn } = require('../agents/codes');
+const { repoIn: codesRepoIn, noteRoom: codesNoteRoom } = require('../agents/codes');
 const openApprovals = require('../agents/open-approvals');
 const handoffs = require('./handoff');
 // Why each agent's attempt ended (plan 249).
@@ -631,7 +632,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // A standing permission the person gave for this exact kind and target (plan HO1) is read here: it lets the
         // step go on, and it never covers the floor.
         // `level` is a child's own node level (plan 246): it can only lower the run's, and one that cannot be read is 'ask'.
-        const askForApproval = async ({ kind, summary, payload, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null, level = null }) => {
+        const askForApproval = async ({ kind, summary, payload, stored = null, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null, level = null }) => {
             const stepLevel = level == null ? taskLevel : levels.LEVELS.includes(level) ? levels.minLevel(taskLevel, level) : 'ask';
             const categories = levels.classify({ category, summary, payload, recipientKnown });
             // HO7: money is the person's own. Before a tip reaches them, its recipient is resolved (a person
@@ -646,7 +647,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
             const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
-            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget };
+            // `stored` is what the request keeps beyond what was decided on (a frozen hand-off note): never part of the decision.
+            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : (stored || payload), target: scopedTarget };
             // The same step of this task already waits for the person (the model tried it again, or a resumed turn after
             // a restart did): that card is the answer, so the person never gets a second one, nor a second notice.
             const waiting = await approvals.pendingSame(s, asking);
@@ -659,15 +661,73 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             return { asked: true, decision, ask, url };
         };
         /**
+         * What the stopped run leaves for the next engine (plan 249, off unless ACTOR_HANDOFF_NOTES=1): from its newest
+         * checkpoint, fitted whole into the room the task leaves in Codes' prompt. { text, receipt, note } or null
+         * (`note` is the unfitted note, for fitting again beside the approvals still waiting: fitBeside).
+         */
+        async function handoffNote(taskId, because) {
+            if (config.handoffNotes !== true || !checkpoints || !checkpoints.enabled) return null;
+            try {
+                const cp = await checkpoints.last(taskId);
+                const note = cp ? handoffNotes.fromCheckpoint(cp.state, { because }) : null;
+                return note ? { ...handoffNotes.fit(note, codesNoteRoom(row.task)), note } : null;
+            } catch (e) {
+                log.warn && log.warn('[Actor] hand-off note not read (the task goes on without it):', taskId, (e && e.message) || e);
+                return null;
+            }
+        }
+        /**
+         * Runs Codes with a hand-off note and settles its receipt from what the adapter saw (delivered, refused, not
+         * known), whatever happens: the route reason at `reasonAt` says the same as the receipt. Returns { got, receipt }
+         * or throws the adapter's error after settling.
+         */
+        async function codesWithNote(carry, reasonAt, call) {
+            const sendable = carry && carry.receipt && carry.receipt.state === 'offered' ? carry.text : null;
+            let receipt = carry ? carry.receipt : null;
+            const write = async () => {
+                if (!receipt || !reasonAt) return;
+                const kept = (Array.isArray(reasonAt.reasons) ? reasonAt.reasons : []).filter((r) => !String(r).startsWith('hand-off note: '));
+                reasonAt.reasons = [...kept, `hand-off note: ${handoffNotes.reason(receipt)}`];
+                await store.updateTask(s, id, { explanation });
+            };
+            await write();
+            try {
+                const got = await call(sendable);
+                if (receipt) {
+                    const delivery = sendable ? (got && got.note_delivery) || 'unknown' : 'not_sent';
+                    receipt = handoffNotes.settle(receipt, { delivery, state: got && got.handoff ? got.handoff.state : 'succeeded' });
+                    await write();
+                }
+                return { got, receipt };
+            } catch (err) {
+                if (receipt) {
+                    const delivery = sendable ? (err && err.noteDelivery) || 'unknown' : 'not_sent';
+                    const before = receipt.state;
+                    // Codes took the task and it then ended without its work (failed, cancelled, expired) or was stopped:
+                    // the error carries where that task stands, so the receipt keeps it (delivered, and how it ended).
+                    const linked = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff.state : null;
+                    receipt = handoffNotes.settle(receipt, { delivery, ...(typeof linked === 'string' ? { state: linked } : {}) });
+                    await write().catch(() => {});
+                    // The settled receipt rides on the error: a hand-off left open (endOpen) keeps it in its result.
+                    if (err && typeof err === 'object') err.noteReceipt = receipt;
+                    // Only what is in doubt is said here: a note Codes took is in the route reason, never "not known".
+                    if (before === 'offered' && (receipt.state === 'not_delivered' || receipt.state === 'unknown')) {
+                        await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: receipt.state === 'not_delivered' ? 'The earlier run\'s note did not reach OpenVibe.Codes.' : 'It is not known whether the earlier run\'s note reached OpenVibe.Codes.' }).catch(() => {});
+                    }
+                }
+                throw err;
+            }
+        }
+        /**
          * The next road when the free AI is spent (plan §AD.17): one of the person's computers is online and lets their
          * agent use it, so Codes runs the task there (Codes picks a coding agent signed in on it). Null when there is no
          * such road (a public chat, private mode, a service's run, no computer online, Codes off) or it failed too;
          * the task then fails with the allowance's own words and the menu's setup card.
          */
         /** A Codes hand-off whose state is not known ends the run as not finished, linked: no second agent, no failure. */
-        async function endOpen(err, open, { agent, cls, route = null }) {
+        async function endOpen(err, open, { agent, cls, route = null, note = null }) {
             await emit(id, { kind: 'output', step: 'text', agent, text: String((err && err.message) || 'It is not known whether your machine got the task.').slice(0, 2000) });
-            const result = withHandoff({ answer: String((err && err.message) || ''), sources: [open.url], agent, model: 'openvibe-codes', class: cls, checked: false, ...(route ? { route } : {}) }, { handoff: open });
+            const result = withHandoff({ answer: String((err && err.message) || ''), sources: [open.url], agent, model: 'openvibe-codes', class: cls, checked: false, ...(route ? { route } : {}), ...(note ? { handoff_note: note } : {}) }, { handoff: open });
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
         /**
@@ -675,9 +735,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
          * Actor's task ends cancelled with the link. Never failed, and never handed to another agent, which would start
          * again the work someone stopped.
          */
-        async function endCancelled(link, { agent }) {
+        async function endCancelled(link, { agent, note = null }) {
             await emit(id, { kind: 'output', step: 'text', agent, text: `The task was cancelled on OpenVibe.Codes, so nothing more runs for it: ${link.url}`.slice(0, 2000) });
-            return await setState(id, 'cancelled', { result: { handoff: link }, finished_at: iso() });
+            // The hand-off note's receipt (delivered, and the task ended cancelled) stays beside the link.
+            return await setState(id, 'cancelled', { result: { handoff: link, ...(note ? { handoff_note: note } : {}) }, finished_at: iso() });
         }
         async function ownComputerRoad(err, { cls, fromChat }) {
             if (fromChat || row.mode === 'private' || !String(row.requester || '').startsWith('user:')) return null;
@@ -689,7 +750,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const online = Array.isArray(mine) ? mine.filter((m) => m && m.online) : [];
             if (!online.length) return null;
             const where = String(online[0].name || 'your computer').slice(0, 60);
-            const paused = await askBeforeCodesTask('codes', cls);
+            // The note is made before any ask, so a pending approval holds exactly what the person approves (frozen).
+            const carry = await handoffNote(id, 'OpenVibe\'s free AI for today was used up');
+            const paused = await askBeforeCodesTask('codes', cls, carry);
             if (paused) return paused;
             // The approvals this task's run asked for that still wait for the person (plan 249, ACTOR_HANDOFF_NOTES=1, off by
             // default): Codes reads them by id and link after the task, so it never does or asks for those actions again.
@@ -702,28 +765,36 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it: the approvals this task still waits on could not be read, so it was not handed on.`, is_error: true });
                 return null;
             }
-            const handoffNote = waiting.note;
+            const approvalsNote = waiting.note;
             const waitingCount = waiting.total;
             const waitingWords = openApprovals.wordsOf(waitingCount);
-            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${waitingWords}` });
-            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waitingCount} open approval${waitingCount === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
+            // The run's own note goes in the room the task and the approvals note leave (agents/codes.js promptOf): fitted
+            // again beside them, so what the step says goes is what fits. Nothing was frozen on this road (no ask paused it).
+            const sent = carry && carry.note && approvalsNote ? { ...handoffNotes.fit(carry.note, codesNoteRoom(row.task, approvalsNote)), note: carry.note } : carry;
+            const receipt0 = sent ? sent.receipt : null;
+            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${receipt0 ? ` ${handoffNotes.summary(receipt0)}` : ''}${waitingWords}` });
+            const from = receipt0 ? receipt0.from : null;
+            const ranOn = from && from.calls ? ` after ${from.calls} model call${from.calls === 1 ? '' : 's'}${from.model ? ` on ${from.model}` : ''}` : '';
+            const reasonAt = { selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)})${ranOn}, and ${where} is online`, ...(approvalsNote ? [`${waitingCount} open approval${waitingCount === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() };
+            explanation.push(reasonAt);
             await store.updateTask(s, id, { explanation });
             let got;
+            let receipt = null;
             try {
-                got = await adapters.run.codes({ task: row.task, ...(handoffNote ? { handoffNote } : {}), requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
+                ({ got, receipt } = await codesWithNote(sent, reasonAt, (note) => adapters.run.codes({ task: row.task, ...(approvalsNote ? { handoffNote: approvalsNote } : {}), ...(note ? { runNote: note } : {}), requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) })));
             } catch (e2) {
                 if (signal.aborted) throw e2;
                 // Not known whether the machine got it: it stays open, linked, never a failure that lets the task be sent again.
                 const open = handoffs.openOf(e2);
-                if (open) return await endOpen(e2, open, { agent: 'codes', cls, route: { road: 'own-computer', where, because: 'the free AI was used up' } });
+                if (open) return await endOpen(e2, open, { agent: 'codes', cls, route: { road: 'own-computer', where, because: 'the free AI was used up', ...(e2 && e2.noteReceipt ? { handoff_note: e2.noteReceipt } : {}) } });
                 const stoppedThere = handoffs.cancelledOf(e2);
-                if (stoppedThere) return await endCancelled(stoppedThere, { agent: 'codes' });
+                if (stoppedThere) return await endCancelled(stoppedThere, { agent: 'codes', note: e2 && e2.noteReceipt ? e2.noteReceipt : null });
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
             noteCall(receiptCalls, { rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt), ended: 'answered' });
             const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
-                route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
+                route: { road: 'own-computer', where, because: 'the free AI was used up', ...(receipt ? { handoff_note: receipt } : {}) } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
         /**
@@ -746,7 +817,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const from = await s.db.maybe("SELECT id, task_id FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task'", [id, row.requester]);
             return from && from.task_id && from.task_id !== id ? await waitingFor(from.task_id, from.id) : { note: '', total: 0 };
         };
-        const askBeforeCodesTask = async (agentId, cls) => {
+        // `carry` is a fitted hand-off note ({ text, receipt }): the request freezes it, beside the task but outside what the
+        // decision reads, so approving starts exactly that note with the work and declining or expiry carries nothing.
+        const askBeforeCodesTask = async (agentId, cls, carry = null) => {
             const repo = codesRepoIn(row.task);
             if (!taskAgent) return null;
             const where = repo || 'a new private repository';
@@ -755,14 +828,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
             // that delete or pay never reach their machine unasked, at any level, with or without a repository.
             if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
+            const frozen = carry && carry.receipt && carry.receipt.state === 'offered' ? { text: carry.text, receipt: carry.receipt } : null;
             const asked = await askForApproval({
                 kind: 'codes.task', summary,
-                payload: { task: row.task }, act: 'edit', agent: agentId,
+                payload: { task: row.task }, ...(frozen ? { stored: { task: row.task, handoff_note: frozen } } : {}), act: 'edit', agent: agentId,
                 target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });
             if (!asked.asked) return null;
+            const carried = frozen ? ` If you approve it, the earlier run's note goes with it as it is now: ${handoffNotes.summary(frozen.receipt)}` : '';
             const result = {
-                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
+                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.${carried}`,
                 sources: [asked.url], agent: agentId, model: null, class: cls,
                 approval: { id: asked.ask.id, url: asked.url },
                 checked: { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' },
@@ -912,10 +987,13 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     behindUnread = new Error('the approvals still waiting for you on the task that asked could not be read, so it was not started');
                 }
             }
+            // An approved coding task that carries the earlier run's frozen note (agents/approvals.js) goes to the Codes
+            // adapter too, for the same reason: the loop's codes_task does not carry it.
+            const frozenRunNote = row.agent === 'codes' && config.handoffNotes === true && Boolean(handoffNotes.frozen(store.parseJson(row.handoff_note)));
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
             const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun && !refollow
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
-                && !(ownWork && budget <= 1e-9) && !explicitModel && !behind.note && !behindUnread;
+                && !(ownWork && budget <= 1e-9) && !explicitModel && !behind.note && !behindUnread && !frozenRunNote;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
                 && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode || explicitModel);
             // Resolve the model the loop will actually use before considering the allowance road.
@@ -1403,33 +1481,43 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // The approval gate (levels.js + agents/approvals.js): a coding task on the person's machine asks at ask
                 // and for the always-ask floor; auto-edits lets the edit through, full access skips the gate, and
                 // approve-for-me asks a reviewer of another family first.
+                // A coding task the person approved with an earlier run's note (agents/approvals.js): exactly the note they
+                // approved, frozen in the request, goes with it; nothing is read again from the stopped run. When the
+                // always-ask floor asks again, the new request freezes the same note, so approving it still carries it.
+                const carry = agentId === 'codes' && config.handoffNotes === true && row.agent === 'codes' ? handoffNotes.frozen(store.parseJson(row.handoff_note)) : null;
                 if (agentId === 'codes') {
-                    const paused = await askBeforeCodesTask(agentId, cls);
+                    const paused = await askBeforeCodesTask(agentId, cls, carry);
                     if (paused) return paused;
                 }
                 // The approvals still waiting behind an approved coding task (read above): Codes is told them, and when they
                 // could not be read it does not start (the catch below says why).
                 const waiting = agentId === 'codes' ? behind : { note: '', total: 0 };
                 const unread = agentId === 'codes' ? behindUnread : null;
+                // The frozen note is never fitted again (it is what the person approved): one that does not fit whole beside
+                // the task and the approvals note is not sent, and the step says so (agents/codes.js promptOf).
+                const sendCarry = carry && waiting.note && carry.text.length > codesNoteRoom(row.task, waiting.note) ? { text: '', receipt: handoffNotes.withhold(carry.receipt) } : carry;
                 const lastEnd = endings.length ? endings[endings.length - 1] : null;
                 const endWords = lastEnd ? ` The last attempt ended with ${lastEnd.reason === 'error' ? 'an error' : `a ${lastEnd.label}`}.` : '';
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}${unread ? '' : openApprovals.wordsOf(waiting.total)}` });
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}${unread ? '' : `${sendCarry ? ` ${handoffNotes.summary(sendCarry.receipt)}` : ''}${openApprovals.wordsOf(waiting.total)}`}` });
                 let out;
+                let noteReceipt = null;
                 try {
                     if (unread) throw unread;
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
-                    out = await adapters.run[agentId]({ task: row.task, ...(waiting.note ? { handoffNote: waiting.note } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                    const runAgent = (note) => adapters.run[agentId]({ task: row.task, ...(waiting.note ? { handoffNote: waiting.note } : {}), ...(note ? { runNote: note } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
                         ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}),
                         ...(agentId === 'codes' && sentRepo ? { repo: sentRepo } : {}) });
+                    if (sendCarry) ({ got: out, receipt: noteReceipt } = await codesWithNote(sendCarry, placement, runAgent));
+                    else out = await runAgent(null);
                 } catch (err) {
                     if (signal.aborted) throw err;
                     // Codes may have the task (its start was never confirmed): keep it open and linked, never try another agent.
                     const open = agentId === 'codes' ? handoffs.openOf(err) : null;
-                    if (open) return await endOpen(err, open, { agent: agentId, cls });
+                    if (open) return await endOpen(err, open, { agent: agentId, cls, note: sendCarry && err && err.noteReceipt ? err.noteReceipt : null });
                     // Cancelled on the machine: stopped work is never handed to another agent to start again.
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
-                    if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
+                    if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId, note: sendCarry && err && err.noteReceipt ? err.noteReceipt : null });
                     const why = (err && err.message) || String(err);
                     const end = attemptEnd.ofError(err);
                     await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
@@ -1464,6 +1552,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (row.via && /^agent:agt_/.test(row.via)) answer = await absorbClosingLines(answer, row, id, out);
                     const result = { answer, sources: out.sources || [], agent: agentId, model: out.model || catalog.modelOf(agent, config) || null, offer: out.offer || null, class: cls, artifacts: Array.isArray(out.artifacts) ? out.artifacts : [], checked: { by: verdict.by, cross_family: !!verdict.cross, reason: verdict.reason } };
                     if (verdict.unchecked) result.checked = false;
+                    if (noteReceipt) result.handoff_note = noteReceipt;
                     return await setState(id, 'succeeded', { result: unfinished ? withHandoff(result, out) : result, finished_at: iso() });
                 }
                 if (verdict.unavailable) {
@@ -1494,13 +1583,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 if (signal.reason === 'shutdown') return undefined;    // stop() records it as interrupted
                 // The Stop reached a Codes task: the row keeps its link, in the state Codes left it (cancelled only when confirmed).
                 const link = await stopLink(row, err);
-                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link } } : {}) });
+                // The hand-off note's receipt (settled as the adapter stopped) stays with the link, so a repeat Stop that
+                // later hears how the Codes task ended moves it on (repeatStop).
+                const kept = link && err && typeof err === 'object' && err.noteReceipt ? { handoff_note: err.noteReceipt } : {};
+                if (signal.reason === 'cancelled') return await setState(id, 'cancelled', { finished_at: iso(), ...(link ? { result: { handoff: link, ...kept } } : {}) });
                 const seconds = Math.round(timeoutMs / 1000);
                 // Said as stopped only where nothing can still be running: no Codes task, or one Codes confirmed ended.
                 if (link && handoffs.isOpen(link)) {
                     const answer = `The task ran longer than ${seconds} seconds. Actor asked your machine to stop it, but OpenVibe.Codes has not confirmed that it stopped, so it may still be running: ${link.url}`;
                     await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: answer, is_error: true });
-                    return await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link }, finished_at: iso() });
+                    return await setState(id, 'succeeded', { result: { answer, sources: [link.url], agent: 'codes', model: 'openvibe-codes', checked: false, unfinished: true, handoff: link, ...kept }, finished_at: iso() });
                 }
                 const endNote = link ? ` Its OpenVibe.Codes task ${link.state === 'cancelled' ? 'was cancelled on your machine' : `had ended (${link.state})`}: ${link.url}` : '';
                 return await setState(id, 'failed', { error_code: 'actor.task.timeout', error_detail: `The task ran longer than ${seconds} seconds and was stopped.${endNote}`.slice(0, 2000), finished_at: iso() });
@@ -1570,8 +1662,31 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (!now2 || now2.state === link.state) return row;
         const text = now2.state === 'cancelled' ? `Stopped on your machine: ${now2.url}` : `OpenVibe.Codes now says: ${now2.state}. ${now2.url}`;
         await emit(row.id, { kind: 'output', step: 'text', agent: 'codes', text, ...(now2.state === 'cancelled' ? {} : { is_error: true }) });
-        await store.updateTask(s, row.id, { result: { ...result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) } });
+        const later = laterNote(row, result, now2.state);
+        await store.updateTask(s, row.id, { result: { ...later.result, handoff: now2, ...(result.unfinished === true ? { answer: text } : {}) }, ...(later.explanation ? { explanation: later.explanation } : {}) });
         return store.getTask(s, row.id);
+    }
+
+    /**
+     * A Codes state heard after the task ended (a repeat Stop): the hand-off note's receipt the result keeps (on the road,
+     * on an approved coding task, or beside a stopped link) and its route reason move with it, open to ended and never
+     * back (runtime/handoff.js settle). Only a note Codes is known to hold: a start whose delivery was not known stays so,
+     * since the task Codes answers may be one an earlier start made. → { result, explanation | null }
+     */
+    function laterNote(row, result, state) {
+        const move = (r) => (r && r.state === 'delivered' ? handoffNotes.settle(r, { delivery: 'delivered', state }) : r);
+        const out = { ...result };
+        let moved = null;
+        if (out.handoff_note && move(out.handoff_note) !== out.handoff_note) out.handoff_note = moved = move(out.handoff_note);
+        if (out.route && out.route.handoff_note && move(out.route.handoff_note) !== out.route.handoff_note) {
+            moved = move(out.route.handoff_note);
+            out.route = { ...out.route, handoff_note: moved };
+        }
+        if (!moved) return { result: out, explanation: null };
+        const said = `hand-off note: ${handoffNotes.reason(moved)}`;
+        const explanation = (store.parseJson(row.explanation) || []).map((p) => (p && Array.isArray(p.reasons) && p.reasons.some((r) => String(r).startsWith('hand-off note: '))
+            ? { ...p, reasons: p.reasons.map((r) => (String(r).startsWith('hand-off note: ') ? said : r)) } : p));
+        return { result: out, explanation };
     }
 
     /** The task ends cancelled; a Codes task its events name gets the Stop, and the row keeps its link. */

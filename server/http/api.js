@@ -186,6 +186,7 @@ function createApi(ctx) {
         const asks = pending.map((a) => items.approvalItem(a, {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
+            noteHeld: Boolean(approvals.noteOf(a, config)),
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.

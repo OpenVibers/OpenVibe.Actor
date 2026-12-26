@@ -8,7 +8,8 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote? }) → { text, sources, model, handoff }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote?, runNote? })
+ *       → { text, sources, model, handoff, note_delivery? }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
@@ -28,8 +29,13 @@
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
- * `handoffNote` is what an earlier run of the same task leaves for Codes (today: its approvals still waiting for the
- * person, agents/open-approvals.js): it follows the task in the prompt only, whole or not at all (promptWith).
+ * `handoffNote` is what an earlier run of the same task leaves for Codes that it must not miss (today: its approvals
+ * still waiting for the person, agents/open-approvals.js): it follows the task in the prompt only, whole and never left
+ * out (promptWith).
+ * `runNote` is an earlier run's note of its work (runtime/handoff.js: plan, next step, checked public results): it
+ * follows the task in the prompt only, whole or not at all, in the room the task and `handoffNote` leave (it never cuts
+ * the task), and `note_delivery` (also on a thrown error) says whether it reached Codes: 'delivered', 'refused',
+ * 'not_sent' or 'unknown' (the start may have reached it, or Codes answered a task an earlier start made).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -66,18 +72,40 @@ function repoIn(text) {
 }
 
 const PROMPT_MAX = 8000;
+/** The note that must go (`handoffNote`), or '' for none or one that could never fit (not one this server writes). */
+const mustOf = (note) => (typeof note === 'string' && note && note.length + 2 < PROMPT_MAX ? note : '');
+/**
+ * The characters an earlier run's work note (`runNote`) may use in the prompt: what the whole task and the note that
+ * must go (`note`, the approvals still waiting) leave. The run's note never cuts the task.
+ */
+const noteRoom = (task, note = '') => {
+    const must = mustOf(note);
+    return Math.max(0, PROMPT_MAX - String(task).slice(0, PROMPT_MAX).length - 2 - (must ? must.length + 2 : 0));
+};
 
 /**
- * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then a hand-off note. The
- * note is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long
- * for both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds
- * at most ten ids and links, so not one this server writes) is left out. The repository is read from the task alone,
- * never from the note, so a link in the note never picks the repository.
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then an earlier run's
+ * work note (runtime/handoff.js) when it fits whole beside the whole task, then the note that must go. That last note
+ * is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long for
+ * both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds at
+ * most ten ids and links, so not one this server writes) is left out. The run's note is never cut either (a cut note
+ * could lose the lines that say what is not known), and never takes room from the task: without room it is left out.
+ * The repository is read from the task alone, never from a note, so a link in a note never picks the repository.
+ * `carried` says whether the run's note is in the prompt.
  */
-function promptWith(task, note) {
-    const add = typeof note === 'string' ? note : '';
-    if (!add || add.length + 2 >= PROMPT_MAX) return String(task).slice(0, PROMPT_MAX);
-    return `${String(task).slice(0, PROMPT_MAX - 2 - add.length)}\n\n${add}`;
+function promptOf(task, note, runNote = null) {
+    const must = mustOf(note);
+    const run = typeof runNote === 'string' ? runNote : '';
+    if (run && run.length <= noteRoom(task, must)) {
+        return { prompt: [String(task).slice(0, PROMPT_MAX), run, ...(must ? [must] : [])].join('\n\n'), carried: true };
+    }
+    if (!must) return { prompt: String(task).slice(0, PROMPT_MAX), carried: false };
+    return { prompt: `${String(task).slice(0, PROMPT_MAX - 2 - must.length)}\n\n${must}`, carried: false };
+}
+
+/** The prompt alone (promptOf). */
+function promptWith(task, note, runNote = null) {
+    return promptOf(task, note, runNote).prompt;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -216,7 +244,21 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }) {
+    async function adapter(args) {
+        // Whether an earlier run's work note reached Codes rides on the answer and on any error (engine.js settles its
+        // receipt). The approvals note (`handoffNote`) always goes with the prompt, so it has no delivery of its own.
+        const note = typeof args.runNote === 'string' && args.runNote ? args.runNote : null;
+        const seen = { delivery: note ? 'not_sent' : null };
+        try {
+            const out = await run(args, note, seen);
+            return seen.delivery ? { ...out, note_delivery: seen.delivery } : out;
+        } catch (err) {
+            if (seen.delivery && err && typeof err === 'object') err.noteDelivery = seen.delivery;
+            throw err;
+        }
+    }
+
+    async function run({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }, note, seen) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -246,7 +288,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         await emit({ step: 'tool_call', tool: 'codes.task.start', call_id: startCallId, args: { repo }, input: repo });
         // A Stop given while that step was being written: nothing has been sent, and nothing may be.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        const startBody = { repo, prompt: promptWith(task, handoffNote), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        const { prompt, carried } = promptOf(task, handoffNote, note);
+        const sends = Boolean(note) && carried;
+        const startBody = { repo, prompt, ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
         // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
@@ -254,6 +298,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         const took = (r) => !!(r.ok && r.data && r.data.task && TASK_ID.test(String(r.data.task.id)));
         // No answer, a 5xx, or a success whose body was lost or unreadable: Codes may have taken the task.
         const lost = (r) => !r.unsent && (r.status === 0 || r.status >= 500 || (r.ok && !took(r)));
+        // From here the start may reach Codes: until an answer settles it, whether the note arrived is not known.
+        if (sends) seen.delivery = 'unknown';
         let started = await start();
         let unknown = lost(started);
         // Asked again with the same key, Codes answers the task it already has (200), so this never starts a second one.
@@ -269,6 +315,15 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
                 started = await start();
                 unknown = !took(started);
             }
+        }
+        // A start that never left Actor did not send the note; a refusal (4xx) took nothing; a task Codes made now got it.
+        // A task Codes answered as already there (created: false, the same Actor task id, e.g. a resumed task) holds the
+        // prompt of whichever start made it, an older note or none: that is not proof this note reached Codes.
+        if (sends) {
+            seen.delivery = unknown ? 'unknown'
+                : took(started) ? (started.data.created === false ? 'unknown' : 'delivered')
+                    : started.unsent ? 'not_sent'
+                        : started.status >= 400 && started.status < 500 ? 'refused' : 'unknown';
         }
         if (unknown) {
             const handoff = { state: 'unknown', task_id: null, url: `${pages}/run` };
@@ -381,4 +436,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, promptOf, noteRoom, personOf, sessionEventsOf, harnessSetup };

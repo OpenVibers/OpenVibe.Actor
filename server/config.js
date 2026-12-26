@@ -44,7 +44,8 @@ function load(env = process.env) {
         guidedHandoff: bool(env.ACTOR_GUIDED_HANDOFF),
         a4ModelSwitch: env.ACTOR_A4_MODEL_SWITCH == null ? !selfHosted : bool(env.ACTOR_A4_MODEL_SWITCH),
         // Hand-off notes (plan 249): when the person's own computer takes a task whose run stopped on the spent free AI, it
-        // is told which of the task's approvals still wait for the person (ids and links only). Off unless ACTOR_HANDOFF_NOTES=1.
+        // gets the run's plan, next step and checked public results, and is told which of the task's approvals still wait
+        // for the person (ids and links only). Off unless ACTOR_HANDOFF_NOTES=1.
         handoffNotes: bool(env.ACTOR_HANDOFF_NOTES),
         // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
         // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
