@@ -88,6 +88,8 @@ const ROUTE_EXTENSIONS = new Map([
     ['GET /api/v1/me/approvals/:id', 'actor.approval.decide'],
     ['POST /api/v1/me/approvals/:id/photo', 'actor.approval.decide'],
     ['POST /api/v1/me/approvals/:id/answer', 'actor.approval.decide'],
+    // Plan item 166: take back a one-time photo or location, under the same approval grant.
+    ['POST /api/v1/me/approvals/:id/revoke', 'actor.approval.decide'],
     // An agent's soul (agents.soul@1, Contracts 0.424.0): the faces the menu's stack reads, a person's SOUL.md import
     // and a suggested change. The release ships the schema, not the routes; the agent capability already covers them.
     ['GET /api/v1/me/agents/faces', 'actor.agent.manage'],

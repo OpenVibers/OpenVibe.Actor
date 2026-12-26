@@ -292,7 +292,7 @@ function createApi(ctx) {
         const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
         const agent = row.agent_id ? await s.db.maybe('SELECT name FROM actor_agents WHERE id = $1 AND owner = $2', [row.agent_id, req.principal.requester]) : null;
         res.json({ id: row.id, kind: row.kind, state: row.state, summary: row.summary, why: payload && payload.why || null,
-            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null });
+            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null, revoked_at: row.answer_revoked_at || null });
     });
     r.post('/me/approvals/:id/photo', principal.requireCapability('actor.approval.decide'), personOnly,
         express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '10mb' }), async (req, res) => {
@@ -300,12 +300,21 @@ function createApi(ctx) {
             if (!row || row.kind !== 'device.camera') return problem(req, res, 404, 'actor.approval.not_found', 'No photo request of yours.');
             if (row.state !== 'pending') return problem(req, res, 409, 'actor.approval.decided', 'This request is no longer waiting.');
             if (!Buffer.isBuffer(req.body)) return problem(req, res, 422, 'actor.photo.invalid', 'Choose one JPEG, PNG or WebP photo.');
+            // One photo per request, and every photo kept in Media is linked to its request, so taking it back can
+            // delete it (plan item 166): a second upload is refused before it is stored, and a photo stored by an
+            // upload that lost a race is deleted again.
+            const taken = () => problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (await s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [row.id])) return taken();
             const out = await ctx.media.putPhoto(req.body, { mimeType: String(req.get('content-type') || '').split(';')[0].trim() });
             if (out.error) return problem(req, res, 422, 'actor.photo.invalid', out.error);
             const saved = await s.db.maybe(`INSERT INTO actor_device_photos (approval_id, owner, media_id, created_at)
                 SELECT id, owner, $2, $3 FROM actor_approvals WHERE id = $1 AND owner = $4 AND state = 'pending'
                 ON CONFLICT (approval_id) DO NOTHING RETURNING media_id`, [row.id, out.id, s.iso(), req.principal.requester]);
-            if (!saved) return problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (!saved) {
+                const gone = typeof ctx.media.deletePhoto === 'function' && await ctx.media.deletePhoto(out.id);
+                if (!gone) (ctx.log || console).warn('[Actor] an unlinked device photo could not be deleted from Media:', out.id);
+                return taken();
+            }
             res.status(201).json({ media_id: saved.media_id });
         });
     r.post('/me/approvals/:id/answer', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
@@ -319,6 +328,12 @@ function createApi(ctx) {
         const out = await approvals.answer(ctx, req.principal.requester, req.params.id, body);
         if (out.error) return problem(req, res, out.status, 'actor.approval.invalid', out.error);
         res.json({ id: out.row.id, state: out.row.state });
+    });
+    // Plan item 166: take back a one-time photo or location (deleted from Media, erased here, the run told).
+    r.post('/me/approvals/:id/revoke', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
+        const out = await approvals.revokeAnswer(ctx, req.principal.requester, req.params.id);
+        if (out.error) return problem(req, res, out.status, out.status === 503 ? 'actor.approval.revoke_failed' : 'actor.approval.invalid', out.error);
+        res.json({ id: out.row.id, state: out.row.state, revoked_at: out.row.answer_revoked_at, run_told: Boolean(out.told) });
     });
 
     // ── Make your own agent: blueprints (agents.blueprint@1, agents.install@1; 2026-11-12) ──

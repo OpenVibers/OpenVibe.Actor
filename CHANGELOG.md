@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — take back a shared photo or location (plan 166)
+
+- **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
+  the approximate location to about 1 km unless precise was asked for and chosen) and has a Take it back button. It
+  deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
+  the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
+  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link; its answer says
+  whether the run heard it (`run_told`). Migration `0104_device_answer_revoke.sql` adds `answer_revoked_at` and
+  `answer_revoke_told_at`.
+- **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
+  An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
+  the run has not heard yet is said first. Taking it back again tries again to tell a run that has not heard it.
+  A taking-back that comes after that check, while the run is still starting, is held for the run and heard at its
+  first turn: words steered at a starting run (the chat composer's too) now wait for it instead of being refused.
+- **One photo per request in Media:** a second upload to the same request is refused before it is stored, and a
+  photo stored by an upload that lost a race is deleted again, so every kept photo can be taken back.
+
 ## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
 
 - **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
@@ -42,7 +59,7 @@
   Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
   worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
   routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
-- **Migration renumbered** from `0092_actor_routines` to `0104_actor_routines`: main already has a `0092`
+- **Migration renumbered** from `0092_actor_routines` to `0105_actor_routines`: main already has a `0092`
   (`task_model_source`), `0097` to `0099` (`actor_spans_answer_room`, `actor_day_usage_counts`,
   `actor_day_ask_answering`) and `0100` to `0102` (`assignment_grants`, `actor_feed_approvals`,
   `actor_feed_approval_tasks`), and the migration runner refuses two migrations with one number.
@@ -74,7 +91,7 @@
 - **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
   repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
   only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
-  itself. Migration `0104_actor_routines`; the rows go with the person's export and deletion.
+  itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
 ## Unreleased — calls left today, in the chat (plan 380)
@@ -107,6 +124,19 @@
   the same two fields, `answer_room` and `room_tokens`.
 - Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
   and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
+
+## Unreleased — an old attempt no longer writes over a newer one's checkpoint (plan 18, AW-06)
+
+- **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
+  started). Once a newer attempt of the same task has started (a restart, a wait that ended, a person's answer), an
+  older run that is still finishing writes nothing (neither its own step nor a step edit made on it), so it can no
+  longer replace the step the newer attempt resumed from or hide an action it started. The task row is read
+  `FOR SHARE` in the same statement as the write, and the refusal is logged. A caller that names no attempt writes as
+  before. No new setting. Test: `test/checkpoint-stale-attempt.test.js`.
+- **A wait that ends while its run parks:** an event, a "Wake now" or a deadline that ends a wait before its run has saved
+  the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
+  failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
+  holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
