@@ -54,8 +54,17 @@ these routes with the person's own Bearer (2026-11-15: the old Vibe character is
 - `POST /api/v1/runs { text, agent?, idempotency_key? }` — a new conversation with the person's Actor (or one of
   their own `agt_` agents). `201` with the conversation's run; the same `Idempotency-Key` answers `200` with the
   same run. A body with `skill` is still the catalogue's skill run.
-- `POST /api/v1/runs/:id/messages { text }` — the next turn, from the conversation's newest one (as typing it on
-  openvibe.actor does); `409 agents.run.busy` while a turn is still working. `202 { ok, run }`.
+- `POST /api/v1/runs/:id/messages { text, model?, engine? }` — the next turn, from the conversation's newest one (as
+  typing it on openvibe.actor does); `409 agents.run.busy` while a turn is still working. `202 { ok, run }`. `model`
+  says one of three things: absent, no change (the conversation keeps its model, also when `engine` changes the way it
+  is worked: an engine named without a model runs the kept one); `null` or `openvibe/auto`, Auto (the pin is dropped,
+  the engine's model with it); an id (bare or the chip's `{ id, source?, name? }`), a swap. A named `model` is the choice: an engine that
+  takes a model runs it, whatever `engine.model` came with it (on a new run too, so a launcher's model and the chip's
+  engine are one choice), and the turn runs the model the run's `model` names. Anything else is `422 agents.run.model`.
+  A run names a `model` only when it runs it: Auto, a private run of Actor's agent (the open model on OpenVibe's
+  server) and a run pinned to another agent system name none; its `source` and `name` are the ones the turn kept with
+  that model, and an engine's own model has neither. A retried start with the same `Idempotency-Key` is
+  matched on the engine as it was sent, before the named model is applied to it.
 - `POST /api/v1/runs/:id/stop` — stops the turn under way; the conversation stays.
 - `?conversations=1` on the list, `?conversation=1` on `GET /runs/:id` and `/runs/:id/steps` — a run is a whole
   conversation: the first turn's id, `kind: "chat"`, `title` (the first message), `turns`, `preview`

@@ -48,7 +48,7 @@ const carried = (text) => (/name="price" value="([^"]*)"/.exec(text) || [])[1];
             const u = t.network.addUser('price-off');
             const screen = await t.get(`/experts/${ID}/install?version=1`, { as: u });
             assert.strictEqual(screen.status, 200);
-            assert.ok(!screen.text.includes('ex-price') && screen.text.includes('Let it do these things</span>'));
+            assert.ok(!screen.text.includes('ex-price') && screen.text.includes('Install version 1 and let it do only what is listed above</span>'));
             assert.strictEqual(carried(screen.text), 'none');
             const old = await t.get(`/experts/${ID}/install`, { as: u, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'c', agreed: 'all' } });
             assert.strictEqual(old.status, 303, 'a form with no price field, off: installs');
@@ -71,7 +71,7 @@ const carried = (text) => (/name="price" value="([^"]*)"/.exec(text) || [])[1];
                 const may = screen.text.slice(screen.text.indexOf('What it may do'), screen.text.indexOf('ex-agree'));
                 assert.ok(may.includes('ex-price'), 'in the part that says what it may do, before the yes');
                 assert.strictEqual(carried(screen.text), shown.slice(1));
-                assert.ok(screen.text.includes('Let it do these things at this price'));
+                assert.ok(screen.text.includes(`Install version ${v} and let it do only what is listed above, at the price shown</span>`));
             }
         });
 
