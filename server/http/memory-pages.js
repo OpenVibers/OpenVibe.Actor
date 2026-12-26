@@ -134,7 +134,7 @@ ${trail}
     function changeRow(change, agentName) {
         return html`<li class="mem-change" id="change-${change.id}">
 <span class="mem-text">${CHANGE_LABEL[change.kind] || 'Changed a note'}</span>
-<span class="mem-meta">${line([agentName, shortDate(change.created_at).text, change.undone_at ? 'undone' : null])}</span>
+<span class="mem-meta">${line([agentName, shortDate(change.created_at).text, change.undone_at ? 'undone' : null, change.forgotten ? 'a note in it was deleted' : null])}</span>
 ${change.undoable ? html`<form method="post" action="/memory/changes/${change.id}/undo" class="mem-trail"><button type="submit" class="mem-btn">Undo</button></form>` : ''}
 </li>`;
     }

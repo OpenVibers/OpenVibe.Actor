@@ -49,6 +49,20 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — an old attempt no longer ends a task a newer one took over (plan 18, AW-06)
+
+- **Stale runs are fenced at their end:** a run now carries its attempt (the task row's `resumes` when it started) on
+  every state it writes. Once a newer attempt of the same task has started (a restart elsewhere, a wait that ended, a
+  Day answer), an older run that is still finishing writes no state and no end: no "done" or "failed", no end event,
+  no notice to the person, no trigger card or mail reply, no Day state, no webhook, no fabric report and no receipt.
+  The newer attempt is the one that moves and ends the task. The end event and the row are fenced in the statement
+  that writes them (`store.appendEvent` and `store.updateTask` take an optional `attempt`); the other steps check
+  again right before they go out, and each refusal is logged. A row from before resumes were counted is attempt 0, as
+  before. A wait that ends while a run is writing its end no longer starts the task again: once the end event is out
+  under its attempt, the end goes out whole and the wake finds the task ending (`store.requeue`, under the row's lock),
+  where before the task ran a second time and ended twice. No new setting, no migration.
+  Test: `test/task-end-stale-attempt.test.js`.
+
 ## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
 
 - **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
@@ -115,6 +129,26 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
+## Unreleased — run an installed Expert by its version (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
+  names, for a caller that runs an Expert when asked to (Link's `agent run`, next). The run starts only while the
+  agent's install is still that version of that blueprint and the agent is the row its prompt was made from, both read
+  under lock in the run's own transaction: a version moved on answers 409 `actor.install.version_moved`, a change as it
+  started 409 `actor.agent.changed`, another blueprint or an agent made by hand 404 `actor.install.not_found`, a bad pin
+  422 `actor.install.pin`, and none of them runs anything. The answer names the version it ran. Without `blueprint` a
+  run is as before. Test: `test/agent-run-pinned.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
@@ -173,6 +207,36 @@
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
 
+## Unreleased — a run's own reads and actions on its page (plan 18, AW-06)
+
+- **Per-session account:** a finished or waiting task's details page (`/tasks/<id>?view=details`) now shows its owner
+  "What this run read and did": the finished tool reads and actions its newest checkpoint credits to this task (a fork
+  is its own task), split by attempt when it was picked up again. A replayed step is counted once; a fork's inherited
+  work and work whose run is not known are named apart, never counted here; a checkpoint that does not open says so.
+  Owner only, nothing in the API or the Vibe delivery changes (`platform.task@1` and `chat.vibe-deliver-request@1`
+  allow no new field). Test: `test/session-account.test.js`.
+- **Never a full count it does not have:** an action the newest checkpoint holds as started but not returned (a stop or a
+  cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
+  1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
+  the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
+- **Settled by the task's own record, as boot recovery settles it (#886):** before naming a started action as unrecorded,
+  the page reads the task's event log the way boot recovery and the resume do (`store.actionOutcomes`). One that
+  finished is counted as done by the attempt that started it, one Actor refused before the tool ran is not counted,
+  one that ended in an error, a timeout or a wait for the person is named as "ended without a clear result", and an
+  older result of a reused call id settles nothing. A log that cannot be read settles nothing. Test:
+  `test/session-account.test.js`.
+
+## Unreleased — a task waiting for your yes is not done (plan 61)
+
+- **One item for one decision:** in the Action Center feed (`GET /api/v1/actions`), a coding task that the engine
+  stopped at its approval no longer shows as a done item. The row says `succeeded`, but nothing has run: its result
+  names the approval and was never checked. The task is now listed once, as its pending approval (bucket `waiting`,
+  approve, decline or open). That item carries the task's cost and step count, and a `step` that names where the
+  worker stopped ("Stopped at: Start a coding task on your machine in … Nothing has run yet."). The queue's waiting
+  count is one per decision. Once the approval is approved, declined or expired, the task is its own item again. A
+  task whose answer only mentions an approval, a failed task, and an approval for another task are left as they
+  were. Test: `test/actions-approval-stop.test.js`.
+
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
 - **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has
@@ -182,6 +246,22 @@
 - **Steps below the strip:** a turn, the run card or one of its steps brought into view lands below the head and the
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
+
+## Unreleased — why each model call ended, on the task's receipt (plan 249)
+
+- **Every call says why it ended:** each model call on a task's receipt (`tasks.receipt`) now has its tier, its model,
+  the rung that paid and why it ended: `answered`, `tool_calls`, `refused`, `cut`, `no_answer`, or for a call that
+  threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
+  calls in order as `calls` (`calls_more` counts earlier ones, the folded ones too). A call that threw counts in no
+  total, as before; at the 500-call cap it goes through the same fold as any call (`runtime/receipt-calls.js`), so a
+  failure never pushes a counted call off the receipt, and it folds only with other failed calls.
+  Receipts written before this change list nothing.
+- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
+  on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
+  words, never a later reflection that gave nothing; the step on the page names that call's model and says so: "The check turned down the answer from
+  <model>. Tried a stronger model for this step (from smart to best)." The free allowance running out before the
+  person's own key or computer answers shows as an `unavailable` allowance call. Nothing is switched on or off.
+  Test: `test/call-ends-receipt.test.js`.
 
 ## Unreleased — pick up a desk run on another placement (plan 129)
 
@@ -239,6 +319,11 @@
   code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
   reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
+- **The older runtime too:** with the same switch, the `openvibe-runtime` adapter (`agents/tools.js`) offers the same
+  short lines and its own `tool_details`, describing only the computer tools that task is offered. The approval answers
+  come from the gate that runtime really asks: it asks before every call, so its `computer_list`, `computer_read` and
+  `computer_screen` say they go to the gate, where the loop's say they do not. Test:
+  `test/desk-tool-details-runtime.test.js`.
 
 ## Unreleased — the task says when Actor raised a call's token limit (plan 258)
 
@@ -261,6 +346,21 @@
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
 
+## Unreleased — a deleted memory takes the tidy's words with it (plan 19)
+
+- **Forget means forgotten:** deleting a note (on `/memory`, on an agent's page, by the token API, or with "Forget
+  everything") now also clears what the night's tidy kept about it (the merged text or the retire reason in
+  `actor_memory_changes.detail`, which is in the account export), in one place (`memory.forget`) for every path. A
+  change whose note was deleted says so and offers no Undo, and `tidy.undo` refuses it: before, it dropped the merged
+  note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
+  note. `migrations/0106_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
+  `test/memory-forget.test.js`.
+- **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
+  as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
+  written over a note deleted or rewritten meanwhile. Forget everything and the night take the agent's lock, so a
+  merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
+  words of notes the previous release deleted while it ran beside this one, or after a rollback.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
@@ -273,6 +373,23 @@
   only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a yes in the conversation links the task it started (plan 17, AW-05)
+
+- **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
+  now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end, and for a stop OpenVibe.Codes
+  did not confirm, never `stopped`) and its chat (`url`). The
+  answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
+  linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
+- **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
+  same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
+  start one coding task: it takes the approval's own idempotency key. A no that lands while the yes is making the task
+  wins: the yes is written in the task's own transaction and only over a pending request, so nothing starts and the
+  yes answers `409` (before, it overwrote the no and the task ran). Test: `test/approval-started-link.test.js`.
+- **A Feed task's yes:** main's Feed requests (#924) keep the approved task a Feed task and move the request onto it.
+  That move is now made with the claim, so a no that lands meanwhile leaves the request on the task that asked and
+  nothing starts. Test: `test/feed-requests.test.js`.
 
 ## Unreleased — a long run's first model stays on its receipt (plan 249)
 
