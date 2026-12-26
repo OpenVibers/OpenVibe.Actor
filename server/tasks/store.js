@@ -145,8 +145,9 @@ async function appendEvent(s, taskId, body) {
         // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
         // outcome (plan AW-06): what became of an action, for boot recovery; also kept beside the event.
-        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome };
+        // refused_connector (plan 380): the connector whose call Actor's registry refused, for the person's own turn.
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -254,17 +255,26 @@ async function eventsAfter(s, taskId, after = 0) {
 /**
  * The events with the detail a replay needs (See it work, W1): the tool args that appendEvent keeps out of the public
  * body (a click's x,y; a browser action). They were stripped of credential-shaped fields before they were stored, and
- * the replay blanks typed text again. Only the task's own replay reads this.
+ * the replay blanks typed text again. Only the task's own replay reads this. `observations: true` also returns a
+ * result's stored safe observation (full_output: the whole cleaned output, '[redacted]' for a secret result) instead
+ * of leaving only the 600-character preview, plus server-written speech provenance; only ATIF asks for those.
  */
-async function eventsDetailed(s, taskId, after = 0, { childSteps = false } = {}) {
+async function eventsDetailed(s, taskId, after = 0, { childSteps = false, observations = false } = {}) {
     const rows = await s.db.many('SELECT body, ui_detail FROM task_events WHERE task_id = $1 AND seq > $2 ORDER BY seq', [taskId, after]);
     return rows.map((r) => {
         const body = parse(r.body) || {};
         const detail = parse(r.ui_detail) || {};
         // A sub-agent's steps only when the caller asks (the task's owner's own page): off by default.
-        return { ...body, ...(detail.args !== undefined ? { args: detail.args } : {}), ...(detail.call_id ? { call_id: detail.call_id } : {}),
+        return {
+            ...body,
+            ...(detail.args !== undefined ? { args: detail.args } : {}),
+            ...(detail.call_id ? { call_id: detail.call_id } : {}),
             ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
-            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}) };
+            ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}),
+            ...(detail.refused_connector ? { refused_connector: detail.refused_connector } : {}),
+            ...(observations && typeof detail.full_output === 'string' ? { full_output: detail.full_output } : {}),
+            ...(observations && detail.trajectory ? { trajectory: detail.trajectory } : {}),
+        };
     });
 }
 
@@ -401,11 +411,18 @@ function sumUsage(rows, today) {
                 was.usd += n(b.usd); was.tokens += n(b.tokens); was.tasks += 1;
             }
         }
-        const m = r && r.model && typeof r.model.id === 'string' ? r.model : null;
-        if (m && c) {
+        if (!c) continue;
+        // Each model a task used gets its own share (plan 249: receipts since 2026-12-22 list every model, `models`);
+        // an older receipt names only the last model, which then counts for the whole task as before.
+        const listed = Array.isArray(r.models) ? r.models.filter((m) => m && typeof m.id === 'string' && m.id) : [];
+        const shares = listed.length ? listed.map((m) => ({ m, usd: n(m.usd), tokens: n(m.tokens) }))
+            : (r.model && typeof r.model.id === 'string' && r.model.id ? [{ m: r.model, usd: n(c.usd), tokens: n(c.tokens) }] : []);
+        const counted = new Set();
+        for (const { m, usd, tokens } of shares) {
             const id = m.id.slice(0, 200);
             const was = out.models.get(id) || { id, provider: typeof m.provider === 'string' ? m.provider.slice(0, 40) : null, usd: 0, tokens: 0, tasks: 0 };
-            was.usd += n(c.usd); was.tokens += n(c.tokens); was.tasks += 1;
+            was.usd += usd; was.tokens += tokens;
+            if (!counted.has(id)) { was.tasks += 1; counted.add(id); }
             out.models.set(id, was);
         }
     }

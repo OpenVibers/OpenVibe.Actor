@@ -291,6 +291,9 @@ function load(env = process.env) {
             keep: Math.max(1, int(env.ACTOR_CHECKPOINT_KEEP, 50)),
             maxResumes: Math.max(0, int(env.ACTOR_CHECKPOINT_MAX_RESUMES, 2)),
         },
+        // Pick up a desk run (plan 129): a paused or interrupted desk run's task page offers Resume and Fork with a
+        // placement picker. Off unless ACTOR_DESK_PICKUP is on; it needs checkpoints too.
+        deskPickup: bool(env.ACTOR_DESK_PICKUP),
 
         // The connections a person added (Actor v2, stage V2-11): MCP servers and A2A agents. The token of a
         // connection is sealed under ACTOR_CONNECTOR_KEY (64 hex characters); without a key no token is stored.
@@ -339,6 +342,9 @@ function load(env = process.env) {
             subAgents: env.ACTOR_LOOP_SUB_AGENTS !== '0',
             subAgentShare: Math.min(0.5, Math.max(0.05, Number(env.ACTOR_LOOP_SUB_AGENT_SHARE) || 0.25)),
             subAgentCalls: Math.max(1, int(env.ACTOR_LOOP_SUB_AGENT_CALLS, 8)),
+            // Plan 255 (off by default): the computer_* tools go to the model as one short line each, and tool_details
+            // loads one tool's input, permission rules and what is kept when it is about to be used.
+            compactDeskTools: env.ACTOR_DESK_TOOLS_COMPACT === '1',
         },
         // Task webhooks (server/tasks/webhooks.js): how often due deliveries are sent, and how long one may take.
         webhooks: {
