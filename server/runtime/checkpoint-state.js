@@ -95,7 +95,10 @@ function noteSeen(state, rec = {}) {
     const same = (e) => e.task_id === entry.task_id && e.step === entry.step && e.call_id === entry.call_id;
     if (state.seen.some(same)) return null;
     state.seen.push(entry);
-    if (state.seen.length > MAX_SEEN) state.seen.splice(0, state.seen.length - MAX_SEEN);
+    if (state.seen.length > MAX_SEEN) {
+        state.seen.splice(0, state.seen.length - MAX_SEEN);
+        state.seenPartial = true; // the oldest records fell off: what is left is a floor, never the whole
+    }
     return entry;
 }
 
@@ -118,6 +121,58 @@ function seenAccount(seen, { task_id: taskId, attempt } = {}) {
         else if (e.kind === 'read' && e.outcome === 'done') out.reads += 1;
     }
     return out;
+}
+
+/**
+ * Whether a checkpoint's record of reads and actions may lack some of them: it says so (`seen_partial`), or it was
+ * written before that flag and either holds no record while its messages hold tool results (a run from before AW-06)
+ * or holds as many records as are kept (the oldest may have fallen off).
+ */
+function seenPartial(snap) {
+    if (!snap || typeof snap !== 'object') return false;
+    if (Object.prototype.hasOwnProperty.call(snap, 'seen_partial')) return snap.seen_partial === true;
+    if (Array.isArray(snap.seen)) return snap.seen.length >= MAX_SEEN;
+    const tools = Array.isArray(snap.messages) && snap.messages.some((m) => m && m.role === 'tool');
+    return tools || (Array.isArray(snap.ledger) && snap.ledger.length > 0);
+}
+
+/**
+ * One session's account for its own page (plan 18, AW-06): the finished reads and actions the checkpoint credits to
+ * this task, in total and by attempt (oldest first, an unrecorded attempt last), and apart from them what it holds but
+ * does not credit here: work of the task it was forked from, and work whose task is not known. Nothing is guessed:
+ * an action the checkpoint holds as started but not returned (`acting`) is settled only by the task's own event log,
+ * by the rule boot recovery and the loop's resume use (`outcomes`, store.actionOutcomes; reconcileActing): one that
+ * finished (confirmed) is counted as done by the task and attempt that started it, one Actor refused before the tool
+ * ran did not happen and is not counted, and the rest are `unsettled` (no result recorded: `unclear` of them ended in
+ * an error, a timeout or a wait for the person), never none. Without `outcomes` (a log that cannot be read) nothing is
+ * settled. `partial` says the record may lack older work, so the counts are a floor.
+ *
+ *   sessionAccount(seen, taskId, { acting?, partial?, outcomes? })
+ *     → { total, attempts: [{ attempt | null, reads, actions }], inherited, unknown, unsettled, unclear, partial }
+ */
+function sessionAccount(seen, taskId, { acting = [], partial = false, outcomes = null } = {}) {
+    const list = Array.isArray(seen) ? seen.map(seenRecord).filter(Boolean) : [];
+    const id = given(taskId) ? String(taskId) : null;
+    // An intent of this task, or one whose task is not known (written before AW-06), that never returned.
+    const open = (Array.isArray(acting) ? acting : [])
+        .filter((a) => a && typeof a === 'object' && (!given(a.task_id) || (id !== null && String(a.task_id) === id)))
+        .map((a) => ({ ...a, tool: a.tool || 'tool' }));
+    const split = reconcileActing({ acting: open }, outcomes);
+    for (const a of split.confirmed) {
+        // Finished before the stop and recorded on the task: done by whoever started it, as the loop's resume notes it.
+        const entry = seenRecord({ call_id: String(a.call_id), step: Number(a.step) || 0, tool: String(a.tool), kind: 'action', outcome: 'done', task_id: a.task_id, attempt: a.attempt });
+        if (!list.some((e) => e.task_id === entry.task_id && e.step === entry.step && e.call_id === entry.call_id)) list.push(entry);
+    }
+    const total = id === null ? { reads: 0, actions: 0 } : seenAccount(list, { task_id: id });
+    const mine = [...new Set(list.filter((e) => id !== null && e.task_id === id).map((e) => e.attempt))]
+        .sort((a, b) => (a === null) - (b === null) || a - b);
+    const attempts = mine.map((attempt) => ({ attempt, ...seenAccount(list, { task_id: id, attempt }) }))
+        .filter((a) => a.reads || a.actions);
+    const unknown = seenAccount(list, { task_id: null });
+    const all = seenAccount(list);
+    const inherited = { reads: all.reads - total.reads - unknown.reads, actions: all.actions - total.actions - unknown.actions };
+    const unsettled = split.missing.length + split.unknown.length;
+    return { total, attempts, inherited, unknown, unsettled, unclear: split.unknown.length, partial: partial === true };
 }
 
 /** The loop's state as a checkpoint. `spent` is what the task has spent so far (the loop does not know the budget). */
@@ -146,6 +201,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         actingRefused: clone(Array.isArray(state.actingRefused) ? state.actingRefused : []),
         // Which task and attempt ran each read and action (plan 18, AW-06).
         seen: clone(Array.isArray(state.seen) ? state.seen.slice(-MAX_SEEN) : []),
+        // The record above may lack older reads and actions (cut at MAX_SEEN, or the run began before it was kept).
+        seen_partial: state.seenPartial === true || (Array.isArray(state.seen) && state.seen.length > MAX_SEEN),
         stopped: state.stopped || null,
         selfReflections: Number(state.selfReflections) || 0,
         fixedTier: state.fixedTier === true,
@@ -219,6 +276,7 @@ function restore(snap) {
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
         actingRefused: clone(Array.isArray(snap.actingRefused) ? snap.actingRefused : []),
         seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
+        seenPartial: seenPartial(snap),
         model: snap.model || null,
         family: snap.family || null,
         provider: snap.provider || null,
@@ -415,4 +473,4 @@ function recoveryUnsure(err) {
     return err.code === 'actor.task.interrupted' && UNSURE.test(String(err.detail || ''));
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };
+module.exports = { snapshot, restore, noteSeen, seenAccount, sessionAccount, seenPartial, ownerOf, attemptOf, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };
