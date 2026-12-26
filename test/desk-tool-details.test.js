@@ -160,6 +160,17 @@ const details = async (tool, o = {}) => {
         assert.deepStrictEqual(toolAnswer(work.chats, 'br').input, reg.get('computer_browser').input);
     });
 
+    await ok('a day context without its own safeToolInput still records a protected desk call by its label only', async () => {
+        const typed = 'typed-sentinel-never-stored';
+        const day = { run: async () => ({ lane: 'find_work' }), lanes: require('../server/day/lanes').LANES, retainDesk: async () => false, guardTool: async () => ({ approved: false, text: 'held', isError: true }) };
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('computer_browser', { action: 'fill', selector: '#q', text: typed }, 'fl')] } : { text: 'Done.' }));
+        const out = await m.loop.run(m.args({ day }));
+        const item = out.evidence.find((e) => e.tool === 'computer_browser' || /browser/i.test(String(e.tool)));
+        assert.ok(item, 'the held call is in the evidence');
+        assert.deepStrictEqual(item.input, require('../server/agents/actions').dayToolInput('computer_browser', {}), 'safe metadata only');
+        assert.ok(!JSON.stringify(out.evidence).includes(typed), 'the typed text is not in the evidence');
+    });
+
     await ok('a checkpoint saved before the switch was on resumes with full computer schemas', async () => {
         const m = loopWith(() => ({ text: 'Done.' }));
         const saved = checkpointState.snapshot({

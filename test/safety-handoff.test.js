@@ -202,6 +202,26 @@ async function until(fn) {
             } finally { block.release(); }
         });
 
+        // A Pause that lands while the run is still parking (its wait armed, the person being told, the run not yet gone
+        // from this process) stops the task: it is never left running until its wait's deadline.
+        await check('a Pause while the run is still parking stops the task', async () => {
+            const real = t.ctx.day.waitReady, paused = deferred();
+            t.ctx.day.waitReady = async (taskId, waitId) => {
+                t.ctx.day.waitReady = real;
+                const out = await real(taskId, waitId);
+                const { requester } = await t.ctx.s.db.maybe('SELECT requester FROM tasks WHERE id=$1', [taskId]);
+                await t.ctx.day.setEnabled(requester, false);
+                paused.resolve(taskId);
+                return out;
+            };
+            try {
+                const r = await newRun([call('ask_person', { kind: 'answer_question', text: 'Which city?', options: ['Paris', 'Berlin'] }), reply('Brief finished.')], { lane: 'brief_me', computer: 'none' });
+                assert.equal(await paused.promise, r.id, 'the Pause came while this run was parking');
+                assert.equal((await t.waitFor(r.id)).state, 'cancelled');
+                assert.equal((await t.ctx.day.get(r.owner)).enabled, false, 'the Actor stays paused');
+            } finally { t.ctx.day.waitReady = real; }
+        });
+
         await check('selected lanes and computers still constrain the actual registry', async () => {
             const r = await newRun([call('ask_person', { kind: 'answer_question', text: 'Ready?', options: ['Yes', 'No'] }), reply('Brief finished.')], { lane: 'brief_me', computer: 'none' });
             const q = await pending(r, 'answer_question');

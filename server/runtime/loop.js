@@ -336,6 +336,7 @@ function bindStepEvidence(state, editsSeen) {
 }
 
 const { clean: journalClean } = require('../agent-ui/redact');
+const { dayToolInput } = require('../agents/actions');
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -357,8 +358,12 @@ function eventArgs(name, args) {
     return safe;
 }
 
+// A day run's safe projection of a call's input: the day's own when it supplies one, otherwise the canonical one
+// (actions.dayToolInput), so a day context without it never stores or resends a protected call's raw arguments.
+const daySafeInput = (ctx) => (typeof ctx.day.safeToolInput === 'function' ? ctx.day.safeToolInput : dayToolInput);
+
 function evidenceInput(ctx, name, args) {
-    return ctx.day ? ctx.day.safeToolInput(name, args) : args;
+    return ctx.day ? daySafeInput(ctx)(name, args) : args;
 }
 
 /**
@@ -367,14 +372,15 @@ function evidenceInput(ctx, name, args) {
  * step executes, so a resumed model never receives typed text, a command line or a prompt it proposed.
  */
 function protectDayCalls(state, ctx) {
-    if (!ctx.day || typeof ctx.day.safeToolInput !== 'function') return;
+    if (!ctx.day) return;
+    const safeInput = daySafeInput(ctx);
     for (const m of state.messages || []) {
         if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
         m.tool_calls = m.tool_calls.map((c) => {
             const name = c && c.function && c.function.name;
             const args = name ? toolArgs(c.function.arguments) : null;
             if (!args) return c;
-            const safe = ctx.day.safeToolInput(name, args);
+            const safe = safeInput(name, args);
             return safe === args ? c : { ...c, function: { ...c.function, arguments: JSON.stringify(safe) } };
         });
     }

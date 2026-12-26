@@ -1643,9 +1643,20 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             return endStopped(id);
         }
         const ac = running.get(id);
-        if (ac) ac.abort('cancelled');
-        else if (day && await day.run(id)) return endStopped(id);
+        if (ac) {
+            ac.abort('cancelled');
+            // A day run can be parking when the Stop (or a Pause) comes: its loop has already returned and nothing reads
+            // the abort again. Once that run is over here, a task it left open on its wait ends stopped, exactly as one
+            // found parked does below, never "running" until the wait's deadline.
+            if (day) settled(id).then(() => stopParked(id)).catch((err) => log.warn && log.warn('[Actor] a parked task could not be stopped:', id, (err && err.message) || err));
+        } else if (day && await day.run(id)) return endStopped(id);
         return store.getTask(s, id);
+    }
+    async function stopParked(id) {
+        const again = running.get(id);
+        if (again) { again.abort('cancelled'); return; }    // woken again meanwhile: that run ends cancelled itself
+        const row = await store.getTask(s, id);
+        if (row && (store.OPEN.includes(row.state) || row.state === 'needs_you') && await day.run(id)) await endStopped(id);
     }
 
     /**
