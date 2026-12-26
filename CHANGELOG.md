@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — approved routines keep every version, and a stopped step is repaired by the person (plan 310)
+
+- **Routine versions:** `POST /api/v1/me/agents/:id/routines` keeps one version of a routine the agent's Link replays
+  without a model (the Link computer plugin's browser `routine`). It is kept as proposed until the person approves it
+  (`…/routines/:name/:version/approve`, the person only). A version never changes after that. Its digest is the Link's
+  own revision id, and the same number with other steps is refused (`409`), so an earlier version that worked stays.
+- **Receipts:** `…/:version/receipt` takes a run's masked receipt. `done` marks the version as worked. A hold keeps only
+  its reason, its step, the candidate counts and the tries, never an input value or page text.
+- **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
+  repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
+  only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
+  itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
+  Test: `test/teach-routines.test.js`.
+
 ## Unreleased — take back a shared photo or location (plan 166)
 
 - **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
