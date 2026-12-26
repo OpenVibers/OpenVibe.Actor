@@ -143,7 +143,9 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             t.config.handoffNotes = true;
             state.asked = [];
             try {
-                const words = `Bill the client for June. ${'Line the invoice up. '.repeat(380)}`.slice(0, 7800);
+                // Long, and free of the words the always-ask floor reads as money (#922, agents/levels.js): "invoice"
+                // would rightly make the hand-off ask the person first, and Codes would not be reached at all.
+                const words = `Bill the client for June. ${'Line the entries up. '.repeat(380)}`.slice(0, 7800);
                 const row = await t.waitFor(await create(words));
                 assert.strictEqual(row.state, 'succeeded', row.error_detail);
                 const { note } = state.asked[0];
