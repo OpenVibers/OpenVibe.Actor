@@ -15,12 +15,14 @@ const { sameOrigin } = require("./principal");
 const { html, raw, notice } = require("../render/html");
 const { send } = require("../render/layout");
 const connStore = require("../connections/store");
+const { createSessionViewer } = require("../connections/session-view");
 const kit = require("openvibe-shared/kit");
 
 const KIND_LABEL = { mcp: "MCP server", a2a: "A2A agent" };
 
 function createConnectionsPages(ctx) {
     const { config, s } = ctx;
+    const sessions = createSessionViewer({ store: s, connectors: ctx.connectors, config });
     const r = asyncRouter();
     r.use(express.urlencoded({ extended: false, limit: "64kb" }));
     const signed = (req) => req.viewer && req.viewer.kind === "user" && req.viewer.subject;
@@ -57,12 +59,18 @@ function createConnectionsPages(ctx) {
         const chips = tools.length
             ? html`<ul class="ovk-chips">${tools.map((t) => chip(conn, t))}</ul>`
             : raw(kit.empty({ icon: "server", title: "No tools yet", text: "Check this server to read what it offers." }));
+        // Plan 252: the state of a session this agent already has, read-only (the switch is off by default).
+        const look = sessions.enabled && conn.kind === "a2a" && conn.enabled ? html`<form method="post" action="/connections/${conn.id}/session" class="cnx-session">
+<label>Session id<input name="session" maxlength="200" required autocomplete="off" spellcheck="false"></label>
+<button type="submit" class="ovk-btn">See its state</button>
+</form>` : "";
         return html`<li class="ovk-row ovk-row--static cnx-row" id="${conn.id}">
 <span class="ovk-row-main">
 <span class="ovk-row-top"><span class="cnx-name">${conn.name}</span></span>
 <span class="ovk-row-sub"><span class="ovk-muted">${KIND_LABEL[conn.kind] || conn.kind} · ${state}</span></span>
 <span class="ovk-row-sub"><span class="ovk-muted cnx-url">${conn.url}</span></span>
 ${chips}
+${look}
 </span>
 <span class="cnx-actions">
 <form method="post" action="/connections/${conn.id}/check"><button type="submit" class="ovk-btn">Check</button></form>
@@ -146,6 +154,33 @@ ${items.length ? html`<section class="cnx-own"><h2>Your connections</h2><ul clas
         const out = await ctx.connectors.check(owner(req), req.params.id);
         const msg = out.ok ? "The connection works." : ("It did not answer: " + (out.error || "unknown error"));
         return res.redirect(303, back(msg));
+    });
+
+    /**
+     * The state of one session the agent already has (plan 252). Read-only: one tasks/get on the person's own agent,
+     * shown in that agent's own words; the page offers no way to stop or change it from here.
+     */
+    r.post("/connections/:id/session", async (req, res) => {
+        if (!write(req, res)) return;
+        const view = await sessions.read(owner(req), req.params.id, (req.body || {}).session);
+        if (!view) return page(req, res, html`<h1>Not found</h1><p class="ovk-muted">There is no such agent among your connections.</p><p><a href="/connections">Connections</a></p>`, { status: 404, title: "Not found" });
+        if (view.error) return res.redirect(303, back(view.error));
+        const rt = view.runtime;
+        const facts = [
+            ["State", view.label + (view.native_state ? " (" + rt.name + " says “" + view.native_state + "”)" : "")],
+            ["Agent", rt.name + (rt.version ? " " + rt.version : "") + (rt.protocol ? " · A2A " + rt.protocol : "")],
+            ["Session", view.session.id],
+            view.session.context_id ? ["Conversation", view.session.context_id] : null,
+            view.updated_at ? ["Last change", view.updated_at.replace("T", " ").slice(0, 16) + " UTC"] : null,
+            view.detail ? ["Why", view.detail] : null,
+        ].filter(Boolean);
+        return page(req, res, html`<header class="cnx-head">
+<h1>Session on ${view.connection.name}</h1>
+<p class="ovk-lede" data-state="${view.state}">${view.label}</p>
+</header>
+<dl class="cnx-facts">${facts.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
+<p class="ovk-hint">Read only. Actor shows what ${rt.name} says and nothing else: to stop or change this session, use ${rt.name} itself.</p>
+<p class="ovk-foot"><a href="/connections#${view.connection.id}">Back to connections</a></p>`, { title: "Session state" });
     });
 
     r.post("/connections/:id/remove", async (req, res) => {

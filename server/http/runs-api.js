@@ -116,6 +116,7 @@ const BY_STATUS = {
 const STEP_KIND = {
     plan: 'think',
     check: 'think',
+    answer_room: 'think',
     text: 'message',
     tool_call: 'tool',
     tool_result: 'tool',
