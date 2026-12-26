@@ -8,6 +8,7 @@
  *   • the sandbox holds: no require, no process, no files, no network, no way out through a host function, no eval.
  *   node test/code-mode.test.js
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { runCode, signatureOf, searchTools } = require('../server/runtime/code-mode');
 
@@ -105,7 +106,7 @@ const names = DEFS.map((d) => d.function.name);
         const r = (x) => ({ message: { role: 'assistant', content: x.text || null, ...(x.tools ? { tool_calls: x.tools } : {}) }, text: x.text || '', toolCalls: x.tools || [], cost_usd: 0.0001, model: 'fake-1', family: 'fake', provider: 'fake' });
         const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
         const models = {
-            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }),
             async chat(req) {
                 chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
                 if (req.tier === 'fast') return r({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Look' }, { goal: 'Answer' }] }) });

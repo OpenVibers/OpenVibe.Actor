@@ -7,6 +7,7 @@
  *   - a failed check can escalate one tier up, once;
  *   - a finished run writes its step outcomes to actor_brain_outcomes.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
 const configLib = require('../server/config');
@@ -27,7 +28,7 @@ function make({ understand: u = { kind: 'answer', deliverable: 'Answer', risk: '
     const runs = [];
     let n = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
             const sys = String((req.messages[0] || {}).content || '');

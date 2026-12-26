@@ -9,6 +9,7 @@ const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
 const { createLoop } = require('../server/runtime/loop');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 const TASK = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
@@ -29,7 +30,7 @@ function stoppable() {
     let reached;
     const waiting = new Promise((resolve) => { reached = resolve; });
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
@@ -63,7 +64,7 @@ function stoppedInFetch(url) {
     let childTurn = 0;
     let parentTurn = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
@@ -95,7 +96,7 @@ function finishedBesideARead() {
     let finished;
     const childDone = new Promise((resolve) => { finished = resolve; });
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
@@ -130,7 +131,7 @@ function twoReadsInOneTurn() {
     let reached;
     const waiting = new Promise((resolve) => { reached = resolve; });
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.signal && req.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
@@ -161,7 +162,7 @@ function delegateThenFailedAction() {
     let childTurn = 0;
     let parentTurn = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }, { goal: 'Answer' }] }) });
             if (isChild(req)) return reply(childTurn++ === 0 ? { tools: [call('lookup', { query: 'B price' })] } : { text: 'B costs 42 [E1].' });

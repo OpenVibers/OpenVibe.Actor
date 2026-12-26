@@ -7,6 +7,7 @@
 const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 const results = [];
 const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 8).join('\n      ')}`); } };
@@ -22,7 +23,8 @@ const PLAN = { assumptions: [], steps: [{ goal: 'Find the prices' }, { goal: 'Co
 function make(smart, run = null, { checkpoints = null, store = null, offered = ['lookup', 'search', 'book'] } = {}) {
     let n = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+        // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
+        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             const sys = String((req.messages[0] || {}).content || '');
             if (/You read one task before an agent runs it/.test(sys)) return reply({ text: JSON.stringify({ kind: 'research', deliverable: 'A comparison', risk: 'low', ambiguity: 0.1 }) });

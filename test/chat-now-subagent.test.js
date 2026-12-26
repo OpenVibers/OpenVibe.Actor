@@ -9,6 +9,7 @@ const store = require('../server/tasks/store');
 const { liveBoard, stepRecorder } = require('../server/runtime/subagent');
 const { createLoop } = require('../server/runtime/loop');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 /** The real loop on a task, whose parent hands a goal to a sub-agent that waits before its first step until let go. */
 function realLoop(taskId, goal) {
@@ -19,7 +20,8 @@ function realLoop(taskId, goal) {
     let reached; const started = new Promise((r) => { reached = r; });
     let parentTurn = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        // A typed card per tier: a capped run sends a call only on a stated price (Actor #859).
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Split the work' }] }) });
             if (String((req.messages[0] || {}).content || '').includes('You are a sub-agent')) { reached(); await gate; return reply({ text: 'ok' }); }

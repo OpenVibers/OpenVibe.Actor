@@ -61,6 +61,144 @@ const quiet = { log() {}, warn() {} };
         assert.deepStrictEqual([t.fast.provider, t.fast.model], ['openai', 'gpt-5-nano']);
     });
 
+    await ok('estimateCall prices the actual route: pinned card, free self-hosted, explicit choice provider', async () => {
+        const { fetchImpl } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const pinned = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat' }), rates: RATES, fetchImpl, log: quiet });
+        await pinned.warm();
+        const pinEst = await pinned.estimateCall({ tier: 'best' });
+        assert.strictEqual(pinEst.provider, 'deepseek');
+        assert.strictEqual(pinEst.model, 'deepseek-chat');
+        const expected = (RATES.deepseek.input_usd_per_mtok * 2000 + RATES.deepseek.output_usd_per_mtok * 500) / 1e6;
+        assert.ok(Math.abs(pinEst.estimate - expected) < 1e-12, `pinned route priced at its card (${pinEst.estimate} != ${expected})`);
+
+        // A person's own OpenAI key runs through OpenVibe.AI, which bills its own fee: Actor's card for its own OpenAI
+        // key is not that route's price, so the route is unknown (review of 1ac6b436). These routes are priced on a
+        // server that can reach AI (without it they cannot be sent at all: unreachable-route-is-unavailable, below).
+        const viaAi = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat', OV_AI_URL: 'http://ai.test', OV_OAUTH_CLIENT_SECRET: 'stand-in' }), rates: RATES, fetchImpl, log: quiet });
+        await viaAi.warm();
+        const choiceEst = await viaAi.estimateCall({ tier: 'smart', choice: { provider: 'openai', model: 'gpt-5.1' } });
+        assert.strictEqual(choiceEst.provider, 'openai', 'an explicit choice provider prices that route, not the tier label');
+        assert.deepStrictEqual([choiceEst.estimate, choiceEst.free], [null, false], 'an own key is never priced on Actor\'s own card');
+
+        const local = createModels({ config: configLib.load({ ...baseEnv, ACTOR_OPENAI_API_KEY: '', ACTOR_DEEPSEEK_API_KEY: '', ACTOR_LOCAL_LLM_URL: 'http://localhost:11434/v1', ACTOR_LOCAL_LLM_MODEL: 'llama-3.1-8b', ACTOR_MODEL_SMART: 'local:llama-3.1-8b' }), rates: RATES, fetchImpl, log: quiet });
+        await local.warm();
+        const freeEst = await local.estimateCall({ tier: 'smart' });
+        assert.strictEqual(freeEst.provider, 'local');
+        assert.strictEqual(freeEst.estimate, 0, 'an explicitly free self-hosted route estimates zero, never a tier default');
+        assert.strictEqual(freeEst.free, true, 'a zero-card local model is known to be free');
+        // The person's computer (Link) is free; a paid route is not, and a route with no card here is unknown, not $0.
+        const linkEst = await viaAi.estimateCall({ tier: 'best', choice: { provider: 'link', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        assert.deepStrictEqual([linkEst.provider, linkEst.estimate, linkEst.free], ['link', 0, true]);
+        assert.strictEqual(pinEst.free, false);
+        const ownKey = await viaAi.estimateCall({ tier: 'smart', choice: { provider: 'anthropic', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' } });
+        assert.deepStrictEqual([ownKey.estimate, ownKey.free], [null, false], 'an own key we hold no card for is unknown, never free');
+        const compat = createModels({ config: configLib.load({ ...baseEnv, ACTOR_COMPAT_URL: 'http://compat.test/v1', ACTOR_COMPAT_MODEL: 'any-1', ACTOR_MODEL_SMART: 'compatible:any-1' }), rates: RATES, fetchImpl, log: quiet });
+        await compat.warm();
+        const compatEst = await compat.estimateCall({ tier: 'smart' });
+        assert.deepStrictEqual([compatEst.provider, compatEst.estimate, compatEst.free], ['compatible', null, false], 'an unpriced endpoint is unknown cost');
+    });
+
+    await ok('chat admits the route it sends right before sending it; a refused route sends nothing', async () => {
+        const { fetchImpl, seen: calls } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const m = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_BEST: 'deepseek:deepseek-chat' }), rates: RATES, fetchImpl, log: quiet });
+        await m.warm();
+        const seen = [];
+        const before = calls.length;
+        await assert.rejects(m.withAdmission((route) => { seen.push(route); return false; }, () => m.chat({ tier: 'best', messages: [{ role: 'user', content: 'hi' }] })),
+            (e) => e.code === 'actor.budget.exceeded');
+        assert.deepStrictEqual([seen.length, seen[0].provider, seen[0].model], [1, 'deepseek', 'deepseek-chat'], 'the pinned route was the one priced');
+        assert.strictEqual(calls.length, before, 'nothing was sent');
+        // Admitted, the same route is sent.
+        const r = await m.withAdmission((route) => route.provider === 'deepseek', () => m.chat({ tier: 'best', messages: [{ role: 'user', content: 'hi' }] }));
+        assert.strictEqual(r.provider, 'deepseek');
+    });
+
+    // Review of 1ac6b436 (money): a price is only what a card states. A missing card or field is unknown (never $0 and
+    // never "free"); an explicit 0 is a real zero; a capped run is refused a route with no stated price, and says why.
+    await ok('missing-vs-explicit-zero: a missing card or field is unknown, an explicit zero is free', async () => {
+        const { fetchImpl, seen: calls } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'], compatible: ['any-1'] });
+        const localEnv = { ...baseEnv, ACTOR_OPENAI_API_KEY: '', ACTOR_DEEPSEEK_API_KEY: '', ACTOR_LOCAL_LLM_URL: 'http://localhost:11434/v1', ACTOR_LOCAL_LLM_MODEL: 'llama-3.1-8b', ACTOR_MODEL_SMART: 'local:llama-3.1-8b' };
+        const localWith = async (local) => {
+            const m = createModels({ config: configLib.load(localEnv), rates: { ...RATES, local }, fetchImpl, log: quiet });
+            await m.warm();
+            return m;
+        };
+        const shape = (e) => [e.provider, e.estimate, e.free];
+        // The local model: no card, a card missing a field, then a card typed at zero.
+        assert.deepStrictEqual(shape(await (await localWith(undefined)).estimateCall({ tier: 'smart' })), ['local', null, false], 'no card: unknown, not free');
+        assert.deepStrictEqual(shape(await (await localWith({ input_usd_per_mtok: 0 })).estimateCall({ tier: 'smart' })), ['local', null, false], 'no output price: unknown');
+        assert.deepStrictEqual(shape(await (await localWith({ input_usd_per_mtok: 0, output_usd_per_mtok: 0, per_call_usd: Number.NaN })).estimateCall({ tier: 'smart' })), ['local', null, false], 'a broken per-call fee: unknown');
+        assert.deepStrictEqual(shape(await (await localWith({ input_usd_per_mtok: 0, output_usd_per_mtok: 0 })).estimateCall({ tier: 'smart' })), ['local', 0, true], 'typed zero: free');
+        // A compatible endpoint: config fills an unset price with 0 for metering; only a typed price is stated.
+        const compat = async (extra) => {
+            const m = createModels({ config: configLib.load({ ...baseEnv, ACTOR_COMPAT_URL: 'http://compat.test/v1', ACTOR_COMPAT_MODEL: 'any-1', ACTOR_MODEL_SMART: 'compatible:any-1', ...extra }), rates: RATES, fetchImpl, log: quiet });
+            await m.warm();
+            return m.estimateCall({ tier: 'smart' });
+        };
+        assert.deepStrictEqual(shape(await compat({})), ['compatible', null, false], 'unset: unknown');
+        assert.deepStrictEqual(shape(await compat({ ACTOR_COMPAT_INPUT_USD_PER_MTOK: '0.5' })), ['compatible', null, false], 'only the input typed: unknown');
+        assert.deepStrictEqual(shape(await compat({ ACTOR_COMPAT_INPUT_USD_PER_MTOK: '0', ACTOR_COMPAT_OUTPUT_USD_PER_MTOK: '0' })), ['compatible', 0, true], 'typed zero: free');
+        const typed = await compat({ ACTOR_COMPAT_INPUT_USD_PER_MTOK: '1', ACTOR_COMPAT_OUTPUT_USD_PER_MTOK: '4' });
+        assert.deepStrictEqual(shape(typed), ['compatible', 0.004, false], 'typed: its stated price');
+        // The router has no card here: unknown, never the tier's default.
+        const routed = createModels({ config: configLib.load({ ...baseEnv, OV_AI_URL: 'http://ai.test', ACTOR_AI_ROUTER: '1', OV_OAUTH_CLIENT_SECRET: 'stand-in' }), rates: RATES, fetchImpl, log: quiet });
+        const viaRouter = await routed.estimateCall({ tier: 'smart', choice: null });
+        assert.deepStrictEqual(shape(viaRouter), ['openvibe-ai', null, false], 'the router: unknown');
+        // Sent through chat under a capped admission, an unknown route is refused before anything goes out, and the
+        // refusal says the price is unknown (not that the budget ran out).
+        const m = await localWith(undefined);
+        const before = calls.length;
+        const seenRoutes = [];
+        await assert.rejects(m.withAdmission((route) => { seenRoutes.push(route); return route.free === true; }, () => m.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }] })),
+            (e) => e.code === 'actor.budget.exceeded' && e.unpriced === true && /not known/.test(e.message));
+        assert.deepStrictEqual(shape(seenRoutes[0]), ['local', null, false]);
+        assert.strictEqual(calls.length, before, 'nothing was sent');
+    });
+
+    // Review of 40120cd7 (task-turns): a route this server cannot send at all is unavailable, not unpriced. A capped run
+    // that names an OpenVibe.AI model with AI not configured fails as actor.model.unavailable in AI's own words; its
+    // admission is never asked, and nothing is sent. A reachable router route stays unknown (above) and is refused.
+    await ok('unreachable-route-is-unavailable: no AI here fails as unavailable under a cap, never as an unknown price', async () => {
+        const { fetchImpl, seen: calls } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-chat'] });
+        const m = createModels({ config: configLib.load(baseEnv), rates: RATES, fetchImpl, log: quiet });
+        await m.warm();
+        for (const choice of [{ model: 'openvibe/auto' }, { provider: 'openai', subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT', model: null }]) {
+            const route = await m.estimateCall({ tier: 'smart', choice });
+            assert.deepStrictEqual([route.available, route.code, route.estimate, route.free], [false, 'actor.model.unavailable', null, false], `${JSON.stringify(choice)}: unavailable, not priced`);
+            const asked = [];
+            const before = calls.length;
+            await assert.rejects(m.withChoice(choice, () => m.withAdmission((r) => { asked.push(r); return true; }, () => m.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }] }))),
+                (e) => e.code === 'actor.model.unavailable' && /OpenVibe\.AI is not configured/.test(e.message) && e.unpriced === undefined);
+            assert.deepStrictEqual(asked, [], 'no price was asked for a route that cannot be sent');
+            assert.strictEqual(calls.length, before, 'nothing was sent');
+        }
+        // A direct tier with no model says so the same way.
+        const none = createModels({ config: configLib.load({ NODE_ENV: 'test' }), rates: RATES, fetchImpl, log: quiet });
+        await none.warm();
+        const bare = await none.estimateCall({ tier: 'smart', choice: null });
+        assert.deepStrictEqual([bare.available, bare.code], [false, 'actor.model.unavailable']);
+        await assert.rejects(none.withAdmission(() => true, () => none.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }] })), (e) => e.code === 'actor.model.unavailable');
+    });
+
+    await ok('an answer-room retry is a call of its own: not sent when its stated price no longer fits', async () => {
+        const sent = [];
+        const fetchImpl = async (url, opts = {}) => {
+            if (String(url).endsWith('/models')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 'gpt-5.1' }] }) };
+            const body = JSON.parse(opts.body);
+            sent.push(body);
+            const j = { model: body.model, choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { prompt_tokens: 1000, completion_tokens: 6024 } };
+            return { ok: true, status: 200, text: async () => JSON.stringify(j), json: async () => j };
+        };
+        const m = createModels({ config: configLib.load({ NODE_ENV: 'test', ACTOR_OPENAI_API_KEY: 'oa', ACTOR_OPENAI_BASE_URL: 'https://openai.test/v1' }), rates: RATES, fetchImpl, log: quiet });
+        await m.warm();
+        let asked = 0;
+        // The run admits the first call and the caller's own retry check says yes; the retry's route no longer fits.
+        const r = await m.withAdmission(() => ++asked === 1, () => m.chat({ tier: 'smart', messages: [{ role: 'user', content: 'hi' }], maxTokens: 5000, admit: async () => true }));
+        assert.strictEqual(sent.length, 1, 'the retry was not sent');
+        assert.strictEqual(asked, 2, 'the retry was priced and refused before it was sent');
+        assert.strictEqual(r.answer_room.admitted, false);
+    });
+
     await ok('the check skips the writer\'s family even when check is pinned to it, and says when it could not', async () => {
         const { fetchImpl } = fakeFetch({ openai: ['gpt-5.1'], deepseek: ['deepseek-reasoner'] });
         const both = createModels({ config: configLib.load({ ...baseEnv, ACTOR_MODEL_CHECK: 'openai:gpt-5.1' }), rates: RATES, fetchImpl, log: quiet });

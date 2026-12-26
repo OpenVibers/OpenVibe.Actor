@@ -3,6 +3,7 @@
  * ask(question, data) in a code-mode script (plan §AD.26): a small model boils a long result down inside the script.
  * The answer goes back to the script and is shown and metered like any call; it is never evidence.
  */
+const { statedRates } = require('./helpers/stated-rates');
 const assert = require('assert');
 
 const results = [];
@@ -23,7 +24,7 @@ async function ok(name, fn) {
         const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
         const JOBS = Array.from({ length: 40 }, (_, i) => ({ title: `Job ${i}`, remote: i % 10 === 0, blurb: 'z'.repeat(200) }));
         const models = {
-            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+            resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }),
             async chat(req) {
                 chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
                 const sys = (req.messages.find((m) => m.role === 'system') || {}).content || '';

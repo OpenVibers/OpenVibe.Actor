@@ -16,6 +16,7 @@ const assert = require('assert');
 const { createLoop } = require('../server/runtime/loop');
 const taskEvents = require('../public/js/task-events');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 const { boot, check, done } = require('./helpers/boot');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
@@ -31,7 +32,8 @@ const GOALS = ['Read A and B', 'Read C', 'Compare'];
 function loopWith(smart, checkpoints = null) {
     let n = 0;
     const models = {
-        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+        // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
+        resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             const sys = String((req.messages[0] || {}).content || '');
             if (/You read one task before an agent runs it/.test(sys)) return reply({ text: JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }) });

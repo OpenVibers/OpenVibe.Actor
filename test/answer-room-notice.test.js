@@ -15,6 +15,7 @@ const configLib = require('../server/config');
 const { createModels } = require('../server/runtime/models');
 const { RATES } = require('../server/agents/catalog');
 const { priceUsage } = require('../server/agents/providers');
+const { statedRates } = require('./helpers/stated-rates');
 
 const results = [];
 const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 7).join('\n      ')}`); } };
@@ -26,7 +27,8 @@ const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`);
  */
 function fakeModels(smart) {
     return {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return { message: { role: 'assistant', content: '{"kind":"answer","risk":"low"}' }, text: '{"kind":"answer","risk":"low"}', toolCalls: [], cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' };
             if (smart.first != null) await req.admit({ cost_usd: smart.first, usage: null, raised: 9096 });

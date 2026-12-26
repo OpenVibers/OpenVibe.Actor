@@ -95,5 +95,33 @@ function stand({ keys, exchange = () => json(402, SPENT), config = {} }) {
             assert.strictEqual(calls.length, 1, 'streamed budget refusals never switch routes');
         }
     }
+    // Item 98 review: the own-key fallback is a route of its own. It is priced and admitted before it is sent, never on
+    // the strength of the refused primary; a paid key the budget cannot pay is not tried after the 402.
+    {
+        const { calls, models } = stand({ keys: ['anthropic'] });
+        const routes = [];
+        const admit = (route) => { routes.push(route); return route.provider === 'openvibe-ai'; };
+        await assert.rejects(models.withAdmission(admit, () => models.chat({ tier: 'smart', subject, messages: [] })),
+            (e) => e.code === 'actor.budget.exceeded', 'a paid key the budget cannot pay is refused');
+        assert.deepStrictEqual(routes.map((r) => r.provider), ['openvibe-ai', 'anthropic'], 'the primary, then the fallback, each priced on its own');
+        assert.ok(!calls.some((c) => c.headers['x-openvibe-credential']), 'the paid key was never sent');
+    }
+    {
+        const { models } = stand({ keys: ['link'] });
+        const r = await models.withAdmission((route) => route.provider === 'openvibe-ai' || route.free === true, () => models.chat({ tier: 'smart', subject, messages: [] }));
+        assert.strictEqual(r.own_key, 'link', 'the person\'s computer is known to be free and is admitted');
+    }
+    {
+        const { calls, models } = stand({ keys: ['anthropic'] });
+        await assert.rejects(models.withAdmission(() => false, () => models.chat({ tier: 'smart', subject, messages: [] })), (e) => e.code === 'actor.budget.exceeded');
+        assert.strictEqual(calls.length, 0, 'a refused primary sends nothing and asks for no key');
+    }
+    {
+        // Pricing a call reads no remote state: the allowed-keys lookup happens only after a real 402.
+        const { calls, models } = stand({ keys: ['anthropic'] });
+        const est = await models.estimateCall({ tier: 'smart', choice: { subject } });
+        assert.strictEqual(est.provider, 'openvibe-ai');
+        assert.strictEqual(calls.length, 0, 'no allowed-keys request just to price a call');
+    }
     console.log('own-key-fallback: all passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

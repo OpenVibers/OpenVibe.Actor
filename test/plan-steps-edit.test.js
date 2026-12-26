@@ -19,6 +19,7 @@ const { boot, check, done } = require('./helpers/boot');
 const store = require('../server/tasks/store');
 const taskEvents = require('../public/js/task-events');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 const { createLoop, editedSteps, queueEdit, planText, MAX_EDITED_STEPS } = require('../server/runtime/loop');
 
 // A run of the one loop against scripted models and tools, each of which can be held open (a gate) so an edit lands
@@ -38,7 +39,8 @@ function harness({ smart, fast = async () => PLAN, tool = async () => ({ ok: tru
     const h = { chats, events, onEmit: null, control: { pending: [] } };
     let n = 0;
     const models = {
-        resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
+        // A typed card per tier: a capped run sends a call only on a stated price (Actor #859).
+        resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }),
         async chat(req) {
             const sent = { ...req, messages: req.messages.map((m) => ({ ...m })) };
             if (req.tier === 'fast') return reply({ text: JSON.stringify(await fast(sent)) });

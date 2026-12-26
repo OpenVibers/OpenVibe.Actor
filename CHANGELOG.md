@@ -77,6 +77,21 @@
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
 
+## Unreleased — a capped task sends a call only on a stated price (item 98)
+
+- **Unknown is not an estimate, missing is not free:** every model call of a task's run is admitted on the price its
+  route states. A typed rate card's input and output price (and its per-call fee, when it names one) is a price; a
+  missing card or field is unknown, never $0 and never a tier's default; an explicit 0 is a real zero (a model on the
+  operator's own hardware, the person's own computer). A call at an unknown price is not sent, whatever is left of the
+  budget: a call OpenVibe.AI prices only after it (its router, a person's own key) is unknown here until AI states a
+  bounded price for it, and a runtime or compatible endpoint is unknown until both its prices are typed. A run refused
+  this way with nothing written fails with `actor.budget.exceeded` and says the price is unknown; with an answer already
+  written, that answer is delivered. A line said before a tool call ("Let me look that up", or a question the person has
+  answered since, kept across a restart) is not an answer: it is never delivered as one. A route this server cannot send at all (OpenVibe.AI not configured, no model for
+  the tier) is not a price question: it fails as `actor.model.unavailable` in its own words, and nothing is sent. An
+  answer-room retry is admitted on its own price. Self-hosted: set both
+  `ACTOR_RUNTIME_INPUT_USD_PER_MTOK` and `…_OUTPUT_…` (`selfhost-init` writes 0 for both).
+
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
 - **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has

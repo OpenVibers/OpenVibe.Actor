@@ -27,7 +27,7 @@ const store = require('../server/tasks/store');
 const { createApp } = require('../server/app');
 const { createTask } = require('../server/tasks/create');
 const { createRegistry } = require('../server/runtime/tools');
-const { createModels } = require('../server/runtime/models');
+const { createModels, AI_PROVIDER } = require('../server/runtime/models');
 const { RATES } = require('../server/agents/catalog');
 
 const KEY = crypto.randomBytes(32).toString('hex');
@@ -86,6 +86,13 @@ function routerModels(config, standIn, seen, phase) {
     };
     const real = createModels({ config, rates: RATES, fetchImpl, log: quiet });
     const models = Object.create(real);
+    // A capped run sends a call only on a stated price (Actor #859), and no card here prices OpenVibe.AI's router. This
+    // stand-in OpenVibe.AI states its one price, PRICE, for the router route, both to the loop's pricing of the next
+    // call and to the admission models.chat asks right before it sends; every other route is priced as before.
+    const stated = (route) => (route && route.provider === AI_PROVIDER && route.available !== false && route.estimate == null
+        ? { ...route, estimate: PRICE, free: false } : route);
+    models.estimateCall = async (args) => stated(await real.estimateCall(args));
+    models.withAdmission = (admit, fn) => real.withAdmission(typeof admit === 'function' ? (route) => admit(stated(route)) : admit, fn);
     models.chat = async (args = {}) => {
         const choice = real.currentChoice();
         const system = String((((args.messages || [])[0]) || {}).content || '');

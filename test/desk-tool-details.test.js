@@ -8,6 +8,7 @@ const assert = require('assert');
 const path = require('path');
 const { createRegistry } = require('../server/runtime/tools');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 const results = [];
 const ok = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { results.push(e); console.log(`  ✗ ${name}\n      ${(e.stack || String(e)).split('\n').slice(0, 6).join('\n      ')}`); } };
@@ -114,7 +115,8 @@ const details = async (tool, o = {}) => {
         let n = 0;
         const fake = {
             chats,
-            resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+            // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
+            resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
             async chat(req) {
                 chats.push({ ...req, messages: req.messages.map((m) => ({ ...m })) });
                 if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: ['a', 'b'], derive: [] }, assumptions: [], steps: [{ goal: 'Do it' }, { goal: 'Answer' }] }) });

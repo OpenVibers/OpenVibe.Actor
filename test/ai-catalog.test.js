@@ -207,7 +207,10 @@ function answer({ status = 200, resolved = EXACT, cost = 0.0012, body = null } =
             }
         });
 
-        await check('a refused exact id fails the person\'s task with AI\'s error, never another model', async () => {
+        // A person's exact id runs on their key through OpenVibe.AI, which prices the call only after it: a capped task
+        // sends nothing on it (review of Actor #859 at 1ac6b436) and fails saying why; AI's own refusal of the id is
+        // shown as is by the model layer (the check above). Either way nothing is substituted.
+        await check('an exact id on the person\'s key is not sent in a capped task, and never swapped for another model', async () => {
             const aiCalls = [];
             const f = fakeFetch({
                 models: () => reply(200, { data: [{ id: 'gpt-5-mini' }] }),
@@ -231,11 +234,11 @@ function answer({ status = 200, resolved = EXACT, cost = 0.0012, body = null } =
                 assert.strictEqual(made.status, 201, made.text);
                 const row = await tb.waitFor(made.json().id);
                 assert.strictEqual(row.state, 'failed');
-                assert.strictEqual(row.error_code, 'ai.model_not_found', `the task shows AI's own error code (${row.error_code}: ${row.error_detail})`);
-                assert.strictEqual(row.error_detail, 'no artifact ' + EXACT, 'and AI\'s own detail');
+                assert.strictEqual(row.error_code, 'actor.budget.exceeded', `the task says it was not run (${row.error_code}: ${row.error_detail})`);
+                assert.match(row.error_detail, /no known price/, 'for want of a stated price, not for want of money');
                 const chats = aiCalls.filter((c) => c.url.endsWith('/v1/chat/completions'));
-                assert.ok(chats.length >= 1, 'the run asked OpenVibe.AI');
-                assert.ok(chats.every((c) => c.body.model === EXACT), 'every call names the exact id; nothing is substituted');
+                assert.strictEqual(chats.length, 0, 'nothing was sent on the unpriced route');
+                assert.ok(!f.calls.some((c) => c.body && c.body.model && c.body.model !== EXACT), 'and no other model was asked in its place');
             } finally { await tb.close(); }
         });
 

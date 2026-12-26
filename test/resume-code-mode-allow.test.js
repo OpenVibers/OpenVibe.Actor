@@ -19,6 +19,7 @@ const path = require('path');
 const { createLoop } = require('../server/runtime/loop');
 const { stripSecrets } = require('../server/runtime/checkpoints');
 const configLib = require('../server/config');
+const { statedRates } = require('./helpers/stated-rates');
 
 const failures = [];
 // Written straight to stdout: the booted check below captures console.log.
@@ -36,10 +37,11 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 });
 const script = (code, id) => ({ tools: [call('tools_code', { code }, id)] });
 
+// A typed card per tier: a capped run sends a call only on a stated price (Actor #859).
 function models(steps) {
     let n = 0;
     return {
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the address'], derive: [] }, assumptions: [], steps: [{ goal: 'Look it up' }, { goal: 'Answer' }] }) });
             const next = steps[Math.min(n++, steps.length - 1)];

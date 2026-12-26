@@ -5,9 +5,11 @@
  * tap. Here one parked run is tapped through every choice the picker offers — auto, openvibe, each own:<provider>,
  * the own:node alias and catalogue ids — asserting acceptance, the recorded override and what modelChoice()
  * hands the next step; the refusals (unknown provider/model, a no-tools model, an uncensored model without
- * adult opt-in) leave the override untouched. The final tap is own:deepseek: the resumed step must reach the
- * OpenVibe.AI stand-in on the person's own-key credential (the bare subject, no key material), with the loop's
- * tools, and its AI-priced fee must land in the run's measured cost.
+ * adult opt-in) leave the override untouched. The final tap is own:deepseek: the resumed step runs under that
+ * choice, and since the run is capped and OpenVibe.AI prices an own-key call only after it (its fee is stated nowhere
+ * here), no loop turn is sent on it and the run fails saying so (review of Actor #859 at 1ac6b436: a capped run
+ * sends a call only on a stated price). The person's computer (link) is stated free and runs end to end; whatever does reach AI carries the
+ * person's own credential name and no key material, and the run meters exactly what AI billed.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -138,30 +140,37 @@ async function until(fn) {
             await until(async () => (await t.ctx.waits.get(row.wait_id)).remaining_ms != null);
         };
 
-        // The end-to-end tap: own:deepseek, then the resumed step really runs on the person's own key.
+        // A call that carries the loop's tools is a loop turn (the engine's own check calls carry none).
+        const loopTurn = (c) => Boolean(c.body && ((Array.isArray(c.body.tools) && c.body.tools.length)
+            || (c.body.input && Array.isArray(c.body.input.tools) && c.body.input.tools.length)));
+
+        // The end-to-end tap: own:deepseek. The resumed step runs under that choice, but the run is capped and AI prices
+        // an own-key call only after it: no loop turn is sent on a price stated nowhere.
         assert.equal((await tap('own:deepseek')).status, 200);
         await waitReady(ask.id);
         const answered = await api(bea, '/asks/' + ask.id + '/answer', { text: 'Berlin' });
         assert.equal(answered.status, 200, answered.text);
         const end = await t.waitFor(id);
-        assert.equal(end.state, 'succeeded', end.error_detail);
+        // Nothing to deliver yet, so the run fails and says why: the price, not the money.
+        assert.deepEqual([end.state, end.error_code], ['failed', 'actor.budget.exceeded'], end.error_detail);
+        assert.match(end.error_detail, /no known price/);
         assert.ok(choicesSeen.some((c) => c && c.provider === 'deepseek' && c.subject === bea.subject), 'the resumed step ran inside withChoice(own:deepseek)');
         const mine = aiCalls.filter((c) => c.path.endsWith('/v1/chat/completions'));
-        assert.ok(mine.length >= 1, 'the own-key step reached the OpenVibe.AI stand-in');
-        const call = mine.find((c) => c.credential === 'deepseek:' + bea.subject) || mine[mine.length - 1];
-        assert.equal(call.credential, 'deepseek:' + bea.subject, 'AI is handed the provider and the bare subject, never a key');
-        assert.equal(call.body.prefer.provider, 'deepseek', 'the provider preference is the tapped one');
-        assert.equal(call.body.on_behalf_of.id, bea.subject, 'the call names the person it runs for');
-        assert.ok(mine.some((c) => c.credential === 'deepseek:' + bea.subject && Array.isArray(c.body.tools) && c.body.tools.length), 'the loop tools travel with an own-key call');
+        assert.ok(!mine.some(loopTurn), 'no loop turn went out on an own key whose price is stated nowhere');
+        for (const call of mine) {
+            assert.equal(call.credential, 'deepseek:' + bea.subject, 'AI is handed the provider and the bare subject, never a key');
+            assert.equal(call.body.prefer.provider, 'deepseek', 'the provider preference is the tapped one');
+            assert.equal(call.body.on_behalf_of.id, bea.subject, 'the call names the person it runs for');
+        }
         assert.ok(!JSON.stringify(aiCalls).includes('sk-'), 'no key material anywhere in the own-key calls');
-        assert.ok(Number(end.cost_usd) >= 0.01, 'the AI-priced fee of the own-key step lands in the measured cost');
 
-        // Every choice runs end to end: the resumed step really reaches OpenVibe.AI under AI's own provider name
-        // (gemini for Google, link for both Link aliases), and the run meters exactly what AI billed — a Link step
-        // nothing. Auto follows the saved pick, or without one rides AI's router like OpenVibe and a catalogue id
-        // (ACTOR_AI_ROUTER on, as in production), with no own-key credential.
+        // Every choice runs end to end on what it is: a Link step (stated free) really reaches OpenVibe.AI under AI's own
+        // provider name (link for both Link aliases); a step on a person's key or AI's router, priced by AI only after
+        // the call, sends no loop turn in a capped run (unpriced). Either way the run meters exactly what AI billed, a
+        // Link step nothing. Auto follows the saved pick (gemini for Google), or without one takes AI's router like
+        // OpenVibe and a catalogue id (ACTOR_AI_ROUTER on, as in production), with no own-key credential.
         const taskCost = async (taskId) => Number((await t.ctx.s.db.maybe('SELECT cost_usd FROM tasks WHERE id=$1', [taskId])).cost_usd) || 0;
-        const cycle = async (choice, { dispatched = null, savedPick = null, router = false, expectModel = null, brain = null } = {}) => {
+        const cycle = async (choice, { dispatched = null, savedPick = null, router = false, expectModel = null, brain = null, unpriced = false } = {}) => {
             const label = choice || 'brain ' + brain;
             if (savedPick) assert.equal((await t.get('/api/v1/me/model', { as: bea, method: 'PUT', json: { choice: 'auto' }, headers: SAME })).status, 200, 'saved pick cleared to auto before the run starts');
             // Each choice starts on a fresh day: the goal's daily budget (brief_me, $0.25) would otherwise run out
@@ -190,11 +199,19 @@ async function until(fn) {
                 assert.equal((await api(bea, '/asks/' + park.id + '/answer', { text: 'Berlin' })).status, 200, `${label} answer accepted`);
                 doneRun = await t.waitFor(runId);
             } finally { t.config.ai.router = false; }
-            assert.equal(doneRun.state, 'succeeded', `${label}: ${doneRun.error_code} ${doneRun.error_detail}`);
+            if (unpriced) {
+                assert.deepEqual([doneRun.state, doneRun.error_code], ['failed', 'actor.budget.exceeded'], `${label}: ${doneRun.error_detail}`);
+                assert.match(doneRun.error_detail, /no known price/, `${label} says the price is unknown`);
+            } else assert.equal(doneRun.state, 'succeeded', `${label}: ${doneRun.error_code} ${doneRun.error_detail}`);
             const fresh = aiCalls.slice(before);
             const ownKey = fresh.filter((c) => c.path.endsWith('/v1/chat/completions'));
             const routed = fresh.filter((c) => c.path.startsWith('/api/v1/runs'));
-            if (dispatched) {
+            if (unpriced) {
+                // Capped, and no price stated for the route: no loop turn goes out, on a key or on the router.
+                assert.ok(!fresh.some(loopTurn), `${label} sent no loop turn on a route with no stated price`);
+                if (dispatched) assert.ok(ownKey.every((c) => c.credential === dispatched + ':' + bea.subject), `${label} anything sent names ${dispatched}`);
+                else assert.equal(ownKey.length, 0, `${label} made no own-key AI call`);
+            } else if (dispatched) {
                 assert.ok(ownKey.length >= 1, `${label} reached AI on the person's own credential`);
                 assert.deepEqual([...new Set(ownKey.map((c) => c.credential))], [dispatched + ':' + bea.subject], `${label} dispatched as ${dispatched}`);
                 assert.deepEqual([...new Set(ownKey.map((c) => c.body.prefer.provider))], [dispatched], `${label} preference dispatched as ${dispatched}`);
@@ -213,19 +230,19 @@ async function until(fn) {
             const metered = (await taskCost(runId)) - costBefore;
             assert.ok(Math.abs(metered - billed) < 1e-9, `${label} metered ${metered}, AI billed ${billed}`);
             if (dispatched === 'link') assert.equal(billed, 0, `${label} costs nothing`);
-            else assert.ok(billed > 0, `${label} carries its fee`);
+            else if (!unpriced) assert.ok(billed > 0, `${label} carries its fee`);
             if (brain) assert.equal((await api(bea, '', { brain: 'auto' }, 'PATCH')).status, 200, 'brain back to auto');
         };
         for (const [p, dispatched] of [['openai', 'openai'], ['anthropic', 'anthropic'], ['deepseek', 'deepseek'], ['google', 'gemini'], ['openrouter', 'openrouter'], ['mistral', 'mistral']]) {
-            await cycle('own:' + p, { dispatched });
+            await cycle('own:' + p, { dispatched, unpriced: true });
         }
         await cycle('own:link', { dispatched: 'link' });
         await cycle('own:node', { dispatched: 'link' });
-        await cycle('auto', { dispatched: 'gemini', savedPick: 'own:google' });
+        await cycle('auto', { dispatched: 'gemini', savedPick: 'own:google', unpriced: true });
         await cycle('auto', { dispatched: 'link', savedPick: 'own:link' });
-        await cycle('auto', { savedPick: 'auto', router: true });
-        await cycle('openvibe', { router: true });
-        await cycle('good-model@r1', { router: true, expectModel: 'good-model@r1' });
+        await cycle('auto', { savedPick: 'auto', router: true, unpriced: true });
+        await cycle('openvibe', { router: true, unpriced: true });
+        await cycle('good-model@r1', { router: true, expectModel: 'good-model@r1', unpriced: true });
         // The picker's Link button saves own:node as the Actor's brain: with no tap, the step still runs as link.
         await cycle(null, { dispatched: 'link', brain: 'own:node' });
 
