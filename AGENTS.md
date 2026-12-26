@@ -63,7 +63,10 @@ its router is on).
    answer that cannot be checked is never delivered.
 5. **Deliver or hand on** — [server/tasks/engine.js](server/tasks/engine.js): a pass returns the
    result, cost and explanation; an error or failed check hands to the next eligible agent (at most
-   two), appending each placement to the explanation.
+   two), appending each placement to the explanation. Each attempt that ends early says why
+   ([server/agents/attempt-end.js](server/agents/attempt-end.js): rate limit or outage, provider refusal,
+   no answer, failed check). Nothing of an attempt passes to the next agent: in the shipped app the
+   loop takes ordinary tasks, and a pinned, private or code task has one eligible agent.
 
 ## Repository map
 
