@@ -1060,7 +1060,9 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
         const asked = Math.floor(Number(maxTokens)) || 0;
         const raised = answerRoomFor(first, { asked, sent: client.allowanceFor(asked) });
         if (raised == null) return first;
-        const room = { asked, raised, admitted: false, answered: false };
+        // `sent` and `sent_raised` are the limits the provider is really given (a reasoning model gets more to think
+        // in): what the task tells the person (loop.js answerRoomNotice).
+        const room = { asked, raised, admitted: false, answered: false, sent: client.allowanceFor(asked), sent_raised: client.allowanceFor(raised) };
         if (typeof admit !== 'function' || (signal && signal.aborted)) return { ...first, answer_room: room };
         let admitted;
         try {
@@ -1086,7 +1088,7 @@ function createModels({ config, rates = {}, fetchImpl = globalThis.fetch, log = 
             ...(answered ? {} : { text: '', message: { ...(second.message || { role: 'assistant' }), content: '' } }),
             usage: { input: (a.input || 0) + (b.input || 0), cached: (a.cached || 0) + (b.cached || 0), output: (a.output || 0) + (b.output || 0) },
             cost_usd: (Number(first.cost_usd) || 0) + (Number(second.cost_usd) || 0),
-            answer_room: { asked, raised, admitted: true, answered },
+            answer_room: { ...room, admitted: true, answered },
         };
     }
 

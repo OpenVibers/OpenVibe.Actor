@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const { recoveryDetail, recoveryUnsure, reconcileActing, snapshot, RECOVERY, RECOVERY_MAX } = require('../server/runtime/checkpoint-state');
 const { createLoop } = require('../server/runtime/loop');
+const { reliabilityOf } = require('../server/tasks/reliability');
 const { createRegistry } = require('../server/runtime/tools');
 const { stripSecrets } = require('../server/runtime/checkpoints');
 const configLib = require('../server/config');
@@ -400,7 +401,7 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             const saved = memoryCheckpoints();
             const events = [];
             const second = createLoop({ config, models: fakeModels([{ text: 'The notes went out.' }]), registry: fakeRegistry, checkpoints: saved, store: s, log: { warn() {}, log() {} } });
-            await second.run({
+            const resumed = await second.run({
                 task: 'send the notes', requester: owner, taskId: id, mode: 'balanced', emit: emitTo(events), meter: async () => {}, budgetLeft: () => 1, attempt: 1,
                 resume: { step: 1, state: pre },
                 askPerson: async (q) => { asked.push(q); return 'It happened, go on'; },
@@ -413,6 +414,9 @@ const noteCall = (id, mode = 'ok') => ({ id, type: 'function', function: { name:
             assert.deepStrictEqual(results.map((e) => [e.call_id, e.outcome]), [['a1', 'confirmed'], ['a2', 'refused'], ['a3', 'confirmed'], ['a4', 'confirmed']]);
             assert.match(results[0].text, /finished before the restart .* did not run it again\. Result: the note was sent/);
             assert.match(results[1].text, /refused it before it ran, so it did not happen/);
+            // The refused action did not happen, so its evidence line backs no claim (plan 258); the other three do.
+            assert.deepStrictEqual(resumed.evidence.map((e) => e.error === true), [false, true, false, false]);
+            assert.strictEqual(reliabilityOf(resumed).evidence, 3);
             const last = saved.rows[saved.rows.length - 1].state;
             assert.deepStrictEqual(last.acting, [], 'every open action is answered');
             for (const c of ['a1', 'a2', 'a3', 'a4']) assert.ok(last.messages.some((m) => m.role === 'tool' && m.tool_call_id === c), `${c} has its tool message`);
