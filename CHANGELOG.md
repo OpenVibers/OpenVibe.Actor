@@ -240,6 +240,28 @@
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
 
+## Unreleased — Retry on a skill run checks the skill again (plan 127)
+
+- **Skill runs retry only as offered:** a skill run's words hold the skill's instructions as they were, so Retry
+  (`POST /api/v1/tasks/:id/retry`, the one the Dock calls through Network) now starts it again only while the catalogue
+  still offers that skill to its owner, as a prompt skill, at the version the run was pinned to. A skill withdrawn,
+  archived, gone stale, failed or flagged by a rescan, or changed since answers `409 actor.skill.not_runnable` with
+  plain words, and no task is made. The Dock's item (`GET /api/v1/actions`), the conversation's Try again and the task
+  page's Try again in Best mode make the same decision; a catalogue that cannot be read offers no Retry. Test:
+  `test/skill-retry.test.js` (also owner-only retry, and Network's retry recorded as `via service:network`).
+- **Checked where the task starts, too:** the same rule now runs where every task is made (`createTask`), right before
+  it is written. A Try again form drawn while the skill was offered and sent after it was withdrawn, a fork from a
+  saved step of a skill run, and the run's words sent again to `POST /api/v1/tasks`, `/chat` or `/tasks` now answer
+  `409 actor.skill.not_runnable` (`503 actor.skill.unavailable` when the catalogue cannot be read) and start nothing.
+  A copy made by Try again, which carries no skill mark, is known by the line its words start with, so its Retry and
+  its Dock item are checked as well.
+- **With the check-first retry (plan AW-06):** a stop after an action that may have happened still asks the person to
+  say they checked it, and when the skill is no longer offered as it was there is no retry at all, checked or not: the
+  task page shows why instead of the "I checked" form, the Dock keeps the check-first words and offers no Retry.
+- **With desk pick-up (plan 129):** a stopped desk skill run whose skill is no longer offered as it was shows no "Pick
+  up this desk run" card, since its Resume and Fork would start the old instructions; a pick-up form sent anyway is
+  refused by `createTask` and starts nothing.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
