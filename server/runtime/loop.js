@@ -34,9 +34,9 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const placements = require('../agents/placements');
 const toolDetails = require('./tool-details');
 const TOOL_DETAILS = toolDetails.NAME;
-const placements = require('../agents/placements');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -1227,7 +1227,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let childLevel = ctx.level;
         let childApproval = ctx.requestApproval;
         if (issued) {
-            childTools = tools.filter((t) => issued.tools.has(t.function.name));
+            // Plan 255: the issued subset is settled again, so a short computer entry never travels without tool_details.
+            childTools = settleDetails(tools.filter((t) => issued.tools.has(t.function.name)), ctx);
             slice = Math.min(slice, issued.budgetUsd);
             childLevel = levels.LEVELS.includes(ctx.level) ? levels.minLevel(ctx.level, issued.level) : issued.level;
             childApproval = typeof ctx.requestApproval === 'function' ? (step) => ctx.requestApproval({ ...step, level: childLevel }) : ctx.requestApproval;
@@ -1761,8 +1762,21 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 && (!turnAllowed || turnAllowed.has(d.function.name))
                 && d.function.name !== takenOff);
             // Fewer than two reads stay plain tools, as on a fresh run.
-            if (!applyCodeMode(state, ctx, state.tools.concat(reads))) {
-                state.tools = state.tools.concat(reads);
+            if (applyCodeMode(state, ctx, state.tools.concat(reads))) {
+                // Plan 255: a computer read hidden behind run_code is a short line whose input only tool_details gives,
+                // and a checkpoint saved before the switch (or one whose direct tools hold no computer tool) has no
+                // tool_details beside it. It comes back as a direct tool, as on a fresh run, unless this turn's
+                // allow-list leaves it out; then those hidden reads get their full schemas back instead.
+                const hiddenDesk = toolDetails.compactOn(ctx) && state.codeTools.some((d) => toolDetails.isDeskTool(d.function.name));
+                if (hiddenDesk && !state.tools.some((d) => d.function.name === TOOL_DETAILS)) {
+                    const detailsDef = byName.get(TOOL_DETAILS);
+                    if (detailsDef && (!turnAllowed || turnAllowed.has(TOOL_DETAILS))) state.tools = [detailsDef].concat(state.tools);
+                    else state.codeTools = settleDetails(state.codeTools, ctx);
+                    state.allow = new Set(state.tools.map((t) => t.function.name));
+                }
+            } else {
+                // Plan 255: a read added back here may be a short computer entry; it never travels without tool_details.
+                state.tools = settleDetails(state.tools.concat(reads), ctx);
                 state.allow = new Set(state.tools.map((t) => t.function.name));
             }
         }

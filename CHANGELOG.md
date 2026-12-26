@@ -118,17 +118,15 @@
   whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
   this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
   keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
-  to the task are described. A task that never touches a computer no longer carries those schemas on every turn.
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
 - **The older runtime too:** with the same switch, the `openvibe-runtime` adapter (`agents/tools.js`) offers the same
   short lines and its own `tool_details`, describing only the computer tools that task is offered. The approval answers
   come from the gate that runtime really asks: it asks before every call, so its `computer_list`, `computer_read` and
   `computer_screen` say they go to the gate, where the loop's say they do not. Test:
   `test/desk-tool-details-runtime.test.js`.
-- **With main's later rules:** a `tool_details` call the registry refuses is marked as not run, like every other
-  refusal there, so boot recovery reads it as "did not happen". A code-mode resume or fork rebuilds its hidden reads
-  within the checkpoint's list and the turn's allow-list (main's rule) and matches them by name, so a computer tool that
-  came back with its full schema is not hidden a second time as a short line. Test: `test/desk-tool-details.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 

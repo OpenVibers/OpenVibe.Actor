@@ -158,9 +158,6 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         return Boolean(d && d.decision === 'deny');
     };
 
-    /** The input this task is offered for a tool: its optional inputFor(ctx), else its input. */
-    const inputOf = (t, ctx) => (typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input);
-
     /** Is this tool offered to this task: its scope, the chat's policy, its optional `available(ctx)`, its connector and the run's rules. */
     const offeredTo = (t, ctx) => allowedBy(t.scope, { requester: ctx.requester || null, mode: ctx.mode || null })
         && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy)
@@ -178,7 +175,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         const defs = offered.map((t) => (compact && details.isDeskTool(t.name) ? details.shortEntry(t) : {
             type: 'function',
             // A module may widen its input for this task (inputFor(ctx)), so a field behind a switch stays out of sight.
-            function: { name: t.name, description: t.description, parameters: inputOf(t, ctx) },
+            function: { name: t.name, description: t.description, parameters: typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input },
         }));
         return compact ? defs.concat(details.DEFINITION) : defs;
     }
@@ -188,9 +185,9 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         const want = String((input && input.tool) || '').trim();
         const tool = byName.get(want);
         if (!tool || !details.isDeskTool(want) || !offeredTo(tool, ctx)) {
-            return notRun({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
+            return normalize({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
         }
-        const data = details.describe({ ...tool, input: inputOf(tool, ctx) }, ctx);
+        const data = details.describe(tool, ctx);
         return normalize({ text: JSON.stringify(data), data });
     }
 

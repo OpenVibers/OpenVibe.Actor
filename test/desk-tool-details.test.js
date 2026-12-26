@@ -5,8 +5,6 @@
  * them) and what is kept. Off by default: nothing changes until the switch is on.
  */
 const assert = require('assert');
-const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { createRegistry } = require('../server/runtime/tools');
 const configLib = require('../server/config');
@@ -99,7 +97,6 @@ const details = async (tool, o = {}) => {
         const denied = await details('computer_write', { runPolicy });
         assert.strictEqual(denied.out.isError, true);
         assert.match(denied.out.text, /not one of the computer tools offered/);
-        assert.strictEqual(denied.out.notRun, true, 'a refusal by the registry says it did not run (plan AW-06)');
         const readOnly = await details('computer_run', { runPolicy: { settings: { files: 'read', network: 'on' }, site: [], person: [] } });
         assert.strictEqual(readOnly.out.isError, true, 'a run that may only read is not offered computer_run');
         for (const name of ['search_web', 'list_my_computers', 'nothing']) assert.strictEqual((await details(name)).out.isError, true, name);
@@ -191,68 +188,103 @@ const details = async (tool, o = {}) => {
         assert.ok(fnOf(first, 'tool_details'), 'the tool the short line names can be called');
     });
 
-    await ok('a code-mode resume from a checkpoint without tool_details hides each read once, under its full schema', async () => {
-        // The checkpoint's computer_read comes back with its full schema (a new object), so the reads rebuilt from what is
-        // offered now must leave out the short entry of the same name: one tool, never two.
-        const m = loopWith((req, n) => (n === 0 ? { tools: [call('tools_search', { query: 'computer_read', limit: 3 }, 'ts')] } : { text: 'Done.' }));
-        const saved = checkpointState.snapshot({
-            task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(['computer_read', 'search_web']),
-            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
-        });
-        await m.loop.run(m.args({ resume: { state: saved }, codeMode: true }));
-        assert.ok(fnOf(offeredIn(m.chats)[0], 'tools_search'), 'the resumed run is in code mode');
-        const found = toolAnswer(m.chats, 'ts').tools.filter((t) => t.name === 'computer_read');
-        assert.strictEqual(found.length, 1, 'computer_read is behind tools_code once');
-        assert.doesNotMatch(found[0].description, /Call tool_details first/, 'with its full schema, not a short line it cannot load');
+    // Main's assignment tree (plan 246) narrows a sub-agent's tools to what its node issued: that subset is settled too.
+    const NODE = 'asg_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const childOf = (chats) => offeredIn(chats).find((c) => /You are a sub-agent/.test(String((c.messages[0] || {}).content || '')));
+    await ok('a sub-agent whose node issues a computer tool without tool_details gets its full schema, and tool_details never goes alone', async () => {
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('delegate', { goal: 'Read the notes file', tools: ['computer_read', 'computer_list', 'tool_details'] }, 'd1')] } : { text: 'Done.' }));
+        const asked = [];
+        const args = m.args({ mode: 'best' });
+        args.assign = async (spec) => { asked.push(spec.grant.tools); return { id: NODE, grant_tools: ['computer_read'], grant_files: null, grant_budget_usd: 0.1, effective_level: 'ask' }; };
+        args.closeAssignment = async () => {};
+        await m.loop.run(args);
+        assert.ok(asked[0].includes('tool_details') && asked[0].includes('computer_read'), 'the child asked for the short lines with tool_details');
+        const child = childOf(m.chats);
+        assert.ok(child, 'the sub-agent was asked');
+        assert.deepStrictEqual(child.tools.map((t) => t.function.name), ['computer_read'], 'only what the node issued');
+        assert.deepStrictEqual(fnOf(child, 'computer_read').parameters, reg.get('computer_read').input, 'with its full schema, not a short line it cannot load');
+
+        const alone = loopWith((req, n) => (n === 0 ? { tools: [call('delegate', { goal: 'Look it up', tools: ['computer_read', 'tool_details', 'calculate'] }, 'd2')] } : { text: 'Done.' }));
+        const a2 = alone.args({ mode: 'best' });
+        a2.assign = async () => ({ id: NODE, grant_tools: ['tool_details', 'calculate'], grant_files: null, grant_budget_usd: 0.1, effective_level: 'ask' });
+        a2.closeAssignment = async () => {};
+        await alone.loop.run(a2);
+        const c2 = childOf(alone.chats);
+        assert.ok(c2, 'the second sub-agent was asked');
+        assert.ok(!fnOf(c2, 'tool_details'), 'no computer tool issued, so no tool_details');
     });
 
-    await ok('with the switch on, a tool\'s inputFor(ctx) still decides its input: in its full entry and in tool_details', async () => {
-        // hand_to_person is not a computer tool, so it keeps its full entry, and the guided field shows only where it is on.
-        const guided = configLib.load({ ...env, ACTOR_DESK_TOOLS_COMPACT: '1', ACTOR_GUIDED_HANDOFF: '1' });
-        const hand = (config) => defs(config).find((d) => d.function.name === 'hand_to_person').function.parameters;
-        assert.ok(hand(guided).properties.field, 'the guided field is offered where the guided hand-off is on');
-        assert.ok(!hand(on).properties.field, 'and not where it is off');
-        assert.ok(defs(guided).some((d) => d.function.name === 'tool_details'));
-        // A computer tool that widens its input for this task is described with the input it is offered, never the plain one.
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-desk-input-for-'));
-        try {
-            fs.writeFileSync(path.join(dir, 'computer_stub.js'), `'use strict';
-const input = { type: 'object', properties: { machine: { type: 'string' } }, required: ['machine'] };
-module.exports = { name: 'computer_stub', description: 'A stub computer tool.', scope: 'person', input,
-    inputFor: (ctx) => (ctx.config && ctx.config.guidedHandoff ? { ...input, properties: { ...input.properties, extra: { type: 'string' } } } : input),
-    run: async () => ({ text: 'ok' }) };
-`);
-            const stub = createRegistry({ dir, strict: true, log: { warn() {} } });
-            const said = async (config) => JSON.parse((await stub.run('tool_details', { tool: 'computer_stub' }, { config, requester: person })).text);
-            assert.ok((await said(guided)).input.properties.extra, 'tool_details shows the widened input');
-            assert.ok(!(await said(on)).input.properties.extra, 'and the plain one where the switch is off');
-            const short = stub.definitions({ config: guided, requester: person }).find((d) => d.function.name === 'computer_stub');
-            assert.deepStrictEqual(short.function.parameters, { type: 'object', properties: {}, additionalProperties: true }, 'still a short line');
-        } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
+    await ok('a code-mode checkpoint whose one saved read is a computer tool resumes it with its full schema', async () => {
+        const m = loopWith(() => ({ text: 'Done.' }));
+        const saved = checkpointState.snapshot({
+            task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(['computer_browser']),
+            codeTools: [{ type: 'function', function: { name: 'computer_list' } }],
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+        });
+        await m.loop.run(m.args({ resume: { state: saved } }));
+        const first = offeredIn(m.chats)[0];
+        assert.ok(fnOf(first, 'computer_list'), 'the saved read is back as a plain tool (fewer than two reads)');
+        assert.deepStrictEqual(fnOf(first, 'computer_list').parameters, reg.get('computer_list').input);
+        assert.deepStrictEqual(fnOf(first, 'computer_browser').parameters, reg.get('computer_browser').input);
+        assert.ok(!fnOf(first, 'tool_details'), 'the checkpoint\'s allow-list is not widened');
+        assert.strictEqual(first.tools.filter((t) => t.function.name === 'computer_list').length, 1, 'offered once');
+    });
+
+    // A code-mode checkpoint hides its computer reads behind tools_search/tools_code as short lines: tool_details,
+    // which those lines name, must be a direct tool beside them, or their inputs must be back in full.
+    const codeCheckpoint = ({ direct, reads }) => checkpointState.snapshot({
+        task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(direct),
+        codeTools: reads.map((name) => ({ type: 'function', function: { name } })),
+        messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+    });
+    const deskReads = ['computer_list', 'computer_read', 'computer_screen', 'search_web'];
+
+    await ok('a code-mode checkpoint saved before the switch resumes its hidden computer reads with tool_details as a direct tool', async () => {
+        for (const direct of [['computer_browser', 'tools_search', 'tools_code'], ['tool_details', 'tools_search', 'tools_code']]) {
+            const m = loopWith((req, n) => (n === 0 ? { tools: [call('tool_details', { tool: 'computer_read' }, 'rd'), call('tools_search', { query: 'read a file on my computer' }, 'sr')] } : { text: 'Done.' }));
+            await m.loop.run(m.args({ resume: { state: codeCheckpoint({ direct, reads: deskReads }) } }));
+            const first = offeredIn(m.chats)[0];
+            assert.ok(fnOf(first, 'tools_code') && !fnOf(first, 'computer_read'), `the reads stay behind tools_code (${direct[0]})`);
+            assert.ok(fnOf(first, 'tool_details'), `the tool the short lines name can be called (${direct[0]})`);
+            assert.strictEqual(first.tools.filter((t) => t.function.name === 'tool_details').length, 1, 'offered once');
+            assert.match(JSON.stringify(toolAnswer(m.chats, 'sr')), /Call tool_details first/, 'the hidden read is still the short line');
+            assert.deepStrictEqual(toolAnswer(m.chats, 'rd').input, reg.get('computer_read').input, `tool_details loads the hidden read (${direct[0]})`);
         }
     });
 
-    await ok('a placement fork (plan 129) narrows first: "no computer" keeps no tool_details, a terminal\'s tool_details refuses the desk it lost', async () => {
-        const saved = () => checkpointState.snapshot({
-            task: 'Look at my computer and answer', tier: 'smart', tools: ['computer_desk', 'computer_run', 'tool_details', 'search_web'],
-            allow: new Set(['computer_desk', 'computer_run', 'tool_details', 'search_web']),
-            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
-        });
-        const api = loopWith(() => ({ text: 'Done.' }));
-        await api.loop.run(api.args({ fork: { step: 1, checkpoint: { state: saved() }, change: { kind: 'placement', placement: 'api', from: 'fork' } } }));
-        const none = offeredIn(api.chats)[0];
-        assert.ok(none && fnOf(none, 'search_web'), 'the fork ran with its other tools');
-        assert.ok(!none.tools.some((t) => /^computer_/.test(t.function.name)), 'no computer tool on "no computer"');
-        assert.ok(!fnOf(none, 'tool_details'), 'and no tool_details without a computer tool');
-        const term = loopWith((req, n) => (n === 0 ? { tools: [call('tool_details', { tool: 'computer_desk' }, 'dk'), call('tool_details', { tool: 'computer_run' }, 'rn')] } : { text: 'Done.' }));
-        await term.loop.run(term.args({ fork: { step: 1, checkpoint: { state: saved() }, change: { kind: 'placement', placement: 'terminal', from: 'fork' } } }));
-        const first = offeredIn(term.chats)[0];
-        assert.ok(!fnOf(first, 'computer_desk'), 'a terminal has no desk');
-        assert.match(fnOf(first, 'computer_run').description, /Call tool_details first/, 'computer_run is still a short line');
-        assert.ok(fnOf(first, 'tool_details'), 'with the tool_details it names');
-        assert.match(toolAnswer(term.chats, 'dk').error, /not one of the computer tools offered/);
-        assert.deepStrictEqual(toolAnswer(term.chats, 'rn').input, reg.get('computer_run').input);
+    await ok('a code-mode checkpoint resumed on a turn that leaves tool_details out gets its hidden computer reads in full', async () => {
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('tools_search', { query: 'read a file on my computer' }, 'sr'), call('tool_details', { tool: 'computer_read' }, 'rd')] } : { text: 'Done.' }));
+        await m.loop.run(m.args({ allowedTools: ['computer_browser', ...deskReads], resume: { state: codeCheckpoint({ direct: ['computer_browser', 'tools_search', 'tools_code'], reads: deskReads }) } }));
+        const first = offeredIn(m.chats)[0];
+        assert.ok(fnOf(first, 'tools_code') && !fnOf(first, 'computer_read'), 'the reads stay behind tools_code');
+        assert.ok(!fnOf(first, 'tool_details'), 'the turn\'s allow-list is not widened');
+        const found = JSON.stringify(toolAnswer(m.chats, 'sr'));
+        assert.doesNotMatch(found, /Call tool_details first/, 'no short line that names a tool this run cannot call');
+        assert.match(found, /path/, 'the hidden read carries its full input');
+        assert.ok(toolAnswer(m.chats, 'rd').error, 'tool_details is not callable on this turn');
+    });
+
+    // A desk run picked up on another placement (plan 129) loses that placement's tools first; tool_details follows
+    // what is left, so it never goes alone and a kept computer tool keeps the tool that loads it.
+    await ok('a desk run picked up on another placement keeps tool_details only beside a computer tool it still has', async () => {
+        const pickUp = async (placement) => {
+            const m = loopWith(() => ({ text: 'Done.' }));
+            const saved = checkpointState.snapshot({
+                task: 'Look at my computer and answer', tier: 'smart', tools: [],
+                allow: new Set(['computer_browser', 'computer_desk', 'computer_run', 'tool_details', 'calculate']),
+                messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+            });
+            await m.loop.run(m.args({ resume: { state: saved }, fork: { step: 1, change: { kind: 'placement', placement, from: 'fork' } } }));
+            return offeredIn(m.chats)[0];
+        };
+        const api = await pickUp('api');
+        assert.ok(fnOf(api, 'calculate'), 'the other tools stay');
+        assert.ok(!api.tools.some((t) => /^computer_/.test(t.function.name)), '"no computer" drops every computer tool');
+        assert.ok(!fnOf(api, 'tool_details'), 'and tool_details with them');
+        const terminal = await pickUp('terminal');
+        assert.ok(!fnOf(terminal, 'computer_browser') && !fnOf(terminal, 'computer_desk'), 'a terminal drops the desk tools');
+        assert.match(fnOf(terminal, 'computer_run').description, /Call tool_details first/, 'computer_run stays a short line');
+        assert.ok(fnOf(terminal, 'tool_details'), 'beside the tool that loads it');
     });
 
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
