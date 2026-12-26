@@ -18,6 +18,11 @@
  *   approval-shows-note  the approval page shows the note a yes sends, whole; only a yes from there sends it (the
  *                        Action Center, the Dock and a conversation's card show the task alone, so they cannot); a
  *                        yes there is still the asking conversation's next turn
+ *   page-yes-chosen-level  a page yes with no note is a conversation of its own, lending its access to nothing; a level
+ *                        the person then sets for it holds, whichever it is
+ *   shared-reader-page-yes  a coding task approved on the page joins the shared conversation that asked, but a reader
+ *                        sees its answer only when its own Share lets them
+ *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
  *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
  *                        the receipt and its route reason on with the link
@@ -670,6 +675,118 @@ function fakeCodes(start) {
                 assert.strictEqual(shownLevel.now, 'ask', JSON.stringify(shownLevel));
             } finally {
                 onRun = null;
+            }
+        });
+
+        await check('page-yes-chosen-level', async () => {
+            // A coding request with no earlier run's note, approved on its page: the coding task is a conversation of its
+            // own, at full access itself, and the conversation does not take that on. A level the person then sets for
+            // it on the composer's chip is theirs, the one row's included: it holds, whichever level it is.
+            const jay = t.network.addUser('jay');
+            const jayOwner = `user:${jay.subject}`;
+            t.config.handoffNotes = false;
+            let a;
+            try {
+                const { result } = await story(await start('Compare the GPU rentals listed at https://rentals.example/jay/shown', jay));
+                a = await approvals.get(t.ctx.s, jayOwner, result.approval.id);
+                assert.strictEqual(approvals.noteOf(a, t.config), null, 'no note goes with this one');
+            } finally {
+                t.config.handoffNotes = true;
+            }
+            const yes = await onPage(a.id, 'approve', jay);
+            assert.strictEqual(yes.status, 303, yes.text);
+            const begun = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(begun);
+            const turn = await t.ctx.s.db.one('SELECT parent_id, level FROM tasks WHERE id = $1', [begun]);
+            assert.deepStrictEqual([turn.parent_id, turn.level], [null, 'full'], 'its own conversation, at full access itself');
+            const bearer = { authorization: `Bearer ${t.network.userToken(jay)}` };
+            const levelNow = async () => {
+                const view = await t.get(`/api/v1/runs/${begun}?shape=agents.run@1&conversation=1`, { headers: bearer });
+                assert.strictEqual(view.status, 200, view.text);
+                return view.json().level.now;
+            };
+            assert.strictEqual(await levelNow(), 'ask', 'the yes lends its access to nothing after it');
+            for (const level of ['auto-edits', 'full', 'ask']) {
+                const set = await t.get(`/api/v1/runs/${begun}`, { method: 'PATCH', headers: bearer, json: { level } });
+                assert.strictEqual(set.status, 200, set.text);
+                assert.strictEqual(set.json().level.now, level, `the person's ${level} is what the next turn runs at`);
+                assert.strictEqual(await levelNow(), level);
+            }
+        });
+
+        await check('shared-reader-page-yes', async () => {
+            // The owner shares the conversation that asked, then approves its coding task on the approvals page: the
+            // task joins that conversation, but it is the owner's own run, Only me. A reader of the shared conversation
+            // sees what was shared, never that task's answer, until its own Share lets them.
+            const kay = t.network.addUser('kay');
+            const kayOwner = `user:${kay.subject}`;
+            const task = 'Compare the GPU rentals listed at https://rentals.example/kay/shown';
+            const { result } = await story(await start(task, kay));
+            const a = await approvals.get(t.ctx.s, kayOwner, result.approval.id);
+            assert.ok(approvals.noteOf(a, t.config), 'a note goes with it');
+            const shareOf = async (id, audience) => {
+                const url = `/api/v1/run/${encodeURIComponent(id)}/share`;
+                const hdr = { 'x-requested-with': 'ov-share' };
+                const first = await t.get(url, { as: kay, headers: hdr });
+                assert.strictEqual(first.status, 200, first.text);
+                const put = await t.get(url, { as: kay, method: 'PUT', json: { audience }, headers: { ...hdr, 'if-match': first.headers.get('etag') } });
+                assert.strictEqual(put.status, 200, put.text);
+            };
+            await shareOf(a.task_id, 'link');
+            const yes = await onPage(a.id, 'approve', kay);
+            assert.strictEqual(yes.status, 303, yes.text);
+            const begun = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(begun);
+            assert.strictEqual((await t.ctx.s.db.one('SELECT parent_id FROM tasks WHERE id = $1', [begun])).parent_id, a.task_id);
+            const ANSWER = 'Three GPU rentals: A, B, C.';
+            const own = await t.get(`/chat/${a.task_id}`, { as: kay });
+            assert.strictEqual(own.status, 200);
+            assert.ok(own.text.includes(ANSWER), 'the owner sees the coding task in the conversation');
+            const reader = t.network.addUser('kay-reader');
+            for (const as of [undefined, reader]) {
+                const page = await t.get(`/chat/${a.task_id}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes('https://rentals.example/kay/shown'), 'the shared turn is there');
+                assert.ok(!page.text.includes(ANSWER), 'never the private coding task\'s answer');
+                assert.ok(!page.text.includes(`data-task="${begun}"`), 'nor its turn');
+            }
+            assert.strictEqual((await t.get(`/chat/turn/${begun}`, { as: reader })).status, 404);
+            // Its own Share is what lets a reader see it.
+            await shareOf(begun, 'link');
+            const now = await t.get(`/chat/${a.task_id}`, { as: reader });
+            assert.ok(now.text.includes(ANSWER), 'shared itself, it shows');
+        });
+
+        await check('timed-out-later-turn-refresh', async () => {
+            // A conversation's later turn handed work to the machine and Actor stopped following it at its time limit;
+            // Codes finished it later. The owner opens the conversation by its first turn: that later turn is read again
+            // too, so it is drawn finished, and the sidebar no longer says "Not finished".
+            const lou = t.network.addUser('lou');
+            const CODES_ID = 'tsk_01M4XENCR31NXDJQYDCCW2J9R9';
+            const url = `https://openvibe.codes/run/tasks/${CODES_ID}`;
+            const root = await start('Find me three cheap GPU rentals for the sidebar', lou);
+            assert.strictEqual((await story(root)).row.state, 'succeeded');
+            codesAnswer = () => ({ text: 'Your machine is still working on it.', sources: [], model: 'openvibe-codes', note_delivery: 'delivered', handoff: { state: 'running', task_id: CODES_ID, url } });
+            try {
+                const bearer = { authorization: `Bearer ${t.network.userToken(lou)}` };
+                const next = await t.get(`/api/v1/runs/${root}/messages`, { method: 'POST', headers: bearer, json: { text: 'And compare their hourly prices' } });
+                assert.strictEqual(next.status, 202, next.text);
+                const canvases = require('../server/canvases');
+                const child = (await canvases.latestForThread(t.ctx.s, await canvases.threadForTask(t.ctx.s, root))).id;
+                assert.notStrictEqual(child, root);
+                const { row, result } = await story(child);
+                assert.deepStrictEqual([row.state, result.unfinished, result.handoff.state], ['succeeded', true, 'running']);
+                lookAsks.length = 0;
+                codesLookSays = 'succeeded';
+                const page = await t.get(`/chat/${root}`, { as: lou });
+                assert.strictEqual(page.status, 200, page.text);
+                assert.deepStrictEqual(lookAsks.map((x) => x.taskId), [CODES_ID], 'the later turn\'s Codes task was read');
+                const res = parse((await t.ctx.s.db.one('SELECT result FROM tasks WHERE id = $1', [child])).result);
+                assert.deepStrictEqual([res.handoff.state, res.unfinished], ['succeeded', undefined]);
+                assert.ok(!/Not finished/.test(page.text), 'neither the turn nor the sidebar says "Not finished"');
+            } finally {
+                codesAnswer = null;
+                codesLookSays = 'running';
             }
         });
 

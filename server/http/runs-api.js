@@ -683,7 +683,8 @@ function createRunsRoutes(ctx) {
             // (contacts.effectiveLevelFor) finds this one and not an older, higher one. The agent's own stays the floor.
             const turns = await turnsOf(s, rootId, req.principal.requester);
             if (!turns.length) return notFound(req, res);
-            await s.db.query('UPDATE tasks SET level = $1 WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
+            // Marked as the person's (level_chosen): on a turn an approval started too, it is their choice, not the yes's.
+            await s.db.query('UPDATE tasks SET level = $1, level_chosen = true WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
         }
         return res.json(await conversationView(s, rootId, req.principal.requester, s.now(), config.baseUrl, config));
     });

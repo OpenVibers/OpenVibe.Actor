@@ -1033,6 +1033,24 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
         ['globe', 'Use a website', 'Open openvibe.live, find a channel that is live right now, and tell me what is happening on it.'],
     ];
 
+    /** A turn as its owner sees it now (engine.js refreshHandoff); the row as read when that cannot be asked. */
+    const refreshed = async (turn, requester) => (engine && typeof engine.refreshHandoff === 'function'
+        ? (await engine.refreshHandoff(turn, requester).catch(() => turn)) || turn : turn);
+
+    /**
+     * The turns a reader the chat was shared with sees. A coding task approved on the approvals page carries the earlier
+     * run's note (tasks.handoff_note) and joins the conversation that asked (agents/approvals.js decide), but the yes was
+     * given away from it: it is the owner's own run, shown only as its own Share says. A reader who may not see it sees
+     * neither it nor a turn after it (a later turn answers from it); the turn they were given is always theirs.
+     */
+    async function sharedTurns(req, row, turns) {
+        const at = turns.findIndex((t) => t.id === row.id);
+        const hidden = await Promise.all(turns.map(async (t) => t.id !== row.id && t.handoff_note != null
+            && !(sharing ? await sharing.canView(req.viewer, t.id).catch(() => false) : false)));
+        const cut = hidden.findIndex((h, i) => h && i > at);
+        return turns.filter((t, i) => !hidden[i] && (cut < 0 || i < cut));
+    }
+
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
     async function liveFor(requester) {
         const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT $3', [requester, NOW_STATES, LIVE_CAP]);
@@ -1046,9 +1064,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      */
     async function render(req, res, { row = null, problem = null, text = '', status = 200, shared = false } = {}) {
         const requester = requesterOf(req);
-        const [chats, turns, today, live, nLive, waiting] = await Promise.all([
+        // The turns first, each one as it is now: its owner reading the chat again reads every turn's hand-off Actor
+        // stopped following (engine.js refreshHandoff), not only the turn the address names, so a later turn Codes
+        // finished meanwhile is drawn finished, and the sidebar, read after it, no longer says "Not finished".
+        const chain = row ? await chainOf(row) : [];
+        const turns = shared ? await sharedTurns(req, row, chain) : await Promise.all(chain.map((t) => refreshed(t, requester)));
+        const [chats, today, live, nLive, waiting] = await Promise.all([
             shared ? Promise.resolve([]) : chatsFor(requester),
-            row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
             shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => null),
