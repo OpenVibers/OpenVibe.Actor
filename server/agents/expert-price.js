@@ -6,19 +6,23 @@
  * through openvibe-sdk/exchange with Actor's own service token. Nothing here is per person: it is the price anyone pays
  * on Exchange's credits, and whether the free allowance can run it.
  *
- *   createExpertPrices({ config, getKey?, fetchImpl?, now?, ttlMs? }).perRun(doc, person?)
- *     → { usd, model, turns, free } | null   (null: off, no key, the catalog unread, or nothing it may use is priced)
+ *   createExpertPrices({ config, getKey?, fetchImpl?, now?, ttlMs? }).perRun(doc, { fresh?, person? })
+ *     → { usd, model, turns, free, own? } | null   (null: off, no key, the catalog unread, or nothing it may use is priced)
+ *
+ * `fresh` (the install screen and its yes): a catalog older than ten minutes is not answered while its new read runs;
+ * that read is waited for (at most its two-second timeout), so a yes is never held to a price already being replaced.
  *
  * The catalog is read at most every ten minutes, one read at a time; a failed read keeps the last good one for up to an
  * hour, after which there is no price until a read succeeds. The switch is ACTOR_EXPERT_PRICES (off by default): off, the
  * Expert page shows no price, and the gallery's cards (GET /api/v1/gallery, /experts) say price null or none.
  *
- * Signed in, perRun(doc, { subject, token }) also prices the version on the person's own choices: the models their own
- * keys reach and the models on their online computers, from OpenVibe.AI's GET /api/v1/choices read with their own session
- * token (so AI answers for that person only). When one of those is where the Dispatcher would run it (`own`), the page
- * says what it costs them there, beside Exchange's price. Its switch is ACTOR_EXPERT_OWN_PRICES (off by default). A
- * failed or late read is no own price: the page shows Exchange's price alone, never a lower one it could not check. The
- * gallery's cards are the same for everyone, so priceWire never passes a person.
+ * Signed in, perRun(doc, { person: { subject, token } }) also prices the version on the person's own choices: the models
+ * their own keys reach and the models on their online computers, from OpenVibe.AI's GET /api/v1/choices read with their
+ * own session token (so AI answers for that person only). When one of those is where the Dispatcher would run it (`own`),
+ * the page says what it costs them there, beside Exchange's price. Its switch is ACTOR_EXPERT_OWN_PRICES (off by default).
+ * A failed or late read is no own price: the page shows Exchange's price alone, never a lower one it could not check. The
+ * gallery's cards are the same for everyone, so priceWire never passes a person; nor does the install screen, whose yes is
+ * held to Exchange's price (`fresh`).
  */
 
 const bp = require('openvibe-sdk/agents/blueprint');
@@ -163,10 +167,11 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
         return choices.length ? choices : null;
     }
 
-    // A stale catalog answers at once while a fresh one is read behind it; only the very first read is waited for, and
-    // a failed read is not tried again for a minute, so Exchange being down slows no page after that first one.
+    // A stale catalog answers at once while a fresh one is read behind it; only the very first read is waited for (and,
+    // for a fresh price, the read replacing a stale one), and a failed read is not tried again for a minute, so Exchange
+    // being down slows no page after that first one.
     let first = null;
-    async function choices() {
+    async function choices(fresh = false) {
         const t = now();
         if (!(kept && t - kept.at < ttlMs) && !inFlight && t - triedAt >= RETRY_MS) {
             triedAt = t;
@@ -175,6 +180,7 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
             if (!first) first = inFlight;
         }
         if (!kept && inFlight && inFlight === first) await inFlight;
+        else if (fresh && inFlight && !(kept && now() - kept.at < ttlMs)) await inFlight;
         return kept && now() - kept.at < maxAgeMs ? kept.value : null;
     }
 
@@ -201,9 +207,9 @@ function createExpertPrices({ config, getKey = null, fetchImpl = globalThis.fetc
         return promise;
     }
 
-    async function perRun(doc, person = null) {
+    async function perRun(doc, { fresh = false, person = null } = {}) {
         if (!keyOf || !doc) return null;
-        const [list, answer] = await Promise.all([choices(), mine(person)]);
+        const [list, answer] = await Promise.all([choices(fresh), mine(person)]);
         if (!list) return null;
         const price = priceOf(doc, list);
         const own = answer ? ownOf(doc, list, ownChoicesOf(answer, list)) : null;

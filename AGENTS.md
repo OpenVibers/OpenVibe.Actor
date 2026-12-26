@@ -63,7 +63,10 @@ its router is on).
    answer that cannot be checked is never delivered.
 5. **Deliver or hand on** — [server/tasks/engine.js](server/tasks/engine.js): a pass returns the
    result, cost and explanation; an error or failed check hands to the next eligible agent (at most
-   two), appending each placement to the explanation.
+   two), appending each placement to the explanation. Each attempt that ends early says why
+   ([server/agents/attempt-end.js](server/agents/attempt-end.js): rate limit or outage, provider refusal,
+   no answer, failed check). Nothing of an attempt passes to the next agent: in the shipped app the
+   loop takes ordinary tasks, and a pinned, private or code task has one eligible agent.
 
 ## Repository map
 
@@ -124,7 +127,9 @@ size budgets (`test/home.test.js`, `test/asset-cache.test.js`); CSP is set in
 `127.0.0.1:4950`, env `/etc/openvibe/actor.env`, database `ov_actor` on the data role); nginx
 [deploy/nginx/openvibe.actor.conf](deploy/nginx/openvibe.actor.conf) installed with `ov-vhost-install`,
 with the task event stream unbuffered. Rollback is automatic when `/api/ready` fails. **A stop or a
-deploy marks running tasks `actor.task.interrupted`; they are never re-run behind the person's back.**
+deploy marks running tasks `actor.task.interrupted`; they are never re-run behind the person's back.** A task
+that had handed work to the person's machine keeps that Codes link instead (not finished, state not known): a restart
+never cancels the Codes task. A person's Stop reaches it (found from the run's events when its ledger lost the answer) and is said stopped only when Codes confirms; a Stop Codes answers as still queued is asked again, also by a repeat Stop from the task's owner, and a task at its time limit with such a link ends not finished with the link, not failed.
 
 ## Tests
 

@@ -9,13 +9,21 @@
  * A personal agent's run that would start coding work on its owner's machine asks first (the approval gate,
  * agents/levels.js and agents/actions.js): the registry calls requestApproval with this tool's act and category
  * before run(), so nothing reaches Codes until the person approves. Starting Codes is also one node on the
- * assignment tree.
+ * assignment tree; its node ends only when the Codes task is known to have ended, and the answer's data.handoff links
+ * the node to the Codes task (state 'unknown' when Codes never confirmed where it stands). A Codes task that ended
+ * without its work answers a step that is not ok, with its end in data.handoff (a task cancelled on the machine closes
+ * its node cancelled, never failed).
  */
 
 const { createCodes, repoIn } = require('../../agents/codes');
 const { personOf } = require('./_openvibe');
 
 const CACHE = new WeakMap();
+// Where the Codes task stands → the hand-off's node. Only an ended task ends the node: one still working stays running,
+// and one whose state is not known (Codes stopped answering, a start or a stop it never confirmed) stays open as
+// waiting, linked to the Codes task, instead of being called succeeded or failed.
+const NODE = { succeeded: 'succeeded', failed: 'failed', expired: 'failed', cancelled: 'cancelled', unknown: 'waiting', queued: 'running', placed: 'running', running: 'running' };
+const nodeState = (handoff, otherwise) => (handoff && NODE[handoff.state]) || otherwise;
 function codesFor(ctx) {
     if (!CACHE.has(ctx.config)) CACHE.set(ctx.config, createCodes({ config: ctx.config, fetchImpl: ctx.fetch || globalThis.fetch }));
     return CACHE.get(ctx.config);
@@ -42,13 +50,22 @@ module.exports = {
         // One hand-off to Codes on the tree: work, its result polled by the parent run.
         const node = typeof ctx.assign === 'function' ? await ctx.assign({ mode: 'work', reply: 'poll', agentId: ctx.agentId || null, state: 'running' }) : null;
         if (node && node.error) return { text: JSON.stringify({ error: `not started: ${node.error}` }), isError: true, data: node };
+        const close = (state) => (node && typeof ctx.closeAssignment === 'function' ? ctx.closeAssignment(node.id, state) : null);
+        const linked = (handoff) => (handoff ? { ...handoff, ...(node ? { assignment_id: node.id } : {}) } : null);
         try {
             const out = await codes.adapter({ task, requester: ctx.requester, signal: ctx.signal, emit: ctx.emit, taskId: ctx.taskId || null, ...(typeof input.agent === 'string' && input.agent ? { agent: input.agent } : {}) });
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
-            // data.handoff: where the Codes task stands when it did not end in time, so the run's task is not called done.
-            return { text: out.text, data: { sources: out.sources, model: out.model, ...(out.handoff ? { handoff: out.handoff } : {}) }, sources: (out.sources || []).map((url) => ({ url })) };
+            await close(nodeState(out.handoff, 'succeeded'));
+            const handoff = linked(out.handoff);
+            return { text: out.text, data: { sources: out.sources, model: out.model, ...(handoff ? { handoff } : {}) }, sources: (out.sources || []).map((url) => ({ url })) };
         } catch (err) {
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
+            await close(nodeState(err && err.handoff, 'failed'));
+            if (err && err.handoff) err.handoff = linked(err.handoff);
+            // Not known whether Codes took it, or a task Codes took and ended without its work (failed, expired, cancelled
+            // on the machine): the step answers the linked hand-off rather than a bare failure, so the run (and the engine
+            // after it) knows where the Codes task stands. A Stop still throws, with its link on the error.
+            if (err && err.handoff && !(ctx.signal && ctx.signal.aborted)) {
+                return { text: JSON.stringify({ error: String(err.message || '').slice(0, 300), handoff: err.handoff }), isError: true, data: { handoff: err.handoff }, sources: [{ url: err.handoff.url }] };
+            }
             throw err;
         }
     },

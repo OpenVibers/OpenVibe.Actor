@@ -143,7 +143,7 @@ async function understand({ task, mode = 'balanced', context = [], models, trace
             await trace.record({
                 kind: 'model', name: (r && r.model) || 'understand', tier: 'fast', family: (r && r.family) || null,
                 startedAt, ms: now() - startedAt, costUsd: r && r.cost_usd, tokensIn: r && r.usage && r.usage.input,
-                tokensOut: r && r.usage && r.usage.output, ok: true, step: 0,
+                tokensOut: r && r.usage && r.usage.output, ok: true, step: 0, answerRoom: r && r.answer_room,
             });
         }
         const m = String((r && r.text) || '').match(/\{[\s\S]*\}/);

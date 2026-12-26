@@ -28,7 +28,7 @@ const reply = ({ text = '', tools = [], cost = 0.0001 } = {}) => ({
 const isChild = (req) => String((req.messages[0] || {}).content || '').includes('You are a sub-agent');
 const toolNames = (req) => (req.tools || []).map((t) => t.function.name);
 
-function make({ parent, child, mode = 'best', config = {}, budget = 1, stats = null } = {}) {
+function make({ parent, child, mode = 'best', config = {}, budget = 1, stats = null, onRun = null } = {}) {
     const chats = [];
     const ran = [];
     let p = 0;
@@ -48,7 +48,7 @@ function make({ parent, child, mode = 'best', config = {}, budget = 1, stats = n
     };
     const registry = {
         definitions: () => ['lookup', 'fetch'].map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } } })),
-        run: async (name, input) => { ran.push({ name, input }); return { text: JSON.stringify({ name, input, value: 42 }), data: { name, input }, sources: [{ url: `https://example.org/${name}/${input.q || ''}`, title: name }] }; },
+        run: async (name, input, ctx) => { ran.push({ name, input }); if (onRun) await onRun(name, input, ctx); return { text: JSON.stringify({ name, input, value: 42 }), data: { name, input }, sources: [{ url: `https://example.org/${name}/${input.q || ''}`, title: name }] }; },
     };
     const cfg = configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ...config });
     const loop = createLoop({ config: cfg, models, registry, log: { warn() {}, log() {} }, stats });
@@ -200,6 +200,103 @@ const toolMessages = (chats) => {
         const text = reportText({ steps, evidence: ['E1'], answer: 'Done.' });
         assert.strictEqual(text, 'Sub-agent: 4 steps, 1 finding. Done.');
         assert.ok(!JSON.stringify(steps).includes('SECRET') && !text.includes('SECRET'), 'only the call is described, never what came back');
+    });
+
+    const NODE = 'asg_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const issued = (over = {}) => ({ id: NODE, grant_tools: ['lookup'], grant_files: null, grant_budget_usd: 0.25, effective_level: 'ask', ...over });
+
+    await ok('the sub-agent\'s node on the assignment tree records the tools and budget slice it holds, and a refusal stops it', async () => {
+        const asked = [];
+        const closed = [];
+        const m = make({
+            config: { ACTOR_LOOP_SUB_AGENT_SHARE: '0.25' },
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of A', tools: ['lookup'] })] } : { text: 'Done.' }),
+            child: () => ({ text: 'A is 42.' }),
+        });
+        m.args.assign = async (spec) => { asked.push(spec); return issued({ grant_budget_usd: spec.grant.budget_usd }); };
+        m.args.closeAssignment = async (id, state) => { closed.push([id, state]); };
+        await m.loop.run(m.args);
+        assert.strictEqual(asked.length, 1);
+        assert.deepStrictEqual(asked[0].grant.tools, ['lookup'], 'exactly the narrowed tools');
+        assert.ok(asked[0].grant.budget_usd > 0 && asked[0].grant.budget_usd <= 0.25, `a quarter of what was left at most (${asked[0].grant.budget_usd})`);
+        assert.deepStrictEqual(closed, [[NODE, 'succeeded']]);
+
+        const refused = make({
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of B' })] } : { text: 'Done.' }),
+            child: () => ({ text: 'B is 42.' }),
+        });
+        refused.args.assign = async () => ({ error: 'the child asked for more than its parent holds: tool fetch', status: 403, code: 'actor.assignment.wider' });
+        await refused.loop.run(refused.args);
+        assert.strictEqual(refused.chats.filter(isChild).length, 0, 'the child never ran');
+        assert.ok(toolMessages(refused.chats).some((x) => /not started: the child asked for more/.test(x.error || '')), 'the parent is told why');
+    });
+
+    await ok('bound authority: the child runs on the tools, budget and level its node issued, and starts nothing on authority the tree did not issue', async () => {
+        // An ordinary narrower node: asked for lookup and fetch, issued lookup, $0.1 and level ask under a full run.
+        const levelsSeen = [];
+        const approvalsAsked = [];
+        const closed = [];
+        const m = make({
+            config: { ACTOR_LOOP_SUB_AGENT_SHARE: '0.5', ACTOR_LOOP_SUB_AGENT_CALLS: '50' },
+            parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Dig', tools: ['lookup', 'fetch'] })] } : { text: 'Done.' }),
+            child: (goal, n) => ({ tools: [call('fetch', { q: `f${n}` }), call('lookup', { q: `l${n}` })], cost: 0.1 }),
+            onRun: async (name, input, ctx) => { levelsSeen.push(ctx.level); if (ctx.requestApproval) await ctx.requestApproval({ kind: 'actor.action', summary: 'x' }); },
+        });
+        m.args.level = 'full';
+        m.args.requestApproval = async (step) => { approvalsAsked.push(step.level); return null; };
+        m.args.assign = async (spec) => { assert.deepStrictEqual(spec.grant.tools, ['lookup', 'fetch']); return issued({ grant_budget_usd: 0.1 }); };
+        m.args.closeAssignment = async (id, state, extra) => { closed.push([id, state, extra && extra.spentUsd]); };
+        await m.loop.run(m.args);
+        const childReq = m.chats.find(isChild);
+        assert.deepStrictEqual(toolNames(childReq), ['lookup'], 'only the issued tool is offered, not the asked fetch');
+        assert.ok(!m.ran.some((r) => r.name === 'fetch'), 'fetch never ran inside the child');
+        assert.strictEqual(m.chats.filter(isChild).length, 1, 'the issued $0.1 stops it after one $0.1 call (the asked half of $1 would allow five)');
+        assert.ok(levelsSeen.length > 0, 'its one step ran its tool');
+        assert.deepStrictEqual([...new Set(levelsSeen)], ['ask'], 'its tools see the node\'s level, not the run\'s full');
+        assert.deepStrictEqual([...new Set(approvalsAsked)], ['ask'], 'its approvals are asked at the node\'s level');
+        assert.strictEqual(closed.length, 1);
+        assert.deepStrictEqual(closed[0].slice(0, 2), [NODE, 'succeeded']);
+        assert.ok(Math.abs(closed[0][2] - 0.1) < 1e-9, `the node is closed with what the child spent (${closed[0][2]})`);
+
+        // Unavailable or malformed authority: nothing starts, an opened node is ended, the parent is told.
+        for (const [what, answer, closes] of [
+            ['no node', async () => null, false],
+            ['nothing at all', async () => undefined, false],
+            ['a node without an id', async () => ({ grant_tools: ['lookup'], grant_budget_usd: 0.1, effective_level: 'ask' }), false],
+            ['a node with no tools', async () => issued({ grant_tools: null }), true],
+            ['a node with an open budget', async () => issued({ grant_budget_usd: null }), true],
+            ['a node with a level nobody knows', async () => issued({ effective_level: 'root' }), true],
+            ['a tree that throws', async () => { throw new Error('db down'); }, false],
+        ]) {
+            const shut = [];
+            const f = make({
+                parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of C' })] } : { text: 'Done.' }),
+                child: () => ({ text: 'C is 42.' }),
+            });
+            f.args.assign = answer;
+            f.args.closeAssignment = async (id, state) => { shut.push([id, state]); };
+            await f.loop.run(f.args);
+            assert.strictEqual(f.chats.filter(isChild).length, 0, `${what}: the child never ran`);
+            assert.ok(toolMessages(f.chats).some((x) => /^not started: /.test(x.error || '')), `${what}: the parent is told it did not start`);
+            assert.deepStrictEqual(shut, closes ? [[NODE, 'failed']] : [], `${what}: an opened node ends once`);
+        }
+    });
+
+    await ok('a Stop while the node opens or while the child returns ends the node once, as cancelled', async () => {
+        for (const when of ['open', 'return']) {
+            const ac = new AbortController();
+            const shut = [];
+            const m = make({
+                parent: (n) => (n === 0 ? { tools: [call('delegate', { goal: 'Price of D' })] } : { text: 'Done.' }),
+                child: () => { if (when === 'return') ac.abort('cancelled'); return { text: 'D is 42.' }; },
+            });
+            m.args.signal = ac.signal;
+            m.args.assign = async () => { if (when === 'open') ac.abort('cancelled'); return issued(); };
+            m.args.closeAssignment = async (id, state) => { shut.push([id, state]); };
+            await assert.rejects(() => m.loop.run(m.args), (err) => err && err.code === 'actor.task.cancelled', `${when}: the run stops`);
+            assert.deepStrictEqual(shut, [[NODE, 'cancelled']], `${when}: one end, cancelled`);
+            if (when === 'open') assert.strictEqual(m.chats.filter(isChild).length, 0, 'a child stopped while opening never runs');
+        }
     });
 
     await ok(`at most ${MAX_SUB_AGENTS} sub-agents at once`, async () => {

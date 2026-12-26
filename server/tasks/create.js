@@ -18,6 +18,7 @@ const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
 const triggerStore = require('../triggers/store');
 const runTokens = require('../triggers/tokens');
+const { autoModel } = require('../runtime/allowance');
 
 /**
  * The sharing system (design 2026-11-06), injected once by server/app.js. A run is its owner's until the Share sheet
@@ -98,17 +99,32 @@ async function replayTask(s, requester, key, hash) {
     return { status: 200, task: prior };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null }) {
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, namedEngine = undefined }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
-    const engineParsed = require('../engines').parseEngine(bodyEngine);
+    const { parseEngine, MODEL_KINDS } = require('../engines');
+    const engineParsed = parseEngine(bodyEngine);
     if (engineParsed.error) return { status: 422, code: 'actor.task.invalid', detail: engineParsed.error };
-    const chosenEngine = engineParsed.engine;
+    let chosenEngine = engineParsed.engine;
+    // The idempotency hash reads the engine as the request named it (a caller that rewrote it first passes the original
+    // as namedEngine), not as aligned below: a start sent to the release before that alignment and retried after it is
+    // the same request, and gets the same run back rather than a 409 (PR #891).
+    const namedParsed = namedEngine === undefined ? engineParsed : parseEngine(namedEngine);
     const v = contracts.validate('actor.task-create-request@1', contractBody);
     if (!v.valid) return { status: 422, code: 'actor.task.invalid', detail: (v.errors || []).map((e) => `${e.path || e.instancePath || ''} ${e.message}`.trim()).join('; ').slice(0, 500) || 'invalid request' };
     const turn = turnFields(turnTools, turnConversation, turnModel, turnTier);
     if (turn.error) return turn.error;
+    // One model per run (PR #891 review, "launcher A / device B: one consistent choice"): the turn's model is the
+    // choice (a launcher's or the chip's), so an engine that takes a model runs it, whatever model the engine came with,
+    // and the run never runs one model while it names another. Auto as the turn's model leaves it to the engine's. (Actor's
+    // agent with no model of its own already runs the turn's: tasks.model, below.)
+    if (chosenEngine && MODEL_KINDS.includes(chosenEngine.kind) && (chosenEngine.model || chosenEngine.kind !== 'agent')
+        && turn.model && !autoModel(turn.model) && turn.model !== chosenEngine.model) {
+        const aligned = parseEngine({ ...chosenEngine, model: turn.model });
+        if (aligned.error) return { status: 422, code: 'actor.task.invalid', detail: aligned.error };
+        chosenEngine = aligned.engine;
+    }
     const storedModel = (chosenEngine && chosenEngine.kind === 'agent' && chosenEngine.model) || turn.model;
     const modelFields = storedModel && storedModel === turn.model
         ? modelMeta(turn.model, modelSource, modelName) : { model_source: null, model_name: null };
@@ -178,7 +194,11 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     }
     const ownSecret = webhooks.some((h) => !h.secret_ref);
 
-    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(modelFields.model_source ? { model_source: modelFields.model_source } : {}), ...(modelFields.model_name ? { model_name: modelFields.model_name } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(chosenEngine ? { engine: chosenEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
+    const idemEngine = namedParsed.error ? chosenEngine : namedParsed.engine;
+    // The source and name in the hash are read off that engine too, as a release before the alignment stored them.
+    const idemStored = (idemEngine && idemEngine.kind === 'agent' && idemEngine.model) || turn.model;
+    const idemMeta = idemStored && idemStored === turn.model ? modelMeta(turn.model, modelSource, modelName) : { model_source: null, model_name: null };
+    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(idemMeta.model_source ? { model_source: idemMeta.model_source } : {}), ...(idemMeta.model_name ? { model_name: idemMeta.model_name } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(idemEngine ? { engine: idemEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
     if (body.idempotency_key && !watchDelivery) {
         const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
         if (prior) return prior;

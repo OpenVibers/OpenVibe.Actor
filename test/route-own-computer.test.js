@@ -35,6 +35,7 @@ const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9A
                 codes: async (args) => {
                     state.codesAsked.push(args.task);
                     if (state.codes === 'fail') throw new Error('No machine of yours took the task in time.');
+                    if (state.codes === 'cancelled') throw Object.assign(new Error('The task was cancelled. https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9'), { code: 'actor.agent.failed', handoff: { state: 'cancelled', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url: 'https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9' } });
                     return { text: 'Three GPU rentals: A, B, C.', sources: [], model: 'claude-code' };
                 },
             },
@@ -65,6 +66,14 @@ const SPENT = 'OpenVibe.Exchange HTTP 402: The free AI allowance for usr_01KKT9A
             row = await t.waitFor(await create('Plan my week again'));
             assert.strictEqual(row.state, 'failed');
             assert.match(row.error_detail, /free AI allowance/, 'the first failure stands');
+        });
+
+        await check('a task the computer took and then cancelled there ends cancelled with its link, not failed', async () => {
+            state.machines = [{ id: 'dev_1', name: 'Studio PC', online: true }]; state.codes = 'cancelled'; state.codesAsked = [];
+            const row = await t.waitFor(await create('Plan my month'));
+            assert.strictEqual(row.state, 'cancelled', row.error_detail || row.error_code);
+            assert.deepStrictEqual(resultOf(row).handoff, { to: 'codes', state: 'cancelled', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url: 'https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9', stop: true });
+            assert.deepStrictEqual(state.codesAsked, ['Plan my month'], 'asked once, never again');
         });
 
         await check('Chat mode (one model) finds a way too: the free AI spent, a computer online takes it', async () => {

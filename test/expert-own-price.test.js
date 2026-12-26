@@ -87,11 +87,11 @@ const bo = { subject: 'usr_01HZY0000000000000000000BB', token: 'bo-token' };
         assert.strictEqual(configLib.load({ NODE_ENV: 'test', ACTOR_EXPERT_OWN_PRICES: '1' }).ai.expertOwnPrices, true);
         const x = upstreams({ 'ada-token': answerOf({ keys: [keyRow('acme/cheap')] }) });
         const off = createExpertPrices({ config: cfg({ expertOwnPrices: false }), getKey: async () => 'svc', fetchImpl: x.fetchImpl });
-        assert.deepStrictEqual(await off.perRun(stock, ada), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
+        assert.deepStrictEqual(await off.perRun(stock, { person: ada }), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
         const on = createExpertPrices({ config: cfg(), getKey: async () => 'svc', fetchImpl: x.fetchImpl });
-        assert.strictEqual((await on.perRun(stock, null)).own, undefined);
-        assert.strictEqual((await on.perRun(stock, { subject: 'service:actor', token: 'ada-token' })).own, undefined, 'not a person');
-        assert.strictEqual((await on.perRun(stock, { subject: ada.subject, token: null })).own, undefined, 'no token');
+        assert.strictEqual((await on.perRun(stock, { person: null })).own, undefined);
+        assert.strictEqual((await on.perRun(stock, { person: { subject: 'service:actor', token: 'ada-token' } })).own, undefined, 'not a person');
+        assert.strictEqual((await on.perRun(stock, { person: { subject: ada.subject, token: null } })).own, undefined, 'no token');
         assert.strictEqual(x.ai().length, 0);
     });
 
@@ -99,17 +99,17 @@ const bo = { subject: 'usr_01HZY0000000000000000000BB', token: 'bo-token' };
         const x = upstreams({ 'ada-token': answerOf({ keys: [keyRow('acme/cheap')] }), 'bo-token': answerOf() });
         let at = 0;
         const prices = createExpertPrices({ config: cfg(), getKey: async () => 'svc', fetchImpl: x.fetchImpl, now: () => at });
-        const [a, b] = await Promise.all([prices.perRun(stock, ada), prices.perRun(stock, ada)]);
+        const [a, b] = await Promise.all([prices.perRun(stock, { person: ada }), prices.perRun(stock, { person: ada })]);
         assert.deepStrictEqual([a.own, b.own], [{ rung: 'key', model: 'Cheap One' }, { rung: 'key', model: 'Cheap One' }]);
         assert.strictEqual(a.usd, 0.0144, 'Exchange\'s price stays beside it');
         assert.deepStrictEqual(x.ai(), [{ url: `${AI}/api/v1/choices?task=chat.reply`, auth: 'Bearer ada-token' }], 'one read, as Ada, at AI only');
-        assert.strictEqual((await prices.perRun(stock, bo)).own, undefined, 'Bo has no key: Exchange\'s price alone');
+        assert.strictEqual((await prices.perRun(stock, { person: bo })).own, undefined, 'Bo has no key: Exchange\'s price alone');
         assert.deepStrictEqual(x.ai().map((q) => q.auth), ['Bearer ada-token', 'Bearer bo-token']);
         at = OWN_TTL_MS - 1;
-        await prices.perRun(stock, ada);
+        await prices.perRun(stock, { person: ada });
         assert.strictEqual(x.ai().length, 2, 'kept within 30 s');
         at = OWN_TTL_MS + 1;
-        await prices.perRun(stock, ada);
+        await prices.perRun(stock, { person: ada });
         assert.strictEqual(x.ai().length, 3, 'read again after 30 s, so a removed key stops counting');
     });
 
@@ -118,19 +118,28 @@ const bo = { subject: 'usr_01HZY0000000000000000000BB', token: 'bo-token' };
         x.mode('fail');
         let at = 0;
         const prices = createExpertPrices({ config: cfg(), getKey: async () => 'svc', fetchImpl: x.fetchImpl, now: () => at });
-        assert.deepStrictEqual(await prices.perRun(stock, ada), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
+        assert.deepStrictEqual(await prices.perRun(stock, { person: ada }), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
         x.mode('ok');
-        assert.strictEqual((await prices.perRun(stock, ada)).own, undefined, 'a failure is kept as none for 30 s, never retried at every page');
+        assert.strictEqual((await prices.perRun(stock, { person: ada })).own, undefined, 'a failure is kept as none for 30 s, never retried at every page');
         assert.strictEqual(x.ai().length, 1);
         at = OWN_TTL_MS + 1;
-        assert.deepStrictEqual((await prices.perRun(stock, ada)).own, { rung: 'key', model: 'Cheap One' }, 'AI back: their price is back');
+        assert.deepStrictEqual((await prices.perRun(stock, { person: ada })).own, { rung: 'key', model: 'Cheap One' }, 'AI back: their price is back');
         const h = upstreams({});
         h.mode('hang');
         const slow = createExpertPrices({ config: cfg(), getKey: async () => 'svc', fetchImpl: h.fetchImpl });
         const t0 = Date.now();
-        const p = await slow.perRun(stock, ada);
+        const p = await slow.perRun(stock, { person: ada });
         assert.ok(Date.now() - t0 < 3000, `waited ${Date.now() - t0} ms`);
         assert.deepStrictEqual(p, { usd: 0.0144, model: 'Cheap One', turns: 4, free: false });
+    });
+
+    await check('main\'s options (#970) carry the person: perRun(doc, { fresh, person }) prices their own choice too', async () => {
+        const x = upstreams({ 'ada-token': answerOf({ keys: [keyRow('acme/cheap')] }) });
+        const prices = createExpertPrices({ config: cfg(), getKey: async () => 'svc', fetchImpl: x.fetchImpl });
+        assert.deepStrictEqual(await prices.perRun(stock, { person: ada }), { usd: 0.0144, model: 'Cheap One', turns: 4, free: false, own: { rung: 'key', model: 'Cheap One' } });
+        assert.deepStrictEqual((await prices.perRun(stock, { fresh: true, person: ada })).own, { rung: 'key', model: 'Cheap One' });
+        assert.strictEqual((await prices.perRun(stock, { fresh: true })).own, undefined, 'the install screen\'s read names no one');
+        assert.strictEqual(x.ai().length, 1, 'one read for Ada, none for a read that names no one');
     });
 
     const t = await boot();
@@ -177,6 +186,21 @@ const bo = { subject: 'usr_01HZY0000000000000000000BB', token: 'bo-token' };
             const r = await get('/experts/bp_purchase_researcher', other);
             assert.strictEqual(r.status, 200);
             assert.match(r.text, /<b>On your computer &lt;b&gt;Bo(&#39;|&#x27;)s&lt;\/b&gt; rig, version \d+ runs free<\/b><small>4 model calls on llama3\.1:8b\. On OpenVibe\.Exchange credits it is about \$0\.\d+ a run\.<\/small>/);
+        });
+
+        await check('signed in with a key, the install screen shows and holds the yes to Exchange\'s price, not their own (main #970)', async () => {
+            const SAME = { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1' };
+            const cookie = tokens[person.username] = tokens[person.username] || t.signIn(person);
+            const screen = await t.get(`/experts/${ID}/install?version=1`, { cookie });
+            assert.strictEqual(screen.status, 200, screen.text.slice(0, 300));
+            assert.match(screen.text, /<b>Version 1 costs about \$0\.015 a run<\/b><small>4 model calls on Cheap One, at OpenVibe\.Exchange prices\.<\/small>/);
+            assert.ok(!screen.text.includes('your own key'), 'a run reaches their key only when their settings send it there');
+            assert.strictEqual((/name="price" value="([^"]*)"/.exec(screen.text) || [])[1], '0.015');
+            const yes = await t.get(`/experts/${ID}/install`, { cookie, method: 'POST', headers: SAME, form: { version: '1', input_channel: 'c', agreed: 'all', price: '0.015' } });
+            assert.strictEqual(yes.status, 303, yes.text.slice(0, 400));
+            const rows = (await t.ctx.s.db.query('SELECT version FROM agent_installs WHERE owner = $1', [`user:${person.subject}`])).rows;
+            assert.deepStrictEqual(rows.map((r) => Number(r.version)), [1]);
+            assert.deepStrictEqual(x.ai().map((q) => q.auth), ['ada', 'bo', 'bo'], 'the install screen and its yes never ask AI');
         });
 
         await check('a retired version has no price on their own key either: it takes no new run (main #982)', async () => {

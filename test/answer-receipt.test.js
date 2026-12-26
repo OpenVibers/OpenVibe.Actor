@@ -21,6 +21,10 @@ const { receiptStep } = require('../server/http/runs-api');
         assert.deepStrictEqual(r, {
             cost: { usd: 0.0042, tokens: 6120, seconds: 21.4, by: { allowance: { tokens: 4100, usd: 0, seconds: 9.8 }, key: { tokens: 2020, usd: 0.0042, seconds: 11.6 } } },
             model: { id: 'claude-sonnet-5-5', provider: 'anthropic' },
+            models: [
+                { id: 'deepseek-chat', provider: 'deepseek', rungs: ['allowance'], calls: 1, tokens: 4100, usd: 0, seconds: 9.8 },
+                { id: 'claude-sonnet-5-5', provider: 'anthropic', rungs: ['key'], calls: 1, tokens: 2020, usd: 0.0042, seconds: 11.6 },
+            ],
         });
         assert.deepStrictEqual(receiptOf([{ rung: 'machine', provider: 'machine', model: '', tokens: 0, usd: 0, ms: 4000 }]).cost.by, { machine: { tokens: 0, usd: 0, seconds: 4 } });
     });

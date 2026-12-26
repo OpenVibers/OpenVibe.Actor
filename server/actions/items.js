@@ -3,12 +3,18 @@
 /**
  * Actor's Action Center items (plan 2026-10-28 §3.10, common.action-item@1): the person's tasks, the approvals
  * waiting on them, and their personal agents' next scheduled runs. The mapping from Actor's own states to the five
- * Action Center buckets lives in bucketFor(), so the table can be tested on its own.
+ * Action Center buckets lives in bucketFor(), so the table can be tested on its own; byStage() is the list's order.
  */
 
 const PUBLIC_ORIGIN = 'https://openvibe.actor';
 const kinds = require('../agents/kinds');
+// The shared code map (Contracts' ai.run-error@1): the words, next step and action every product shows for a code.
+const RUN_ERRORS = require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes;
+const { recoveryUnsure } = require('../runtime/checkpoint-state');
 const OPEN = ['queued', 'running', 'verifying'];
+// A task that can still wait on its person: the open states and needs_you (tasks/store.js failInterrupted's list).
+const LIVE = [...OPEN, 'needs_you'];
+const UNSURE_NEXT = 'Open the task and check what its last action did before you try again.';
 
 // Actor's own word → the Action Center bucket. A task whose newest event is a "Needs you:" line is waiting, though
 // its state is still running; the route passes needsYou for that.
@@ -23,6 +29,7 @@ const STATE_BUCKET = Object.freeze({
     approved: 'done',
     done: 'done',
     failed: 'failed',
+    interrupted: 'failed',
     declined: 'failed',
     cancelled: 'failed',
     expired: 'failed',
@@ -31,6 +38,33 @@ const STATE_BUCKET = Object.freeze({
 function bucketFor(state, { needsYou = false } = {}) {
     if (needsYou && OPEN.includes(state)) return 'waiting';
     return STATE_BUCKET[state] || 'failed';
+}
+
+// The order a person reads the list in (plan 61): what waits on them first, then what is running, then what failed or
+// was interrupted (a stop or a deploy records a task as failed), then what is coming up, then what is done.
+const STAGE_ORDER = Object.freeze(['waiting', 'running', 'failed', 'scheduled', 'done']);
+
+function stageRank(bucket) {
+    const i = STAGE_ORDER.indexOf(bucket);
+    return i < 0 ? STAGE_ORDER.length : i;
+}
+
+function ms(value) {
+    const n = value instanceof Date ? value.getTime() : Date.parse(String(value || ''));
+    return Number.isFinite(n) ? n : 0;
+}
+
+/** Sort items by stage; inside a stage the newest first, and an upcoming run the soonest first. */
+function byStage(a, b) {
+    const rank = stageRank(a.bucket) - stageRank(b.bucket);
+    if (rank) return rank;
+    if (a.bucket === 'scheduled') {
+        const next = ms(a.next_run_at) - ms(b.next_run_at);
+        if (next) return next;
+    }
+    const newer = ms(b.updated_at) - ms(a.updated_at);
+    if (newer) return newer;
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
 /** What the person may do from the list (common.action-item@1.actions). */
@@ -91,17 +125,36 @@ function waitLineOf(wait, now = () => Date.now()) {
     return `${line} · ${mins} min`;
 }
 
+function runErrorFor(code) {
+    const known = RUN_ERRORS[code] || RUN_ERRORS.unknown;
+    return { code: RUN_ERRORS[code] ? code : 'unknown', words: known.words, next: known.next, action: known.action };
+}
+
 function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () => Date.now() } = {}) {
-    const needs = needsYou(lastEvent);
-    const state = needs ? 'needs_you' : row.state;
+    // A "Needs you:" line or an open wait counts only while the task can still go on. A finished task keeps its own
+    // ending: a restart that failed a task waiting on its person (store.failInterrupted takes needs_you too) leaves
+    // that last event and may leave the wait row open, and neither may hide why the task stopped.
+    const live = LIVE.includes(row.state);
+    const needs = live ? needsYou(lastEvent) : null;
+    const interrupted = row.state === 'failed' && row.error_code === 'actor.task.interrupted';
+    const state = needs ? 'needs_you' : (interrupted ? 'interrupted' : row.state);
     const bucket = bucketFor(row.state, { needsYou: Boolean(needs) });
     const updated = row.finished_at || (lastEvent && lastEvent.at) || row.created_at;
-    const last = lastEvent && (lastEvent.text || (lastEvent.tool ? `Using ${lastEvent.tool}` : ''));
-    const waiting = waitLineOf(wait, now);
-    // The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; the
-    // words below are what Actor answers with until the Contracts release that carries the manifest is pinned here.
-    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: 'Open the task to review it, then retry.', action: 'open' } : null;
-    const summary = waiting || (needs ? needs.what : (failure ? failure.words : (answerOf(row.result) || last)));
+    const stale = !live && Boolean(needsYou(lastEvent));
+    const last = lastEvent && !stale && (lastEvent.text || (lastEvent.tool ? `Using ${lastEvent.tool}` : ''));
+    const waiting = live ? waitLineOf(wait, now) : null;
+    // A task a restart or a deploy stopped is its own state, not a failure like any other: the person sees that
+    // Actor stopped (not the task), and why it was not continued. Its error_detail is always a sentence Actor wrote
+    // itself (tasks/store.js failInterrupted, tasks/engine.js, runtime/checkpoint-state.js recoveryDetail), never a
+    // provider's text, so it is safe to show; any other failure keeps its raw detail out of the list.
+    // A stop after an action that may or may not have happened (plan AW-06) is never retried from here: the task's own
+    // page asks the person to say they checked it first, and the Action Center's Retry would skip that. So its next
+    // step and action replace the code map's one-tap retry.
+    const unsure = row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail });
+    const mapped = row.state === 'failed' ? runErrorFor(interrupted ? 'run.interrupted' : 'task.failed') : null;
+    const failure = mapped && unsure ? { ...mapped, next: UNSURE_NEXT, action: 'open' } : mapped;
+    const reason = interrupted ? plain(row.error_detail, 400) : '';
+    const summary = waiting || (needs ? needs.what : (failure ? (reason || failure.words) : (answerOf(row.result) || last)));
     const duration = row.started_at && row.finished_at ? Math.max(0, Date.parse(row.finished_at) - Date.parse(row.started_at)) : null;
     return {
         service: 'actor',
@@ -124,11 +177,23 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
         created_at: row.created_at,
         updated_at: updated,
         href: `${PUBLIC_ORIGIN}/tasks/${row.id}`,
-        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: row.state === 'failed' || row.state === 'cancelled' }),
+        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: (row.state === 'failed' && !unsure) || row.state === 'cancelled' }),
     };
 }
 
-function approvalItem(row, { agentName = null, thread = null } = {}) {
+/**
+ * The approval a finished task stopped at, if it did (tasks/engine.js: a coding task that must be approved first ends
+ * 'succeeded' with result.approval and nothing run). That row says succeeded, but the work has not started: the
+ * person's yes is what it waits for. An answer that only mentions an approval does not count.
+ */
+function stoppedAtApproval(row) {
+    if (!row || row.state !== 'succeeded') return null;
+    const r = parse(row.result);
+    const id = r && r.approval && typeof r.approval.id === 'string' ? r.approval.id : null;
+    return id && r.checked && r.checked.by === 'none' ? id : null;
+}
+
+function approvalItem(row, { agentName = null, thread = null, held = null } = {}) {
     const bucket = bucketFor(row.state);
     const payload = parse(row.payload) || {};
     // A payment (plan HO7): once approved, the item says what was paid and who received it, not what it would do.
@@ -153,8 +218,11 @@ function approvalItem(row, { agentName = null, thread = null } = {}) {
         bucket,
         state: row.state,
         agent: agentName ? plain(agentName, 80) : null,
-        cost_usd: null,
-        steps: null,
+        // The task that stopped here (held): one item for one decision, carrying what that task already spent and did,
+        // and the step its worker stopped at, so the queue counts it once and never as done.
+        cost_usd: held && held.row.cost_usd != null ? Number(held.row.cost_usd) : null,
+        steps: held && held.steps != null ? Number(held.steps) : null,
+        ...(held ? { step: plain(`Stopped at: ${row.summary || kinds.label(row.kind)}. Nothing has run yet.`, 240) } : {}),
         error: row.state === 'expired' ? 'This approval expired before it was decided.' : null,
         created_at: row.created_at,
         updated_at: row.decided_at || row.created_at,
@@ -194,4 +262,4 @@ function scheduledItem(agent) {
     };
 }
 
-module.exports = { PUBLIC_ORIGIN, OPEN, bucketFor, actionsFor, plain, needsYou, waitLineOf, taskItem, approvalItem, deviceNotice, scheduledItem };
+module.exports = { PUBLIC_ORIGIN, OPEN, STAGE_ORDER, bucketFor, byStage, actionsFor, plain, needsYou, waitLineOf, taskItem, stoppedAtApproval, approvalItem, deviceNotice, scheduledItem };

@@ -16,11 +16,15 @@
  * password, a deletion, a new recipient) is never covered by such a permission: it asks every time.
  *
  *   request(s, { owner, agentId, taskId, kind, summary, payload, target, categories }) → the row (pending)
+ *   pendingSame(s, { owner, agentId, taskId, kind, summary, payload, target }) → that task's same pending row, or null
  *   list(s, owner) / get(s, owner, id)                             → rows, pending past their expiry marked expired
  *   decide(ctx, owner, id, 'approve' | 'approve_always' | 'decline') → { row, task? } | { error, status }
+ *   answer(ctx, owner, id, value) / revokeAnswer(ctx, owner, id) → a one-time photo or location, and taking it back
+ *   screenWake(s, taskId, payload)                               → a queued wake, minus an answer taken back since
  *   KINDS, EXPIRES_DAYS
  */
 const { createTask } = require('../tasks/create');
+const feedReview = require('../fabric/feed-review');
 const levels = require('./levels');
 const kinds = require('./kinds');
 const allows = require('./allows');
@@ -48,6 +52,20 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
         JSON.stringify(categoryList(categories)), now, expires, fabricReplyKey]);
     return row || s.db.one('SELECT * FROM actor_approvals WHERE owner = $1 AND agent_id = $2 AND fabric_reply_key = $3',
         [owner, agentId, fabricReplyKey]);
+}
+
+/**
+ * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
+ * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
+ * Only an exact match is the same request (owner, agent, task, kind, target, words and input); anything else asks anew.
+ */
+async function pendingSame(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null }) {
+    if (!taskId || payload === undefined) return null;
+    await expire(s, owner);
+    return await s.db.maybe(`SELECT * FROM actor_approvals WHERE owner = $1 AND task_id = $2 AND kind = $3 AND state = 'pending'
+        AND agent_id IS NOT DISTINCT FROM $4 AND target IS NOT DISTINCT FROM $5 AND summary = $6 AND payload = $7::jsonb
+        ORDER BY created_at, id LIMIT 1`,
+    [owner, taskId, kind, agentId, allows.exact(target), String(summary).slice(0, 500), JSON.stringify(payload)]);
 }
 
 /** Pending requests past their expiry become expired as they are read. */
@@ -179,8 +197,35 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full' }, ownMachine: true });
+    // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
+    // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
+    // the person's machine, and the task the approval links is the only one that runs.
+    // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
+    // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
+    // request, so the owner keeps seeing its progress there.
+    const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
+    const fromFeed = !!origin && origin.via === feedReview.VIA;
+    // With hand-off notes on (plan 249), the task is also linked to this request in its own insert, before the engine can
+    // start it: the engine reads the asking task's approvals still waiting through that link and tells Codes about them.
+    // A yes that finds the task by its key inserts nothing and links nothing again; one whose request was answered
+    // another way meanwhile (declined, or linked to another task) starts nothing.
+    const TAKEN = 'actor.approval.taken';
+    const linkFirst = config.handoffNotes === true && row.task_id
+        ? async (task) => {
+            const claimed = await s.db.maybe("UPDATE actor_approvals SET result_task_id = $2 WHERE id = $1 AND owner = $3 AND state = 'pending' AND result_task_id IS NULL RETURNING id", [id, task.id, owner]);
+            if (!claimed) throw Object.assign(new Error('This request was already answered.'), { code: TAKEN });
+        }
+        : null;
+    let out;
+    try {
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), ...(linkFirst ? { afterInsert: linkFirst } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
+    } catch (err) {
+        if (!err || err.code !== TAKEN) throw err;
+        const now = await get(s, owner, id);
+        return idempotent && now ? { row: now } : { error: 'This request was already answered.', status: 409 };
+    }
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
     if (always && !allow.row) return { error: allow.error || 'This step could not be allowed.', status: 422 };
     const done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 RETURNING *",
@@ -266,6 +311,88 @@ async function answer(ctx, owner, id, value) {
     return { row: done };
 }
 
+const DEVICE_KINDS = ['device.camera', 'device.location'];
+const sharedThing = (kind) => (kind === 'device.camera' ? 'photo' : 'location');
+
+/** Tell a run that works now that an answer was taken back. true only when the run heard it (then it is marked). */
+async function tellRevoked(ctx, row) {
+    const { s } = ctx;
+    if (!row.task_id || !ctx.engine || typeof ctx.engine.steer !== 'function') return false;
+    const out = await ctx.engine.steer(row.task_id, `I took back the ${sharedThing(row.kind)} I shared. Do not use it again and do not keep it in anything you save or send.`).catch(() => null);
+    if (!(out && out.ok)) return false;
+    await s.db.query('UPDATE actor_approvals SET answer_revoke_told_at = $3 WHERE id = $1 AND owner = $2 AND answer_revoke_told_at IS NULL',
+        [row.id, row.owner, s.iso()]);
+    return true;
+}
+
+/**
+ * Take back a one-time photo or location (plan item 166). The photo is deleted from Media and unlinked; the location
+ * is erased from the request. A run that works now is told at once; one that does not (queued, parked, between
+ * turns) is told when it next starts, before a queued answer could reach it (screenWake). If Media cannot delete the
+ * photo, nothing changes and the person may try again: the page never says "removed" while the photo is still there.
+ * A repeat call changes nothing more, but tries again to tell a run that has not heard it yet.
+ */
+async function revokeAnswer(ctx, owner, id) {
+    const { s } = ctx;
+    const row = await get(s, owner, id);
+    if (!row) return { error: 'No such request of yours.', status: 404 };
+    if (!DEVICE_KINDS.includes(row.kind)) return { error: 'Only a shared photo or location can be taken back.', status: 422 };
+    if (row.answer_revoked_at) {
+        const told = Boolean(row.answer_revoke_told_at) || await tellRevoked(ctx, row);
+        return { row: told && !row.answer_revoke_told_at ? await get(s, owner, id) : row, told };
+    }
+    // A pending request has shared nothing yet (a photo chosen for it is not an answer): taking it back would leave a
+    // "taken back" mark that a later answer keeps, hiding what was really shared. Decline is the way to refuse it.
+    if (row.state === 'pending') return { error: 'Nothing was shared for this request yet. Decline it to refuse it.', status: 409 };
+    const photo = row.kind === 'device.camera'
+        ? await s.db.maybe('SELECT media_id FROM actor_device_photos WHERE approval_id = $1 AND owner = $2', [id, owner]) : null;
+    if (row.answer == null && !photo) return { error: 'Nothing was shared for this request.', status: 409 };
+    if (photo && !(ctx.media && typeof ctx.media.deletePhoto === 'function' && await ctx.media.deletePhoto(photo.media_id))) {
+        return { error: 'The photo could not be deleted just now. Nothing changed. Try again.', status: 503 };
+    }
+    await s.db.query('DELETE FROM actor_device_photos WHERE approval_id = $1 AND owner = $2', [id, owner]);
+    const done = await s.db.maybe('UPDATE actor_approvals SET answer = NULL, answer_revoked_at = $3 WHERE id = $1 AND owner = $2 AND answer_revoked_at IS NULL RETURNING *',
+        [id, owner, s.iso()]);
+    if (!done) return revokeAnswer(ctx, owner, id);
+    const told = await tellRevoked(ctx, done);
+    return { row: told ? await get(s, owner, id) : done, told };
+}
+
+const WITHHELD = 'The person answered the device request, then took the {thing} back before you read it. You do not have '
+    + 'it: continue without it, and do not ask for it again unless the person asks.';
+const TAKEN_BACK = 'The person took back the {thing} they shared earlier in this run. Do not use it again and do not '
+    + 'keep it in anything you save or send.';
+
+/**
+ * Just before a resumed run takes the wake that queued it (engine.js): a device answer taken back since it was
+ * queued is not delivered, and each taking-back this run has not heard yet is said first (then marked heard).
+ * Returns the payload to deliver. If the check cannot be made, no device answer is delivered.
+ */
+async function screenWake(s, taskId, payload) {
+    const ev = payload && payload.event;
+    const queued = ev && ev.event_type === 'actor.device.answered' && ev.payload ? String(ev.payload.approval_id || '') : null;
+    let rows;
+    try {
+        rows = await s.db.many(`SELECT id, kind, answer_revoke_told_at FROM actor_approvals
+            WHERE task_id = $1 AND answer_revoked_at IS NOT NULL AND kind IN ('device.camera', 'device.location')`, [taskId]);
+    } catch {
+        if (!queued) return payload;
+        return { ...payload, event: null, notice: 'The person answered the device request, but the answer cannot be given to you just now. Continue without it.' };
+    }
+    const withheld = queued ? rows.find((r) => r.id === queued) : null;
+    const untold = rows.filter((r) => r !== withheld && !r.answer_revoke_told_at);
+    if (!withheld && !untold.length) return payload;
+    const notices = [];
+    if (withheld) notices.push(WITHHELD.replace('{thing}', sharedThing(withheld.kind)));
+    else if (payload && payload.notice) notices.push(String(payload.notice));
+    for (const r of untold) notices.push(TAKEN_BACK.replace('{thing}', sharedThing(r.kind)));
+    for (const r of [...untold, ...(withheld && !withheld.answer_revoke_told_at ? [withheld] : [])]) {
+        await s.db.query('UPDATE actor_approvals SET answer_revoke_told_at = $3 WHERE id = $1 AND task_id = $2 AND answer_revoke_told_at IS NULL',
+            [r.id, taskId, s.iso()]);
+    }
+    return { ...(payload || {}), event: withheld ? null : (payload && payload.event) || null, notice: notices.join(' ') };
+}
+
 /**
  * A payment, at the person's own approval (plan HO7). The money moves through OpenVibe.Tips' checkout with the
  * person's own token: never a service token, never later from a worker. The approval id is the idempotency key, so a
@@ -334,4 +461,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, revokeAnswer, screenWake, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };

@@ -66,7 +66,8 @@ async function livePage(user) {
         pending.push(p);
         return p;
     };
-    const sandbox = { document, fetch, DOMParser: window.DOMParser, console, scrollY: 0, addEventListener() {}, location: { reload() {} },
+    // MutationObserver as a browser has it: the Computer card's Save follows the shared picker's state (plan 55).
+    const sandbox = { document, fetch, DOMParser: window.DOMParser, MutationObserver: window.MutationObserver, console, scrollY: 0, addEventListener() {}, location: { reload() {} },
         setInterval: (fn) => timers.push(fn), clearInterval() {} };
     sandbox.window = sandbox;
     vm.runInNewContext(YOU_JS, sandbox);

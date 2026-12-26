@@ -39,7 +39,13 @@ function load(env = process.env) {
         unifiedCodeRuns: env.ACTOR_UNIFIED_CODE_RUNS == null ? !selfHosted : bool(env.ACTOR_UNIFIED_CODE_RUNS),
         // What an agent turn on the free AI takes, about (11-17: 11,134 and 10,986 tokens): less left and it never starts there.
         freeTurnTokens: Math.max(1000, Number(env.ACTOR_FREE_TURN_TOKENS) || 12000),
+        // A guided hand-off (plan item 24): hand_to_person may name the one field the person should use, outlined on the
+        // agent's browser by Link's guide. Off until the Link release with guide is on the person's machines.
+        guidedHandoff: bool(env.ACTOR_GUIDED_HANDOFF),
         a4ModelSwitch: env.ACTOR_A4_MODEL_SWITCH == null ? !selfHosted : bool(env.ACTOR_A4_MODEL_SWITCH),
+        // Hand-off notes (plan 249): when the person's own computer takes a task whose run stopped on the spent free AI, it
+        // is told which of the task's approvals still wait for the person (ids and links only). Off unless ACTOR_HANDOFF_NOTES=1.
+        handoffNotes: bool(env.ACTOR_HANDOFF_NOTES),
         // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
         // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
         fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: fabricReplyMaxWords },
@@ -288,6 +294,9 @@ function load(env = process.env) {
             keep: Math.max(1, int(env.ACTOR_CHECKPOINT_KEEP, 50)),
             maxResumes: Math.max(0, int(env.ACTOR_CHECKPOINT_MAX_RESUMES, 2)),
         },
+        // Pick up a desk run (plan 129): a paused or interrupted desk run's task page offers Resume and Fork with a
+        // placement picker. Off unless ACTOR_DESK_PICKUP is on; it needs checkpoints too.
+        deskPickup: bool(env.ACTOR_DESK_PICKUP),
 
         // The connections a person added (Actor v2, stage V2-11): MCP servers and A2A agents. The token of a
         // connection is sealed under ACTOR_CONNECTOR_KEY (64 hex characters); without a key no token is stored.
@@ -296,6 +305,9 @@ function load(env = process.env) {
         connectors: {
             key: String(env.ACTOR_CONNECTOR_KEY || ''),
             builtins: jsonList(env.ACTOR_CONNECTOR_SERVERS),
+            // A read-only look at an existing session of a connected A2A agent (plan 252,
+            // server/connections/session-view.js). Off unless ACTOR_HARNESS_SESSION_VIEW=1.
+            sessionView: bool(env.ACTOR_HARNESS_SESSION_VIEW),
         },
 
         // What one person may spend without paying (plan T17: "free tier from the bounded allowance"), and the
@@ -333,6 +345,9 @@ function load(env = process.env) {
             subAgents: env.ACTOR_LOOP_SUB_AGENTS !== '0',
             subAgentShare: Math.min(0.5, Math.max(0.05, Number(env.ACTOR_LOOP_SUB_AGENT_SHARE) || 0.25)),
             subAgentCalls: Math.max(1, int(env.ACTOR_LOOP_SUB_AGENT_CALLS, 8)),
+            // Plan 255 (off by default): the computer_* tools go to the model as one short line each, and tool_details
+            // loads one tool's input, permission rules and what is kept when it is about to be used.
+            compactDeskTools: env.ACTOR_DESK_TOOLS_COMPACT === '1',
         },
         // Task webhooks (server/tasks/webhooks.js): how often due deliveries are sent, and how long one may take.
         webhooks: {

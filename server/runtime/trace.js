@@ -29,6 +29,17 @@ const safeName = (s) => clip(String(s == null ? '' : s).replace(/[^a-zA-Z0-9._:@
 const short = (v, n = MAX_SHORT) => (typeof v === 'string' && /^[a-zA-Z0-9_.:-]+$/.test(v) ? v.slice(0, n) : null);
 const intOrNull = (v) => (v == null || v === '' ? null : (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : null));
 
+/**
+ * What came of a call whose token limit was raised (plan 258), as a span code: `room` is the `answer_room` that
+ * models.chat puts on its answer (or on the error of a second call that failed). Null when the limit was not raised.
+ */
+function roomOf(room, { failed = false } = {}) {
+    if (!room || typeof room !== 'object' || !(Number(room.raised) > 0)) return null;
+    if (room.admitted !== true) return 'not_asked';
+    if (failed) return 'failed';
+    return room.answered === true ? 'answered' : 'empty';
+}
+
 /** A thrown call's code as a short, safe token: a known contract code, else a fixed generic one (never the message). */
 function codeOf(err, fallback = 'actor.call.failed') {
     return short(err && err.code) || fallback;
@@ -51,13 +62,15 @@ function wireSpan(row) {
         ok: row.ok !== false,
         error_code: row.error_code || null,
         step: row.step == null ? null : Number(row.step),
+        answer_room: row.answer_room || null,
+        room_tokens: row.room_tokens == null ? null : Number(row.room_tokens),
     };
 }
 
 /** A task's spans, oldest first. A span is numbers and names, so there is nothing here to redact. */
 async function spansFor(s, taskId, { limit = 1000 } = {}) {
     const rows = await s.db.many(
-        'SELECT id, parent_id, kind, name, tier, family, started_at, ms, cost_usd, tokens_in, tokens_out, ok, error_code, step FROM actor_spans WHERE task_id = $1 ORDER BY started_at, id LIMIT $2',
+        'SELECT id, parent_id, kind, name, tier, family, started_at, ms, cost_usd, tokens_in, tokens_out, ok, error_code, step, answer_room, room_tokens FROM actor_spans WHERE task_id = $1 ORDER BY started_at, id LIMIT $2',
         [taskId, limit],
     );
     return rows.map(wireSpan);
@@ -102,17 +115,20 @@ function createTracer({ store, taskId, log = console, now = () => Date.now(), pa
         const startedAt = Number.isFinite(Number(span.startedAt)) ? Number(span.startedAt) : now();
         const ms = Math.max(0, Math.round(Number(span.ms) || 0));
         const cost = Number(span.costUsd);
+        // A raised token limit (plan 258) is marked on its model call; `answerRoom` is models.chat's own answer_room.
+        const room = roomOf(span.answerRoom, { failed: span.ok === false });
         const row = [
             id, taskId, span.parentId === undefined ? parentId : (span.parentId || null), span.kind, safeName(span.name || span.kind),
             short(span.tier), short(span.family), new Date(startedAt).toISOString(), ms, Number.isFinite(cost) && cost > 0 ? cost : 0,
             intOrNull(span.tokensIn), intOrNull(span.tokensOut), span.ok !== false,
             span.ok === false ? (short(span.errorCode) || 'actor.call.failed') : null,
             span.step == null ? null : (Number.isFinite(Number(span.step)) ? Math.round(Number(span.step)) : null),
+            room, room ? intOrNull(span.answerRoom.raised) : null,
         ];
         try {
             await store.db.query(
-                `INSERT INTO actor_spans (id, task_id, parent_id, kind, name, tier, family, started_at, ms, cost_usd, tokens_in, tokens_out, ok, error_code, step)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+                `INSERT INTO actor_spans (id, task_id, parent_id, kind, name, tier, family, started_at, ms, cost_usd, tokens_in, tokens_out, ok, error_code, step, answer_room, room_tokens)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
                 row,
             );
         } catch (err) {
@@ -128,4 +144,4 @@ function createTracer({ store, taskId, log = console, now = () => Date.now(), pa
     return { enabled, taskId, parentId, newId, record, scoped };
 }
 
-module.exports = { createTracer, spansFor, totals, wireSpan, codeOf, KINDS, MAX_NAME, MAX_SHORT, safeName };
+module.exports = { createTracer, spansFor, totals, wireSpan, codeOf, roomOf, KINDS, MAX_NAME, MAX_SHORT, safeName };

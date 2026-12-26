@@ -96,6 +96,20 @@ const good = (name, scope = 'public') => `module.exports = {
         assert.strictEqual(out.isError, true);
     });
 
+    await ok('a tool stopped at its timeout keeps the Codes hand-off its error carries (the step is never "never started")', async () => {
+        // The timeout's own timer does not keep the process alive, so the stand-in holds a handle until it is stopped.
+        const dir = tempTools({
+            'handing.js': `module.exports = { name: 'handing', description: 'handing', input: { type: 'object' }, scope: 'public', timeoutMs: 1,
+                run: (input, ctx) => new Promise((resolve, reject) => { const alive = setInterval(() => {}, 60000); ctx.signal.addEventListener('abort', () => { clearInterval(alive); reject(Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled', handoff: { state: 'cancelled', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url: 'https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9' } })); }); }) };`,
+        });
+        const reg = createRegistry({ dir, strict: true, log: { warn() {} } });
+        const out = await reg.run('handing', {}, {});
+        assert.strictEqual(out.isError, true);
+        assert.match(note(out), /timed out after 1 ms/);
+        assert.deepStrictEqual(out.data, { handoff: { state: 'cancelled', task_id: 'tsk_01M4XENCR31NXDJQYDCCW2J9R9', url: 'https://openvibe.codes/run/tasks/tsk_01M4XENCR31NXDJQYDCCW2J9R9' } });
+        assert.strictEqual(JSON.parse(out.text).handoff.state, 'cancelled', 'the model sees where the Codes task stands too');
+    });
+
     await ok('the ported tools keep their gates: requester rules, private mode, and the services this boot has', async () => {
         const real = path.join(__dirname, '..', 'server', 'runtime', 'tools');
         const withBot = configLib.load({ NODE_ENV: 'test', ACTOR_SEARCH_URL: 'https://search.example', ACTOR_TOOLS_URL: 'https://tools.example', ACTOR_BOT_URL: 'https://bot.example', ACTOR_CODES_URL: 'https://codes.example', OV_OAUTH_CLIENT_SECRET: 's' });
