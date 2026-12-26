@@ -1385,7 +1385,7 @@ ${open || look ? html`<figure class="last-look" id="last-look"${look ? '' : raw(
 </figure>` : ''}
 ${waiting ? html`<p class="muted small live-note" id="waiting-note">Waiting for your answer.${actingCard ? '' : ' The task keeps its place and its budget while you decide.'}</p>
 <section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2><div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div><script type="application/json" id="task-events">${raw(JSON.stringify(events.slice(-3000)).replace(/</g, '\\u003c'))}</script></section>` : html`<section class="how" aria-labelledby="h-how"><h2 id="h-how">How it went</h2>
-${!open && plan ? planCard(plan) : ''}
+${!open && plan ? planCard(plan, { evidence: t.state === 'succeeded' && t.result && Array.isArray(t.result.evidence) ? t.result.evidence : [] }) : ''}
 ${checkStep(t)}
 <div class="attempts" id="attempts">${attemptsOf(events).map(attemptBlock)}</div>
 ${traceBlock(spans, row.id)}
@@ -1454,15 +1454,25 @@ ${acting ? html`<p class="muted small">Check what happened before choosing. <b>I
         const assumptions = plan ? plan.assumptions : [];
         const ledger = plan && plan.ledger ? plan.ledger : null;
         const progress = plan && plan.progress ? plan.progress : null;
-        // What each step found so far (plan 247), as js/task.js draws it live: marks, since a running task has no
-        // Evidence fold to open yet.
+        // What each step found (plan 247). A finished task: chips that open the same evidence as the answer's, for ids
+        // the result has. A running task (opts.live), as js/task.js draws it live: marks, since there is no Evidence fold
+        // to open yet.
+        const known = new Map((Array.isArray(opts.evidence) ? opts.evidence : []).filter((e) => e && /^E\d{1,3}$/.test(String(e.id))).map((e) => [String(e.id), e]));
+        const stepIds = (st) => (Array.isArray(st.evidence) ? [...new Set(st.evidence.map(String))] : []).filter((id) => /^E\d{1,3}$/.test(id));
+        const found = (st) => stepIds(st).filter((id) => known.has(id));
+        const stepEvidence = (ids) => html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => {
+            const e = known.get(id);
+            const label = `Evidence ${id.slice(1)}: ${toolLabel(e.tool)}${inputText(e.input) ? `, ${inputText(e.input)}` : ''}`;
+            return html`<a class="ev" href="#ev-${id}" data-ev="${id}" aria-label="${label}" title="${label}">${id.slice(1)}</a>`;
+        })}</span>`;
         const liveFound = (st) => {
-            const ids = opts.live && Array.isArray(st.evidence) ? [...new Set(st.evidence.map(String))].filter((id) => /^E\d{1,3}$/.test(id)) : [];
+            const ids = opts.live ? stepIds(st) : [];
             return ids.length ? html`<span class="ps-ev"><span class="ps-ev-k">Found</span>${ids.map((id) => html`<span class="ev" title="Evidence ${id.slice(1)}">${id.slice(1)}</span>`)}</span>` : '';
         };
+        const stepFound = (st) => (opts.live ? liveFound(st) : found(st).length ? stepEvidence(found(st)) : '');
         return html`<section class="plan-card" id="plan-card" aria-labelledby="h-plan"${steps.length ? '' : raw(' hidden')}>
 <h2 id="h-plan">The plan</h2>
-<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span>${liveFound(st)}</li>`)}</ol>
+<ol class="plan" id="plan-steps">${steps.map((st) => html`<li class="ps is-${STATE[st.state] ? st.state : 'todo'}"><span class="ps-mark" aria-hidden="true"></span><span class="ps-goal">${st.goal}</span><span class="sr-only"> (${STATE[st.state] || 'next'})</span>${stepFound(st)}</li>`)}</ol>
 ${opts.editable ? html`<form method="post" action="/tasks/${opts.taskId}/assumptions" class="assume-form">
 <label for="assume-text">Assumptions (one per line; changing them tells the agent how to read the task)</label>
 <textarea id="assume-text" name="assumptions" rows="5" maxlength="2000">${assumptions.join('\n')}</textarea>
