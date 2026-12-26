@@ -221,6 +221,19 @@ const accept = (t) => ({ decision: 'accept', scope: 'Add a dark mode toggle to t
             // A post newer than the one that expired is still taken in.
             assert.deepEqual(sources.receiveEvent(e, feedEvent(card('newer', { at: '2026-12-22T10:00:01.000Z' }))).map(r => r.status), ['stored']);
         }
+        // A post dated after the moment it was taken in (the clocks differ) does not come back either: the site's start
+        // time moves up to the post's own time when its window ends.
+        {
+            const e = engine();
+            const ahead = card('ahead', { at: new Date(e.now + 30 * 60_000).toISOString() });
+            assert.equal(sources.receiveEvent(e, feedEvent(ahead))[0].status, 'stored');
+            const t = Object.values(e.s.triggers)[0];
+            e.start({ thread: t.threads[0] });
+            e.now += FEED_REVIEW_RETENTION_MS; sources.tick(e);
+            gone(e, t.id);
+            e.now += 60 * 60_000;
+            assert.deepEqual(sources.receiveEvent(e, feedEvent(ahead)), [], 'not taken in again');
+        }
         // A request the gate refused (a person the owner did not list) is Feed content too: opt-out and expiry trim it.
         for (const off of [(e) => { const c = cfg(); c.sources.feed.enabled = false; e.configure({ sources: c.sources }); },
             (e) => { e.now += FEED_REVIEW_RETENTION_MS; sources.tick(e); }]) {

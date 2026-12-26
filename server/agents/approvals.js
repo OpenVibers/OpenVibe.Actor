@@ -16,11 +16,13 @@
  * password, a deletion, a new recipient) is never covered by such a permission: it asks every time.
  *
  *   request(s, { owner, agentId, taskId, kind, summary, payload, target, categories }) → the row (pending)
+ *   pendingSame(s, { owner, agentId, taskId, kind, summary, payload, target }) → that task's same pending row, or null
  *   list(s, owner) / get(s, owner, id)                             → rows, pending past their expiry marked expired
  *   decide(ctx, owner, id, 'approve' | 'approve_always' | 'decline') → { row, task? } | { error, status }
  *   KINDS, EXPIRES_DAYS
  */
 const { createTask } = require('../tasks/create');
+const feedReview = require('../fabric/feed-review');
 const levels = require('./levels');
 const kinds = require('./kinds');
 const allows = require('./allows');
@@ -53,6 +55,20 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
 // A coding request may hold an earlier run's hand-off note, frozen when it asked (engine.js askBeforeCodesTask). Only
 // approving uses it; a request declined or expired keeps nothing of it.
 const DROP_NOTE = "CASE WHEN jsonb_typeof(payload) = 'object' THEN payload - 'handoff_note' ELSE payload END";
+
+/**
+ * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
+ * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
+ * Only an exact match is the same request (owner, agent, task, kind, target, words and input); anything else asks anew.
+ */
+async function pendingSame(s, { owner, agentId = null, taskId = null, kind, summary, payload, target = null }) {
+    if (!taskId || payload === undefined) return null;
+    await expire(s, owner);
+    return await s.db.maybe(`SELECT * FROM actor_approvals WHERE owner = $1 AND task_id = $2 AND kind = $3 AND state = 'pending'
+        AND agent_id IS NOT DISTINCT FROM $4 AND target IS NOT DISTINCT FROM $5 AND summary = $6 AND payload = $7::jsonb
+        ORDER BY created_at, id LIMIT 1`,
+    [owner, taskId, kind, agentId, allows.exact(target), String(summary).slice(0, 500), JSON.stringify(payload)]);
+}
 
 /** Pending requests past their expiry become expired as they are read. */
 async function expire(s, owner) {
@@ -198,9 +214,14 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // request is claimed, its standing permission made and the task inserted in one transaction (tasks/create.js
     // beforeInsert/afterInsert), so a decline that came first finds the request no longer pending and starts nothing;
     // a task that cannot start leaves it pending.
+    // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
+    // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
+    // request, so the owner keeps seeing its progress there.
+    const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
+    const fromFeed = !!origin && origin.via === feedReview.VIA;
     let allowRow = null;
     let done = null;
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
+    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
         beforeInsert: async () => {
             const open = await s.db.maybe("SELECT id FROM actor_approvals WHERE id = $1 AND owner = $2 AND state = 'pending' AND expires_at >= $3 FOR UPDATE", [id, owner, s.iso()]);
             if (!open) return { status: 409, code: 'actor.approval.decided', detail: 'This request was already answered.' };
@@ -222,6 +243,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
         }
         return { error: out.detail || 'The task could not start.', status: out.status || 422 };
     }
+    if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
     // The same key answered the task the other yes started (its transaction claimed the request): the approval links it.
     if (!done) {
         const now = await get(s, owner, id);
@@ -376,4 +398,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };

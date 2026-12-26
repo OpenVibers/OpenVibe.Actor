@@ -106,7 +106,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // An approved coding task's frozen hand-off note (plan 249, migration 0101): what of the earlier run went
+            // An approved coding task's frozen hand-off note (plan 249, migration 0103): what of the earlier run went
             // to their own computer, and its receipt. Redacted when made; the person's export shows what was sent.
             'handoff_note'],
     },
@@ -147,6 +147,8 @@ const TABLES = [
     { table: 'actor_fabric_lane_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-lane-changes.json', erase: 'delete' },
     // Every worker read of consumed input at session level (S6, migration 0090), mirrored from the fabric aggregate.
     { table: 'actor_fabric_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
+    // The Feed requests they approved on /me/feed-requests and the Codes task each started (plan new 124, migration 0101).
+    { table: 'actor_feed_approvals', subject: 'owner', value: (usr) => `user:${usr}`, file: 'work-fabric-feed-approvals.json', erase: 'delete' },
     { table: 'actor_agents', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agents.json' },
     // The agents they made as blueprints (agents.blueprint@1, migration 0071): their drafts and how they are shared. The
     // published versions go with the blueprint (ON DELETE CASCADE); an install of someone else's keeps its agent.
