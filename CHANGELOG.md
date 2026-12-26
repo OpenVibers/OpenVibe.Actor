@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
+
+- **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
+  turn had picked a model, run in mode best, had its own budget, and asked to approve an action. The model layer is
+  Actor's own with OpenVibe.AI's router on, over a stand-in AI that prices each call. After a new process resumes the
+  task, the test checks that:
+  - every call that leaves the process names that model, for the person, and is made at the best tier;
+  - the budget is the one the person set; the spend is what was spent before the restart plus what each resumed call
+    cost, and the resumed calls stay inside what the budget had left;
+  - the same single approval is still pending, was not asked again, and its action has not run;
+  - the model is still told that the action waits for the person.
+- **One step, one card:** a step the run asks approval for again while its first card still waits (the model retries
+  the same note, typically after a restart) gets that card back, not a second one and no second notice. Only the same
+  task, kind, target, words and input count as the same step; anything else asks anew. No change to who may decide.
+- **A restart no longer widens a code-mode run's tools:** a resumed or forked run in code mode offered its script every
+  read the registry had, so a turn limited to some tools (`tools`) got the others after a restart (the person's memory,
+  a paid web search), and a fork that took a read tool off got it back. The checkpoint now keeps the names of the reads
+  behind tools_code, and the resume offers at most those, within the turn's `tools` and without the fork's removed
+  tool; a checkpoint from the previous release is bounded by the turn's `tools`. The fork form now lists those reads
+  too, so the owner can take one off (before, it offered only the allow-list and refused a read on submit).
+  A fork goes on in code mode when its checkpoint names those reads: the fork's own row names no engine, so it used to
+  start with no tools at all (taking `lookup` off also took `calculate` and `convert` away). A fork from a checkpoint
+  of the previous release still gets no reads, never more than it had. `test/resume-code-mode-allow.test.js`.
+
 ## Unreleased — a run header on a phone that never covers the plan (plan 247)
 
 - **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
@@ -99,6 +123,15 @@
   order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
   The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
   Nothing is switched on. Test: `test/receipt-fold.test.js`.
+
+## Unreleased — the Action Center list in order of what needs you (plan 61)
+
+- **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
+  approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
+  scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. A task asking its one
+  question (stored as `needs_you`) and a running task whose newest line is "Needs you:" are read before every other
+  task, so they are not cut behind newer running or done work either. Nothing to turn on. Test: `test/actions.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

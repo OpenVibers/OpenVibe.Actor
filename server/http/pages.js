@@ -24,6 +24,7 @@ const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
+const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
@@ -725,7 +726,10 @@ ${raw(foldBlock({
     const forkTools = (checkpoint) => {
         const names = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.allow) ? checkpoint.state.allow
             : (checkpoint && checkpoint.state && Array.isArray(checkpoint.state.tools) ? checkpoint.state.tools : []);
-        return [...new Set(names)].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
+        // A code-mode run (plan §AD.26) keeps its reads behind tools_code, off the allow-list: they are its tools too,
+        // so the person can take one of them off (the resume offers the script at most these, without that one).
+        const reads = checkpoint && checkpoint.state && Array.isArray(checkpoint.state.codeReads) ? checkpoint.state.codeReads : [];
+        return [...new Set(names.concat(reads))].filter((n) => n !== 'delegate' && n !== 'fork' && n !== 'resume' && (!ctx.registry || ctx.registry.has(n))).sort();
     };
     const forkProblem = (code) => ({
         'actor.allowance.exhausted': 'You have used today\'s free tasks. They come back at midnight UTC.',
@@ -1156,6 +1160,11 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
         const events = await store.eventsAfter(s, row.id, 0);
+        // A turn that asked before a coding task is never Done: its pill says where the yes stands, to its owner only; a
+        // reader it was shared with sees that it asked its owner (tasks/approval-follow.js).
+        const asking = await approvalFollow.followOf(s, row, mine ? requesterOf(req) : null);
+        const pill = asking ? approvalFollow.view(asking).pill
+            : handoffs.isUnfinished(t.result) ? { cls: 'unfinished', text: 'Not finished' } : { cls: t.state, text: STATE_TEXT[t.state] };
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1213,7 +1222,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
             body: html`${live ? raw('<noscript><meta http-equiv="refresh" content="4"></noscript>') : ''}
 <article class="task state-${t.state}${open ? ' has-run-bar' : ''}" data-task="${row.id}" data-last="${row.last_seq}" data-open="${live ? '1' : ''}" data-owner="${shared ? '0' : '1'}" data-bot="${botPages}">
 <header class="task-head">
-<p class="task-status">${handoffs.isUnfinished(t.result) ? html`<span class="pill pill-unfinished">Not finished</span>` : html`<span class="pill pill-${t.state}">${STATE_TEXT[t.state]}</span>`}${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
+<p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
             ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}

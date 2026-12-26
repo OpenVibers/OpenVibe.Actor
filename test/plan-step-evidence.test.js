@@ -4,7 +4,8 @@
  * items under that step as chips that open the same Evidence fold as the answer's citations.
  *   - the loop: two parallel reads on step 1 and one read on step 2 land on their own steps, in the result's plan;
  *     a three-step plan moves one step per turn, so the middle step keeps its own read;
- *     an interrupted action the person confirms on a resume lands on the step that started it, in the checkpoint too;
+ *     an interrupted action the person confirms on a resume lands on the step that started it, in the checkpoint too,
+ *     and one resumed after the person replaced the steps lands on none of the new ones;
  *     what the check's revision fetches lands on the step in hand (the last); a checkpoint written before step
  *     evidence existed resumes without claiming its earlier items for the step in hand;
  *     the live plan events (#969's "Step 1 found: E1" lines) carry what the linking put on each step, as it runs;
@@ -180,6 +181,34 @@ async function loopRun() {
         const settled = resumed.rows[0];
         assert.ok(settled && Array.isArray(settled.state.acting) && !settled.state.acting.length, 'the resume saved its answered action');
         assert.deepStrictEqual(settled.state.plan.steps[0].evidence, ['E1'], 'the checkpoint after the resume keeps E1 on the first step');
+        // Since main's #928 the resumed turn moves the step in hand on; E1 was linked before that, not on step 2.
+        assert.deepStrictEqual(settled.state.plan.steps.map((s) => s.state), ['done', 'active', 'pending'], 'the resumed turn moved step 1 on');
+    });
+
+    await check('an action resumed after the person replaced the steps gives its evidence to none of the new steps', async () => {
+        // Main's rule (#928): a resumed turn asked under steps since replaced moves none of the new steps. Its evidence
+        // answers the replaced steps too, so no new step claims it, as on the live run.
+        const cps = checkpointStore();
+        const first = loopWith([{ tools: [call('act', { what: 'send' }, 'c1')] }, { text: 'Sent [E1].' }], cps);
+        const done1 = await first.run(runArgs());
+        await first.close(done1.state);
+        const intent = cps.rows.find((r) => Array.isArray(r.state.acting) && r.state.acting.length);
+        // What persistEdit writes onto that checkpoint when the person edits the steps while the run is stopped.
+        const edited = JSON.parse(JSON.stringify(intent.state));
+        edited.plan.steps = [{ goal: 'Send it by mail', state: 'active' }, { goal: 'Compare', state: 'pending' }];
+        edited.planEdits = (Number(edited.planHeard) || 0) + 1;
+        edited.planNote = 'The person changed the steps.';
+        edited.stepEvidence = { from: Array.isArray(edited.ledger) ? edited.ledger.length : 0 };
+        const resumed = checkpointStore();
+        const second = loopWith([{ text: 'Sent [E1].' }], resumed);
+        const out = await second.run(runArgs({ resume: { step: intent.step, state: edited }, askPerson: async () => 'It happened, go on' }));
+        await second.close(out.state);
+        assert.deepStrictEqual(out.evidence.map((e) => e.id), ['E1']);
+        assert.deepStrictEqual(out.plan.steps.map((s) => `${s.goal}:${(s.evidence || []).join(',')}`), ['Send it by mail:', 'Compare:'],
+            'E1 answers the replaced step, so neither new step claims it');
+        const settled = resumed.rows[0];
+        assert.deepStrictEqual(settled.state.plan.steps.map((s) => s.state), ['active', 'pending'], 'and no new step moved');
+        assert.deepStrictEqual(settled.state.plan.steps.map((s) => s.evidence), [undefined, undefined], 'the checkpoint after the resume agrees');
     });
 
     const t = await boot();

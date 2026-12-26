@@ -358,7 +358,10 @@ const SAME = { origin: 'https://openvibe.actor' };
                 assert.strictEqual(heard(h.chats[0]).length, 0, 'the first turn was asked under the old steps');
                 assert.deepStrictEqual(seen[1], ['active:Search two shops', 'pending:Compare the prices'], 'its result advanced none of the new steps');
                 assert.strictEqual(heard(h.chats[1]).length, 1, 'the next turn hears the new steps');
-                assert.deepStrictEqual(seen[2], ['done:Search two shops', 'active:Compare the prices'], 'the turn that heard them moves them on, and no replan rewrote them');
+                // The turn that heard them moves them on when it made progress; one whose calls all failed leaves the
+                // step in hand (plan steps, #928: only progress moves a step). Either way no replan rewrote them.
+                const after = outcome === 'error' ? ['active:Search two shops', 'pending:Compare the prices'] : ['done:Search two shops', 'active:Compare the prices'];
+                assert.deepStrictEqual(seen[2], after, 'the turn that heard them moves them on only on progress, and no replan rewrote them');
             });
         }
     }
