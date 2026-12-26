@@ -50,6 +50,9 @@ const skillTools = require('../skills/tools');
 const CODE_MODE = require('./code-mode');
 const { contextView } = require('./context-edit');
 const levels = require('../agents/levels');
+const { RECEIPT_CALL } = require('./models');
+// The note of the call that wrote a result's text (runtime/models.js noteReceipt), or null.
+const noteOf = (r) => (r && r[RECEIPT_CALL] && typeof r[RECEIPT_CALL] === 'object' ? r[RECEIPT_CALL] : null);
 const { stepRecorder, liveBoard, reportText } = require('./subagent');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
@@ -1026,7 +1029,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push({ role: 'user', content: `Stop working now (${why}). Answer from the evidence you already have, citing [E#] for every live fact; remove anything the evidence does not support. If the evidence cannot answer the task, say exactly what is missing.` });
             try {
                 const r = await callModel(state, ctx, { tools: null, forceNoTools: true, taskEnd: state.depth === 0 });
-                if (r && r.text && r.text.trim()) return r.text.trim();
+                if (r && r.text && r.text.trim()) { state.textCall = noteOf(r); return r.text.trim(); }
             } catch (err) {
                 if (state.signal && state.signal.aborted) throw err;
             }
@@ -1053,6 +1056,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             turns: state.calls,
             stopped: state.stopped || 'answer',
             readOutside: state.readOutside,
+            // The note of the call that wrote this text (plan 249), so a check that turns it down marks that call.
+            [RECEIPT_CALL]: state.textCall || null,
             // Plan 1.7: the run's own open work as it ended, and how often it was reminded.
             work: Array.isArray(state.work) && state.work.length ? { items: state.work, open: state.work.filter((it) => it.state === 'open').length, nudges: (state.workHeld && state.workHeld.nudges) || 0 } : null,
             brain: state.brain ? {
@@ -1199,7 +1204,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const r = await callModel(state, ctx, { tools: state.tools, stepKind: 'work', taskEnd: state.depth === 0 && state.selfReflections >= reflections });
             if (!r) { await answered('the task reached its budget'); break; }
             state.messages.push(r.message);
-            if (r.text && r.text.trim()) { state.lastText = r.text.trim(); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
+            if (r.text && r.text.trim()) { state.lastText = r.text.trim(); state.textCall = noteOf(r); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
             if (!r.toolCalls || !r.toolCalls.length) {
                 // The person changed the steps while this answer was written: it answers the old plan. Not the end:
                 // the next turn hears the new steps first.
@@ -2206,6 +2211,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function revise(prev, claims) {
         const state = prev.state;
         if (!state || !state.ctx) return prev;
+        checkTurnedDown(prev);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return prev;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
@@ -2226,9 +2232,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {
                     state.messages.push(final.message);
-                    if (final.text && final.text.trim()) state.lastText = final.text.trim();
+                    if (final.text && final.text.trim()) { state.lastText = final.text.trim(); state.textCall = noteOf(final); }
                 }
-            } else if (r.text && r.text.trim()) state.lastText = r.text.trim();
+            } else if (r.text && r.text.trim()) { state.lastText = r.text.trim(); state.textCall = noteOf(r); }
         }
         state.stopped = 'revised';
         state.answered = true;
@@ -2237,7 +2243,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         return {
             ...prev, text: withoutMeta(state.lastText), sources: state.ledger.sourceUrls(), evidence: state.ledger.forResult(),
             citations: state.ledger.citations(state.lastText), artifacts: artifactsOf(state.ledger.items), stopped: 'revised',
+            [RECEIPT_CALL]: state.textCall || null,
         };
+    }
+
+    /**
+     * The call whose answer the check turned down says so on the task's receipt: the call that wrote the result's text
+     * (resultOf, revise), not the last call of the run, which may be a reflection or a forced answer that gave nothing.
+     */
+    function checkTurnedDown(result) {
+        const note = result && result[RECEIPT_CALL];
+        if (note && typeof note === 'object' && !note.failed) note.ended = 'failed_check';
     }
 
     /**
@@ -2248,6 +2264,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function escalate(prev, claims) {
         const state = prev && prev.state;
         if (!state || !state.ctx || !state.brain) return null;
+        checkTurnedDown(prev);
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return null;
         if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
@@ -2258,14 +2275,17 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             triedTiers: state.brain.triedTiers, triedTools: state.brain.triedTools,
         });
         if (!esc || esc.kind !== 'model') return null;
+        // The step-up says why the call before it ended (plan 249): the check turned that model's answer down.
+        const wrote = prev[RECEIPT_CALL] && typeof prev[RECEIPT_CALL] === 'object' && prev[RECEIPT_CALL].model ? prev[RECEIPT_CALL].model : state.model;
+        const from = wrote ? ` from ${clip(wrote, 120)}` : '';
         state.tier = esc.tier;
         state.brain.triedTiers.push(esc.tier);
         await state.brain.escalations.span(ctx.trace, esc, { step: state.calls, name: state.model || 'escalation', date: () => new Date(now()).toISOString() });
-        await ctx.emit({ step: 'escalation', text: esc.text });
+        await ctx.emit({ step: 'escalation', text: `The check turned down the answer${from}. ${esc.text}` });
         return await revise(prev, claims);
     }
 
-    return { run, revise, escalate, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
+    return { run, revise, escalate, turnedDown: checkTurnedDown, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
 }
 
 module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure, eventArgs, answerRoomNotice };

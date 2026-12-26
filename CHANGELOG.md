@@ -162,6 +162,22 @@
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
 
+## Unreleased — why each model call ended, on the task's receipt (plan 249)
+
+- **Every call says why it ended:** each model call on a task's receipt (`tasks.receipt`) now has its tier, its model,
+  the rung that paid and why it ended: `answered`, `tool_calls`, `refused`, `cut`, `no_answer`, or for a call that
+  threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
+  calls in order as `calls` (`calls_more` counts earlier ones, the folded ones too). A call that threw counts in no
+  total, as before; at the 500-call cap it goes through the same fold as any call (`runtime/receipt-calls.js`), so a
+  failure never pushes a counted call off the receipt, and it folds only with other failed calls.
+  Receipts written before this change list nothing.
+- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
+  on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
+  words, never a later reflection that gave nothing; the step on the page names that call's model and says so: "The check turned down the answer from
+  <model>. Tried a stronger model for this step (from smart to best)." The free allowance running out before the
+  person's own key or computer answers shows as an `unavailable` allowance call. Nothing is switched on or off.
+  Test: `test/call-ends-receipt.test.js`.
+
 ## Unreleased — pick up a desk run on another placement (plan 129)
 
 - **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
