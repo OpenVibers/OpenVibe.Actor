@@ -96,6 +96,23 @@ function engineOf(row) {
     try { return typeof e === 'string' ? JSON.parse(e) : e; } catch { return null; }
 }
 
+// The engines that take a model (parseEngine refuses one on any other).
+const MODEL_KINDS = ['agent', 'model', 'decisions'];
+/**
+ * The one model a run is asked to use, from its engine and its turn's model, as the run executes it: Actor's agent runs
+ * the engine's model, else the turn's (the loop reads tasks.model); one model and Decisions run the engine's model, else
+ * their own Auto (never the turn's); a harness, OpenAI's agent, the open model and an outside agent run none of the
+ * person's choosing; with no engine Actor's loop runs the turn's model. null: no model chosen (Auto). The run's view
+ * names this, so what a session says it runs on is what it runs (PR #891 review).
+ */
+function runModel(engine, model) {
+    const turn = typeof model === 'string' && model.trim() ? model.trim() : null;
+    if (!engine || typeof engine !== 'object') return turn;
+    const own = typeof engine.model === 'string' && engine.model.trim() ? engine.model.trim() : null;
+    if (engine.kind === 'agent') return own || turn;
+    return MODEL_KINDS.includes(engine.kind) ? own : null;
+}
+
 /** A short name for an engine, as a person reads it on a comparison: "One model · openai/gpt-5.2". */
 function label(e) {
     if (!e) return 'Actor chooses';
@@ -225,4 +242,4 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
     return { model, decisions, a2a };
 }
 
-module.exports = { createEngines, parseEngine, engineOf, label, keyOf, ENGINES, HARNESSES, KINDS };
+module.exports = { createEngines, parseEngine, engineOf, runModel, label, keyOf, ENGINES, HARNESSES, KINDS, MODEL_KINDS };

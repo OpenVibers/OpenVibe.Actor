@@ -8,12 +8,24 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff? }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff }
+ *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
  * reports each state change, and waits for the end. When the machine is still working as Actor's own task time runs
- * out, the answer says so and links the task's live page, and carries `handoff` { state, task_id, url } so the task is
- * shown as not finished (tasks/handoff.js); when the task is cancelled, the Codes task is cancelled too.
+ * out, the answer says so and links the task's live page; when Codes stopped answering, it says the state is not known.
+ * A start whose reply was lost (no answer, a 5xx, an unreadable success) is asked once more with the same key; anything
+ * but the task itself then leaves it not known, and an unkeyed start is never asked twice. A Stop given while a progress
+ * step is being written stops the start (or the second ask) before it is sent: only a start already in flight is left
+ * to answer. When the person cancels the task, even while the start is in flight, the Codes task is cancelled too, and
+ * the stop is said as confirmed (Codes answers it cancelled, or nothing was ever sent or taken), already ended, or asked
+ * but not confirmed (Codes answers a task it has only reserved, with no job yet, as still queued: the stop is asked a
+ * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing: the boot follows
+ * the same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has,
+ * and `repo` is the repository the first run sent to Codes, so following it never makes another one. Every answer,
+ * every stop, and every error about a task Codes took or may have taken carries `handoff`
+ * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
+ * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
@@ -32,8 +44,15 @@ const LABEL = {
 const REPO = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/;
 // A harness id, as Codes' job input reads it (harness/job.js parseArgs).
 const HARNESS = /^[a-z0-9-]{1,40}$/;
+// How many times a Stop is asked of a Codes task that does not end at once (a reserved task has no job to cancel yet).
+const STOP_ASKS = 3;
 // What a machine answers when the named harness cannot run there (an old job runner, a missing CLI or sign-in).
 const NOT_AVAILABLE = /not available here|unknown agent|no agent|not installed|not signed in|sign in/i;
+
+/** A Stop the person gave (a cancel or Actor's own deadline); Actor restarting ('shutdown') is not one. */
+const stopAsked = (signal) => !!(signal && signal.aborted && signal.reason !== 'shutdown');
+/** Where the hand-off stands, on the error: a caller keeps an unknown one open instead of calling it failed. */
+const withHandoff = (err, handoff) => Object.assign(err, { handoff });
 
 const personOf = (requester) => (typeof requester === 'string' && requester.startsWith('user:') ? requester.slice(5) : null);
 
@@ -101,9 +120,13 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
 
     async function call(method, path, subject, { body, signal } = {}) {
         const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000);
+        // Actor's own service token comes first: when it cannot be had, nothing has left Actor (`unsent`), so nothing
+        // can have reached Codes either.
+        let auth;
+        try { auth = await tokens.authHeaders(); } catch (err) { throw Object.assign(new Error(`no service token for OpenVibe.Codes: ${(err && err.message) || err}`), { unsent: true }); }
         const res = await fetchImpl(`${base}/api/v1${path}`, {
             method,
-            headers: { Accept: 'application/json', 'X-OV-Subject': subject, ...(body ? { 'Content-Type': 'application/json' } : {}), ...(await tokens.authHeaders()) },
+            headers: { Accept: 'application/json', 'X-OV-Subject': subject, ...(body ? { 'Content-Type': 'application/json' } : {}), ...auth },
             body: body ? JSON.stringify(body) : undefined, signal: sig,
         });
         const data = await res.json().catch(() => null);
@@ -130,6 +153,30 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     const why = (r) => (r.data && (r.data.detail || r.data.title)) || `OpenVibe.Codes answered ${r.status}`;
 
     /**
+     * The Stop passed on to one Codes task. Codes skips the cancel of a task it has reserved but not yet given a job and
+     * answers it as it is (queued), so a state that is not an end is asked again, a few times a moment apart.
+     * → the state Codes last answered, or null when it never answered the task.
+     */
+    async function cancelTask(subject, codesTaskId) {
+        let after = null;
+        for (let ask = 0; ask < STOP_ASKS; ask++) {
+            if (ask) await sleep(Math.min(pollMs, 1000));
+            const r = await call('POST', `/tasks/${codesTaskId}/cancel`, subject).catch(() => null);
+            const said = r && r.ok && r.data && r.data.id === codesTaskId && typeof r.data.state === 'string' ? r.data.state : null;
+            if (said != null) after = said;
+            if (TERMINAL.has(after)) break;
+        }
+        return after;
+    }
+    /** A Stop passed on later (a repeat Stop, or a Stop that found no link in the run): → { state } | null. */
+    async function stop({ requester, taskId: codesTaskId }) {
+        const subject = personOf(requester);
+        if (!enabled || !subject || !USER_SUBJECT.test(subject) || !TASK_ID.test(String(codesTaskId))) return null;
+        const state = await cancelTask(subject, codesTaskId);
+        return state == null ? null : { state };
+    }
+
+    /**
      * A private repository on OpenVibe Git for work that names none: in the person's namespace, named from the words and
      * this task's id and begun with a README. → its https address,
      * or null when Git cannot (not connected, no username, refused).
@@ -152,40 +199,93 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null }) {
+        /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
+        const stopped = async (text, handoff, sure = false) => {
+            try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
+            return withHandoff(new ProviderError('cancelled', { code: 'actor.task.cancelled' }), handoff);
+        };
         if (!enabled) throw new ProviderError('OpenVibe.Codes is not connected to this server', { code: 'actor.agent.unavailable' });
         const subject = personOf(requester);
         if (!subject || !USER_SUBJECT.test(subject)) {
             throw new ProviderError(`Coding tasks run on your own machine through OpenVibe.Codes, so they need you signed in on openvibe.actor. You can also start one yourself at ${pages}/run`, { code: 'actor.agent.unavailable' });
         }
-        let repo = repoIn(task);
+        // A Stop the person gave before anything was sent: nothing reached Codes, so nothing can be running, and nothing
+        // is made for it either (not even the scratch repository below).
+        if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
+        // Following a task Codes already has (a restart): the repository it was sent with. Making the private one again
+        // is refused (its name exists), which said "Name the repository" while the machine went on with the work.
+        let repo = repoIn(sentRepo) || repoIn(task);
         // Nothing named: the work gets a private repository of its own on OpenVibe Git, in the person's namespace
         // (11-18: "Test code something" never reached Codes, because nothing could run without a repository).
         if (!repo) repo = await scratchRepo(task, subject, taskId, emit);
         if (!repo) throw new ProviderError('Name the repository to work on, as its https address (for example https://github.com/you/project), and say what to change.', { code: 'actor.task.no_repo' });
         const harness = typeof agent === 'string' && HARNESS.test(agent) ? agent : null;
         if (agent != null && !harness) throw new ProviderError(`No coding agent is called "${String(agent).slice(0, 40)}".`, { code: 'actor.task.bad_agent' });
+        // A Stop given while the repository was being made: still nothing reached Codes.
+        if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
-        const started = await call('POST', '/tasks', subject, { body: { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) }, signal });
+        // A Stop given while that step was being written: nothing has been sent, and nothing may be.
+        if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
+        const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
+        // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
+        // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
+        const start = () => call('POST', '/tasks', subject, { body: startBody }).catch((err) => ({ status: 0, ok: false, data: null, unsent: !!(err && err.unsent) }));
+        const took = (r) => !!(r.ok && r.data && r.data.task && TASK_ID.test(String(r.data.task.id)));
+        // No answer, a 5xx, or a success whose body was lost or unreadable: Codes may have taken the task.
+        const lost = (r) => !r.unsent && (r.status === 0 || r.status >= 500 || (r.ok && !took(r)));
+        let started = await start();
+        let unknown = lost(started);
+        // Asked again with the same key, Codes answers the task it already has (200), so this never starts a second one.
+        // After a lost reply only the task itself settles it: a throttle, a refusal or another lost reply on the second
+        // ask does not prove the first never landed. Without a key there is no second ask at all.
+        // Once a Stop is accepted there is no second ask: Codes cannot find a task by its key to stop it, so asking again
+        // could only start a task that never existed, after the person said stop. Recovery must not create new work.
+        if (unknown && taskId && !stopAsked(signal)) {
+            await emit({ step: 'text', text: 'OpenVibe.Codes did not answer. Asking again for the same task (this never starts a second one).' });
+            // A Stop given while that step was written: the first ask may have landed (so the task stays not known), but a
+            // second ask could make the first machine job after the Stop, so it is not sent.
+            if (!stopAsked(signal)) {
+                started = await start();
+                unknown = !took(started);
+            }
+        }
+        if (unknown) {
+            const handoff = { state: 'unknown', task_id: null, url: `${pages}/run` };
+            if (stopAsked(signal)) {
+                throw await stopped(`Asked to stop, but it is not known whether your machine got the task, so the stop could not be passed on. Check your tasks: ${pages}/run`, handoff);
+            }
+            // Asking again is a new Actor task, so a new key: it would start a second Codes task if the first one landed.
+            throw withHandoff(new ProviderError(`It is not known whether your machine got the task: OpenVibe.Codes did not confirm it. Check your tasks there before you ask again, because asking again starts a new task: ${pages}/run`, { code: 'actor.agent.failed' }), handoff);
+        }
+        // Codes answered and took nothing: a Stop given meanwhile has nothing to stop.
+        if (!took(started) && stopAsked(signal)) throw await stopped('Stopped: OpenVibe.Codes did not take the task, so nothing ran on your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
         if (started.status === 409 && started.data && started.data.code === 'codes.no_project') {
             throw new ProviderError(`Before Actor can send coding work to your machine: add the machine at https://openvibe.link/machines, then start one task yourself at ${pages}/run (it picks the project your tasks run in).`, { code: 'actor.agent.unavailable' });
         }
         if (started.status === 422 && started.data && started.data.code === 'codes.agent_unknown') {
             throw new ProviderError(harnessSetup(harness, pages, started.data.detail), { code: 'actor.agent.unavailable' });
         }
-        if (!started.ok || !started.data || !started.data.task) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
-        if (!TASK_ID.test(String(started.data.task.id))) throw new ProviderError('OpenVibe.Codes answered with no task id', { code: 'actor.agent.failed' });
+        if (started.unsent) throw new ProviderError('Actor could not sign in to OpenVibe.Codes, so nothing was sent to your machine. Try again in a minute.', { code: 'actor.agent.failed' });
+        if (!took(started)) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         let t = started.data.task;
         await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        // The same key answered the task Codes already had: nothing new started, Actor follows that one.
+        if (started.data.created === false) await emit({ step: 'text', text: 'Following the same coding task on your machine: nothing new was started.' });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
+        let unseen = 0;   // reads in a row Codes did not answer: what it last said may no longer be true
+        let stopHandoff = null;
         try {
-            while (!TERMINAL.has(t.state) && now() < deadline) {
+            // A Stop accepted while the start was in flight skips the follow and goes straight to the cancel below.
+            while (!TERMINAL.has(t.state) && now() < deadline && !(signal && signal.aborted)) {
                 await sleep(pollMs, signal);
                 if (signal && signal.aborted) break;
-                const r = await call('GET', `/tasks/${t.id}`, subject, { signal });
-                if (r.ok && r.data) t = r.data;
+                const r = await call('GET', `/tasks/${t.id}`, subject, { signal }).catch(() => null);
+                if (signal && signal.aborted) break;
+                if (r && r.ok && r.data && r.data.id === t.id && r.data.state) { t = r.data; unseen = 0; } else unseen += 1;
                 if (t.state !== shown) {
                     shown = t.state;
                     // A terminal state is said by what follows: the answer, or why it stopped. "Finished." came before
@@ -194,23 +294,44 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
                 }
             }
         } finally {
-            if (signal && signal.aborted && !TERMINAL.has(t.state)) {
-                await call('POST', `/tasks/${t.id}/cancel`, subject).catch(() => null);
+            // Only a stop is passed on: Actor restarting ('shutdown') leaves the work running on the machine. A stop is
+            // said in one of three ways: confirmed (Codes answers the task cancelled), already ended (it had ended before
+            // the stop reached it: nothing was stopped), or asked but not confirmed (asking is not proof the machine stopped).
+            if (stopAsked(signal)) {
+                let after = null, ended = TERMINAL.has(t.state);
+                if (ended) after = t.state;
+                else {
+                    after = await cancelTask(subject, t.id);
+                    ended = TERMINAL.has(after) && after !== 'cancelled';
+                }
+                const said = ended ? `It had already ended before the stop reached it: ${LABEL[after] || after}. ${t.url}`
+                    : after === 'cancelled' ? 'Stopped on your machine.'
+                        : `Asked your machine to stop. OpenVibe.Codes has not confirmed it stopped yet: ${t.url}`;
+                stopHandoff = { state: TERMINAL.has(after) ? after : 'unknown', task_id: t.id, url: t.url };
+                try { await emit({ step: 'text', text: said, ...(after === 'cancelled' && !ended ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
             }
         }
-        if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'actor.task.cancelled' });
+        if (signal && signal.aborted) throw withHandoff(new ProviderError('cancelled', { code: 'actor.task.cancelled' }), stopHandoff || { state: TERMINAL.has(t.state) ? t.state : 'running', task_id: t.id, url: t.url });
         const sources = [t.url];
+        if (!TERMINAL.has(t.state) && unseen) {
+            return { text: `Not known right now: OpenVibe.Codes has not answered for the last ${unseen === 1 ? 'check' : `${unseen} checks`}. It last said: ${LABEL[t.state] || t.state}. Follow it: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes', handoff: { state: 'unknown', task_id: t.id, url: t.url } };
+        }
         if (!TERMINAL.has(t.state)) {
             return { text: `${LABEL[t.state] || t.state}, and it is not done yet. Follow it live, and see the change when it ends: [the task on OpenVibe.Codes](${t.url})`, sources, model: 'openvibe-codes', handoff: { state: t.state, task_id: t.id, url: t.url } };
         }
-        if (t.state === 'expired') throw new ProviderError(`No machine of yours took the task in time. Is it online at https://openvibe.link/machines, with the Codes job runner (install it with --worker)? The task: ${t.url}`, { code: 'actor.agent.failed' });
+        // The task ended without its work: the error says how, and carries the task's own end, so a caller links it and
+        // never calls a task stopped on the machine (cancelled there) a failure to hand to someone else.
+        const ended = (state) => ({ state, task_id: t.id, url: t.url });
+        if (t.state === 'expired') throw withHandoff(new ProviderError(`No machine of yours took the task in time. Is it online at https://openvibe.link/machines, with the Codes job runner (install it with --worker)? The task: ${t.url}`, { code: 'actor.agent.failed' }), ended('expired'));
         const failure = t.state !== 'succeeded' ? (t.error || '') : (!t.result || !t.result.ok ? ((t.result && t.result.error) || '') : null);
         if (failure != null) {
+            // Codes said succeeded but the agents did not finish the work: that is a failed hand-off, not a finished one.
+            const end = ended(t.state === 'succeeded' ? 'failed' : t.state);
             // The machine could not run the named harness (an old runner, a missing CLI or sign-in): say how to set
             // it up instead of repeating the runner's words.
-            if (harness && NOT_AVAILABLE.test(failure)) throw new ProviderError(harnessSetup(harness, pages, failure), { code: 'actor.agent.unavailable' });
-            if (t.state !== 'succeeded') throw new ProviderError(`The task ${t.state === 'cancelled' ? 'was cancelled' : 'failed'}${t.error ? `: ${t.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' });
-            throw new ProviderError(`The agents on your machine did not finish${t.result && t.result.error ? `: ${t.result.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' });
+            if (harness && NOT_AVAILABLE.test(failure)) throw withHandoff(new ProviderError(harnessSetup(harness, pages, failure), { code: 'actor.agent.unavailable' }), end);
+            if (t.state !== 'succeeded') throw withHandoff(new ProviderError(`The task ${t.state === 'cancelled' ? 'was cancelled' : 'failed'}${t.error ? `: ${t.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' }), end);
+            throw withHandoff(new ProviderError(`The agents on your machine did not finish${t.result && t.result.error ? `: ${t.result.error}` : ''}. ${t.url}`, { code: 'actor.agent.failed' }), end);
         }
         let text = answerOf(t);
         if (config.codesSessionBridge === true) {
@@ -220,11 +341,11 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
             const done = [...lines].reverse().find(line => line.kind === 'done' && line.body.ok === true);
             if (done && typeof done.body.text === 'string' && done.body.text.trim()) text += `\n\nCodes session result: ${done.body.text.trim().slice(0, 4000)}`;
         }
-        return { text, sources, model: (t.result.agents || [])[0] || 'openvibe-codes' };
+        return { text, sources, model: (t.result.agents || [])[0] || 'openvibe-codes', handoff: { state: 'succeeded', task_id: t.id, url: t.url } };
     }
 
     // call: the same service token for the person, for the other /api/v1 routes a tool reaches (spare_usage).
-    return { enabled, adapter, call };
+    return { enabled, adapter, call, stop };
 }
 
-module.exports = { createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };

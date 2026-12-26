@@ -3,11 +3,12 @@
 /**
  * Actor's Action Center items (plan 2026-10-28 §3.10, common.action-item@1): the person's tasks, the approvals
  * waiting on them, and their personal agents' next scheduled runs. The mapping from Actor's own states to the five
- * Action Center buckets lives in bucketFor(), so the table can be tested on its own.
+ * Action Center buckets lives in bucketFor(), so the table can be tested on its own; byStage() is the list's order.
  */
 
 const PUBLIC_ORIGIN = 'https://openvibe.actor';
 const kinds = require('../agents/kinds');
+const { recoveryUnsure } = require('../runtime/checkpoint-state');
 const OPEN = ['queued', 'running', 'verifying'];
 
 // Actor's own word → the Action Center bucket. A task whose newest event is a "Needs you:" line is waiting, though
@@ -31,6 +32,33 @@ const STATE_BUCKET = Object.freeze({
 function bucketFor(state, { needsYou = false } = {}) {
     if (needsYou && OPEN.includes(state)) return 'waiting';
     return STATE_BUCKET[state] || 'failed';
+}
+
+// The order a person reads the list in (plan 61): what waits on them first, then what is running, then what failed or
+// was interrupted (a stop or a deploy records a task as failed), then what is coming up, then what is done.
+const STAGE_ORDER = Object.freeze(['waiting', 'running', 'failed', 'scheduled', 'done']);
+
+function stageRank(bucket) {
+    const i = STAGE_ORDER.indexOf(bucket);
+    return i < 0 ? STAGE_ORDER.length : i;
+}
+
+function ms(value) {
+    const n = value instanceof Date ? value.getTime() : Date.parse(String(value || ''));
+    return Number.isFinite(n) ? n : 0;
+}
+
+/** Sort items by stage; inside a stage the newest first, and an upcoming run the soonest first. */
+function byStage(a, b) {
+    const rank = stageRank(a.bucket) - stageRank(b.bucket);
+    if (rank) return rank;
+    if (a.bucket === 'scheduled') {
+        const next = ms(a.next_run_at) - ms(b.next_run_at);
+        if (next) return next;
+    }
+    const newer = ms(b.updated_at) - ms(a.updated_at);
+    if (newer) return newer;
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
 /** What the person may do from the list (common.action-item@1.actions). */
@@ -100,7 +128,10 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
     const waiting = waitLineOf(wait, now);
     // The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; the
     // words below are what Actor answers with until the Contracts release that carries the manifest is pinned here.
-    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: 'Open the task to review it, then retry.', action: 'open' } : null;
+    // A stop after an action that may or may not have happened (plan AW-06) is never retried from here: the task's own
+    // page asks the person to say they checked it first, and the Action Center's Retry would skip that.
+    const unsure = row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail });
+    const failure = row.state === 'failed' ? { code: 'task.failed', words: 'This task could not finish.', next: unsure ? 'Open the task and check what its last action did before you try again.' : 'Open the task to review it, then retry.', action: 'open' } : null;
     const summary = waiting || (needs ? needs.what : (failure ? failure.words : (answerOf(row.result) || last)));
     const duration = row.started_at && row.finished_at ? Math.max(0, Date.parse(row.finished_at) - Date.parse(row.started_at)) : null;
     return {
@@ -124,7 +155,7 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
         created_at: row.created_at,
         updated_at: updated,
         href: `${PUBLIC_ORIGIN}/tasks/${row.id}`,
-        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: row.state === 'failed' || row.state === 'cancelled' }),
+        actions: actionsFor(bucket, { canCancel: OPEN.includes(row.state), canRetry: (row.state === 'failed' && !unsure) || row.state === 'cancelled' }),
     };
 }
 
@@ -209,4 +240,4 @@ function scheduledItem(agent) {
     };
 }
 
-module.exports = { PUBLIC_ORIGIN, OPEN, bucketFor, actionsFor, plain, needsYou, waitLineOf, taskItem, stoppedAtApproval, approvalItem, deviceNotice, scheduledItem };
+module.exports = { PUBLIC_ORIGIN, OPEN, STAGE_ORDER, bucketFor, byStage, actionsFor, plain, needsYou, waitLineOf, taskItem, stoppedAtApproval, approvalItem, deviceNotice, scheduledItem };
