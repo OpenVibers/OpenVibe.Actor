@@ -287,6 +287,7 @@ function restore(snap) {
             artifacts: item && item.artifacts,
             refs: item && item.refs,
             secret: item && item.secret === true,
+            error: !!item && item.error === true,
             at: item && item.at,
         });
     }

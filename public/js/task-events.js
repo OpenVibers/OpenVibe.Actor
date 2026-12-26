@@ -318,5 +318,13 @@
         return out.replace(/[.?!]*$/, '') + '.';
     }
 
-    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows };
+    // How a check step ended (plan 258): "failed" (is_error), "unchecked" (no checker could read the answer: the engine
+    // says "Not checked: …" and delivers it as written) or "passed". A not-checked step is never drawn as passed.
+    function checkOutcome(e) {
+        if (!e) return 'passed';
+        if (e.is_error) return 'failed';
+        return /^Not checked\b/.test(String(e.text == null ? '' : e.text)) ? 'unchecked' : 'passed';
+    }
+
+    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows, checkOutcome: checkOutcome };
 });
