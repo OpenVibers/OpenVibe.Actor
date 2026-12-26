@@ -45,6 +45,16 @@
   screen, AW-02) is refused before the Ask is taken, so nothing is saved; a sign-in Run refuses at the hand-back keeps the
   saved sign-in and says to sign in again. Tests: `test/desk-giveback-own-signin.test.js`, `test/actor-day-screen.test.js`.
 
+## Unreleased — calls left today, in the chat (plan 380)
+
+- **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
+  the finished turn now shows its person a short box: which connector was not used, how many calls they have left today
+  of every connector the owner gave a daily limit ("2 of 3 left", "none of 4 left"), that the counts start again at
+  midnight UTC, and a link to Settings → Connectors. It shows only to the turn's own person (never on a shared view),
+  and only on a turn that had a refusal. Nothing is turned on and no limit changes. Test: `test/connectors.test.js`.
+  A refusal is the one Actor's registry wrote: it marks the step beside the event (off the wire), so a tool or a
+  connected server whose error uses the same words shows no box.
+
 ## Unreleased — every model a run used stays on its receipt (plan 249)
 
 - **Model switches keep their evidence:** a turn's receipt (`tasks.receipt`) now lists every model the run used, in
@@ -146,6 +156,19 @@
   code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
   reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
+
+## Unreleased — the task says when Actor raised a call's token limit (plan 258)
+
+- **A raised limit is said:** when a model's reasoning used its whole allowance with no answer and Actor raised the
+  call's token limit, the task's steps now say so in one note: the limit it had, the limit it was given, and whether
+  the model then answered. When even the second call gave nothing, the note says that plainly (a warning on the task
+  page, and both calls count in the cost); when the budget could not pay for the second call, it says that instead;
+  when the second call failed (the provider answered an error or timed out), it says that, and that the first call
+  counts in the cost.
+  The Run API and the run stream read the note as a Thought. A call whose limit was not raised, or a stopped task, adds
+  nothing. The note names the limits the provider was really sent (a reasoning model's 6,024 and 10,120, not Actor's
+  own 5,000 and 9,096), and the calls are counted before it is written, so a note that cannot be stored loses no cost.
+  Test: `test/answer-room-notice.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
