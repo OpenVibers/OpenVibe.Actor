@@ -34,6 +34,7 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const placements = require('../agents/placements');
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -276,7 +277,7 @@ function queueEdit(pending, edit) {
     return { ok: true, queued: true };
 }
 
-function planText(plan, brain = null) {
+function planText(plan, brain = null, opts = {}) {
     const lines = [];
     if (plan.assumptions.length) lines.push(`Assumptions: ${plan.assumptions.join('; ')}`);
     plan.steps.forEach((s, i) => {
@@ -286,7 +287,18 @@ function planText(plan, brain = null) {
     // The ledgers ride in the existing plan event (stage V2-8), so the live plan shows them without a second event.
     if (brain && brain.ledger) lines.push(ledgerText(brain.ledger, brain.progress));
     if (brain && Array.isArray(brain.work) && brain.work.length) lines.push(`Open work:\n${workText(brain.work)}`);
-    return lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    let text = lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    // What each step found (plan 247), for the live plan card: "Step 2 found: E3, E4", one line a step, last, and only
+    // whole lines that fit, so a long plan loses these before its ledgers and never keeps half an id. Only the plan
+    // event asks for them (opts.evidence); the model's own prompt reads the plan as before.
+    if (opts.evidence) {
+        plan.steps.forEach((s, i) => {
+            const ids = [...new Set((Array.isArray(s.evidence) ? s.evidence : []).map(String))].filter((id) => /^E\d{1,3}$/.test(id));
+            const line = ids.length ? `\nStep ${i + 1} found: ${ids.join(', ')}` : '';
+            if (line && text.length + line.length <= MAX_PLAN_CHARS) text += line;
+        });
+    }
+    return text;
 }
 
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
@@ -556,7 +568,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // A quick ask's one step is not a plan worth a card (11-21: "Plan · 0 of 1" over a one-line reply).
         if (state.plan.quick && state.plan.steps.length <= 1 && !(state.plan.assumptions || []).length && !(state.brain && state.brain.progressLedger && state.brain.progressLedger.state.replans)) return Promise.resolve();
         // An unchanged plan is not said again (11-18: the same "Assumptions: …" eight times in one run, each a Thought block).
-        const text = planText(state.plan, state.brain);
+        const text = planText(state.plan, state.brain, { evidence: true });
         if (text === state.lastPlanText) return Promise.resolve();
         state.lastPlanText = text;
         return ctx.emit({ step: 'plan', text });
@@ -684,6 +696,20 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
+     * The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes. Used by a
+     * turn (act) and by the turn a resume finishes (resolveActing): work_list is not in the registry.
+     */
+    async function runWorkList(state, ctx, args) {
+        const work = workOf(args);
+        // A rejected list is a failed call: the list did not change, so the turn is no progress and no plan step moves.
+        if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), isError: true, sources: [], data: null };
+        state.work = work;
+        if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
+        const open = work.filter((it) => it.state === 'open').length;
+        return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
+    }
+
+    /**
      * Parallelize reads between acting calls, and record each result as evidence in call order. A call already made twice
      * with the same input is refused (the loop detector) and the turn is marked as looping.
      */
@@ -734,6 +760,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // theirs. A model may use the same call id again in a later turn, or a hand-off's model the same ids.
             const afterSeq = await eventSeq(state);
             state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt, ...(afterSeq != null ? { after_seq: afterSeq } : {}) }));
+            // What this turn refused goes into the same checkpoint: a resume that finishes the turn answers those calls
+            // with the same refusal and never runs them (a tool not offered, withheld, down, a repeat, over the caps).
+            state.actingRefused = planned.filter((p) => p.skipped).map((p) => ({ call_id: p.call.id, tool: p.name, why: p.skipped }))
+                .concat(callsOut.map((s) => ({ call_id: s.skipped.id, tool: (s.skipped.function && s.skipped.function.name) || 'tool', why: s.why })));
             await saveCheckpoint(state, ctx);
         }
         const stoppedBy = (err) => codeOf(err, '') === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
@@ -801,15 +831,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     working.close(state.taskId, p.call.id);
                 }
             }
-            // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
-            if (p.name === WORK_LIST.function.name) {
-                const work = workOf(p.args);
-                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), sources: [], data: null };
-                state.work = work;
-                if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
-                const open = work.filter((it) => it.state === 'open').length;
-                return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
-            }
+            if (p.name === WORK_LIST.function.name) return runWorkList(state, ctx, p.args);
             // Code mode's two tools (plan §AD.26).
             if (p.name === CODE_MODE.SEARCH_DEF.function.name) {
                 const found = CODE_MODE.searchTools(state.codeTools || [], p.args && p.args.query, p.args && p.args.limit);
@@ -887,7 +909,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
-            if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
+            // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
+            // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
+            if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
             if (state.brain) {
                 state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
                 state.brain.tools.add(p.name);
@@ -897,6 +921,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (state.brain) state.brain.withheld = null;   // the refusal is for one turn; the tool is never removed
         // Every result (or refusal) of this turn is recorded now; a later checkpoint supersedes the pre-act one.
         state.acting = [];
+        state.actingRefused = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
             await ctx.emit({ step: 'tool_call', tool: name, call_id: s.skipped.id, input: summarize({}) });
@@ -1124,37 +1149,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
-            if (state.depth === 0 && state.brain && state.brain.progressLedger && (state.planEdits || 0) !== editsSeen) {
-                // These results answer steps the person has since replaced: they neither mark a new step done nor count
-                // as progress or a stall on it (no replan or escalation rewrites the person's steps for them). The next
-                // turn hears the new steps first.
-                const next = nextGoal(state);
-                state.brain.progressLedger.state.nextGoal = next ? clip(next, 160) : null;
-                state.brain.progress = state.brain.progressLedger.snapshot();
-                await emitPlan(state, ctx);
-            } else if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                state.plan.steps.forEach((s, i) => {
-                    if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
-                });
-                const upd = state.brain.progressLedger.update({
-                    okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
-                    nextGoal: nextGoal(state),
-                });
-                state.brain.progress = upd;
-                await emitPlan(state, ctx);
-                if (!upd.progressing) {
-                    await escalateStalled(state, ctx, actOut);
-                    if (upd.replan) {
-                        const again = replan(state.plan, { nextGoal: upd.next });
-                        if (again.changed) {
-                            await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
-                            await emitPlan(state, ctx);
-                        }
-                    }
-                    if (upd.stuck) {
-                        await answered('stuck: two routes made no progress, so this is what the evidence supports');
-                        break;
-                    }
+            if (state.depth === 0 && state.brain && state.brain.progressLedger) {
+                // A turn asked under steps the person has since replaced moves nothing (main's plan-edit rule).
+                const upd = await turnProgress(state, ctx, actOut, editsSeen);
+                if (upd && !upd.progressing && upd.stuck) {
+                    await answered('stuck: two routes made no progress, so this is what the evidence supports');
+                    break;
                 }
             }
             await saveCheckpoint(state, ctx);
@@ -1339,6 +1339,59 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
+     * After a tool turn of the top run: the plan's step in hand, the progress ledger, and on no progress the escalation
+     * and the replan (two stalls). The caller decides what `stuck` ends. Used by the loop's own turns and by the turn a
+     * resume finishes (resolveActing), so a resumed turn counts as a stall or as progress like any other.
+     * `editsSeen` is the plan revision the turn was asked under: when the person has edited the steps since, the turn's
+     * results answer steps they replaced, so they neither mark a new step done nor count as progress or a stall on it
+     * (no replan or escalation rewrites the person's steps for them); the next turn hears the new steps first. Then
+     * this returns null.
+     */
+    async function turnProgress(state, ctx, actOut, editsSeen) {
+        if ((state.planEdits || 0) !== (editsSeen || 0)) {
+            const next = nextGoal(state);
+            state.brain.progressLedger.state.nextGoal = next ? clip(next, 160) : null;
+            state.brain.progress = state.brain.progressLedger.snapshot();
+            await emitPlan(state, ctx);
+            return null;
+        }
+        // The step in hand moves only on progress, so the escalation and the replan below are for the step that stalled.
+        stepDone(state, actOut);
+        const upd = state.brain.progressLedger.update({
+            okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
+            nextGoal: nextGoal(state),
+        });
+        state.brain.progress = upd;
+        await emitPlan(state, ctx);
+        if (!upd.progressing) {
+            await escalateStalled(state, ctx, actOut);
+            if (upd.replan) {
+                const again = replan(state.plan, { nextGoal: upd.next });
+                if (again.changed) {
+                    await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
+                    await emitPlan(state, ctx);
+                }
+            }
+        }
+        return upd;
+    }
+
+    /**
+     * One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that set the next
+     * step active then met it on its next pass, so one turn ticked every step but the last.) A turn with no progress
+     * (every call failed, or looping: the progress ledger's own rule) leaves the step in hand. The last step is closed
+     * only by the end of the run. Used by the loop's own turns and by the turn a resume finishes (resolveActing).
+     */
+    function stepDone(state, { okResults = 0, looping = false } = {}) {
+        if (!state.plan || !Array.isArray(state.plan.steps) || !(okResults > 0) || looping) return false;
+        const at = state.plan.steps.findIndex((s) => s.state === 'active');
+        if (at < 0 || at >= state.plan.steps.length - 1) return false;
+        state.plan.steps[at].state = 'done';
+        state.plan.steps[at + 1].state = 'active';
+        return true;
+    }
+
+    /**
      * What became of a call, as its tool_result event says for boot recovery (plan AW-06): 'refused' when the registry
      * refused it before the tool ran, 'unknown' for any other error (a timeout, a failure inside the tool: it may or may
      * not have happened), else 'done'.
@@ -1445,7 +1498,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             choices.set(String(intent.call_id), choice);
         }
 
+        // This finishes a tool turn the loop started, so the turn moves the plan's step in hand as any other would.
+        let okResults = 0;
+        let errorResults = 0;
+        let looping = false;
         const note = (name, ok) => {
+            if (ok) okResults += 1; else errorResults += 1;
             if (!state.brain) return;
             state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
             if (name) state.brain.tools.add(name);
@@ -1468,6 +1526,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             note(name, false);
         };
 
+        // A call the turn refused is answered with that refusal, as act() answers it, and is never run: the resume only
+        // finishes the turn the loop started. A checkpoint written before the refusals were kept has none of them, so
+        // every call is checked against the tool list offered now as well (also a tool taken off since the stop).
+        const refusedBy = new Map((Array.isArray(state.actingRefused) ? state.actingRefused : []).filter((x) => x && x.call_id).map((x) => [String(x.call_id), String(x.why || 'that tool is not offered for this task')]));
+        const recordRefused = async (name, args, id, why) => {
+            const shownArgs = eventArgs(name, args);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: shownArgs, input: summarize(shownArgs) });
+            state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: why, tool: name }) });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: why, is_error: true });
+            errorResults += 1;
+        };
+
         for (const call of calls) {
             const id = String(call && call.id);
             if (!id) continue;
@@ -1476,12 +1546,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (state.messages.slice(turnAt + 1).some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
+            // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
+            const key = `${name}|${args ? JSON.stringify(args) : String(call.function && call.function.arguments)}`;
+            if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
+            if (refusedBy.has(id)) {
+                await recordRefused(name, args || {}, id, refusedBy.get(id));
+                continue;
+            }
             if (!args) {
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
             const choice = choices.get(id);
+            // Only a call this resume would run is checked against the tools offered now: one the person says happened,
+            // or one the task's own record settled (confirmed or refused before the restart), is recorded as it was.
+            if (state.allow && !state.allow.has(name) && !['happened', 'confirmed', 'refused'].includes(choice)) {
+                await recordRefused(name, args, id, 'that tool is not offered for this task');
+                continue;
+            }
+            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
             if (choice === 'confirmed' || choice === 'refused') {
@@ -1518,7 +1601,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordError(name, args, id, 'this action had no answer recorded, so Actor did not run it; check it yourself.');
             } else {
                 try {
-                    const out = await registry.run(name, args, ctx);
+                    // work_list is the loop's own tool, not the registry's: it runs through the same handler as in a turn.
+                    const out = name === WORK_LIST.function.name ? await runWorkList(state, ctx, args) : await registry.run(name, args, ctx);
                     await record(name, args, out, id, startedAt);
                 } catch (err) {
                     await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
@@ -1527,7 +1611,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
+        // of the loop that makes no progress is past three stalls too, and stops there.
+        // The turn was asked under the plan revision the checkpoint says the model heard; a step edit written onto the
+        // checkpoint after it (persistEdit) is not in that turn, so its results move none of the person's new steps.
+        if (state.depth === 0 && state.brain && state.brain.progressLedger) await turnProgress(state, ctx, { okResults, errorResults, looping }, state.planHeard || 0);
         state.acting = [];
+        state.actingRefused = [];
         await saveCheckpoint(state, ctx);
     }
 
@@ -1540,6 +1630,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     function forkText(fork) {
         const change = (fork && fork.change) || {};
+        // Picked up from a paused or interrupted desk run (plan 129): the placement the person chose.
+        if (change.kind === 'placement') {
+            const where = (placements.label(change.placement) || 'its placement').toLowerCase();
+            return change.from === 'resume' ? `Resumed from step ${fork.step} on ${where}.` : `Forked from step ${fork.step} to run on ${where}.`;
+        }
         const what = change.kind === 'tier' ? `a different tier (${change.tier})`
             : change.kind === 'tool' ? `one tool off the allowed list (${change.tool})`
                 : 'an edited instruction for this step';
@@ -1553,7 +1648,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * a span; and drives on from the step it stopped at. A checkpoint whose last step already answered is delivered
      * without another model call.
      */
-    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null }) {
+    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null, allowedTools = null }) {
         const source = resume && resume.state ? resume.state : (fork && fork.checkpoint && fork.checkpoint.state);
         const restored = restoreState(source);
         if (!restored) throw Object.assign(new Error('the saved step could not be read'), { code: 'actor.checkpoint.invalid' });
@@ -1623,13 +1718,31 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let names = savedNames.filter((name) => byName.has(name) && (allowedNames.size ? allowedNames.has(name) : true));
         if (mode !== 'best') names = names.filter((name) => name !== DELEGATE.function.name);
         if (fork && fork.change && fork.change.kind === 'tool') names = names.filter((name) => name !== fork.change.tool);
+        if (fork && fork.change && fork.change.kind === 'placement') { const off = new Set(placements.drops(fork.change.placement)); names = names.filter((name) => !off.has(name)); }
         state.tools = names.map((name) => byName.get(name));
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
-        if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx))));
+        // The reads come back only within what the run had: the checkpoint's own list (an older checkpoint has none),
+        // the caller's allow-list for this turn, and without the tool a fork took off.
+        // A fork's own row names no engine, so its caller passes codeMode false: a checkpoint that lists its code-mode
+        // reads is a code-mode run, and the fork goes on as one (an older checkpoint, which lists none, gets no reads).
+        if (codeMode || state.codeMode || Array.isArray(state.codeReads)) {
+            const savedReads = Array.isArray(state.codeReads) ? new Set(state.codeReads) : null;
+            const turnAllowed = Array.isArray(allowedTools) ? new Set(allowedTools) : null;
+            const takenOff = fork && fork.change && fork.change.kind === 'tool' ? fork.change.tool : null;
+            const reads = offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx)
+                && (!savedReads || savedReads.has(d.function.name))
+                && (!turnAllowed || turnAllowed.has(d.function.name))
+                && d.function.name !== takenOff);
+            // Fewer than two reads stay plain tools, as on a fresh run.
+            if (!applyCodeMode(state, ctx, state.tools.concat(reads))) {
+                state.tools = state.tools.concat(reads);
+                state.allow = new Set(state.tools.map((t) => t.function.name));
+            }
+        }
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
@@ -1651,6 +1764,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     state.messages.push({ role: 'user', content: `The person took ${change.tool} off the tools you may use from this step on. Continue without it, and do not ask for it.` });
                 } else if (change.kind === 'instruction') {
                     state.messages.push({ role: 'user', content: `The person edited step ${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
+                } else if (change.kind === 'placement' && placements.instruction(change.placement)) {
+                    state.messages.push({ role: 'user', content: `${placements.instruction(change.placement)}\nThe desk the run had before is gone: start a new one if this placement needs one, and continue from here.` });
                 }
                 await ctx.emit({ step: 'fork', text: forkText(fork) });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
@@ -1733,7 +1848,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false, attempt = null }) {
         if (resume || fork) {
-            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
+            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode, allowedTools });
         }
         const tier = mode === 'best' && models.resolve('best').available ? 'best' : 'smart';
         if (!models.resolve(tier).available) throw Object.assign(new Error(models.resolve(tier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
@@ -1744,7 +1859,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const state = {
             task: String(task), requester, taskId, mode, tier, signal, messages: [], lastText: '', model: null, family: null, provider: null,
             calls: 0, ledger: createLedger({ now }), plan: { assumptions: [], steps: [] }, counts: new Map(), stopped: null, selfReflections: 0,
-            readOutside: false, agentId, baseTier: tier, answered: false, acting: [],
+            readOutside: false, agentId, baseTier: tier, answered: false, acting: [], actingRefused: [],
             seen: [], seenBy: ownerOf(taskId, attempt),
             ctx: null, context: Array.isArray(context) ? context.filter((c) => c && c.task && c.answer).slice(-6) : [],
             attachments: Array.isArray(attachments) ? attachments : [],
