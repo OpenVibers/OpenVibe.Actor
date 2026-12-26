@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
+
+- **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
+  turn had picked a model, run in mode best, had its own budget, and asked to approve an action. The model layer is
+  Actor's own with OpenVibe.AI's router on, over a stand-in AI that prices each call. After a new process resumes the
+  task, the test checks that:
+  - every call that leaves the process names that model, for the person, and is made at the best tier;
+  - the budget is the one the person set; the spend is what was spent before the restart plus what each resumed call
+    cost, and the resumed calls stay inside what the budget had left;
+  - the same single approval is still pending, was not asked again, and its action has not run;
+  - the model is still told that the action waits for the person.
+- **One step, one card:** a step the run asks approval for again while its first card still waits (the model retries
+  the same note, typically after a restart) gets that card back, not a second one and no second notice. Only the same
+  task, kind, target, words and input count as the same step; anything else asks anew. No change to who may decide.
+- **A restart no longer widens a code-mode run's tools:** a resumed or forked run in code mode offered its script every
+  read the registry had, so a turn limited to some tools (`tools`) got the others after a restart (the person's memory,
+  a paid web search), and a fork that took a read tool off got it back. The checkpoint now keeps the names of the reads
+  behind tools_code, and the resume offers at most those, within the turn's `tools` and without the fork's removed
+  tool; a checkpoint from the previous release is bounded by the turn's `tools`. The fork form now lists those reads
+  too, so the owner can take one off (before, it offered only the allow-list and refused a read on submit).
+  A fork goes on in code mode when its checkpoint names those reads: the fork's own row names no engine, so it used to
+  start with no tools at all (taking `lookup` off also took `calculate` and `convert` away). A fork from a checkpoint
+  of the previous release still gets no reads, never more than it had. `test/resume-code-mode-allow.test.js`.
+
 ## Unreleased — a run header on a phone that never covers the plan (plan 247)
 
 - **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
@@ -18,9 +42,10 @@
   Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
   worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
   routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
-- **Migration renumbered** from `0092_actor_routines` to `0099_actor_routines`: main already has a `0092`
-  (`task_model_source`), a `0097` (`actor_spans_answer_room`) and a `0098` (`actor_day_usage_counts`), and the migration
-  runner refuses two migrations with one number.
+- **Migration renumbered** from `0092_actor_routines` to `0103_actor_routines`: main already has a `0092`
+  (`task_model_source`), `0097` to `0099` (`actor_spans_answer_room`, `actor_day_usage_counts`,
+  `actor_day_ask_answering`) and `0100` to `0102` (`assignment_grants`, `actor_feed_approvals`,
+  `actor_feed_approval_tasks`), and the migration runner refuses two migrations with one number.
 - **Only the version in use is repaired:** a repair form (or API call) sent after a later version was approved is
   refused (`409`, "look again") instead of making a version out of the replaced one's steps, and a late stop of a
   replaced version offers no repair. A routine named `.` or `..` is refused (its address would lose that segment, so it
@@ -37,7 +62,7 @@
 - **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
   repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
   only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
-  itself. Migration `0099_actor_routines`; the rows go with the person's export and deletion.
+  itself. Migration `0103_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
