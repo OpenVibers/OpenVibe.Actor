@@ -115,6 +115,23 @@
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
 
+## Unreleased — a yes in the conversation links the task it started (plan 17, AW-05)
+
+- **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
+  now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end, and for a stop OpenVibe.Codes
+  did not confirm, never `stopped`) and its chat (`url`). The
+  answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
+  linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
+- **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
+  same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
+  start one coding task: it takes the approval's own idempotency key. A no that lands while the yes is making the task
+  wins: the yes is written in the task's own transaction and only over a pending request, so nothing starts and the
+  yes answers `409` (before, it overwrote the no and the task ran). Test: `test/approval-started-link.test.js`.
+- **A Feed task's yes:** main's Feed requests (#924) keep the approved task a Feed task and move the request onto it.
+  That move is now made with the claim, so a no that lands meanwhile leaves the request on the task that asked and
+  nothing starts. Test: `test/feed-requests.test.js`.
+
 ## Unreleased — a long run's first model stays on its receipt (plan 249)
 
 - **Folded, not dropped:** a turn's receipt keeps at most 500 model calls. Past that the oldest call was dropped, so a

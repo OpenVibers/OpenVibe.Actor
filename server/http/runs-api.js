@@ -32,6 +32,7 @@ const store = require('../tasks/store');
 const catalog = require('../agents/catalog');
 const canvases = require('../canvases');
 const { createTask } = require('../tasks/create');
+const handoffs = require('../tasks/handoff');
 const { runModel, MODEL_KINDS } = require('../engines');
 const { autoModel } = require('../runtime/allowance');
 
@@ -287,7 +288,7 @@ function conversationOf(turns, names, now, baseUrl) {
  * A conversation's steps after a cursor: each turn opens with the person's message, then its own steps; a finished
  * turn whose answer is only in its result (no text step) still answers in the thread.
  */
-async function conversationSteps(s, turns, after, limit) {
+async function conversationSteps(s, turns, after, limit, baseUrl = '') {
     const out = [];
     const root = turns[0];
     for (let i = 0; i < turns.length && out.length <= limit; i++) {
@@ -326,9 +327,9 @@ async function conversationSteps(s, turns, after, limit) {
         // What the turn asked before acting (actor_approvals): a card with the choices, right after its answer, at the
         // turn's last seq; once answered it says how. Approving a coding task makes it the conversation's next turn.
         if (!store.OPEN.includes(turn.state) && base + TURN > after) {
-            const asked = await s.db.maybe(`SELECT id, kind, summary, payload, target, state, decision_scope, agent_id, created_at, decided_at, expires_at
+            const asked = await s.db.maybe(`SELECT id, kind, summary, payload, target, state, decision_scope, agent_id, created_at, decided_at, expires_at, result_task_id
                 FROM actor_approvals WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1`, [turn.id]);
-            if (asked) out.push(approvalStep(root.id, base + TURN, asked));
+            if (asked) out.push(approvalStep(root.id, base + TURN, asked, await startedOf(s, asked, root.requester, baseUrl)));
         }
         // The turn's receipt (agents.step@1 1.3.0, plan §AD.17): its answer, the last word of the turn, says how it ran:
         // what it took, what paid by rung (OpenVibe's allowance, the person's key, their computer) and the model.
@@ -358,7 +359,28 @@ function approvalWords(a) {
     return String(a.summary || '');
 }
 
-function approvalStep(runId, seq, a) {
+/**
+ * The task a yes started (actor_approvals.result_task_id, written when approving a coding task starts it), so the menu
+ * and openvibe.chat follow that same task after a reopen, not only from the answer's own reply: its id, the conversation
+ * it is a turn of (`run`, the id GET /runs/:id?conversation=1 reads), where it stands and its chat. A hand-off Actor did
+ * not see end (tasks/handoff.js) is not_finished, never done; a stop Codes did not confirm is not_finished, never
+ * stopped. Only the person's own task; one they hid, or one pruned, is named as gone and never linked. null: the yes
+ * started nothing (any other kind, or a row from before the column).
+ */
+const STARTED_WORDS = { planning: 'is starting', running: 'is under way', waiting: 'waits for you', done: 'is done', failed: 'did not finish', stopped: 'was stopped', not_finished: 'is not finished on your machine', gone: 'is no longer here' };
+async function startedOf(s, a, requester, baseUrl) {
+    if (!a || a.state !== 'approved' || !TASK_ID.test(String(a.result_task_id || ''))) return null;
+    const t = await s.db.maybe('SELECT id, state, result, hidden_at FROM tasks WHERE id = $1 AND requester = $2', [a.result_task_id, requester]);
+    if (!t || t.hidden_at) return { id: a.result_task_id, status: 'gone' };
+    const result = parse(t.result);
+    // A stop is said only when OpenVibe.Codes confirmed it (#885): a task stopped while its Codes task is not known to
+    // have ended keeps its link open (tasks/engine.js stopLink), so it is not_finished, never stopped.
+    const unconfirmedStop = t.state === 'cancelled' && Boolean(result && handoffs.isOpen(result.handoff));
+    const status = (t.state === 'succeeded' && handoffs.isUnfinished(result)) || unconfirmedStop ? 'not_finished' : STATUS[t.state] || 'running';
+    return { id: t.id, run: (await canvases.threadForTask(s, t.id)) || t.id, status, url: `${String(baseUrl || '').replace(/\/$/, '')}/chat/${t.id}` };
+}
+
+function approvalStep(runId, seq, a, started = null) {
     const kinds = require('../agents/kinds');
     const at = iso(a.decided_at || a.created_at);
     const pending = a.state === 'pending' && !(a.expires_at && Date.parse(a.expires_at) < Date.now());
@@ -369,6 +391,10 @@ function approvalStep(runId, seq, a) {
     if (!pending) {
         result.answer = a.state === 'approved' ? 'approve' : a.state === 'declined' ? 'decline' : a.state;
         result.answer_label = `${APPROVAL_DONE[a.state] || a.state}${a.decision_scope === 'always' ? ' · always for this' : ''}`;
+        if (started) {
+            result.started = started;
+            result.answer_label += ` · the coding task ${STARTED_WORDS[started.status] || 'started'}`;
+        }
     }
     return {
         run_id: runId, seq, kind: 'approval', from: 'agent',
@@ -604,7 +630,7 @@ function createRunsRoutes(ctx) {
             const rootId = await canvases.threadForTask(s, row.id);
             const turns = rootId ? await turnsOf(s, rootId, req.principal.requester) : [];
             if (!turns.length) return notFound(req, res);
-            const page = await conversationSteps(s, turns, after, limit);
+            const page = await conversationSteps(s, turns, after, limit, config.baseUrl);
             return res.json({ run_id: turns[0].id, ...page });
         }
         const rows = await s.db.many(`SELECT e.seq, e.body FROM task_events e
@@ -694,11 +720,20 @@ function createRunsRoutes(ctx) {
         const asked = await s.db.maybe('SELECT id, task_id FROM actor_approvals WHERE id = $1 AND owner = $2', [req.params.approval, req.principal.requester]);
         if (!asked || !turns.some((t) => t.id === asked.task_id)) return problem(req, res, 404, 'agents.approval.not_found', 'No such approval in this conversation.');
         const approvals = require('../agents/approvals');
-        const out = await approvals.decide(ctx, req.principal.requester, asked.id, answer, { personToken: bearerOf(req), parentId: turns[turns.length - 1].id });
+        let out = await approvals.decide(ctx, req.principal.requester, asked.id, answer, { personToken: bearerOf(req), parentId: turns[turns.length - 1].id });
+        // The same answer again (its reply lost on the way, a second tab): the approval as it stands now and the task its
+        // yes started, so the caller follows that one. A different answer, or one that expired, is still a conflict.
+        if (out.error && out.status === 409) {
+            const now = await s.db.maybe('SELECT * FROM actor_approvals WHERE id = $1 AND owner = $2', [asked.id, req.principal.requester]);
+            const same = now && (answer === 'decline' ? now.state === 'declined'
+                : now.state === 'approved' && (answer === 'approve' || now.decision_scope === 'always'));
+            if (same) out = { row: now, repeat: true };
+        }
         if (out.error) return problem(req, res, out.status || 422, 'agents.approval.refused', out.error);
+        const started = await startedOf(s, out.row, req.principal.requester, config.baseUrl);
         return res.json({
             approval: { id: out.row.id, state: out.row.state, scope: out.row.decision_scope || null },
-            ...(out.task ? { started: { id: out.task.id } } : {}), ...(out.note ? { note: out.note } : {}),
+            ...(started ? { started } : out.task ? { started: { id: out.task.id } } : {}), ...(out.repeat ? { repeat: true } : {}), ...(out.note ? { note: out.note } : {}),
             run: await conversationView(s, req.params.id, req.principal.requester, s.now(), config.baseUrl),
         });
     });

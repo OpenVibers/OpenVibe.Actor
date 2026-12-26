@@ -101,6 +101,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
         state.triggers.trigger_g = trigger('trigger_g', 'Rewrite the build script', 'https://openvibe.community/p/post_09');
         state.triggers.trigger_h = trigger('trigger_h', 'Rename the main branch', 'https://openvibe.community/p/post_10');
         state.triggers.trigger_i = trigger('trigger_i', 'Fix the stuck build by deleting the old lock file', 'https://openvibe.community/p/post_11');
+        state.triggers.trigger_j = trigger('trigger_j', 'Speed up the tests by deleting the old fixtures folder', 'https://openvibe.community/p/post_12');
         await t.ctx.s.db.query('INSERT INTO actor_work_fabric (agent_id, owner, state) VALUES ($1, $2, $3::jsonb)', [agent.id, owner, JSON.stringify(state)]);
         const held = (seq, ids, links, extra = {}) => ({ id: `obs_${seq}`, seq, at: at(seq * 60_000), thread: `thread_${ids[0] || 'gone'}`, mode: 'observe', trigger_ids: ids, rule_ids: [],
             gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false,
@@ -117,6 +118,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             held(9, ['trigger_g'], ['https://openvibe.community/p/post_09']),
             { ...held(9, ['trigger_h'], ['https://openvibe.community/p/post_10']), id: 'obs_ten', seq: 10, at: at(10 * 60_000) },
             { ...held(9, ['trigger_i'], ['https://openvibe.community/p/post_11']), id: 'obs_eleven', seq: 11, at: at(11 * 60_000) },
+            { ...held(9, ['trigger_j'], ['https://openvibe.community/p/post_12']), id: 'obs_twelve', seq: 12, at: at(12 * 60_000) },
         ];
         for (const r of records) {
             await t.ctx.s.db.query(`INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, thread, rule_ids, record, created_at)
@@ -401,6 +403,31 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.ok(codesCalls.length - before <= 1, `at most one start on the machine: ${codesCalls.length - before}`);
             const runs = await runsOf('obs_eleven');
             assert.deepStrictEqual(runs.map((r) => r.task_id), [ids[0]], 'the request follows the one task');
+        });
+
+        // The yes is written in the task's own transaction, only over a request still pending (PR #952), and the request
+        // follows the new task inside that same claim: a no that lands while the yes is making the task wins, nothing
+        // starts, and the request stays on the task that asked.
+        await check('a no that lands while a Feed task\'s yes is making the task wins, and the request stays where it was', async () => {
+            const res = await t.get(`/me/feed-requests/${agent.id}/obs_twelve/approve`, { as: ada, form: { repos: 'https://github.com/ada/race' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const first = await taskOf('obs_twelve');
+            const ask = resultOf(await t.waitFor(first)).approval;
+            assert.ok(ask && ask.id, 'it asked first');
+            const before = codesCalls.length;
+            const tx = t.ctx.s.tx;
+            let once = true;
+            let no = null;
+            t.ctx.s.tx = async (body) => { if (once) { once = false; no = await approvals.decide(t.ctx, owner, ask.id, 'decline'); } return tx(body); };
+            const yes = await approvals.decide(t.ctx, owner, ask.id, 'approve').finally(() => { t.ctx.s.tx = tx; });
+            assert.strictEqual(no && no.row && no.row.state, 'declined', JSON.stringify(no));
+            assert.deepStrictEqual([yes.status, yes.task], [409, undefined], JSON.stringify(yes));
+            assert.strictEqual((await t.ctx.s.db.one('SELECT state FROM actor_approvals WHERE id = $1', [ask.id])).state, 'declined');
+            const started = await t.ctx.s.db.many("SELECT id FROM tasks WHERE requester = $1 AND agent = 'codes' AND id <> $2 AND created_at >= (SELECT created_at FROM tasks WHERE id = $2)", [owner, first]);
+            assert.deepStrictEqual(started, [], 'no coding task after the no');
+            assert.strictEqual(codesCalls.length, before, 'nothing reached Codes');
+            assert.deepStrictEqual((await runsOf('obs_twelve')).map((r) => r.task_id), [first], 'the request still follows the task that asked');
+            assert.strictEqual((await t.ctx.s.db.maybe('SELECT task_id FROM actor_feed_approvals WHERE owner = $1 AND agent_id = $3 AND observe_id = $2', [owner, 'obs_twelve', agent.id])).task_id, first);
         });
 
         // A real Feed post, as the fabric takes it in, reaches the same page: no record is written by hand.
