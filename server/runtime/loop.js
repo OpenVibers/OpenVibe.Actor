@@ -301,6 +301,38 @@ function planText(plan, brain = null, opts = {}) {
     return text;
 }
 
+/**
+ * Each evidence item belongs to the plan step that was in hand when it was gathered (plan 247): the ids not yet on a
+ * step go on the step in hand (else the first one still to do, else the last). A step keeps its ids across a replan,
+ * and the result and the checkpoint carry them with the plan, so the task page shows them under that step. The items
+ * before `from` were gathered when no step kept ids (a checkpoint of an earlier release): which step found them is
+ * not known, so they go on none rather than on the step in hand.
+ */
+function linkStepEvidence(plan, ledger, from = 0) {
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    if (!steps.length || !ledger || !Array.isArray(ledger.items)) return;
+    const linked = new Set(steps.flatMap((s) => (Array.isArray(s.evidence) ? s.evidence : [])));
+    const fresh = ledger.items.slice(Math.max(0, Number(from) || 0)).map((e) => e.id).filter((id) => !linked.has(id));
+    if (!fresh.length) return;
+    const at = steps.findIndex((s) => s.state === 'active');
+    const todo = steps.findIndex((s) => s.state !== 'done');
+    const step = steps[at >= 0 ? at : todo >= 0 ? todo : steps.length - 1];
+    step.evidence = [...(Array.isArray(step.evidence) ? step.evidence : []), ...fresh];
+}
+
+/**
+ * After a tool turn of the top run (the loop's own, or the one a resume finishes): what it found goes on the step in
+ * hand, before the plan moves on. A turn asked under a plan revision the person has since replaced (`editsSeen`, the
+ * same rule that keeps it from moving a step) found it for the replaced steps, so none of the new steps claims it.
+ */
+function bindStepEvidence(state, editsSeen) {
+    if ((state.planEdits || 0) !== (editsSeen || 0)) {
+        state.stepEvidenceFrom = state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0;
+        return;
+    }
+    linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
+}
+
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -458,7 +490,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             const o = out || {};
-            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
@@ -525,7 +557,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const o = out || {};
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !o.isError, errorCode: o.isError ? 'actor.tool.failed' : null, step: state.calls });
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: acts ? 'action' : 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: callId, outcome: outcomeOf(o), full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: o.isError || undefined, ...(o.artifacts && o.artifacts.length ? { artifacts: o.artifacts } : {}), ...(o.computer !== undefined ? { computer: o.computer } : {}) });
             if (state.brain) { state.brain.tools.add(name); state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: name, ok: !o.isError }); }
@@ -664,6 +696,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
         state.plan.steps = steps;
         state.plan.quick = false;
+        // What the run found so far stays on the done steps it kept (plan 247); what a replaced step found is none of
+        // the new steps' evidence, so no new step claims it.
+        state.stepEvidenceFrom = Math.max(Number(state.stepEvidenceFrom) || 0, state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0);
         // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
         state.planEdits = (state.planEdits || 0) + 1;
         // Heard at the start of the next turn (like steering words), never between a tool call and its result.
@@ -992,7 +1027,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             // A batch's steps were each noted as they ran; the batch itself is not one more action.
             if (p.name !== BATCH.NAME) noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
@@ -1036,6 +1071,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function resultOf(state) {
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
         const text = withoutMeta(state.lastText);
         const cits = state.ledger.citations(text);
         return {
@@ -1235,6 +1271,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
+            // What this turn found belongs to the step in hand, before the plan moves on (plan 247). A turn asked under
+            // steps the person has since replaced found it for those steps: none of the new steps claims it.
+            if (state.depth === 0) bindStepEvidence(state, editsSeen);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
                 // A turn asked under steps the person has since replaced moves nothing (main's plan-edit rule).
                 const upd = await turnProgress(state, ctx, actOut, editsSeen);
@@ -1358,7 +1397,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
-            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, at: item.at });
+            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, error: item.error === true, at: item.at });
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
@@ -1421,7 +1460,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const base = state.savedCheckpoint;
             if (!base || !base.state || (Number(base.state.planEdits) || 0) >= rev) return null;
             const plan = { ...(base.state.plan || { assumptions: [] }), steps, quick: false };
-            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev } };
+            // As on the live run: a resume from here gives none of the person's new steps what this checkpoint's
+            // ledger already holds (a replaced step found it).
+            const from = Math.max(Number(base.state.stepEvidence && base.state.stepEvidence.from) || 0, Array.isArray(base.state.ledger) ? base.state.ledger.length : 0);
+            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev, stepEvidence: { from } } };
         });
     }
 
@@ -1621,7 +1663,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt, eventId = id) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: eventId, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1639,7 +1681,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null, error: true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
             await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
             note(name, false);
@@ -1700,7 +1742,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = redactText(done
                     ? `${which ? `${which} finished` : 'It finished'} before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}${step ? batchAround(intent, args) : ''}`
                     : `Actor refused ${which ? which.replace(/^S/, 's') : 'it'} before it ran, so it did not happen.${was ? ` ${was}` : ''}${step ? batchAround(intent, args) : ''}`);
-                const item = state.ledger.add({ tool: displayName(tool, ctx), input: step ? intent.input : args, text, data: done ? { recorded_before_restart: true } : null });
+                // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
+                const item = state.ledger.add({ tool: displayName(tool, ctx), input: step ? intent.input : args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
                 if (done) noteSeen(state, { call_id: id, step: intent.step, tool, kind: 'action', outcome: 'done', evidence: item.id, owner });
                 await ctx.emit({ step: 'tool_result', tool, call_id: recordId(intent), outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
@@ -1761,6 +1804,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        // What the resume recorded belongs to the step that was in hand when the action started, before the turn moves
+        // it on, and the checkpoint keeps it there; a turn asked under steps since replaced gives none of the new ones it.
+        if (state.depth === 0) bindStepEvidence(state, state.planHeard || 0);
         // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
         // of the loop that makes no progress is past three stalls too, and stops there.
         // The turn was asked under the plan revision the checkpoint says the model heard; a step edit written onto the
@@ -2245,6 +2291,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push(r.message);
             if (r.toolCalls && r.toolCalls.length) {
                 await act(state, ctx, r.toolCalls);
+                // What the revision fetched belongs to the step in hand as well (the last one: the plan is done).
+                linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
                 state.messages.push({ role: 'user', content: 'Give the final answer now from the evidence you have, citing [E#] for every live fact, and remove anything still unsupported.' });
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {

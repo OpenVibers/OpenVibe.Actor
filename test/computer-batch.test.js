@@ -14,6 +14,7 @@
  *   • a fork that takes the batch off, or the switch turned off since, keeps it off on a resume;
  *   • with compact desk tools on (main's plan 255 rule: a computer tool's input only from tool_details), the batch tells
  *     the model to load each step's tool first, on a fresh run and on a resume, and its steps still run;
+ *   • a step that failed, or was refused before a restart, backs no claim: its evidence line is an error (plan 258);
  *   • boot recovery (plan AW-06) reads a step's own recorded result: a step whose result the task's log holds is
  *     settled without asking, below the cap and at it; a step with no result is still asked about and named.
  *   node test/computer-batch.test.js
@@ -302,6 +303,33 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         assert.deepStrictEqual(confirmed && confirmed.call_id, 'c1.2', 'the person\'s answer is recorded under the step\'s id, so a later restart sees it settled');
         const capped = recoveryDetail('capped', { state: saved, outcomes: await store.actionOutcomes({ db: log.upTo(at).db }, TASK, saved.acting), resumes: 2, max: 2 });
         assert.match(capped, /An action had started and its result was never recorded \(computer_browser\)/, capped);
+    });
+
+    await ok('a batch step that failed, or was refused before a restart, backs no claim: its evidence line is an error (main\'s plan 258)', async () => {
+        // A step whose tool failed: its own evidence line carries the error mark, the step that worked does not.
+        const failed = harness({ steps: [read, list], onRun: async (name) => (name === 'computer_list' ? { text: 'disk is gone', isError: true } : null) });
+        const out = await failed.loop.run({ ...failed.base, task: 'List my folders on my computer.' });
+        const said = JSON.parse(toolMessage(failed.models, 'c1').result);
+        const line = (id) => out.evidence.find((e) => e.id === id);
+        assert.strictEqual(line(said.steps[0].evidence).error, undefined, 'the read that worked backs claims');
+        assert.strictEqual(line(said.steps[1].evidence).error, true, 'the step that failed backs none');
+        // A step a rule denied: its started mark was saved first, and the log records it refused. A restart then
+        // tells the model it did not happen, and that line backs no claim either.
+        const runPolicy = { settings: {}, site: [], person: [{ match: { tool: 'computer_browser', args: { action: 'open' } }, decision: 'deny', why: 'no opening pages' }] };
+        const log = eventLog();
+        const first = harness({ steps: [read, open, list], log });
+        await first.loop.run({ ...first.base, task: 'Open the page on my computer.', runPolicy });
+        const saved = first.saves.find((x) => x.acting.some((a) => a.call_id === 'c1' && a.batch_step === 2));
+        assert.ok(saved, 'step 2 was marked and checkpointed before the gate refused it');
+        const at = log.rows.findIndex((r) => r.step === 'tool_result' && r.call_id === 'c1.2') + 1;
+        assert.strictEqual(log.rows[at - 1].outcome, 'refused', 'the step\'s result is recorded as refused');
+        const h = harness({ log: log.upTo(at) });
+        const again = await h.loop.run({ ...h.base, task: 'Open the page on my computer.', resume: { state: saved }, askPerson: async () => 'Run it again' });
+        assert.deepStrictEqual(h.ran, [], 'nothing runs again');
+        const refused = toolMessage(h.models, 'c1');
+        assert.match(refused.error, /Actor refused step 2 of the batch \(computer_browser\) before it ran, so it did not happen\./);
+        const item = again.evidence.find((e) => e.id === refused.evidence);
+        assert.deepStrictEqual([item.tool, item.error], ['computer_browser', true], 'the step\'s own line, marked an error');
     });
 
     await ok('with compact desk tools on, the batch says to load each step\'s tool with tool_details first (fresh run and resume)', async () => {
