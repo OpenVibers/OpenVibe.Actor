@@ -48,6 +48,8 @@ const { recoveryDetail } = require('../runtime/checkpoint-state');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
 const handoffs = require('./handoff');
+// Why each agent's attempt ended (plan 249).
+const attemptEnd = require('../agents/attempt-end');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
 const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
@@ -665,15 +667,21 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         const askBeforeCodesTask = async (agentId, cls) => {
             const repo = codesRepoIn(row.task);
-            if (!taskAgent || !repo) return null;
+            if (!taskAgent) return null;
+            const where = repo || 'a new private repository';
+            const summary = `Start a coding task on your machine in ${where}`;
+            // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
+            // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
+            // that delete or pay never reach their machine unasked, at any level, with or without a repository.
+            if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
             const asked = await askForApproval({
-                kind: 'codes.task', summary: `Start a coding task on your machine in ${repo}`,
+                kind: 'codes.task', summary,
                 payload: { task: row.task }, act: 'edit', agent: agentId,
-                target: require('../agents/actions').repoTarget(repo),
+                target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });
             if (!asked.asked) return null;
             const result = {
-                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${repo}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
+                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
                 sources: [asked.url], agent: agentId, model: null, class: cls,
                 approval: { id: asked.ask.id, url: asked.url },
                 checked: { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' },
@@ -1257,6 +1265,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // own paired machine, unless the task already names its agent.
             const pinnedAgent = row.agent || (runsOn === 'computer' && cls === 'code' ? 'codes' : null);
             let noneLeft = null;   // the router's answer when nothing else could take the task after a failure
+            // Each attempt that ended without delivering (plan 249): why it ended, named on its own placement in the
+            // explanation. Only the reason: nothing of the attempt is passed to the next agent.
+            const endings = [];
+            const endAttempt = async (placement, end) => {
+                endings.push(end);
+                placement.reasons = [...(placement.reasons || []), `this attempt ended: ${end.label}`];
+                await store.updateTask(s, id, { explanation });
+            };
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 const placement = route({ cls, mode: row.mode, agent: pinnedAgent, budgetUsd: Math.max(0, budgetLeft()), config, tried, now: now(), floor: row.mode === 'private' ? null : floor });
                 explanation.push(placement);
@@ -1277,7 +1293,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const paused = await askBeforeCodesTask(agentId, cls);
                     if (paused) return paused;
                 }
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.` });
+                const lastEnd = endings.length ? endings[endings.length - 1] : null;
+                const endWords = lastEnd ? ` The last attempt ended with ${lastEnd.reason === 'error' ? 'an error' : `a ${lastEnd.label}`}.` : '';
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}` });
                 let out;
                 try {
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
@@ -1294,10 +1312,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
                     if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
                     const why = (err && err.message) || String(err);
-                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped: ${why}`.slice(0, 2000), is_error: true });
+                    const end = attemptEnd.ofError(err);
+                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
                     if (err && err.code === 'actor.budget.exceeded') {
                         return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: `The task used its whole $${budget.toFixed(3)} budget before an agent finished.`, finished_at: iso() });
                     }
+                    await endAttempt(placement, end);
                     tried.set(agentId, why);
                     raise(agent);
                     continue;
@@ -1332,6 +1352,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 }
                 // The refused answer, right after its failed check: the task page shows it folded away, never as the answer.
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: out.text.slice(0, 8000), is_error: true });
+                await endAttempt(placement, attemptEnd.ofAnswer(out));
                 tried.set(agentId, `its answer failed the check: ${verdict.reason}`);
                 raise(agent);
                 await setState(id, 'running');
@@ -1343,9 +1364,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const checkFailed = !!last && /^its answer failed the check/.test(String(last[1]));
             const overBudget = !!noneLeft && (noneLeft.candidates || []).some((c) => /over \$/.test(c.excluded_because || ''));
             const lastName = last ? ((catalog.byId(last[0]) || {}).name || last[0]) : '';
+            const lastStop = endings.length ? endings[endings.length - 1] : null;
+            const stopTag = lastStop && lastStop.reason !== 'error' ? ` (${lastStop.label})` : '';
             const detail = !last || checkFailed
                 ? `No agent finished this task with an answer that passed its check${last ? ` (last: ${last[0]}, ${last[1]})` : ''}.`
-                : `${lastName} stopped before it answered: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
+                : `${lastName} stopped before it answered${stopTag}: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
             return await setState(id, 'failed', { error_code: 'actor.agents.exhausted', error_detail: detail.slice(0, 2000), finished_at: iso() });
         } catch (err) {
             if (signal.aborted) {
