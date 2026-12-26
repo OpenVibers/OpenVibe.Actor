@@ -221,6 +221,8 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         if (!allowedBy(tool.scope, ctx)) return notRun({ text: JSON.stringify({ error: `tool ${name} is not available for this task` }), isError: true });
         // The connectors (plan §Z.6): a tool whose connector is off for this requester does not run, and the model is
         // told in one plain line why and where it can be turned on. A connector that is not in the manifest never runs.
+        // Actor's own refusal carries `refused` (the connector's id, plan 380): normalize() never copies it from a tool's
+        // answer, so a tool or a server that writes the same words is never taken for one.
         const sw = tool.connector != null ? (ctx && ctx.connectorSwitches) : null;
         if (tool.connector != null) {
             if (!connectors.isConnectorId(tool.connector)) {
@@ -229,7 +231,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
             const state = sw && sw.connectors ? sw.connectors[tool.connector] : null;
             if (sw && sw.off && sw.off.has(tool.connector)) {
                 const why = sw.unknown ? 'unknown' : (state && state.offForEveryone ? 'everyone' : null);
-                return notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, why) }), isError: true });
+                return { ...notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, why) }), isError: true }), refused: tool.connector };
             }
         }
         if (!require('../../chat-apps/policy').allowed(tool, ctx.chatPolicy)) return notRun({ text: 'This tool is unavailable in this chat.', isError: true });
@@ -303,9 +305,9 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         if (sw && typeof sw.take === 'function') {
             const taken = await sw.take(tool.connector);
             if (!taken || taken.ok !== true) {
-                if (taken && taken.off) return notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true });
+                if (taken && taken.off) return { ...notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true }), refused: tool.connector };
                 const cap = taken && taken.cap != null ? taken.cap : (sw.connectors && sw.connectors[tool.connector] ? sw.connectors[tool.connector].cap : null);
-                return notRun({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
+                return { ...notRun({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true }), refused: tool.connector };
             }
         }
         const signal = ctx.signal;

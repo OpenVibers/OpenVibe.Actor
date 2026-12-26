@@ -145,8 +145,9 @@ async function appendEvent(s, taskId, body) {
         // A sub-agent's own steps (sub_steps, plan 126) are private detail like a call's arguments: never in the public body.
         // seen_by (plan 18, AW-06): the task and attempt that ran this step; kept beside the event, not on the wire.
         // outcome (plan AW-06): what became of an action, for boot recovery; also kept beside the event.
-        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, trajectory, ...publicBody } = require('../agent-ui/redact').clean(body);
-        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, trajectory };
+        // refused_connector (plan 380): the connector whose call Actor's registry refused, for the person's own turn.
+        const { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory, ...publicBody } = require('../agent-ui/redact').clean(body);
+        const detail = { args, call_id, full_output, ui_sources, ui_approval, sub_steps, seen_by, outcome, refused_connector, trajectory };
         const event = { task_id: taskId, seq: Number(seq), ...publicBody };
         await s.db.query('INSERT INTO task_events (task_id, seq, body, ui_detail) VALUES ($1, $2, $3::jsonb, $4::jsonb)', [taskId, event.seq, JSON.stringify(event), JSON.stringify(detail)]);
         return event;
@@ -270,6 +271,7 @@ async function eventsDetailed(s, taskId, after = 0, { childSteps = false, observ
             ...(detail.call_id ? { call_id: detail.call_id } : {}),
             ...(detail.seen_by ? { seen_by: detail.seen_by } : {}),
             ...(childSteps && detail.sub_steps ? { sub_steps: detail.sub_steps } : {}),
+            ...(detail.refused_connector ? { refused_connector: detail.refused_connector } : {}),
             ...(observations && typeof detail.full_output === 'string' ? { full_output: detail.full_output } : {}),
             ...(observations && detail.trajectory ? { trajectory: detail.trajectory } : {}),
         };
