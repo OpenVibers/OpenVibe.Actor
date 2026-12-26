@@ -162,6 +162,19 @@ async function lastEvent(s, taskId) {
 }
 
 /**
+ * The person's newest take-over or hand-back of the desk on this task: 'take', 'back' or null (none yet). The engine's
+ * own agent hand-offs (they name an agent) are not the person's.
+ */
+async function lastHandoff(s, taskId) {
+    const rows = await s.db.many("SELECT body FROM task_events WHERE task_id = $1 AND body->>'step' = 'handoff' AND body->>'agent' IS NULL ORDER BY seq DESC LIMIT 1", [taskId]);
+    const e = rows[0] ? parse(rows[0].body) : null;
+    const text = String((e && e.text) || '');
+    if (/^You took over the desk/.test(text)) return 'take';
+    if (/^You gave the desk back/.test(text)) return 'back';
+    return null;
+}
+
+/**
  * Desks plan D4: while an agent waits for its person (hand_to_person), its newest step is the "Needs you" line, until
  * the person has used the desk and let go. Then the task's record says so (needs_you: what, the link to the desk and
  * the step's seq), so whatever shows the task (Vibe's chat) can ask the person where they are.
@@ -390,11 +403,18 @@ function sumUsage(rows, today) {
                 was.usd += n(b.usd); was.tokens += n(b.tokens); was.tasks += 1;
             }
         }
-        const m = r && r.model && typeof r.model.id === 'string' ? r.model : null;
-        if (m && c) {
+        if (!c) continue;
+        // Each model a task used gets its own share (plan 249: receipts since 2026-12-22 list every model, `models`);
+        // an older receipt names only the last model, which then counts for the whole task as before.
+        const listed = Array.isArray(r.models) ? r.models.filter((m) => m && typeof m.id === 'string' && m.id) : [];
+        const shares = listed.length ? listed.map((m) => ({ m, usd: n(m.usd), tokens: n(m.tokens) }))
+            : (r.model && typeof r.model.id === 'string' && r.model.id ? [{ m: r.model, usd: n(c.usd), tokens: n(c.tokens) }] : []);
+        const counted = new Set();
+        for (const { m, usd, tokens } of shares) {
             const id = m.id.slice(0, 200);
             const was = out.models.get(id) || { id, provider: typeof m.provider === 'string' ? m.provider.slice(0, 40) : null, usd: 0, tokens: 0, tasks: 0 };
-            was.usd += n(c.usd); was.tokens += n(c.tokens); was.tasks += 1;
+            was.usd += usd; was.tokens += tokens;
+            if (!counted.has(id)) { was.tasks += 1; counted.add(id); }
             out.models.set(id, was);
         }
     }
@@ -500,4 +520,4 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, lastHandoff, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };

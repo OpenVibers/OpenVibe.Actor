@@ -36,6 +36,7 @@ const { sameOrigin } = require('./principal');
 const looks = require('../agents/looks');
 const inputs = require('../tasks/inputs');
 const handoffs = require('../tasks/handoff');
+const { reliabilityOf } = require('../tasks/reliability');
 const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
@@ -613,7 +614,8 @@ ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href
             .replace(/<(\w+) class="evs/g, '<$1 data-ovt-whole data-ovt-nocopy class="evs');
         const artifacts = Array.isArray(result.artifacts) ? result.artifacts : [];
         const sources = Array.isArray(result.sources) ? result.sources.slice(0, 8) : [];
-        const claims = Number((result.checked || {}).claims) || 0;
+        // Plan 258: the claim count is said only when a passed check had tool results to read them against.
+        const claims = reliabilityOf(result).show ? Number(result.checked.claims) || 0 : 0;
         const took = tookOf(row);
         return raw(thread.answer({
             html: `<div class="prose">${body}</div>`,
