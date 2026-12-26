@@ -273,7 +273,7 @@ function queueEdit(pending, edit) {
     return { ok: true, queued: true };
 }
 
-function planText(plan, brain = null) {
+function planText(plan, brain = null, opts = {}) {
     const lines = [];
     if (plan.assumptions.length) lines.push(`Assumptions: ${plan.assumptions.join('; ')}`);
     plan.steps.forEach((s, i) => {
@@ -283,7 +283,18 @@ function planText(plan, brain = null) {
     // The ledgers ride in the existing plan event (stage V2-8), so the live plan shows them without a second event.
     if (brain && brain.ledger) lines.push(ledgerText(brain.ledger, brain.progress));
     if (brain && Array.isArray(brain.work) && brain.work.length) lines.push(`Open work:\n${workText(brain.work)}`);
-    return lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    let text = lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    // What each step found (plan 247), for the live plan card: "Step 2 found: E3, E4", one line a step, last, and only
+    // whole lines that fit, so a long plan loses these before its ledgers and never keeps half an id. Only the plan
+    // event asks for them (opts.evidence); the model's own prompt reads the plan as before.
+    if (opts.evidence) {
+        plan.steps.forEach((s, i) => {
+            const ids = [...new Set((Array.isArray(s.evidence) ? s.evidence : []).map(String))].filter((id) => /^E\d{1,3}$/.test(id));
+            const line = ids.length ? `\nStep ${i + 1} found: ${ids.join(', ')}` : '';
+            if (line && text.length + line.length <= MAX_PLAN_CHARS) text += line;
+        });
+    }
+    return text;
 }
 
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
@@ -553,7 +564,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // A quick ask's one step is not a plan worth a card (11-21: "Plan · 0 of 1" over a one-line reply).
         if (state.plan.quick && state.plan.steps.length <= 1 && !(state.plan.assumptions || []).length && !(state.brain && state.brain.progressLedger && state.brain.progressLedger.state.replans)) return Promise.resolve();
         // An unchanged plan is not said again (11-18: the same "Assumptions: …" eight times in one run, each a Thought block).
-        const text = planText(state.plan, state.brain);
+        const text = planText(state.plan, state.brain, { evidence: true });
         if (text === state.lastPlanText) return Promise.resolve();
         state.lastPlanText = text;
         return ctx.emit({ step: 'plan', text });
@@ -1548,7 +1559,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * a span; and drives on from the step it stopped at. A checkpoint whose last step already answered is delivered
      * without another model call.
      */
-    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null }) {
+    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null, allowedTools = null }) {
         const source = resume && resume.state ? resume.state : (fork && fork.checkpoint && fork.checkpoint.state);
         const restored = restoreState(source);
         if (!restored) throw Object.assign(new Error('the saved step could not be read'), { code: 'actor.checkpoint.invalid' });
@@ -1624,7 +1635,24 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
-        if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx))));
+        // The reads come back only within what the run had: the checkpoint's own list (an older checkpoint has none),
+        // the caller's allow-list for this turn, and without the tool a fork took off.
+        // A fork's own row names no engine, so its caller passes codeMode false: a checkpoint that lists its code-mode
+        // reads is a code-mode run, and the fork goes on as one (an older checkpoint, which lists none, gets no reads).
+        if (codeMode || state.codeMode || Array.isArray(state.codeReads)) {
+            const savedReads = Array.isArray(state.codeReads) ? new Set(state.codeReads) : null;
+            const turnAllowed = Array.isArray(allowedTools) ? new Set(allowedTools) : null;
+            const takenOff = fork && fork.change && fork.change.kind === 'tool' ? fork.change.tool : null;
+            const reads = offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx)
+                && (!savedReads || savedReads.has(d.function.name))
+                && (!turnAllowed || turnAllowed.has(d.function.name))
+                && d.function.name !== takenOff);
+            // Fewer than two reads stay plain tools, as on a fresh run.
+            if (!applyCodeMode(state, ctx, state.tools.concat(reads))) {
+                state.tools = state.tools.concat(reads);
+                state.allow = new Set(state.tools.map((t) => t.function.name));
+            }
+        }
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
@@ -1730,7 +1758,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false, attempt = null }) {
         if (resume || fork) {
-            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
+            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode, allowedTools });
         }
         const tier = mode === 'best' && models.resolve('best').available ? 'best' : 'smart';
         if (!models.resolve(tier).available) throw Object.assign(new Error(models.resolve(tier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
