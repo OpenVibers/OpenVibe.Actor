@@ -360,6 +360,40 @@ function summarize(args) {
     return clip(v, 300);
 }
 
+/**
+ * What the task says when Actor raised a call's token limit (plan 258, models.js answerRoomFor): the model's reasoning
+ * used the whole allowance with no answer, so the call was made once more with more room, or could not be. The words
+ * say plainly when even the second call gave nothing. Null when the limit was not raised, or the task was stopped.
+ */
+function answerRoomNotice(room, { cancelled = false, failed = false } = {}) {
+    if (!room || typeof room !== 'object') return null;
+    // The limits the provider was really given (a reasoning model gets more to think in than Actor's own number);
+    // a room from before they were carried says Actor's own.
+    const asked = Math.max(0, Math.round(Number(room.sent != null ? room.sent : room.asked) || 0));
+    const raised = Math.max(0, Math.round(Number(room.sent_raised != null ? room.sent_raised : room.raised) || 0));
+    if (!asked || !raised) return null;
+    const n = (v) => v.toLocaleString('en-US');
+    const why = `The model spent all ${n(asked)} tokens it was given on thinking and wrote no answer.`;
+    // The second call failed (an error from the provider, its own timeout): the first call is paid all the same. A
+    // stopped task, or an admission that itself failed, says nothing.
+    if (failed) {
+        if (cancelled || !room.admitted) return null;
+        return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and that call failed. The first call counts in the task's cost.` };
+    }
+    if (!room.admitted) {
+        if (cancelled) return null;
+        return { step: 'answer_room', asked, raised, admitted: false, answered: false, is_error: true,
+            text: `${why} Actor did not ask again with ${n(raised)}: the task's budget has nothing left for it.` };
+    }
+    if (room.answered) {
+        return { step: 'answer_room', asked, raised, admitted: true, answered: true,
+            text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model answered.` };
+    }
+    return { step: 'answer_room', asked, raised, admitted: true, answered: false, is_error: true,
+        text: `${why} Actor asked again with a limit of ${n(raised)} tokens, and the model still gave no answer. Both calls count in the task's cost.` };
+}
+
 /** A model call's span: the model id, tier, family, ms, cost and tokens; a failure is a code, never a message. */
 async function spanModel(trace, { tier, family, startedAt, ms, result, error, step = null }) {
     if (!trace) return;
@@ -706,6 +740,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (known > metered) {
                 try { await ctx.meter(known - metered); metered = known; } catch (e) { if (log && log.warn) log.warn('[Actor] a failed call\'s cost was not metered:', (e && e.message) || e); }
             }
+            // A raised limit whose second call failed is said too (plan 258): the first call is paid, and the task's
+            // steps say why. A note that cannot be stored never hides the call's own error.
+            const failedNotice = answerRoomNotice(err && err.answer_room, { failed: true, cancelled: Boolean(state.signal && state.signal.aborted) });
+            if (failedNotice) {
+                try { await ctx.emit(failedNotice); } catch (e) { if (log && log.warn) log.warn('[Actor] the raised-limit note was not stored:', (e && e.message) || e); }
+            }
             await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, error: err, step: state.calls + 1 });
             if (state.brain) state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: false });
             throw err;
@@ -713,6 +753,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         await spanModel(ctx.trace, { tier: state.tier, family: state.family, startedAt, ms: now() - startedAt, result: r, step: state.calls + 1 });
         // What the admission already counted is not counted twice.
         await ctx.meter(metered ? Math.max(0, (Number(r.cost_usd) || 0) - metered) : r.cost_usd);
+        // A raised token limit is said on the task, with whether the second call answered (plan 258). Said after the
+        // calls are counted: a note that cannot be stored never loses what they cost.
+        const notice = answerRoomNotice(r && r.answer_room, { cancelled: Boolean(state.signal && state.signal.aborted) });
+        if (notice) await ctx.emit(notice);
         if (state.brain) { state.brain.steps.push({ step_kind: stepKind, tier: state.tier, ok: true }); state.brain.tiers.add(state.tier); }
         state.model = r.model;
         state.family = r.family;
@@ -2203,4 +2247,4 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     return { run, revise, escalate, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
 }
 
-module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure, answerRoomNotice };
