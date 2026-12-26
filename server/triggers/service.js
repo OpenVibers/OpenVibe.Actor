@@ -576,9 +576,10 @@ function createTriggers({ s, config, engine = null, webhooks = null, stream = nu
             : task.state === 'failed' ? 'failed'
                 : task.state === 'needs_you' ? 'needs_you'
                     : task.state === 'cancelled' ? 'failed' : 'running';
-        if (run.state === mapped) return row;
         const cost = Number(task.cost_usd) || 0;
-        await store.addRun(s, run.trigger_id, task.id, mapped, nowMs(), cost);
+        // The same state again, a late "running" after the end, or a second end: nothing moves, so nothing is
+        // posted or counted twice. Only the call that wrote this move goes on.
+        if (!(await store.moveRun(s, task.id, mapped, nowMs(), cost))) return row;
         if (mapped === 'running') return row;
 
         // The answer in the thread comes first, so a goal's closing line reads after the run it ends.
