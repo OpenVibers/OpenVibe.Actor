@@ -48,6 +48,16 @@ function offerable(tools) {
     return (tools || []).some((t) => t && t.function && batchable(t.function.name));
 }
 
+/**
+ * The batch as the model sees it. With compact desk tools (plan 255, ACTOR_DESK_TOOLS_COMPACT) a computer tool is one
+ * short line whose input only tool_details gives, so the model may not guess it: the batch says to load each step's tool
+ * first. `compact` is true only where tool_details is offered beside it.
+ */
+function definition(compact) {
+    if (!compact) return DEF;
+    return { type: 'function', function: { ...DEF.function, description: `${DEF.function.description} Your computer tools are listed without their input: call tool_details for each tool a step uses before you put it in a batch.` } };
+}
+
 /** The first problem with the steps the model gave, or null. A bad step anywhere means no step runs. */
 function stepsProblem(args, offered) {
     const steps = args && Array.isArray(args.steps) ? args.steps : null;
@@ -63,4 +73,4 @@ function stepsProblem(args, offered) {
     return null;
 }
 
-module.exports = { NAME, MAX_STEPS, DEF, batchable, offerable, stepsProblem };
+module.exports = { NAME, MAX_STEPS, DEF, definition, batchable, offerable, stepsProblem };

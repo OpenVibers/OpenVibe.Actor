@@ -12,6 +12,8 @@
  *   • typed text never reaches an event inside a batch;
  *   • a restart inside a batch asks about that one step; "Run it again" runs only it, through the gate again;
  *   • a fork that takes the batch off, or the switch turned off since, keeps it off on a resume;
+ *   • with compact desk tools on (main's plan 255 rule: a computer tool's input only from tool_details), the batch tells
+ *     the model to load each step's tool first, on a fresh run and on a resume, and its steps still run;
  *   • boot recovery (plan AW-06) reads a step's own recorded result: a step whose result the task's log holds is
  *     settled without asking, below the cap and at it; a step with no result is still asked about and named.
  *   node test/computer-batch.test.js
@@ -57,7 +59,7 @@ function fakeModels(firstTurn) {
         resolve: (tier) => ({ tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }),
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Do it' }, { goal: 'Answer' }] }) });
-            work.push({ tools: (req.tools || []).map((t) => t.function.name), messages: req.messages.map((m) => ({ ...m })) });
+            work.push({ tools: (req.tools || []).map((t) => t.function.name), defs: req.tools || [], messages: req.messages.map((m) => ({ ...m })) });
             if (work.length === 1 && firstTurn) return reply({ tools: firstTurn });
             return reply({ text: 'Done [E1].' });
         },
@@ -300,6 +302,26 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         assert.deepStrictEqual(confirmed && confirmed.call_id, 'c1.2', 'the person\'s answer is recorded under the step\'s id, so a later restart sees it settled');
         const capped = recoveryDetail('capped', { state: saved, outcomes: await store.actionOutcomes({ db: log.upTo(at).db }, TASK, saved.acting), resumes: 2, max: 2 });
         assert.match(capped, /An action had started and its result was never recorded \(computer_browser\)/, capped);
+    });
+
+    await ok('with compact desk tools on, the batch says to load each step\'s tool with tool_details first (fresh run and resume)', async () => {
+        const both = { ACTOR_COMPUTER_BATCH: '1', ACTOR_DESK_TOOLS_COMPACT: '1' };
+        const batchText = (models) => { const d = models.work[0].defs.find((x) => x.function.name === 'computer_batch'); return d ? d.function.description : null; };
+        const h = harness({ env: both, steps: [read] });
+        await h.loop.run({ ...h.base, task: 'Read the page on my computer.' });
+        assert.ok(h.models.work[0].tools.includes('tool_details'), 'compact: tool_details is offered');
+        assert.match(batchText(h.models) || '', /call tool_details for each tool a step uses/);
+        assert.deepStrictEqual(h.ran.map((r) => r.name), ['computer_browser'], 'its step still runs, through the registry');
+        // A resume from that run's checkpoint keeps the same words.
+        const saved = h.saves.find((x) => x.acting.length === 0 && x.messages.some((m) => m.role === 'tool'));
+        assert.ok(saved, 'a checkpoint between the batch and the answer');
+        const again = harness({ env: both });
+        await again.loop.run({ ...again.base, task: 'Read the page on my computer.', resume: { state: saved } });
+        assert.match(batchText(again.models) || '', /call tool_details for each tool a step uses/, 'resume');
+        // Compact off: the batch's own words, nothing about a tool it is not offered.
+        const plain = harness();
+        await plain.loop.run({ ...plain.base, task: 'Read the page on my computer.' });
+        assert.ok(batchText(plain.models) && !/tool_details/.test(batchText(plain.models)));
     });
 
     fs.rmSync(dir, { recursive: true, force: true });

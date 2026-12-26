@@ -29,10 +29,14 @@
 
 const turnShape = require('./turn-shape');
 const { block: inputBlock } = require('../tasks/inputs');
+const handoffs = require('../tasks/handoff');
 const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const placements = require('../agents/placements');
+const toolDetails = require('./tool-details');
+const TOOL_DETAILS = toolDetails.NAME;
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -46,6 +50,7 @@ const skillTools = require('../skills/tools');
 const CODE_MODE = require('./code-mode');
 const BATCH = require('./computer-batch');
 const { contextView } = require('./context-edit');
+const levels = require('../agents/levels');
 const { stepRecorder, liveBoard, reportText } = require('./subagent');
 const CODE_NOTE = '\n\nThis run works in code mode. The tools that only read are not listed one by one: tools_search finds them, with the exact way to call each, and tools_code runs a script that calls them and returns only what you need. Prefer one script that does several steps (look up, filter, join, compare) to many small calls, and return the few facts the answer needs. Tools that change something are listed directly: call them yourself.';
 
@@ -114,6 +119,22 @@ function workOf(args) {
 function workText(work) {
     const mark = { open: '·', done: '✓', dropped: '✗', waiting: '…' };
     return (work || []).map((it) => `${mark[it.state] || '·'} ${it.text}${it.why ? ` (${it.why})` : ''}`).join('\n');
+}
+
+/**
+ * What the assignment tree issued a sub-agent (plan 246), read strictly: the node's id, its tool names, a concrete
+ * budget and a level. Anything missing or malformed is { error }, and the child does not start: a hand-off runs on
+ * authority the tree verified, never on what it merely asked for.
+ */
+function issuedAuthority(node) {
+    if (!node || typeof node !== 'object' || typeof node.id !== 'string' || !node.id) return { error: 'the hand-off was not recorded on the assignment tree' };
+    let tools = node.grant_tools;
+    if (typeof tools === 'string') { try { tools = JSON.parse(tools); } catch { tools = null; } }
+    if (!Array.isArray(tools) || tools.some((t) => typeof t !== 'string')) return { error: 'the assignment tree did not say which tools the sub-agent holds' };
+    const usd = node.grant_budget_usd == null || node.grant_budget_usd === '' ? NaN : Number(node.grant_budget_usd);
+    if (!Number.isFinite(usd) || usd < 0) return { error: 'the assignment tree did not give the sub-agent a budget' };
+    if (!levels.LEVELS.includes(node.effective_level)) return { error: 'the assignment tree did not say at which level the sub-agent runs' };
+    return { tools: new Set(tools), budgetUsd: usd, level: node.effective_level };
 }
 
 const CHILD_NOTE = '\n\nYou are a sub-agent working on one part of a bigger task. Do only your part, briefly, and cite [E#] for every fact. You cannot hand work to anyone else.';
@@ -218,7 +239,45 @@ function withoutMeta(text) {
     return parts.join('\n\n');
 }
 
-function planText(plan, brain = null) {
+/**
+ * A person's edit of the plan's steps (plan 247): the steps already done stay as they were; the rest become the
+ * person's lines, in their order, the first of them in hand. Null when nothing is left to do. Each line is the step as
+ * written: the box shows each goal on its own line, so a goal that starts with "2) " or "- " goes back unchanged. Only a
+ * line that is nothing but a list mark (an empty bullet) is no step.
+ */
+const MAX_EDITED_STEPS = 6;
+const BARE_MARK = /^(?:[-*·•]|\d+[.)])$/;
+function editedSteps(steps, text) {
+    const list = String(text == null ? '' : text).split(/\r?\n+/).map((l) => l.trim()).filter((l) => l && !BARE_MARK.test(l)).map((l) => clip(l, 200)).slice(0, MAX_EDITED_STEPS);
+    if (!list.length) return null;
+    const done = (Array.isArray(steps) ? steps : []).filter((st) => st && st.state === 'done');
+    return [...done, ...list.map((goal, i) => ({ goal, state: i === 0 ? 'active' : 'pending' }))];
+}
+
+/** A person's assumptions from the live form: one per line (or `;`), at most five. */
+function assumptionList(text) {
+    return String(text == null ? '' : text).split(/[\n;]+/).map((a) => clip(a, 200)).filter(Boolean).slice(0, 5);
+}
+
+/**
+ * An edit sent before the run's handlers exist: an assumption edit (text) or a step edit ({ steps }). An empty one is
+ * refused now, as the live handler would refuse it, never acknowledged and then dropped. Each kind replaces the whole
+ * list, so a newer edit of a kind takes the place of an older one still queued: the queue holds the latest intent of
+ * each kind, at most two entries, and nothing the person sent last is pushed out by a cap.
+ */
+function queueEdit(pending, edit) {
+    const steps = Boolean(edit && typeof edit === 'object');
+    const raw = steps ? edit.steps : edit;
+    const text = String(raw == null ? '' : raw).slice(0, 2000);
+    if (steps ? !editedSteps([], text) : !assumptionList(text).length) return { ok: false, reason: steps ? 'no steps were given' : 'no assumptions were given' };
+    for (let i = pending.length - 1; i >= 0; i--) {
+        if (Boolean(pending[i] && typeof pending[i] === 'object') === steps) pending.splice(i, 1);
+    }
+    pending.push(steps ? { steps: text } : text);
+    return { ok: true, queued: true };
+}
+
+function planText(plan, brain = null, opts = {}) {
     const lines = [];
     if (plan.assumptions.length) lines.push(`Assumptions: ${plan.assumptions.join('; ')}`);
     plan.steps.forEach((s, i) => {
@@ -228,7 +287,18 @@ function planText(plan, brain = null) {
     // The ledgers ride in the existing plan event (stage V2-8), so the live plan shows them without a second event.
     if (brain && brain.ledger) lines.push(ledgerText(brain.ledger, brain.progress));
     if (brain && Array.isArray(brain.work) && brain.work.length) lines.push(`Open work:\n${workText(brain.work)}`);
-    return lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    let text = lines.join('\n').slice(0, MAX_PLAN_CHARS);
+    // What each step found (plan 247), for the live plan card: "Step 2 found: E3, E4", one line a step, last, and only
+    // whole lines that fit, so a long plan loses these before its ledgers and never keeps half an id. Only the plan
+    // event asks for them (opts.evidence); the model's own prompt reads the plan as before.
+    if (opts.evidence) {
+        plan.steps.forEach((s, i) => {
+            const ids = [...new Set((Array.isArray(s.evidence) ? s.evidence : []).map(String))].filter((id) => /^E\d{1,3}$/.test(id));
+            const line = ids.length ? `\nStep ${i + 1} found: ${ids.join(', ')}` : '';
+            if (line && text.length + line.length <= MAX_PLAN_CHARS) text += line;
+        });
+    }
+    return text;
 }
 
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
@@ -325,7 +395,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * hidden list is kept off the checkpoint (non-enumerable): a resume builds it again from what is offered.
      */
     function applyCodeMode(state, ctx, defs) {
-        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && !isActing(t.function.name, ctx));
+        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && t.function.name !== TOOL_DETAILS && !isActing(t.function.name, ctx));
         if (reads.length < 2) return false;
         Object.defineProperty(state, 'codeTools', { value: reads, enumerable: false, writable: true, configurable: true });
         state.tools = defs.filter((t) => !reads.includes(t)).concat([CODE_MODE.SEARCH_DEF, CODE_MODE.CODE_DEF]);
@@ -506,6 +576,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     const contextOpts = { triggerChars: loopCfg.contextTriggerChars == null ? 60000 : loopCfg.contextTriggerChars, keepRecent: loopCfg.contextKeepTools || 8 };
     const maxCalls = loopCfg.maxToolCallsPerTurn || 8;
     const batchOn = (day) => loopCfg.computerBatch === true && !day;
+    // With compact desk tools (plan 255) and tool_details beside it, the batch tells the model to load a step's tool first.
+    const batchDef = (tools, ctx) => BATCH.definition(toolDetails.compactOn(ctx) && tools.some((d) => d && d.function && d.function.name === TOOL_DETAILS));
     const selfReflections = loopCfg.selfReflections == null ? 1 : loopCfg.selfReflections;
 
     /** The plan: a fast-tier call when one is available, else one honest step from the task itself. */
@@ -575,10 +647,53 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // A quick ask's one step is not a plan worth a card (11-21: "Plan · 0 of 1" over a one-line reply).
         if (state.plan.quick && state.plan.steps.length <= 1 && !(state.plan.assumptions || []).length && !(state.brain && state.brain.progressLedger && state.brain.progressLedger.state.replans)) return Promise.resolve();
         // An unchanged plan is not said again (11-18: the same "Assumptions: …" eight times in one run, each a Thought block).
-        const text = planText(state.plan, state.brain);
+        const text = planText(state.plan, state.brain, { evidence: true });
         if (text === state.lastPlanText) return Promise.resolve();
         state.lastPlanText = text;
         return ctx.emit({ step: 'plan', text });
+    }
+
+    /** The person's step edit on the live page: a follow-up turn in this run, and the plan the page shows. */
+    async function applySteps(state, ctx, text) {
+        // Once the run is answering, an edit would be acknowledged and never heard: refuse it, the page says so.
+        if (state.answered || state.closing) return { ok: false, reason: 'the run is already answering' };
+        // A stopped run (Stop, a timeout, a shutdown) takes no other turn: an edit is refused, not shown as the plan.
+        if (state.signal && state.signal.aborted) return { ok: false, reason: 'the task is stopping' };
+        const steps = editedSteps(state.plan.steps, text);
+        if (!steps) return { ok: false, reason: 'no steps were given' };
+        const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
+        state.plan.steps = steps;
+        state.plan.quick = false;
+        // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
+        state.planEdits = (state.planEdits || 0) + 1;
+        // Heard at the start of the next turn (like steering words), never between a tool call and its result.
+        state.planNote = `The person edited the plan's remaining steps. Work through these from now on, in this order, and skip any step they removed:\n${todo.join('\n')}`;
+        // Durable before it is acknowledged: the checkpoint a restart would resume from gets these steps and the note.
+        await persistEdit(state, ctx);
+        await emitPlan(state, ctx);
+        return { ok: true, steps: state.plan.steps };
+    }
+    /** Say a step edit the model has not heard yet, and record the plan revision it now works under. */
+    function hearPlan(state) {
+        if (!state.planNote) return;
+        state.messages.push({ role: 'user', content: state.planNote });
+        delete state.planNote;
+        state.planHeard = state.planEdits || 0;
+    }
+    /**
+     * What the engine queued before the run's handlers existed (assumption edits as text, step edits as { steps }),
+     * applied oldest first; then the run's own handlers go live. An edit sent while the queue drains is queued behind
+     * it, and the handlers are installed only when the queue is empty, with no await in between: an older queued edit
+     * can never land after a newer one the person was told was applied.
+     */
+    async function drainEdits(control, state, ctx, applyAssumptions) {
+        while (control.pending.length) {
+            const p = control.pending.shift();
+            if (p && typeof p === 'object') await applySteps(state, ctx, p.steps);
+            else await applyAssumptions(p);
+        }
+        control.assume = applyAssumptions;
+        control.editSteps = (text) => applySteps(state, ctx, text);
     }
 
     /** The next sub-goal the progress ledger names: the plan's step in hand, else the last thing the model said it does. */
@@ -660,6 +775,20 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /**
+     * The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes. Used by a
+     * turn (act) and by the turn a resume finishes (resolveActing): work_list is not in the registry.
+     */
+    async function runWorkList(state, ctx, args) {
+        const work = workOf(args);
+        // A rejected list is a failed call: the list did not change, so the turn is no progress and no plan step moves.
+        if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), isError: true, sources: [], data: null };
+        state.work = work;
+        if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
+        const open = work.filter((it) => it.state === 'open').length;
+        return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
+    }
+
+    /**
      * Parallelize reads between acting calls, and record each result as evidence in call order. A call already made twice
      * with the same input is refused (the loop detector) and the turn is marked as looping.
      */
@@ -688,11 +817,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             else if (fn.name === DELEGATE.function.name && ++delegated > MAX_SUB_AGENTS) planned.push({ call, name: fn.name, args, skipped: `at most ${MAX_SUB_AGENTS} sub-agents at once; hand the rest over in the next turn` });
             else if (state.downTools && state.downTools[fn.name]) planned.push({ call, name: fn.name, args, skipped: `${fn.name} failed twice the same way (${state.downTools[fn.name]}), so it is down for this task: use another tool, or answer without it and say what could not be fetched` });
             else if (n >= 3) { looping = true; planned.push({ call, name: fn.name, args, skipped: 'the same tool and input were already called twice' }); }
-            else planned.push({ call, name: fn.name, args });
+            else planned.push({ call, name: fn.name, args, key });
         }
         // Did this run read anything outside Actor (a page, a search, a file, another service)? Then an agent's own
         // memory of it is only a suggestion (stage V2-6): a page must not be able to write an active memory.
-        const TRUSTED = new Set(['recall', 'remember', 'calculate', WORK_LIST.function.name]);
+        const TRUSTED = new Set(['recall', 'remember', 'calculate', TOOL_DETAILS, WORK_LIST.function.name]);
         for (const p of planned) {
             if (p.skipped) continue;
             const tool = typeof registry.get === 'function' ? registry.get(p.name) : null;
@@ -710,6 +839,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // theirs. A model may use the same call id again in a later turn, or a hand-off's model the same ids.
             const afterSeq = await eventSeq(state);
             state.acting = acting.map((p) => ({ call_id: p.call.id, tool: p.name, input: p.args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt, ...(afterSeq != null ? { after_seq: afterSeq } : {}) }));
+            // What this turn refused goes into the same checkpoint: a resume that finishes the turn answers those calls
+            // with the same refusal and never runs them (a tool not offered, withheld, down, a repeat, over the caps).
+            state.actingRefused = planned.filter((p) => p.skipped).map((p) => ({ call_id: p.call.id, tool: p.name, why: p.skipped }))
+                .concat(callsOut.map((s) => ({ call_id: s.skipped.id, tool: (s.skipped.function && s.skipped.function.name) || 'tool', why: s.why })));
             await saveCheckpoint(state, ctx);
         }
         const stoppedBy = (err) => codeOf(err, '') === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
@@ -777,15 +910,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     working.close(state.taskId, p.call.id);
                 }
             }
-            // The run's own open work (plan 1.7): kept on the state and shown in the plan; nothing outside changes.
-            if (p.name === WORK_LIST.function.name) {
-                const work = workOf(p.args);
-                if (!work) return { text: JSON.stringify({ error: 'items: give the whole list, each with text and state' }), sources: [], data: null };
-                state.work = work;
-                if (state.brain) { state.brain.work = work; if (state.depth === 0) await emitPlan(state, ctx); }
-                const open = work.filter((it) => it.state === 'open').length;
-                return { text: JSON.stringify({ ok: true, open, list: workText(work) }), sources: [], data: null };
-            }
+            if (p.name === WORK_LIST.function.name) return runWorkList(state, ctx, p.args);
             // Code mode's two tools (plan §AD.26).
             if (p.name === CODE_MODE.SEARCH_DEF.function.name) {
                 const found = CODE_MODE.searchTools(state.codeTools || [], p.args && p.args.query, p.args && p.args.limit);
@@ -793,6 +918,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (p.name === CODE_MODE.CODE_DEF.function.name) return runScript(state, ctx, p);
             if (p.name === BATCH.NAME) return runBatch(state, ctx, p);
+            // tool_details (plan 255) describes only a tool this run offers: its lane, its turn's allow-list, its pick.
+            if (p.name === TOOL_DETAILS && state.allow) {
+                const want = String((p.args && p.args.tool) || '').trim();
+                if (!state.allow.has(want) && !(state.codeTools || []).some((d) => d.function.name === want)) {
+                    return { text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), data: null, sources: [], isError: true };
+                }
+            }
             const startedAt = now();
             try {
                 const out = await registry.run(p.name, p.args, ctx);
@@ -838,6 +970,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // A tool that parks the run (plan A2): the wait is written and the loop stops here.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
             if (out && out.park) state.parked = out.park;
+            // A call held for the person's approval did not run: the approved run offers it again, and that is its first.
+            if (out && out.park && out.park.held && p.key) state.counts.set(p.key, Math.max(0, (state.counts.get(p.key) || 1) - 1));
             const calledArgs = eventArgs(p.name, p.args);
             if (!p.shown) await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
             if (out && out.delegate) {
@@ -863,7 +997,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // A batch's steps were each noted as they ran; the batch itself is not one more action.
             if (p.name !== BATCH.NAME) noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
-            if (out.isError) { errorResults += 1; lastTool = p.name; noteFailure(state, p.name, out.text); } else okResults += 1;
+            // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
+            // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
+            if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
             if (state.brain) {
                 state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
                 state.brain.tools.add(p.name);
@@ -873,6 +1009,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (state.brain) state.brain.withheld = null;   // the refusal is for one turn; the tool is never removed
         // Every result (or refusal) of this turn is recorded now; a later checkpoint supersedes the pre-act one.
         state.acting = [];
+        state.actingRefused = [];
         for (const s of callsOut) {
             const name = (s.skipped.function && s.skipped.function.name) || 'tool';
             await ctx.emit({ step: 'tool_call', tool: name, call_id: s.skipped.id, input: summarize({}) });
@@ -1019,6 +1156,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Every break in this loop is a final answer: mark it before the checkpoint so a restart delivers it without
         // another model call (stage V2-9), and save the step.
         const answered = async (why) => {
+            // The run ends here: a step edit from now on is refused, and one not yet heard reaches the final answer.
+            state.closing = true;
+            hearPlan(state);
             state.lastText = await forceAnswer(state, ctx, why);
             state.answered = true;
             await saveCheckpoint(state, ctx);
@@ -1034,6 +1174,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     await saveCheckpoint(state, ctx);
                 }
             }
+            hearPlan(state);
             if (state.steers && state.steers.length) {
                 const said = state.steers.splice(0);
                 state.messages.push({ role: 'user', content: `While you work, the person says: ${said.join(' / ')}\nTake this into account from your next step. If it changes what they want, change course and say so in one short line.` });
@@ -1049,11 +1190,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const tier = await tierFor(state, ctx);
             if (tier === null) { await answered('the budget cannot pay for another model call'); break; }
             state.tier = tier;
+            // The plan revision this turn is asked under is the one the model has heard, not the latest: an edit made
+            // while the tier was chosen, during the model call or during its tools is not in these messages, so this
+            // turn's results (success or error) belong to the older plan.
+            const editsSeen = state.planHeard || 0;
             const r = await callModel(state, ctx, { tools: state.tools, stepKind: 'work', taskEnd: state.depth === 0 && state.selfReflections >= reflections });
             if (!r) { await answered('the task reached its budget'); break; }
             state.messages.push(r.message);
             if (r.text && r.text.trim()) { state.lastText = r.text.trim(); if (state.brain) state.brain.lastLine = clip(r.text.trim(), 160); }
             if (!r.toolCalls || !r.toolCalls.length) {
+                // The person changed the steps while this answer was written: it answers the old plan. Not the end:
+                // the next turn hears the new steps first.
+                if (state.planNote) continue;
                 // A draft answer: the writer's own reflection before it is delivered.
                 if (state.selfReflections < reflections && worthReviewing(state, state.lastText) && (!ctx.budgetLeft || ctx.budgetLeft() > 0)) {
                     state.selfReflections += 1;
@@ -1071,6 +1219,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     await saveCheckpoint(state, ctx);
                     continue;
                 }
+                // From here the run ends (no await since the check above): a step edit is refused, not left unheard.
+                state.closing = true;
                 if (state.brain && state.brain.progressLedger) {
                     state.brain.progress = state.brain.progressLedger.update({ answered: true, nextGoal: state.brain.progressLedger.state.nextGoal });
                     if (state.depth === 0) await emitPlan(state, ctx);
@@ -1086,28 +1236,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
-                state.plan.steps.forEach((s, i) => {
-                    if (s.state === 'active' && i < state.plan.steps.length - 1) { s.state = 'done'; state.plan.steps[i + 1].state = 'active'; }
-                });
-                const upd = state.brain.progressLedger.update({
-                    okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
-                    nextGoal: nextGoal(state),
-                });
-                state.brain.progress = upd;
-                await emitPlan(state, ctx);
-                if (!upd.progressing) {
-                    await escalateStalled(state, ctx, actOut);
-                    if (upd.replan) {
-                        const again = replan(state.plan, { nextGoal: upd.next });
-                        if (again.changed) {
-                            await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
-                            await emitPlan(state, ctx);
-                        }
-                    }
-                    if (upd.stuck) {
-                        await answered('stuck: two routes made no progress, so this is what the evidence supports');
-                        break;
-                    }
+                // A turn asked under steps the person has since replaced moves nothing (main's plan-edit rule).
+                const upd = await turnProgress(state, ctx, actOut, editsSeen);
+                if (upd && !upd.progressing && upd.stuck) {
+                    await answered('stuck: two routes made no progress, so this is what the evidence supports');
+                    break;
                 }
             }
             await saveCheckpoint(state, ctx);
@@ -1115,6 +1248,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // saved so the run picks up here when the event or the deadline comes. It is not
             // an answer: the task stays open.
             if (state.parked) {
+                // This process's run ends; an edit not yet heard is in the checkpoint and reaches the resumed run.
+                state.closing = true;
                 await saveCheckpoint(state, ctx);
                 break;
             }
@@ -1132,20 +1267,54 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     async function runChild(parent, ctx, args, childTrace = null, callId = null, kept = null) {
         const goal = clip(String((args && args.goal) || '').replace(/\s+/g, ' ').trim(), 600);
         if (!goal) return { delegate: true, error: 'a sub-agent needs a goal' };
-        // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
-        // decides whether it may start at all.
-        const node = typeof ctx.assign === 'function' ? await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running' }) : null;
-        if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
         const want = Array.isArray(args.tools) && args.tools.length ? new Set(args.tools.map(String)) : null;
         // Never wider than the parent: its offered tools, narrowed by the call, and never `delegate` (depth 1).
         // A child never gets an acting tool (stage V2-9): it has no checkpoint of its own, so a crash inside it could
         // repeat the action without the person's card. The parent keeps its acting tools and is the one that acts.
-        const tools = parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
+        const tools = settleDetails(parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
             && (!want || want.has(t.function.name))
-            && !isActing(t.function.name, ctx));
+            && !isActing(t.function.name, ctx)), ctx);
         const share = config.loop && config.loop.subAgentShare != null ? config.loop.subAgentShare : 0.25;
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
-        const slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
+        let slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
+        // An agent asking another agent is one node on the assignment tree (plan §12 A-2); the root's budget
+        // decides whether it may start at all, and the node records the tools and budget slice the child holds,
+        // checked as a subset of its parent's (plan 246). The child then runs on what the node issued, not on what
+        // was asked: its tools, its budget and its level. A tree that cannot say what it issued starts nothing.
+        const grant = { tools: tools.map((t) => t.function.name), budget_usd: Number.isFinite(slice) ? Math.floor(slice * 1e6) / 1e6 : null };
+        let node = null;
+        let issued = null;
+        if (typeof ctx.assign === 'function') {
+            try {
+                node = await ctx.assign({ mode: 'consult', reply: 'resume', state: 'running', grant });
+            } catch (err) {
+                return { delegate: true, error: `not started: the hand-off could not be recorded (${clip(String((err && err.message) || err), 200)})` };
+            }
+            if (node && node.error) return { delegate: true, error: `not started: ${node.error}` };
+            issued = issuedAuthority(node);
+            if (issued.error) {
+                if (node && typeof node.id === 'string' && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed', { spentUsd: 0 });
+                return { delegate: true, error: `not started: ${issued.error}` };
+            }
+        }
+        const close = async (state, spentUsd) => {
+            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, state, { spentUsd });
+        };
+        // A Stop that came while the node was being opened: the child never starts, and the node ends as cancelled.
+        if (parent.signal && parent.signal.aborted) {
+            await close('cancelled', 0);
+            throw Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        }
+        let childTools = tools;
+        let childLevel = ctx.level;
+        let childApproval = ctx.requestApproval;
+        if (issued) {
+            // Plan 255: the issued subset is settled again, so a short computer entry never travels without tool_details.
+            childTools = settleDetails(tools.filter((t) => issued.tools.has(t.function.name)), ctx);
+            slice = Math.min(slice, issued.budgetUsd);
+            childLevel = levels.LEVELS.includes(ctx.level) ? levels.minLevel(ctx.level, issued.level) : issued.level;
+            childApproval = typeof ctx.requestApproval === 'function' ? (step) => ctx.requestApproval({ ...step, level: childLevel }) : ctx.requestApproval;
+        }
         let spent = 0;
         const did = stepRecorder({ clean: redactText });
         const cctx = {
@@ -1153,6 +1322,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             trace: childTrace || (ctx.trace ? ctx.trace.scoped(null) : null),
             meter: async (usd) => { spent += Number(usd) || 0; await ctx.meter(usd); },
             budgetLeft: () => Math.min(ctx.budgetLeft ? ctx.budgetLeft() : Infinity, slice - spent),
+            level: childLevel,
+            requestApproval: childApproval,
             // A child's steps are its parent's one `delegate` step on the page; its result lists each one in words (sub_steps).
             emit: did.emit,
         };
@@ -1160,7 +1331,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             task: goal, requester: parent.requester, taskId: parent.taskId, mode: parent.mode, tier: parent.tier, signal: parent.signal,
             messages: [], lastText: '', model: null, family: null, provider: null, calls: 0, ledger: createLedger({ now }),
             plan: { assumptions: [], steps: [{ goal, state: 'active' }] }, counts: new Map(), stopped: null, selfReflections: 0,
-            ctx: cctx, context: [], depth: 1, tools, allow: new Set(tools.map((t) => t.function.name)),
+            ctx: cctx, context: [], depth: 1, tools: childTools, allow: new Set(childTools.map((t) => t.function.name)),
             seenBy: parent.seenBy || ownerOf(parent.taskId, null),
         };
         child.messages.push(
@@ -1168,19 +1339,22 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             { role: 'user', content: `${goal}\n\n(One part of a bigger task: ${clip(parent.task, 300)})` },
         );
         const maxModelCalls = config.loop && config.loop.subAgentCalls != null ? config.loop.subAgentCalls : 8;
+        // The node ends once, with what the child really spent: cancelled when the Stop is there by the time it settles
+        // (whichever came first), else how it went. A Stop written on the tree first stays (closeChild keeps the first end).
+        const stopped = (err = null) => Boolean((parent.signal && parent.signal.aborted) || (err && err.code === 'actor.task.cancelled'));
         // Its steps as they happen, on the entry its delegate call holds (opened and closed there).
         working.attach(parent.taskId, callId, did);
         try {
             await drive(child, cctx, { reflections: 0, maxModelCalls });
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'succeeded');
         } catch (err) {
             // What it did before it stopped, for the delegate's own record (plan 126). Kept beside the error, never on
             // it: a stop during a fetch throws the signal's reason, a plain string, and one error object can reach two
             // sub-agents.
             if (kept) kept.steps = did.steps();
-            if (node && typeof ctx.closeAssignment === 'function') await ctx.closeAssignment(node.id, 'failed');
+            await close(stopped(err) ? 'cancelled' : 'failed', spent);
             throw err;
         }
+        await close(stopped() ? 'cancelled' : 'succeeded', spent);
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
@@ -1198,16 +1372,110 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      */
     async function saveCheckpoint(state, ctx) {
         if (!checkpoints || !checkpoints.enabled || !state || state.depth > 0 || !state.taskId) return null;
+        let snap;
         try {
-            return await checkpoints.save({
-                taskId: state.taskId,
-                step: state.calls,
-                state: snapshotState(state, { spent: ctx.spent ? ctx.spent() : 0, now }),
-            });
+            snap = snapshotState(state, { spent: ctx.spent ? ctx.spent() : 0, now });
         } catch (err) {
             if (log && log.warn) log.warn('[Actor] checkpoint not written (the task goes on):', (err && err.message) || err);
             return null;
         }
+        const step = state.calls;
+        return writeCheckpoint(state, () => ({ step, state: snap }));
+    }
+
+    /**
+     * Every checkpoint write of a run, one after another: a step edit's write (persistEdit) and the run's own never
+     * overtake each other, so an older snapshot can never replace a newer one at the same step. The last snapshot
+     * written stays on the run (not in the checkpoint) as the base an edit is written onto.
+     */
+    function writeCheckpoint(state, make) {
+        const job = (state.checkpointChain || Promise.resolve()).then(async () => {
+            const next = make();
+            if (!next) return null;
+            try {
+                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state });
+                if (n != null) state.savedCheckpoint = { step: n, state: next.state };
+                return n;
+            } catch (err) {
+                if (log && log.warn) log.warn('[Actor] checkpoint not written (the task goes on):', (err && err.message) || err);
+                return null;
+            }
+        });
+        state.checkpointChain = job.catch(() => null);
+        return job;
+    }
+
+    /**
+     * A step edit, written into the checkpoint a restart would resume from before the person is told it was taken
+     * (plan 247). The run's live state may be in the middle of a turn, so it is not saved as is: the last written
+     * checkpoint gets the person's steps, the note the model has not heard yet and the plan's revision. A checkpoint
+     * already written after the edit holds it, and is left alone. With no checkpoint yet there is nothing to resume
+     * from: a restart then interrupts the task, it does not run the old plan.
+     */
+    async function persistEdit(state, ctx) {
+        if (!checkpoints || !checkpoints.enabled || state.depth > 0 || !state.taskId) return null;
+        const rev = state.planEdits || 0;
+        const steps = JSON.parse(JSON.stringify(state.plan.steps));
+        const note = state.planNote || null;
+        return writeCheckpoint(state, () => {
+            const base = state.savedCheckpoint;
+            if (!base || !base.state || (Number(base.state.planEdits) || 0) >= rev) return null;
+            const plan = { ...(base.state.plan || { assumptions: [] }), steps, quick: false };
+            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev } };
+        });
+    }
+
+    /**
+     * After a tool turn of the top run: the plan's step in hand, the progress ledger, and on no progress the escalation
+     * and the replan (two stalls). The caller decides what `stuck` ends. Used by the loop's own turns and by the turn a
+     * resume finishes (resolveActing), so a resumed turn counts as a stall or as progress like any other.
+     * `editsSeen` is the plan revision the turn was asked under: when the person has edited the steps since, the turn's
+     * results answer steps they replaced, so they neither mark a new step done nor count as progress or a stall on it
+     * (no replan or escalation rewrites the person's steps for them); the next turn hears the new steps first. Then
+     * this returns null.
+     */
+    async function turnProgress(state, ctx, actOut, editsSeen) {
+        if ((state.planEdits || 0) !== (editsSeen || 0)) {
+            const next = nextGoal(state);
+            state.brain.progressLedger.state.nextGoal = next ? clip(next, 160) : null;
+            state.brain.progress = state.brain.progressLedger.snapshot();
+            await emitPlan(state, ctx);
+            return null;
+        }
+        // The step in hand moves only on progress, so the escalation and the replan below are for the step that stalled.
+        stepDone(state, actOut);
+        const upd = state.brain.progressLedger.update({
+            okResults: actOut.okResults, errorResults: actOut.errorResults, looping: actOut.looping,
+            nextGoal: nextGoal(state),
+        });
+        state.brain.progress = upd;
+        await emitPlan(state, ctx);
+        if (!upd.progressing) {
+            await escalateStalled(state, ctx, actOut);
+            if (upd.replan) {
+                const again = replan(state.plan, { nextGoal: upd.next });
+                if (again.changed) {
+                    await ctx.emit({ step: 'text', text: `That approach is not making progress; trying another route for step ${again.step}.` });
+                    await emitPlan(state, ctx);
+                }
+            }
+        }
+        return upd;
+    }
+
+    /**
+     * One tool turn that made progress moves the step in hand, and only that one, to done. (A forEach that set the next
+     * step active then met it on its next pass, so one turn ticked every step but the last.) A turn with no progress
+     * (every call failed, or looping: the progress ledger's own rule) leaves the step in hand. The last step is closed
+     * only by the end of the run. Used by the loop's own turns and by the turn a resume finishes (resolveActing).
+     */
+    function stepDone(state, { okResults = 0, looping = false } = {}) {
+        if (!state.plan || !Array.isArray(state.plan.steps) || !(okResults > 0) || looping) return false;
+        const at = state.plan.steps.findIndex((s) => s.state === 'active');
+        if (at < 0 || at >= state.plan.steps.length - 1) return false;
+        state.plan.steps[at].state = 'done';
+        state.plan.steps[at + 1].state = 'active';
+        return true;
     }
 
     /**
@@ -1238,6 +1506,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (dynamic) return dynamic.acts === true;
         const tool = typeof registry.get === 'function' ? registry.get(name) : null;
         return Boolean(tool && tool.acts === true);
+    }
+
+    /**
+     * Plan 255: a computer tool's short entry only travels with tool_details. A list narrowed to computer tools without it
+     * (a product turn's allow-list, a checkpoint saved before the switch, a sub-agent's pick) gets their full schemas
+     * back, and tool_details is never offered without a computer tool beside it (a day lane with none).
+     */
+    function settleDetails(defs, ctx) {
+        if (!toolDetails.compactOn(ctx) || typeof registry.get !== 'function') return defs;
+        const desk = (d) => Boolean(d && d.function && toolDetails.isDeskTool(d.function.name) && registry.get(d.function.name));
+        const hasDetails = defs.some((d) => d && d.function && d.function.name === TOOL_DETAILS);
+        const hasDesk = defs.some(desk);
+        if (hasDetails && !hasDesk) return defs.filter((d) => !(d && d.function && d.function.name === TOOL_DETAILS));
+        if (hasDetails || !hasDesk) return defs;
+        return defs.map((d) => {
+            if (!desk(d)) return d;
+            const t = registry.get(d.function.name);
+            return { type: 'function', function: { name: t.name, description: t.description, parameters: t.input } };
+        });
     }
 
     /** One line for an acting card: the tool input with credential-shaped fields and tokens removed. */
@@ -1321,7 +1608,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             choices.set(String(intent.call_id), choice);
         }
 
+        // This finishes a tool turn the loop started, so the turn moves the plan's step in hand as any other would.
+        let okResults = 0;
+        let errorResults = 0;
+        let looping = false;
         const note = (name, ok) => {
+            if (ok) okResults += 1; else errorResults += 1;
             if (!state.brain) return;
             state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
             if (name) state.brain.tools.add(name);
@@ -1353,6 +1645,18 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             note(name, false);
         };
 
+        // A call the turn refused is answered with that refusal, as act() answers it, and is never run: the resume only
+        // finishes the turn the loop started. A checkpoint written before the refusals were kept has none of them, so
+        // every call is checked against the tool list offered now as well (also a tool taken off since the stop).
+        const refusedBy = new Map((Array.isArray(state.actingRefused) ? state.actingRefused : []).filter((x) => x && x.call_id).map((x) => [String(x.call_id), String(x.why || 'that tool is not offered for this task')]));
+        const recordRefused = async (name, args, id, why) => {
+            const shownArgs = eventArgs(name, args);
+            await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: shownArgs, input: summarize(shownArgs) });
+            state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: why, tool: name }) });
+            await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: why, is_error: true });
+            errorResults += 1;
+        };
+
         for (const call of calls) {
             const id = String(call && call.id);
             if (!id) continue;
@@ -1361,12 +1665,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             if (state.messages.slice(turnAt + 1).some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
+            // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
+            const key = `${name}|${args ? JSON.stringify(args) : String(call.function && call.function.arguments)}`;
+            if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
+            if (refusedBy.has(id)) {
+                await recordRefused(name, args || {}, id, refusedBy.get(id));
+                continue;
+            }
             if (!args) {
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
-            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
             const choice = choices.get(id);
+            // Only a call this resume would run is checked against the tools offered now: one the person says happened,
+            // or one the task's own record settled (confirmed or refused before the restart), is recorded as it was.
+            if (state.allow && !state.allow.has(name) && !['happened', 'confirmed', 'refused'].includes(choice)) {
+                await recordRefused(name, args, id, 'that tool is not offered for this task');
+                continue;
+            }
+            await ctx.emit({ step: 'tool_call', tool: name, input: summarize(eventArgs(name, args)) });
             const redacted = /\[redacted|\[not stored/.test(JSON.stringify(args));
             const startedAt = now();
             if (choice === 'confirmed' || choice === 'refused') {
@@ -1434,7 +1751,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await recordError(name, args, id, 'this action had no answer recorded, so Actor did not run it; check it yourself.');
             } else {
                 try {
-                    const out = await registry.run(name, args, ctx);
+                    // work_list is the loop's own tool, not the registry's: it runs through the same handler as in a turn.
+                    const out = name === WORK_LIST.function.name ? await runWorkList(state, ctx, args) : await registry.run(name, args, ctx);
                     await record(name, args, out, id, startedAt);
                 } catch (err) {
                     await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
@@ -1443,7 +1761,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
+        // of the loop that makes no progress is past three stalls too, and stops there.
+        // The turn was asked under the plan revision the checkpoint says the model heard; a step edit written onto the
+        // checkpoint after it (persistEdit) is not in that turn, so its results move none of the person's new steps.
+        if (state.depth === 0 && state.brain && state.brain.progressLedger) await turnProgress(state, ctx, { okResults, errorResults, looping }, state.planHeard || 0);
         state.acting = [];
+        state.actingRefused = [];
         await saveCheckpoint(state, ctx);
     }
 
@@ -1456,6 +1780,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     function forkText(fork) {
         const change = (fork && fork.change) || {};
+        // Picked up from a paused or interrupted desk run (plan 129): the placement the person chose.
+        if (change.kind === 'placement') {
+            const where = (placements.label(change.placement) || 'its placement').toLowerCase();
+            return change.from === 'resume' ? `Resumed from step ${fork.step} on ${where}.` : `Forked from step ${fork.step} to run on ${where}.`;
+        }
         const what = change.kind === 'tier' ? `a different tier (${change.tier})`
             : change.kind === 'tool' ? `one tool off the allowed list (${change.tool})`
                 : 'an edited instruction for this step';
@@ -1469,7 +1798,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * a span; and drives on from the step it stopped at. A checkpoint whose last step already answered is delivered
      * without another model call.
      */
-    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null }) {
+    async function continueFrom({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, connectorSwitches = null, runPolicy = null , specialist = null, codeMode = false, attempt = null, allowedTools = null }) {
         const source = resume && resume.state ? resume.state : (fork && fork.checkpoint && fork.checkpoint.state);
         const restored = restoreState(source);
         if (!restored) throw Object.assign(new Error('the saved step could not be read'), { code: 'actor.checkpoint.invalid' });
@@ -1482,6 +1811,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // This continuation is its own attempt of this task; what the checkpoint already holds keeps its owner.
         state.seenBy = ownerOf(taskId, attempt);
         const before = state.seenBy.task_id !== null ? seenAccount(state.seen, { task_id: state.seenBy.task_id }) : {};
+        // A resume continues from this checkpoint: a step edit before the run's next save is written onto it.
+        if (resume && resume.state && Number.isInteger(Number(resume.step))) state.savedCheckpoint = { step: Number(resume.step), state: resume.state };
         state.task = String(task);
         state.requester = requester;
         state.taskId = taskId;
@@ -1523,7 +1854,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const dayRun = day ? await day.run(taskId) : null;
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
         // The connector tools of this person (stage V2-11), at most the checkpoint's allow-list.
         const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
         const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });
@@ -1537,17 +1868,48 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let names = savedNames.filter((name) => byName.has(name) && (allowedNames.size ? allowedNames.has(name) : true));
         if (mode !== 'best') names = names.filter((name) => name !== DELEGATE.function.name);
         if (fork && fork.change && fork.change.kind === 'tool') names = names.filter((name) => name !== fork.change.tool);
-        state.tools = names.map((name) => byName.get(name));
+        if (fork && fork.change && fork.change.kind === 'placement') { const off = new Set(placements.drops(fork.change.placement)); names = names.filter((name) => !off.has(name)); }
+        state.tools = settleDetails(names.map((name) => byName.get(name)), ctx);
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
         // computer_batch (plan 255) only where the run had it, the switch is still on, a fork did not take it off and a
         // computer tool is still offered.
         const batchTaken = fork && fork.change && fork.change.kind === 'tool' && fork.change.tool === BATCH.NAME;
-        if (savedNames.includes(BATCH.NAME) && !batchTaken && batchOn(day) && BATCH.offerable(state.tools)) state.tools.push(BATCH.DEF);
+        if (savedNames.includes(BATCH.NAME) && !batchTaken && batchOn(day) && BATCH.offerable(state.tools)) state.tools.push(batchDef(state.tools, ctx));
         state.allow = new Set(state.tools.map((t) => t.function.name));
         // Code mode (plan §AD.26): the read-only tools offered now go behind the two tools again.
-        if (codeMode || state.codeMode) applyCodeMode(state, ctx, state.tools.concat(offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx))));
+        // The reads come back only within what the run had: the checkpoint's own list (an older checkpoint has none),
+        // the caller's allow-list for this turn, and without the tool a fork took off.
+        // A fork's own row names no engine, so its caller passes codeMode false: a checkpoint that lists its code-mode
+        // reads is a code-mode run, and the fork goes on as one (an older checkpoint, which lists none, gets no reads).
+        if (codeMode || state.codeMode || Array.isArray(state.codeReads)) {
+            const savedReads = Array.isArray(state.codeReads) ? new Set(state.codeReads) : null;
+            const turnAllowed = Array.isArray(allowedTools) ? new Set(allowedTools) : null;
+            const takenOff = fork && fork.change && fork.change.kind === 'tool' ? fork.change.tool : null;
+            const reads = offeredAll.filter((d) => !state.tools.some((t) => t.function.name === d.function.name) && !isActing(d.function.name, ctx)
+                && (!savedReads || savedReads.has(d.function.name))
+                && (!turnAllowed || turnAllowed.has(d.function.name))
+                && d.function.name !== takenOff);
+            // Fewer than two reads stay plain tools, as on a fresh run.
+            if (applyCodeMode(state, ctx, state.tools.concat(reads))) {
+                // Plan 255: a computer read hidden behind run_code is a short line whose input only tool_details gives,
+                // and a checkpoint saved before the switch (or one whose direct tools hold no computer tool) has no
+                // tool_details beside it. It comes back as a direct tool, as on a fresh run, unless this turn's
+                // allow-list leaves it out; then those hidden reads get their full schemas back instead.
+                const hiddenDesk = toolDetails.compactOn(ctx) && state.codeTools.some((d) => toolDetails.isDeskTool(d.function.name));
+                if (hiddenDesk && !state.tools.some((d) => d.function.name === TOOL_DETAILS)) {
+                    const detailsDef = byName.get(TOOL_DETAILS);
+                    if (detailsDef && (!turnAllowed || turnAllowed.has(TOOL_DETAILS))) state.tools = [detailsDef].concat(state.tools);
+                    else state.codeTools = settleDetails(state.codeTools, ctx);
+                    state.allow = new Set(state.tools.map((t) => t.function.name));
+                }
+            } else {
+                // Plan 255: a read added back here may be a short computer entry; it never travels without tool_details.
+                state.tools = settleDetails(state.tools.concat(reads), ctx);
+                state.allow = new Set(state.tools.map((t) => t.function.name));
+            }
+        }
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
@@ -1569,6 +1931,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     state.messages.push({ role: 'user', content: `The person took ${change.tool} off the tools you may use from this step on. Continue without it, and do not ask for it.` });
                 } else if (change.kind === 'instruction') {
                     state.messages.push({ role: 'user', content: `The person edited step ${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
+                } else if (change.kind === 'placement' && placements.instruction(change.placement)) {
+                    state.messages.push({ role: 'user', content: `${placements.instruction(change.placement)}\nThe desk the run had before is gone: start a new one if this placement needs one, and continue from here.` });
                 }
                 await ctx.emit({ step: 'fork', text: forkText(fork) });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
@@ -1594,7 +1958,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // The live assumptions form, on a resumed run too.
             if (control && typeof control === 'object') {
                 const applyAssumptions = async (text) => {
-                    const list = String(text == null ? '' : text).split(/[\n;]+/).map((a) => clip(a, 200)).filter(Boolean).slice(0, 5);
+                    const list = assumptionList(text);
                     if (!list.length) return { ok: false, reason: 'no assumptions were given' };
                     state.plan.assumptions = list;
                     state.messages.push({ role: 'user', content: `The person edited the plan's assumptions: ${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
@@ -1602,12 +1966,12 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     return { ok: true, assumptions: state.plan.assumptions };
                 };
                 control.pending = Array.isArray(control.pending) ? control.pending : [];
-                control.assume = applyAssumptions;
                 control.steer = steerOf(state, ctx);
                 control.plan = () => state.plan;
-                for (const text of control.pending.splice(0)) await applyAssumptions(text);
+                await drainEdits(control, state, ctx, applyAssumptions);
             }
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1643,6 +2007,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
@@ -1650,7 +2015,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     async function run({ task, requester = null, taskId = null, mode = 'balanced', signal, emit, meter, budgetLeft, waitForPerson = null, requestApproval = null, assign = null, closeAssignment = null, chatPolicy = null, approveChatTool = null, context = [], personText = null, agentId = null, notifyTask = null, askPerson = null, control = null, resume = null, fork = null, spent = null, waits = null, waitEvent = null, attachments = [], delta = null, personToken = null, timezone = null, triggers = null, level = null, latency = null, spend = null, day = null, allowedTools = null, connectorSwitches = null, runPolicy = null, specialist = null, codeMode = false, attempt = null }) {
         if (resume || fork) {
-            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode });
+            return await continueFrom({ attempt, task, requester, taskId, mode, signal, emit, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, chatPolicy, approveChatTool, context, personText, agentId, notifyTask, askPerson, control, resume, fork, spent, waits, waitEvent, delta, latency, spend, day, connectorSwitches, runPolicy, specialist, codeMode, allowedTools });
         }
         const tier = mode === 'best' && models.resolve('best').available ? 'best' : 'smart';
         if (!models.resolve(tier).available) throw Object.assign(new Error(models.resolve(tier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
@@ -1661,7 +2026,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const state = {
             task: String(task), requester, taskId, mode, tier, signal, messages: [], lastText: '', model: null, family: null, provider: null,
             calls: 0, ledger: createLedger({ now }), plan: { assumptions: [], steps: [] }, counts: new Map(), stopped: null, selfReflections: 0,
-            readOutside: false, agentId, baseTier: tier, answered: false, acting: [],
+            readOutside: false, agentId, baseTier: tier, answered: false, acting: [], actingRefused: [],
             seen: [], seenBy: ownerOf(taskId, attempt),
             ctx: null, context: Array.isArray(context) ? context.filter((c) => c && c.task && c.answer).slice(-6) : [],
             attachments: Array.isArray(attachments) ? attachments : [],
@@ -1702,7 +2067,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // the plan of a previous turn). Hold it here and apply it as soon as the run's own handler exists.
         if (control && typeof control === 'object') {
             control.pending = Array.isArray(control.pending) ? control.pending : [];
-            control.assume = async (text) => { control.pending.push(String(text == null ? '' : text)); return { ok: true, queued: true }; };
+            control.assume = async (text) => queueEdit(control.pending, text);
+            control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
             control.steer = steerOf(state, ctx);
         }
         try {
@@ -1735,7 +2101,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const dayRun = day ? await day.run(taskId) : null;
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
             // The connections of this person (stage V2-11): the MCP tools they turned on and ask_agent for their agents.
             const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
             const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });
@@ -1763,6 +2129,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.allow = new Set(state.tools.map((t) => t.function.name));
                 if (unknown.length) await emit({ step: 'plan', text: `The caller allowed ${unknown.length === 1 ? 'a tool' : 'tools'} this run does not offer (${unknown.slice(0, 8).join(', ')}): it runs without ${unknown.length === 1 ? 'it' : 'them'}.` });
             }
+            state.tools = settleDetails(state.tools, ctx);
+            state.allow = new Set(state.tools.map((t) => t.function.name));
             // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only, and not on a
             // product turn that named its tools (the caller's allow-list is never widened).
             if (!allowedTools && !(config.loop && config.loop.workList === false)) {
@@ -1772,7 +2140,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // computer_batch (plan 255, off by default): beside the computer tools it may call, never on a turn that named
             // its tools or in a day lane (whose list is its own), and never for a sub-agent (it gets no acting tool).
             if (!allowedTools && batchOn(day) && BATCH.offerable(state.tools)) {
-                state.tools = state.tools.concat([BATCH.DEF]);
+                state.tools = state.tools.concat([batchDef(state.tools, ctx)]);
                 state.allow = new Set(state.tools.map((t) => t.function.name));
             }
             const coded = codeMode ? applyCodeMode(state, ctx, state.tools) : false;
@@ -1794,16 +2162,15 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // model at its next turn and the plan's assumptions become theirs. Only the engine's route calls this.
             if (control && typeof control === 'object') {
                 const applyAssumptions = async (text) => {
-                    const list = String(text == null ? '' : text).split(/[\n;]+/).map((a) => clip(a, 200)).filter(Boolean).slice(0, 5);
+                    const list = assumptionList(text);
                     if (!list.length) return { ok: false, reason: 'no assumptions were given' };
                     state.plan.assumptions = list;
                     state.messages.push({ role: 'user', content: `The person edited the plan's assumptions: ${list.join('; ')}. Use these from now on; do not restate them in the answer.` });
                     await emitPlan(state, ctx);
                     return { ok: true, assumptions: state.plan.assumptions };
                 };
-                control.assume = applyAssumptions;
                 control.plan = () => state.plan;
-                for (const text of control.pending.splice(0)) await applyAssumptions(text);
+                await drainEdits(control, state, ctx, applyAssumptions);
             }
             // Read from config each run so a test (or an operator's change) takes effect without rebuilding the loop.
             const maxSelf = config.loop && config.loop.selfReflections != null ? config.loop.selfReflections : selfReflections;
@@ -1830,9 +2197,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             await ctx.checkpoint();
             return resultOf(state);
         } catch (err) {
+            keepLink(err, state);
             await close(state).catch(() => {});
             throw err;
         }
+    }
+
+    /**
+     * A Stop that lands between steps throws a fresh error, but a codes_task step may already have answered an open
+     * hand-off (running, or not known). The error carries that link (marked `unstopped`: nothing has passed the Stop on
+     * to the Codes task yet, so the engine does, and keeps the link in the state Codes answers, never as stopped before).
+     */
+    function keepLink(err, state) {
+        if (!err || typeof err !== 'object' || err.handoff || !state || !state.ledger) return;
+        const stopped = err.code === 'actor.task.cancelled' || Boolean(state.signal && state.signal.aborted);
+        const open = stopped ? handoffs.unfinishedOf({ state: { ledger: state.ledger } }) : null;
+        // `unstopped`: the run's codes_task step ended earlier, so nothing passed this Stop on to the Codes task; the engine does.
+        if (open) err.handoff = { ...open, unstopped: true };
     }
 
     /** Stop the task's desks when the engine is finished with the run (however the check ended). */
@@ -1910,4 +2291,4 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     return { run, revise, escalate, close, planText, SYSTEM, workingSubAgents: (taskId, n) => working.list(taskId, n) };
 }
 
-module.exports = { createLoop, planText, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
+module.exports = { createLoop, planText, editedSteps, queueEdit, MAX_EDITED_STEPS, SYSTEM, withoutMeta, splitCheck, DELEGATE, MAX_SUB_AGENTS, noteFailure };
