@@ -115,6 +115,16 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — run an installed Expert by its version (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
+  names, for a caller that runs an Expert when asked to (Link's `agent run`, next). The run starts only while the
+  agent's install is still that version of that blueprint and the agent is the row its prompt was made from, both read
+  under lock in the run's own transaction: a version moved on answers 409 `actor.install.version_moved`, a change as it
+  started 409 `actor.agent.changed`, another blueprint or an agent made by hand 404 `actor.install.not_found`, a bad pin
+  422 `actor.install.pin`, and none of them runs anything. The answer names the version it ran. Without `blueprint` a
+  run is as before. Test: `test/agent-run-pinned.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
@@ -151,6 +161,17 @@
   as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
+
+## Unreleased — a task waiting for your yes is not done (plan 61)
+
+- **One item for one decision:** in the Action Center feed (`GET /api/v1/actions`), a coding task that the engine
+  stopped at its approval no longer shows as a done item. The row says `succeeded`, but nothing has run: its result
+  names the approval and was never checked. The task is now listed once, as its pending approval (bucket `waiting`,
+  approve, decline or open). That item carries the task's cost and step count, and a `step` that names where the
+  worker stopped ("Stopped at: Start a coding task on your machine in … Nothing has run yet."). The queue's waiting
+  count is one per decision. Once the approval is approved, declined or expired, the task is its own item again. A
+  task whose answer only mentions an approval, a failed task, and an approval for another task are left as they
+  were. Test: `test/actions-approval-stop.test.js`.
 
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
@@ -234,6 +255,11 @@
   code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
   reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
+- **The older runtime too:** with the same switch, the `openvibe-runtime` adapter (`agents/tools.js`) offers the same
+  short lines and its own `tool_details`, describing only the computer tools that task is offered. The approval answers
+  come from the gate that runtime really asks: it asks before every call, so its `computer_list`, `computer_read` and
+  `computer_screen` say they go to the gate, where the loop's say they do not. Test:
+  `test/desk-tool-details-runtime.test.js`.
 
 ## Unreleased — the task says when Actor raised a call's token limit (plan 258)
 
