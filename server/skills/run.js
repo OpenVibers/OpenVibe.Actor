@@ -17,7 +17,7 @@
  * Run's per-second metering is the cost (it bills the project; the job's usage carries the wall time).
  *
  *   createSkillRun({ config, fetchImpl, tokens?, projects?, now?, sleep?, pollMs? }) → { enabled, execute }
- *   execute({ subject, project?, tool, code, input, signal?, onJob? }) → { ok, job_id, wall_ms, exit, result, ... }
+ *   execute({ subject, project?, tool, code, input, signal?, onJob?, check? }) → { ok, job_id, wall_ms, exit, result, ... }
  *                                                                  or { ok: false, no_node?, error }
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -162,18 +162,25 @@ function createSkillRun({ config, fetchImpl = globalThis.fetch, tokens: tokensOv
 
     const problemOf = (data, status) => String((data && (data.detail || data.title || data.code)) || `OpenVibe.Run answered ${status}`).slice(0, 300);
 
-    async function call(method, path, { subject, project, body, key, signal } = {}) {
+    /** One Run request. `before` is asked last, once the token is in hand: a reason it gives means nothing is sent. */
+    async function call(method, path, { subject, project, body, key, signal, before = null } = {}) {
         const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000);
+        const headers = {
+            Accept: 'application/json',
+            'X-OV-Subject': subject,
+            'X-OV-Project': project,
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+            ...(key ? { 'Idempotency-Key': key } : {}),
+            ...(await tokens.authHeaders()),
+        };
+        if (before) {
+            let stop;
+            try { stop = await before(); } catch { stop = 'Actor could not check that this may still run, so nothing ran. Try again.'; }
+            if (stop) return { stopped: String(stop) };
+        }
         const res = await fetchImpl(`${base}/api/v1${path}`, {
             method,
-            headers: {
-                Accept: 'application/json',
-                'X-OV-Subject': subject,
-                'X-OV-Project': project,
-                ...(body ? { 'Content-Type': 'application/json' } : {}),
-                ...(key ? { 'Idempotency-Key': key } : {}),
-                ...(await tokens.authHeaders()),
-            },
+            headers,
             body: body ? JSON.stringify(body) : undefined,
             signal: sig,
         });
@@ -195,7 +202,7 @@ function createSkillRun({ config, fetchImpl = globalThis.fetch, tokens: tokensOv
      * Submit one job and wait for its end. A job still queued after `placementWaitMs` is cancelled and answered as
      * "no node": nothing ran, and nothing runs anywhere else.
      */
-    async function execute({ subject, project = null, tool, code, input, signal = null, onJob = null } = {}) {
+    async function execute({ subject, project = null, tool, code, input, signal = null, onJob = null, check = null } = {}) {
         if (!enabled) return { ok: false, error: 'OpenVibe.Run is not connected on this server, so nothing could run.' };
         if (!USER.test(String(subject || ''))) return { ok: false, error: 'A skill runs as a signed-in person; this run has none.' };
         if (!tool || typeof tool.name !== 'string') return { ok: false, error: 'There is no such tool on this skill.' };
@@ -209,17 +216,20 @@ function createSkillRun({ config, fetchImpl = globalThis.fetch, tokens: tokensOv
         if (!billTo) {
             return { ok: false, error: 'OpenVibe.Run bills a project of yours. Make one at https://openvibe.network/developer, then try again.' };
         }
-        return submitAndWait({ subject, billTo, body, signal, onJob, what: 'skill run' });
+        return submitAndWait({ subject, billTo, body, signal, onJob, check, what: 'skill run' });
     }
 
     /** Submit one job body and wait for its end (shared by a skill's tool and script_run). */
-    async function submitAndWait({ subject, billTo, body, signal = null, onJob = null, what = 'skill run' }) {
+    async function submitAndWait({ subject, billTo, body, signal = null, onJob = null, check = null, what = 'skill run' }) {
         let sent;
         try {
-            sent = await call('POST', '/jobs', { subject, project: billTo, body, signal });
+            // `check` (a skill's install, read again) is asked after the project and token lookups, right before the
+            // job goes out: what changed while those upstreams were slow still stops it.
+            sent = await call('POST', '/jobs', { subject, project: billTo, body, signal, before: check });
         } catch (err) {
             return { ok: false, error: `OpenVibe.Run did not answer: ${clip((err && err.message) || err, 240)}` };
         }
+        if (sent.stopped) return { ok: false, stopped: true, error: sent.stopped };
         if (!sent.ok) {
             if (sent.status === 409 && sent.data && sent.data.code === 'run.job.node_offline') return noNode();
             return { ok: false, error: problemOf(sent.data, sent.status), status: sent.status };

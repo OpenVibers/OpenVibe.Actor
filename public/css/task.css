@@ -15,6 +15,12 @@
 .ps.is-active { color: var(--text-primary, #e6edf7); font-weight: 650; }
 .ps.is-active .ps-mark { border-color: var(--accent, #3b82f6); animation: ps-pulse 1.4s ease-out infinite; }   /* the step on now: a ring that pulses out, never a spinner */
 .state-succeeded .ps.is-active .ps-mark, .state-failed .ps.is-active .ps-mark, .state-cancelled .ps.is-active .ps-mark { animation: none; border-color: var(--accent, #3b82f6); }
+/* What each step found (plan 247): the same chips as the answer's, on their own line under the step. */
+.ps-ev { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: .8rem; font-weight: 400; color: var(--text-muted, #7386a3); }
+.ps-ev-k { margin-right: 2px; }
+.ps-ev .ev { min-width: 28px; height: 28px; margin: 0; font-size: .78rem; vertical-align: middle; }
+@media (pointer: coarse) { .ps-ev .ev { min-width: 44px; height: 44px; } }
+span.ev:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 15%, transparent); color: var(--accent-light, #60a5fa); }   /* a mark while it runs, not a link */
 .plan-assume { margin: .4rem 0 0 32px; font-size: .85rem; color: var(--text-muted, #7386a3); }
 .plan-assume[hidden] { display: none; }
 @keyframes ps-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #3b82f6) 50%, transparent); } to { box-shadow: 0 0 0 7px transparent; } }
@@ -28,6 +34,7 @@
 .ev:hover, .ev:focus-visible, .ev.is-on { background: color-mix(in srgb, var(--accent, #3b82f6) 30%, transparent); color: var(--text-primary, #e6edf7); }
 /* The check is a step of How it went, under the plan (plan 62): the answer above leads on its own. */
 .checked-line { display: flex; align-items: center; gap: 8px; margin: .2rem 0 1rem; font-size: .9rem; color: var(--success-text, var(--success, #22c55e)); }
+.checked-line.is-unchecked { color: var(--text-muted, #94a3b8); }
 .checked-line svg { flex: none; width: 18px; height: 18px; padding: 2px; border-radius: 50%; box-sizing: border-box; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round;
   background: color-mix(in srgb, var(--success, #22c55e) 16%, transparent); }
 
@@ -155,6 +162,11 @@
 .assume-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 54px; max-height: 30vh; padding: 8px 10px; resize: vertical; border-radius: 10px; border: 1px solid var(--border-light, #2c3d5c);
   background: var(--bg-secondary, #101828); color: var(--text-primary, #e6edf7); font: inherit; line-height: 1.45; overflow-wrap: anywhere; }
 .assume-form .sc-btn { justify-self: start; min-height: 38px; }
+/* Change the steps (plan 247): folded under the assumptions; the summary is a full touch target. */
+.steps-edit { margin: .4rem 0 0 32px; }
+.steps-edit > summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-size: .85rem; font-weight: 700; color: var(--accent); }
+.steps-edit .assume-form { margin-left: 0; }
+.steps-edit .assume-form .sc-btn { min-height: 44px; }
 .plan-ledger { margin: .7rem 0 0 32px; padding-top: .55rem; border-top: 1px solid var(--border, #1f2d47); font-size: .8rem; line-height: 1.5; color: var(--text-secondary, #96a7c2); overflow-wrap: anywhere; }
 .plan-ledger p { margin: 0; }
 .plan-ledger p + p { margin-top: .2rem; }
@@ -210,6 +222,8 @@
 .fork-again b { color: var(--warning-text, var(--warning, #f59e0b)); }
 .fork-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fork-actions .sc-btn { min-height: 42px; }
+.pickup-card .fork-change.is-off { cursor: not-allowed; color: var(--text-muted, #7386a3); background: transparent; }
+.pickup-card .fork-row select, .pickup-card .fork-actions .sc-btn { min-height: 44px; }
 
 .compare { max-width: 72rem; }
 .cmp-head h1 { margin: 0 0 .25rem; }
@@ -238,7 +252,7 @@
   .fork-row { padding-left: 0; }
   .fork-row select { width: 100%; }
   .cmp-grid { grid-template-columns: minmax(0, 1fr); }
-  .plan-ledger, .assume-form { margin-left: 0; }
+  .plan-ledger, .assume-form, .steps-edit { margin-left: 0; }
   .q-options .q-option { flex-basis: 100%; }
   .assume-form .sc-btn { width: 100%; }
   .plan-ledger b { display: block; }

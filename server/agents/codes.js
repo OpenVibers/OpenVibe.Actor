@@ -8,7 +8,7 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote? }) → { text, sources, model, handoff }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
@@ -20,11 +20,16 @@
  * to answer. When the person cancels the task, even while the start is in flight, the Codes task is cancelled too, and
  * the stop is said as confirmed (Codes answers it cancelled, or nothing was ever sent or taken), already ended, or asked
  * but not confirmed (Codes answers a task it has only reserved, with no job yet, as still queued: the stop is asked a
- * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing. Every answer, every stop, and every error about a task Codes took or may have taken carries `handoff`
+ * few times, and `stop` asks it again later for a repeat Stop); an Actor restart cancels nothing: the boot follows
+ * the same task again with the same key (tasks/engine.js resumeInterrupted), which Codes answers with the task it has,
+ * and `repo` is the repository the first run sent to Codes, so following it never makes another one. Every answer,
+ * every stop, and every error about a task Codes took or may have taken carries `handoff`
  * { state, task_id, url }: the task's own end (succeeded, failed, cancelled, expired) when it ended, 'unknown' when it is
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
+ * `handoffNote` is what an earlier run of the same task leaves for Codes (today: its approvals still waiting for the
+ * person, agents/open-approvals.js): it follows the task in the prompt only, whole or not at all (promptWith).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -58,6 +63,21 @@ function repoIn(text) {
     const m = REPO.exec(String(text || ''));
     if (!m) return null;
     return m[0].replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
+}
+
+const PROMPT_MAX = 8000;
+
+/**
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then a hand-off note. The
+ * note is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long
+ * for both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds
+ * at most ten ids and links, so not one this server writes) is left out. The repository is read from the task alone,
+ * never from the note, so a link in the note never picks the repository.
+ */
+function promptWith(task, note) {
+    const add = typeof note === 'string' ? note : '';
+    if (!add || add.length + 2 >= PROMPT_MAX) return String(task).slice(0, PROMPT_MAX);
+    return `${String(task).slice(0, PROMPT_MAX - 2 - add.length)}\n\n${add}`;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -196,7 +216,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -210,7 +230,9 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         // A Stop the person gave before anything was sent: nothing reached Codes, so nothing can be running, and nothing
         // is made for it either (not even the scratch repository below).
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        let repo = repoIn(task);
+        // Following a task Codes already has (a restart): the repository it was sent with. Making the private one again
+        // is refused (its name exists), which said "Name the repository" while the machine went on with the work.
+        let repo = repoIn(sentRepo) || repoIn(task);
         // Nothing named: the work gets a private repository of its own on OpenVibe Git, in the person's namespace
         // (11-18: "Test code something" never reached Codes, because nothing could run without a repository).
         if (!repo) repo = await scratchRepo(task, subject, taskId, emit);
@@ -222,7 +244,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
         // A Stop given while that step was being written: nothing has been sent, and nothing may be.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        const startBody = { repo, prompt: promptWith(task, handoffNote), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
         // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
@@ -266,6 +288,8 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         if (!took(started)) throw new ProviderError(why(started), { code: 'actor.agent.failed' });
         let t = started.data.task;
         await emit({ step: 'tool_result', tool: 'codes.task.start', text: `${LABEL[t.state] || t.state}: ${t.url}` });
+        // The same key answered the task Codes already had: nothing new started, Actor follows that one.
+        if (started.data.created === false) await emit({ step: 'text', text: 'Following the same coding task on your machine: nothing new was started.' });
         // Wait for the end, inside Actor's own task time: past it, the answer is the task's live page.
         const deadline = now() + Math.max(5_000, (config.taskTimeoutMs || 180_000) - 25_000);
         let shown = t.state;
@@ -341,4 +365,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };
