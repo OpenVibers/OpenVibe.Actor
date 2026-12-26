@@ -49,6 +49,51 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
+
+- **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
+  for you, approved, or in use, when it last worked, its steps, and for a repair the one match it changes. A version
+  that waits has an **Approve** button. Pressing it twice is one approval.
+- **Repair:** after a step stopped as not found or ambiguous, the tab offers **Use what worked in vN** (the match is read
+  on the server from that earlier version, which must be approved, older and have worked) or a selector you write.
+  Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
+  worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
+  routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
+- **Migration renumbered** from `0092_actor_routines` to `0105_actor_routines`: main already has a `0092`
+  (`task_model_source`), `0097` to `0099` (`actor_spans_answer_room`, `actor_day_usage_counts`,
+  `actor_day_ask_answering`) and `0100` to `0102` (`assignment_grants`, `actor_feed_approvals`,
+  `actor_feed_approval_tasks`), and the migration runner refuses two migrations with one number.
+- **Only the version in use is repaired:** a repair form (or API call) sent after a later version was approved is
+  refused (`409`, "look again") instead of making a version out of the replaced one's steps, and a late stop of a
+  replaced version offers no repair. A routine named `.` or `..` is refused (its address would lose that segment, so it
+  could never be approved). A routine whose versions went while the tab was read is left out, not a server error.
+- **Two identical repairs at once are one version:** a repair now carries its identity (`repair_key`, the sha256 of its
+  document without the version number) under a unique index. The insert checks it in the same statement that takes
+  the next number, so a second press that arrives while the first is being kept gets the first's version, not a v3.
+  Tests: `test/teach-routines.test.js`.
+- **A routine keeps only the fields Actor reads:** a step with any other field (a fill step's `value`, say) or a routine
+  with an extra field is refused (`422`) before it is stored, so a typed password never reaches the table, the API or
+  the account export. A fill step names its input; the text typed is never kept.
+- **Each version says its own site:** every version on the Teach tab shows its origin, and one that waits on a site other
+  than the version in use says so beside its Approve. The routine's line shows where the version in use runs.
+- **Ten routines a page:** the tab shows ten routines, latest first, with **Older routines** and **Newer routines**
+  links (`?routines=2`). No routine, and nothing waiting on one, drops off the tab. Approve and Repair go back to the
+  page they were pressed on. Test: `test/teach-routines-page.test.js`.
+
+## Unreleased — approved routines keep every version, and a stopped step is repaired by the person (plan 310)
+
+- **Routine versions:** `POST /api/v1/me/agents/:id/routines` keeps one version of a routine the agent's Link replays
+  without a model (the Link computer plugin's browser `routine`). It is kept as proposed until the person approves it
+  (`…/routines/:name/:version/approve`, the person only). A version never changes after that. Its digest is the Link's
+  own revision id, and the same number with other steps is refused (`409`), so an earlier version that worked stays.
+- **Receipts:** `…/:version/receipt` takes a run's masked receipt. `done` marks the version as worked. A hold keeps only
+  its reason, its step, the candidate counts and the tries, never an input value or page text.
+- **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
+  repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
+  only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
+  itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
+  Test: `test/teach-routines.test.js`.
+
 ## Unreleased — calls left today, in the chat (plan 380)
 
 - **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
