@@ -49,6 +49,20 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — an old attempt no longer ends a task a newer one took over (plan 18, AW-06)
+
+- **Stale runs are fenced at their end:** a run now carries its attempt (the task row's `resumes` when it started) on
+  every state it writes. Once a newer attempt of the same task has started (a restart elsewhere, a wait that ended, a
+  Day answer), an older run that is still finishing writes no state and no end: no "done" or "failed", no end event,
+  no notice to the person, no trigger card or mail reply, no Day state, no webhook, no fabric report and no receipt.
+  The newer attempt is the one that moves and ends the task. The end event and the row are fenced in the statement
+  that writes them (`store.appendEvent` and `store.updateTask` take an optional `attempt`); the other steps check
+  again right before they go out, and each refusal is logged. A row from before resumes were counted is attempt 0, as
+  before. A wait that ends while a run is writing its end no longer starts the task again: once the end event is out
+  under its attempt, the end goes out whole and the wake finds the task ending (`store.requeue`, under the row's lock),
+  where before the task ran a second time and ended twice. No new setting, no migration.
+  Test: `test/task-end-stale-attempt.test.js`.
+
 ## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
 
 - **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
@@ -114,6 +128,16 @@
   putting the whole task on the last model; older receipts count as before.
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
+
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
 
 ## Unreleased — copy a file from one of your computers to another (plan 129, off by default)
 
