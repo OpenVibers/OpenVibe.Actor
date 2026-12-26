@@ -55,6 +55,12 @@
 .cmp-answer > :first-child { margin-top: 0; }
 .cmp-answer pre { overflow-x: auto; }
 .cmp-err { margin: 0; color: var(--text-secondary); }
+/* A side handed to the person's machine that Actor did not see end: not finished, with where to follow it. */
+.cmp-side.is-unfinished .cmp-state { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.cmp-unfinished { display: grid; gap: .5rem; }
+.cmp-unfinished p { margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+.cmp-follow { display: inline-flex; align-items: center; justify-self: start; min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--border-light); color: var(--text-primary); font-weight: 650; text-decoration: none; overflow-wrap: anywhere; }
+.cmp-follow:hover, .cmp-follow:focus-visible { border-color: var(--accent); }
 .cmp-wait { margin: 0; color: var(--text-muted); }
 .cmp-side footer { display: flex; flex-wrap: wrap; gap: .3rem .8rem; font-size: .78rem; color: var(--text-muted); }
 .cmp-side footer a { margin-left: auto; }

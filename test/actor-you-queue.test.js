@@ -82,6 +82,9 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
         const stepped = (await api('/tell', { text: 'Echo, read at a step' })).json();
         assert.deepEqual((await t.ctx.day.stepMessages(task.id)).map(m => m.id), [stepped.id]);
         await api('/pause', {});
+        // Pausing aborts the run; it ends a moment later. Prune a task that has ended, as a 30-day-old one has: pruning it
+        // mid-ending races its last writes (on PostgreSQL the cascade and the run's end lock the same rows: a deadlock).
+        assert.equal((await t.waitFor(task.id)).state, 'cancelled', 'the paused run has ended');
         await t.ctx.s.db.query('UPDATE actors SET active_task=NULL WHERE owner=$1', [owner]);
         await t.ctx.s.db.query('UPDATE tasks SET created_at=$2 WHERE id=$1', [task.id, new Date(Date.now() - 40 * 86400000).toISOString()]);
         assert.ok(await require('../server/tasks/store').prune(t.ctx.s) >= 1, 'the old task is pruned');

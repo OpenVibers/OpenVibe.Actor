@@ -8,6 +8,40 @@ const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const limits = require('./limit-today');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+// What Run's reply must say for a sign-in Ask's screen step to count as done (AW-02): a save says it saved, and a
+// hand-back names the Actor as the screen's holder. An empty, partial or other reply is not taken as done.
+const CONFIRMED = {
+    save: (out) => !!(out && out.saved === true),
+    back: (out) => !!(out && out.lease && out.lease.holder && out.lease.holder.kind === 'ai' && out.lease.holder.subject === 'svc:actor'),
+};
+// What a person is told about the screen of a sign-in Ask they answered, by what became of it.
+const SCREEN_NOTES = {
+    closed: 'That screen had already closed, so nothing on it was saved and your Actor did not take it back.',
+    saved: 'Your sign-in on that screen was saved, but the screen closed before your Actor could take it back.',
+    unsure: 'That screen closed while your sign-in was being saved, so it may not have been kept, and your Actor did not take the screen back.',
+};
+// How much of the wake event's data the woken run reads (runtime/loop.js clips the JSON there), and how much of each
+// earlier answer is given when there is room after the latest.
+const WAKE_ROOM = 2000;
+const EARLIER_CHARS = 150;
+// One answered Ask as the woken run sees it. A text longer than `room` is cut there and says so (text_cut).
+function askEntry(r, room) {
+    const full = r.answered.text ? String(r.answered.text) : '';
+    const shown = full.slice(0, room);
+    return { id: r.id, kind: r.session_id ? 'sign_in' : r.kind, asked: plain(r.text, 200), decision: r.answered.decision,
+        ...(r.answered.screen ? { screen: r.answered.screen } : {}), ...(r.answered.note ? { note: r.answered.note } : {}),
+        ...(full ? { text: shown } : {}), ...(shown.length < full.length ? { text_cut: { shown: shown.length, of: full.length } } : {}) };
+}
+// The latest answer with as much of its text as fits the run's room on its own, and what was cut ({ shown, of }) or null.
+function latestView(r) {
+    const full = r.answered.text ? String(r.answered.text) : '';
+    const fits = (n) => JSON.stringify({ latest: askEntry(r, n), earlier: [] }).length <= WAKE_ROOM;
+    let lo = 0;
+    let hi = full.length;
+    while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid - 1; }
+    const view = askEntry(r, lo);
+    return { view, cut: view.text_cut || null };
+}
 const fail = (text, status = 422) => { throw Object.assign(new Error(text), { status, code: 'actor.day.invalid' }); };
 const date = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => date(ms).slice(0, 10);
@@ -169,6 +203,7 @@ function createDay(ctx) {
             const history = Array.isArray(switches.model_switches) ? switches.model_switches : [];
             const record = { model: selected, at: s.iso(), effective: 'next_step' };
             await s.db.query('UPDATE actor_day_runs SET model_override=$2,model_switches=$3::jsonb WHERE task_id=$1', [taskId, selected, JSON.stringify([...history, record].slice(-100))]);
+            await addUsage(runRow, dayOf(Date.parse(record.at)), 0, 0, { switches: 1 });
             return { task_id: taskId, model: selected, effective: 'next_step', switched_at: record.at };
         });
     }
@@ -215,10 +250,13 @@ function createDay(ctx) {
         const open = await s.db.many('SELECT segment_at,reserved_ms,active_ms FROM actor_day_runs WHERE actor_id=$1 AND finished_at IS NULL AND segment_at IS NOT NULL', [actorId]);
         return (Number(booked.ms) + open.reduce((n, r) => n + openToday(r), 0)) / 60000;
     }
-    async function addUsage(r, day, usd, ms) {
-        await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms) VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms`,
-        [r.actor_id, r.goal_id, r.owner, day, usd, ms]);
+    // The daily ledger: spend and active time on the UTC day they happened, and (0098) each run's start and each
+    // model switch on its own day, kept when the task is pruned so the scorecard's counts stay with its spend.
+    async function addUsage(r, day, usd, ms, { runs = 0, switches = 0 } = {}) {
+        await s.db.query(`INSERT INTO actor_day_usage (actor_id,goal_id,owner,day,usd,active_ms,runs,model_switches) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+            ON CONFLICT (goal_id,day) DO UPDATE SET usd=actor_day_usage.usd+EXCLUDED.usd,active_ms=actor_day_usage.active_ms+EXCLUDED.active_ms,
+                runs=actor_day_usage.runs+EXCLUDED.runs,model_switches=actor_day_usage.model_switches+EXCLUDED.model_switches`,
+        [r.actor_id, r.goal_id, r.owner, day, usd, ms, runs, switches]);
     }
     async function recordSpend(taskId, usd) {
         const r = await run(taskId);
@@ -238,9 +276,54 @@ function createDay(ctx) {
                 plain(text), extra.looking_at || null, JSON.stringify(extra.thumbnail || null), cost, s.iso()]);
         });
     }
+    // A page limit from the wire must be a whole number: a fractional LIMIT errors in PostgreSQL
+    // only once it reaches the database, so refuse it here with the person's other 422s.
+    const pageLimit = (limit) => {
+        if (limit === undefined || limit === null || limit === '') return 30;
+        const n = Number(limit);
+        if (!Number.isInteger(n) || n < 1) fail('limit must be a whole number between 1 and 100.');
+        return Math.min(100, n);
+    };
     const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
-        [owner, before, Math.min(100, Math.max(1, Number(limit) || 30))]);
+        [owner, before, pageLimit(limit)]);
+    // The complete receipt ledger (A8): one row per journalled task, joining what the journal
+    // recorded step by step with the task's measured cost and state and the run's model switches.
+    // Owner-scoped like the journal; another person's tasks never appear.
+    // Pruning a task SETs NULL on its journal rows (0055), folding every pruned task into one
+    // null-ID group that DESC ordering puts first and ends cursor pagination before live
+    // receipts; a pruned task's spend stays in the journal sums, its receipt does not appear.
+    const receipts = (owner, before = '', limit = 30) => s.db.many(`SELECT j.task_id AS id, max(j.goal_id) AS goal_id,
+        COALESCE(sum(j.cost_usd),0) AS recorded_usd, count(*) AS journal_rows, max(j.created_at) AS last_at,
+        (SELECT t.cost_usd FROM tasks t WHERE t.id=j.task_id) AS estimated_usd,
+        (SELECT t.state FROM tasks t WHERE t.id=j.task_id) AS state,
+        (SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
+        FROM actor_day_journal j WHERE j.owner=$1 AND j.task_id IS NOT NULL AND ($2='' OR j.task_id<$2)
+        GROUP BY j.task_id ORDER BY j.task_id DESC LIMIT $3`,
+        [owner, before, pageLimit(limit)]);
+    // Scorecard (A8): the owner's rollup over the last `days` UTC days, today included. Money, runs and switches come
+    // from the daily ledger (actor_day_usage): spend is on the UTC day it was charged (recordSpend), never the day a
+    // later journal row happened to carry it, and pruning a task keeps its run and switches counted beside its spend.
+    // The journal (kept too: pruning only clears its task_id) gives the row count; an active day is one with a charge,
+    // active time, a run, a switch or a journal row.
+    // Runs and switches pruned before the counts existed (0098) left their spend but no count: an actor that existed at
+    // that upgrade has `counts_from`, and a window starting before it reports `counts_complete: false` (its tasks and
+    // switches are a lower bound), never zero counts passed off as complete beside the spend.
+    async function scorecard(owner, days = 30) {
+        const span = Math.min(365, Math.max(1, Math.trunc(Number(days)) || 30));
+        const from = dayOf(s.now() - (span - 1) * 86400000);
+        const actor = await s.db.maybe('SELECT counts_from FROM actors WHERE owner=$1', [owner]);
+        const countsFrom = (actor && actor.counts_from) || null;
+        const ledger = await s.db.maybe(`SELECT COALESCE(sum(usd),0) AS usd, COALESCE(sum(runs),0) AS runs,
+            COALESCE(sum(model_switches),0) AS switches FROM actor_day_usage WHERE owner=$1 AND day>=$2`, [owner, from]);
+        const rows = await s.db.maybe(`SELECT count(*) AS n FROM actor_day_journal WHERE owner=$1 AND created_at>=$2`, [owner, from + 'T00:00:00.000Z']);
+        const active = await s.db.maybe(`SELECT count(*) AS n FROM (
+            SELECT day FROM actor_day_usage WHERE owner=$1 AND day>=$2 AND (usd>0 OR active_ms>0 OR runs>0 OR model_switches>0)
+            UNION SELECT left(created_at,10) FROM actor_day_journal WHERE owner=$1 AND created_at>=$3) d`, [owner, from, from + 'T00:00:00.000Z']);
+        return { owner, days: span, from, tasks: Number(ledger.runs || 0), journal_rows: Number(rows.n || 0),
+            recorded_usd: Number(ledger.usd || 0), model_switches: Number(ledger.switches || 0), active_days: Number(active.n || 0),
+            counts_complete: !countsFrom || from >= countsFrom, counts_from: countsFrom };
+    }
     async function now(owner) {
         const a = await ensure(owner);
         const recent = await journalPage(owner, '', 3);
@@ -405,6 +488,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
                 // The run keeps the lane and goal text it worked on: a later edit of the goal does not rewrite the day's review.
                 await s.db.query(`INSERT INTO actor_day_runs (task_id,actor_id,goal_id,owner,day,reserved_usd,reserved_ms,created_at,lane,goal_text)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [task.id, a.id, g.id, a.owner, dayOf(s.now()), chosen.usd, chosen.ms, s.iso(), g.lane, g.text]);
+                await addUsage({ actor_id: a.id, goal_id: g.id, owner: a.owner }, dayOf(s.now()), 0, 0, { runs: 1 });
                 await s.db.query("UPDATE actors SET active_task=$2,status='working',updated_at=$3 WHERE id=$1", [a.id, task.id, s.iso()]);
                 await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=false WHERE id=$1', [g.id, date(s.now() + g.every_minutes * 60000)]);
                 if (messages.length) await s.db.query('UPDATE actor_day_messages SET task_id=$2,in_prompt=true,read_at=$3 WHERE id=ANY($1) AND task_id IS NULL', [messages.map((m) => m.id), task.id, s.iso()]);
@@ -436,8 +520,13 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             await s.db.query("UPDATE actors SET status='working' WHERE id=$1 AND enabled", [r.actor_id]);
         }
         if (!ended) return;
+        // Only a screen Run says was opened for this task is ended with it (AW-02): the model names an Ask's screen, so it
+        // could be another task's. One Run cannot confirm is left to its own idle limit rather than ended unchecked.
         const held = await s.db.many('SELECT DISTINCT session_id FROM actor_day_asks WHERE task_id=$1 AND session_id IS NOT NULL', [task.id]);
-        for (const h of held) await ctx.computers.endSession(r.owner.slice(5), 'run:' + h.session_id).catch(() => {});
+        for (const h of held) {
+            const seen = await ctx.computers.sessionOf(r.owner.slice(5), h.session_id).catch((err) => { ctx.log.warn('[Actor] day screen check:', err.message); return null; });
+            if (seen && seen.task_id === task.id && seen.state !== 'ended') await ctx.computers.endSession(r.owner.slice(5), 'run:' + h.session_id).catch(() => {});
+        }
         await segmentEnd(task.id);
         await s.db.query('UPDATE actor_day_runs SET finished_at=$2 WHERE task_id=$1 AND finished_at IS NULL', [task.id, s.iso()]);
         await s.db.query(`UPDATE actors SET active_task=NULL,status=CASE WHEN enabled THEN 'resting' ELSE 'paused' END,next_due_at=$2 WHERE id=$1 AND active_task=$3`, [r.actor_id, date(s.now() + 60000), task.id]);
@@ -513,37 +602,169 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (claimed) await journal(await run(q.task_id), q.text);
         if (claimed && notifier) await notifier.needsYou({ subject: q.owner.slice(5), what: q.text, title: 'Your Actor needs you', url: `${config.baseUrl}/you?ask=${q.id}`, agent: await agentCard.cardForTaskId(s, q.task_id) });
     }
+    // Why an Ask can no longer take an answer, in the person's words, or null while it still can: the Actor is on, this
+    // is still its current task, and the Ask's wait is open and in time. Checked when an answer starts, before each step
+    // on the screen and when it is kept, so a Pause or the end of the wait in between stops it (AW-02).
+    function ended(a, q) {
+        if (!a || !a.enabled) return 'Your Actor is paused, so this Ask ended and your answer was not sent. Resume your Actor to carry on.';
+        if (q.wait_status === 'timed_out' || q.deadline_at <= s.iso()) return 'This Ask ran out of time, so your answer was not sent.';
+        if (a.active_task !== q.task_id || q.wait_status !== 'waiting') return 'Your Actor has finished that task, so this Ask ended and your answer was not sent.';
+        return null;
+    }
+    const locked = (id) => s.db.maybe(`SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id
+        WHERE q.id=$1 FOR UPDATE OF q,w`, [id]);
+    const CLAIM_MS = 120000;
+    const held = (q, token) => q.answering && q.answering.token === token;
     async function answer(owner, id, body, decline = false) {
-        const q = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
-        if (!q) fail('Ask not found.', 404);
-        if (q.answered) return askView(q);
-        if (q.wait_status !== 'waiting' || q.deadline_at <= s.iso()) fail('This ask has ended.', 409);
+        const first = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
+        if (!first) fail('Ask not found.', 404);
+        if (first.answered) return askView(first);
         const text = plain(body && body.text, 4000);
-        if (!decline && q.kind === 'answer_question' && !text) fail('Write your answer.');
-        const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}) };
-        if (q.session_id && !decline) { await ctx.computers.personSession(owner.slice(5), q.session_id, 'save'); await ctx.computers.personSession(owner.slice(5), q.session_id, 'back'); }
-        const row = await s.db.maybe('UPDATE actor_day_asks SET answered=$3::jsonb WHERE id=$1 AND owner=$2 AND answered IS NULL RETURNING *', [id, owner, JSON.stringify(answered)]);
+        if (!decline && first.kind === 'answer_question' && !text) fail('Write your answer.');
+        // One answer at a time: the first takes the Ask (a token, kept a short while so a crash cannot hold it for good); a
+        // second answer or a decline meanwhile is refused instead of saving or handing back the screen again.
+        const token = crypto.randomUUID();
+        const q = await s.tx(async () => {
+            const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [first.actor_id]);
+            const row = await locked(id);
+            if (row.answered) return row;
+            const why = ended(a, row);
+            if (why) fail(why, 409);
+            if (row.answering && row.answering.token && Date.parse(row.answering.at) > s.now() - CLAIM_MS) fail('This Ask is being answered already. Look again in a moment.', 409);
+            return s.db.maybe(`UPDATE actor_day_asks SET answering=COALESCE(answering,'{}'::jsonb) || $2::jsonb WHERE id=$1 RETURNING *`, [id, JSON.stringify({ token, at: s.iso() })]);
+        });
+        if (q.answered) return askView(q);
+        let row;
+        try {
+            const screen = q.session_id && !decline ? await handBack(owner, q, token) : null;
+            const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}), ...(screen ? { screen } : {}) };
+            // What the person is told besides: what became of the screen, and when their answer is longer than the woken
+            // task can be given whole, how much of it it reads (it is told the rest was cut, and nothing is cut silently).
+            // The note is part of what the task reads, so how much of the text fits is worked out with the note in place.
+            const noteFor = (cut) => [SCREEN_NOTES[screen], cut ? `Your Actor reads the first ${cut.shown} characters of your answer; it is told the rest was cut.` : null].filter(Boolean).join(' ');
+            let cut = null;
+            for (let i = 0; i < 4; i += 1) {
+                const note = noteFor(cut);
+                const next = latestView({ ...q, answered: { ...answered, ...(note ? { note } : {}) } }).cut;
+                if (JSON.stringify(next) === JSON.stringify(cut)) break;
+                cut = next;
+            }
+            if (noteFor(cut)) answered.note = noteFor(cut);
+            // Kept once, and only while the Ask still holds: the Actor on, the same task, the wait open, this answer's token.
+            row = await s.tx(async () => {
+                const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
+                const cur = await locked(id);
+                if (cur.answered) return cur;
+                if (!held(cur, token)) fail('This Ask is being answered already. Look again in a moment.', 409);
+                const why = ended(a, cur);
+                if (why) fail(why, 409);
+                return s.db.maybe(`UPDATE actor_day_asks SET answered=$2::jsonb,answering=answering - 'token' - 'at' WHERE id=$1 AND answered IS NULL RETURNING *`, [id, JSON.stringify(answered)]);
+            });
+        } catch (err) {
+            // What already happened on the screen stays recorded; only the hold is let go, so the person can try again.
+            await s.db.query(`UPDATE actor_day_asks SET answering=answering - 'token' - 'at' WHERE id=$1 AND answering->>'token'=$2`, [id, token]);
+            throw err;
+        }
         await resumeAnswers();
         return askView(row || await s.db.maybe('SELECT * FROM actor_day_asks WHERE id=$1', [id]));
     }
-    async function resumeAnswers() {
+    // The screen an Ask named is the Actor's to use only while Run says it is running and was opened for this task, and
+    // that task is still the Actor's current one with the Actor on (AW-02). The answer, the screen controls and their
+    // picture use this one check. Run that cannot be reached throws (502), so the caller can say it may be retried.
+    async function liveScreen(owner, sessionId, taskId) {
+        if (!await screenRuns(owner, sessionId, taskId)) return false;
+        const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE owner=$1', [owner]);
+        return !!(a && a.enabled && a.active_task === taskId);
+    }
+    // Run's part of that check alone: the session is running and was opened for this task.
+    async function screenRuns(owner, sessionId, taskId) {
+        const seen = await ctx.computers.sessionOf(owner.slice(5), sessionId)
+            .catch(() => fail('Your Actor’s screen could not be reached. Try again.', 502));
+        return !!(seen && seen.state === 'running' && seen.task_id === taskId);
+    }
+    // A sign-in Ask gives its screen back to the Actor only through liveScreen. Save, then hand back, each at most once:
+    // a step is recorded on the Ask only once Run confirmed it (CONFIRMED) and Run still had the screen running for this
+    // task after it, so trying again after a failure does only what is left. A sign-in saved before the screen closed
+    // is kept and said ('saved'); a closed, missing or other screen is neither saved to the Actor's sign-ins nor taken
+    // back ('closed'); a screen that closed while a save was being tried may or may not have kept it ('unsure'). Before
+    // each step the Ask is checked again, so a Pause or the end of the wait meanwhile stops it there.
+    async function handBack(owner, q, token) {
+        const subject = owner.slice(5);
+        const done = { ...(q.answering || {}) };
+        const record = async (field) => {
+            done[field] = s.iso();
+            await s.db.query(`UPDATE actor_day_asks SET answering=answering || $2::jsonb WHERE id=$1 AND answering->>'token'=$3`, [q.id, JSON.stringify({ [field]: done[field] }), token]);
+        };
+        const reached = (look) => look(owner, q.session_id, q.task_id).catch((err) => {
+            if (err.status === 502) fail(done.saved_at ? 'Your sign-in was saved, but your Actor’s screen could not be reached, so your answer was not sent yet. Try again.'
+                : 'Your Actor’s screen could not be reached, so your answer was not saved. Try again.', 502);
+            throw err;
+        });
+        const gone = async () => { await fence(q, token); return done.saved_at ? 'saved' : done.save_tried_at ? 'unsure' : 'closed'; };
+        if (!await reached(liveScreen)) return gone();
+        for (const [action, key] of [['save', 'saved_at'], ['back', 'returned_at']]) {
+            if (done[key]) continue;
+            await fence(q, token);
+            // A save once tried may have happened even when Run's reply is lost, so a screen that closes after this is
+            // never said to have saved nothing.
+            if (action === 'save' && !done.save_tried_at) await record('save_tried_at');
+            const out = await ctx.computers.personSession(subject, q.session_id, action).catch(() => null);
+            // Run answers a save on a screen that has just ended as if it worked, so Run is asked again after. What Run
+            // confirmed is recorded even if the Actor was paused or the wait ended meanwhile; the next fence or the
+            // keeping of the answer stops there.
+            const live = await reached(screenRuns);
+            if (live && CONFIRMED[action](out)) { await record(key); continue; }
+            if (!live) return gone();
+            fail(action === 'back' ? 'Your sign-in was saved, but your Actor could not take its screen back, so your answer was not sent yet. Try again.'
+                : 'Your Actor’s screen did not confirm that your sign-in was saved, so your answer was not sent yet. Try again.', 502);
+        }
+        return 'returned';
+    }
+    async function fence(q, token) {
+        const a = await s.db.maybe('SELECT enabled,active_task FROM actors WHERE id=$1', [q.actor_id]);
+        const cur = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1', [q.id]);
+        if (!cur || cur.answered || !held(cur, token)) fail('This Ask is being answered already. Look again in a moment.', 409);
+        const why = ended(a, cur);
+        if (why) fail(why, 409);
+    }
+    // Wakes every parked run whose ask was answered, or only `taskId`'s (the engine, right after that run parked).
+    async function resumeAnswers(taskId = null) {
         const pending = await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id JOIN actors a ON a.id=q.actor_id
-            WHERE q.answered IS NOT NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND a.enabled AND w.deadline_at > $1 LIMIT 50`, [s.iso()]);
+            WHERE q.answered IS NOT NULL AND w.status='waiting' AND w.remaining_ms IS NOT NULL AND a.enabled AND w.deadline_at > $1
+            AND ($2::text IS NULL OR q.task_id=$2) LIMIT 50`, [s.iso(), taskId]);
         for (const q of pending) {
             const queued = await s.tx(async () => {
                 const a = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
                 if (!a.enabled || a.active_task !== q.task_id) return false;
                 const w = waits && waits.wakeForAnswer ? await waits.wakeForAnswer(q.wait_id) : await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
                 if (!w) return false;
-                return s.db.maybe("UPDATE tasks SET state='queued',resumes=resumes+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
+                // resumes starts NULL: NULL+1 stayed NULL, so the engine saw no resume and ran the task again from its
+                // beginning, where the answer never reached it (AW-02). Counted as the engine's own wake does.
+                return s.db.maybe("UPDATE tasks SET state='queued',resumes=COALESCE(resumes,0)+1,finished_at=NULL,timeout_ms=LEAST(timeout_ms,$2) WHERE id=$1 AND state IN ('running','needs_you') RETURNING id", [q.task_id, Math.max(1, Number(w.remaining_ms))]);
             });
             if (queued) engine.submit(q.task_id);
         }
     }
+    // What the person answered, for the woken run (AW-02). The latest answer comes first and gets all the room the run
+    // gives the event's data (WAKE_ROOM); earlier ones follow only while they fit. Whatever has to be cut says so
+    // (text_cut: how much of how much is shown), and the notice says it too, so nothing the person wrote is cut silently.
     async function wakePayload(taskId) {
-        const rows = await s.db.many('SELECT id,kind,text,answered FROM actor_day_asks WHERE task_id=$1 AND answered IS NOT NULL ORDER BY created_at', [taskId]);
-        return rows.length ? { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.',
-            event: { event_type: 'actor.ask.answered', payload: { answers: rows } } } : null;
+        const rows = await s.db.many('SELECT id,kind,text,session_id,answered FROM actor_day_asks WHERE task_id=$1 AND answered IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 4', [taskId]);
+        if (!rows.length) return null;
+        const { view: latest, cut } = latestView(rows[0]);
+        const payload = { latest, earlier: [] };
+        for (const r of rows.slice(1)) {
+            const next = { ...payload, earlier: [...payload.earlier, askEntry(r, EARLIER_CHARS)] };
+            if (JSON.stringify(next).length > WAKE_ROOM) break;
+            payload.earlier = next.earlier;
+        }
+        const told = { closed: ' The screen you handed over had already closed when they answered: nothing on it was saved and you do not have it back. Open a new one if you still need it.',
+            saved: ' Their sign-in on the screen you handed over was saved, but that screen closed before you could take it back. Open a new one; the sign-in is kept.',
+            unsure: ' The screen you handed over closed while their sign-in was being saved, so it may not have been kept, and you do not have that screen back. Open a new one and check whether you are signed in.',
+            returned: ' They gave the screen back to you: look at it again before you go on.' }[rows[0].answered.screen] || '';
+        const long = cut ? ` Their answer was too long to give you whole: you have its first ${cut.shown} of ${cut.of} characters. Ask them for the rest if you need it.` : '';
+        return { notice: 'Your person answered. Continue this goal within its limits. Approved actions must match exactly; a decline is final.' + told + long,
+            event: { event_type: 'actor.ask.answered', at: rows[0].answered.at, payload } };
     }
     async function guardTool(taskId, name, input, tool) {
         const r = await run(taskId);
@@ -587,8 +808,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, review });
-    return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, asks, ask, answer, switchRunModel,
-        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, tick, startJobs, lanes: LANES };
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review });
+    return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
+        run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

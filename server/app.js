@@ -187,11 +187,12 @@ async function createApp(opts = {}) {
     // reports each run's end back here, and the approvals decide() asks it to send an approved draft.
     const ctx = { config, s, keys, aiCatalogConfig, sso, stream, adapters, engine, webhooks, principal, projects, log, chatAsks, vibeDelivery, models, aiMeter, registry, loop, notifier, stats, checkpoints, connectors, waits, sharing, computers, live, triggers, skillRun, media, tips };
     const fabricMail = require('./mail/client').createMailClient({ config, fetchImpl: opts.mailFetch || fetchImpl, tokens: opts.mailTokens || null });
-    ctx.fabric = require('./fabric/service').createFabric({ s, enabled: !!config.fabric?.enabled, readMail: async (args) => {
+    ctx.fabric = require('./fabric/service').createFabric({ s, log, enabled: !!config.fabric?.enabled, readMail: async (args) => {
         const out = await fabricMail.getMessage(args);
         if (!out.ok) throw new Error('Fabric Mail Source read unavailable');
         return out.data;
-    } });
+    }, // The public Feed's newest posts from Network (feed.item@1), with no one's token (fabric/feed-read.js).
+    readFeed: require('./fabric/feed-read').createFeedReader({ fetchImpl, networkUrl: config.networkInternalUrl || config.networkUrl }) });
     ctx.day = require('./day').createDay(ctx);
     engine.setDay(ctx.day);
     ctx.agentMail = opts.agentMail || createAgentMail({ config, s, engine, webhooks, notifier, triggers, log, mailFetch: opts.mailFetch || null, mailTokens: opts.mailTokens || null });
