@@ -53,6 +53,16 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
