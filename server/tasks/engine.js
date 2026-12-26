@@ -1013,6 +1013,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const control = { pending: [] };
                 control.assume = async (text) => queueEdit(control.pending, text);
                 control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
+                // Words steered at the run before the loop's own handler exists wait here too, and the loop hears them
+                // at its first turn (runtime/loop.js). Taking back a device answer relies on this (plan item 166): the
+                // queued wake is screened below, so a taking-back after that screen must still reach this run.
+                control.steers = [];
+                control.steer = async (text) => {
+                    if (control.steers.length >= 20) return { ok: false, reason: 'this task is not running yet' };
+                    control.steers.push(String(text == null ? '' : text));
+                    return { ok: true, queued: true };
+                };
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -1031,8 +1040,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     return { pending: true, id: out.ask.id, url: out.url, unattended: runSettings.unattended || null };
                 } : null;
                 // The wait that ended (plan A2), if this run was woken by one: the notice, and the event as data.
-                const wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
+                let wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
                 if (wakePayload) wakes.delete(id);
+                // A photo or location the person took back after its answer was queued is not delivered, and a
+                // taking-back this run has not heard yet is said first (plan item 166). Only a resumed run carries
+                // the wake (and what it read before) into the model.
+                if (resume) wakePayload = await approvals.screenWake(s, id, wakePayload);
                 let out = null;
                 // The AI meter (ai-metrics.md): every model call of this task carries its id and wall clock, wherever
                 // the call is made — the run, its plan, its check, its revision. A product without a model layer or
@@ -1098,6 +1111,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (out && out.parked) {
                         const wait = waits ? await waits.get(out.parked.wait_id) : null;
                         const left = Math.max(0, ends - Date.now());
+                        // The parked run hears nothing more: words steered at it now would land in a closed run and be
+                        // lost while the caller is told they arrived. Without a control, steer says "not running" and
+                        // what must reach the run waits for its resume (approvals.screenWake).
+                        controls.delete(id);
                         if (dayRun) await day.segmentEnd(id);
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});
@@ -1722,6 +1739,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * allow-list and its permissions are exactly what they were: a wait never widens anything.
      */
     async function resumeWithEvent(taskId, payload) {
+        // The wait may end while the run that wrote it is still parking here (an event, "Wake now" or a deadline that
+        // comes before the step it parks on is saved). Counting the newer attempt now would fence that run's last
+        // checkpoint (plan 18, AW-06) and the woken run would start before the wait, or find no step at all. So the
+        // attempt is counted once that run has ended; the caller is not held (the run may be what woke it).
+        const finishing = finished.get(taskId);
+        if (finishing) {
+            finishing.then(() => resumeWithEvent(taskId, payload))
+                .catch((err) => log.warn && log.warn('[Actor] wait resume:', taskId, (err && err.message) || err));
+            return store.getTask(s, taskId);
+        }
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
         const resumes = Number(row.resumes) || 0;
