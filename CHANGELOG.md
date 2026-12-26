@@ -94,6 +94,19 @@
   itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
+## Unreleased — giving a desk back is the person's own act (plan 21, DESK-01)
+
+- **Give it back as yourself:** Give it back on a task's desk (`…/giveback`, `…/desks/:desk/hand-back`), Give back on
+  /you (`POST /api/v1/me/actor/computer/back`) and answering a sign-in Ask now reach OpenVibe.Run with the person's
+  own Network sign-in, not Actor's `svc:actor` token, and without `X-OV-Subject`. Without that sign-in (a Dock token,
+  an expired session) nothing is sent: 401 `actor.task.sign_in` and the person keeps the desk; a service acting for
+  them is refused earlier on a task's desk by main's `403 actor.task.person_only` (#930). This is what lets Run turn on
+  `RUN_SESSION_GRANT_OWNER_ONLY`. Opening a new desk still grants it to the agent
+  through the service token. A self-hosted Actor's owner token (`ACTOR_OWNER_TOKEN`) is not a Network sign-in: a give
+  back made with it is refused the same way and the token never leaves the Actor. A sign-in Ask's answer (main's checked
+  screen, AW-02) is refused before the Ask is taken, so nothing is saved; a sign-in Run refuses at the hand-back keeps the
+  saved sign-in and says to sign in again. Tests: `test/desk-giveback-own-signin.test.js`, `test/actor-day-screen.test.js`.
+
 ## Unreleased — calls left today, in the chat (plan 380)
 
 - **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),

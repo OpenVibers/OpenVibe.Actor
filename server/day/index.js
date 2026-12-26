@@ -613,12 +613,15 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         WHERE q.id=$1 FOR UPDATE OF q,w`, [id]);
     const CLAIM_MS = 120000;
     const held = (q, token) => q.answering && q.answering.token === token;
-    async function answer(owner, id, body, decline = false) {
+    // signIn is the person's own Network sign-in (routes: ownNetworkToken). Handing a screen back is their own act at Run
+    // (DESK-01), so an answer that would hand one back is refused without it, before the Ask is taken or anything saved.
+    async function answer(owner, id, body, decline = false, { signIn = null } = {}) {
         const first = await s.db.maybe('SELECT q.*,w.status AS wait_status,w.deadline_at FROM actor_day_asks q JOIN actor_waits w ON w.id=q.wait_id WHERE q.id=$1 AND q.owner=$2', [id, owner]);
         if (!first) fail('Ask not found.', 404);
         if (first.answered) return askView(first);
         const text = plain(body && body.text, 4000);
         if (!decline && first.kind === 'answer_question' && !text) fail('Write your answer.');
+        if (first.session_id && !decline && !signIn) fail('Sign in again: your own sign-in is needed to give the screen back.', 401);
         // One answer at a time: the first takes the Ask (a token, kept a short while so a crash cannot hold it for good); a
         // second answer or a decline meanwhile is refused instead of saving or handing back the screen again.
         const token = crypto.randomUUID();
@@ -634,7 +637,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         if (q.answered) return askView(q);
         let row;
         try {
-            const screen = q.session_id && !decline ? await handBack(owner, q, token) : null;
+            const screen = q.session_id && !decline ? await handBack(owner, q, token, signIn) : null;
             const answered = { at: s.iso(), decision: decline ? 'decline' : 'answer', ...(text ? { text } : {}), ...(screen ? { screen } : {}) };
             // What the person is told besides: what became of the screen, and when their answer is longer than the woken
             // task can be given whole, how much of it it reads (it is told the rest was cut, and nothing is cut silently).
@@ -686,7 +689,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     // is kept and said ('saved'); a closed, missing or other screen is neither saved to the Actor's sign-ins nor taken
     // back ('closed'); a screen that closed while a save was being tried may or may not have kept it ('unsure'). Before
     // each step the Ask is checked again, so a Pause or the end of the wait meanwhile stops it there.
-    async function handBack(owner, q, token) {
+    async function handBack(owner, q, token, signIn) {
         const subject = owner.slice(5);
         const done = { ...(q.answering || {}) };
         const record = async (field) => {
@@ -706,7 +709,12 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             // A save once tried may have happened even when Run's reply is lost, so a screen that closes after this is
             // never said to have saved nothing.
             if (action === 'save' && !done.save_tried_at) await record('save_tried_at');
-            const out = await ctx.computers.personSession(subject, q.session_id, action).catch(() => null);
+            // The give back goes to Run with the person's own sign-in, never Actor's service token (DESK-01); Run refusing
+            // that sign-in (expired) is said as such, so the person signs in again rather than retrying in vain.
+            const out = await ctx.computers.personSession(subject, q.session_id, action, {}, action === 'back' ? { token: signIn } : {}).catch((err) => {
+                if (action === 'back' && err && err.status === 401) fail('Your sign-in was saved, but your own sign-in is needed to give the screen back. Sign in again.', 401);
+                return null;
+            });
             // Run answers a save on a screen that has just ended as if it worked, so Run is asked again after. What Run
             // confirmed is recorded even if the Actor was paused or the wait ended meanwhile; the next fence or the
             // keeping of the answer stops there.

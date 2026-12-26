@@ -142,7 +142,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         // Run gives a new session's control to its person for the first minute, then to nobody; the agent that opened it
         // is the one about to drive it, so it takes control now (11-20: every first command was refused as
         // run.session.control_held). The person takes it back with Take over, as before.
-        try { await personSession(subject, s.id, 'back'); }
+        try { await grantToAgent(subject, s.id); }
         catch (err) {
             if (actorId) { await runCall('POST', `/sessions/${s.id}/end`, subject, { signal }).catch(() => null); return { error: err.message }; }
         }
@@ -164,6 +164,14 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (!r.ok) throw Object.assign(new Error('The saved sign-ins are unavailable right now.'), { status: 502 });
         return r.data;
     }
+    const AGENT_HOLDER = Object.freeze({ kind: 'ai', subject: 'svc:actor' });
+    const sessionStepFailed = (r) => Object.assign(new Error('The computer could not complete that step. Please try again.'), { status: r.status || 502 });
+    // The opening step only: Actor's service token hands the new desk to the agent that opened it.
+    async function grantToAgent(subject, id) {
+        const r = await runCall('POST', `/sessions/${id}/control/grant`, subject, { body: { holder: AGENT_HOLDER } });
+        if (!r.ok) throw sessionStepFailed(r);
+        return r.data;
+    }
     // One of the person's Run sessions as Run sees it now ({ id, state, task_id, … }), or null when Run has none of theirs
     // by that id. Anything else Run answers throws, so a caller can say plainly that it may be retried: a reply that is
     // not this session (no state, another id, a proxy's page) is not read as a closed screen.
@@ -174,13 +182,33 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (!r.ok || !r.data || r.data.id !== id || typeof r.data.state !== 'string') throw Object.assign(new Error('The session could not be checked.'), { status: 502 });
         return r.data;
     }
-    async function personSession(subject, id, action, body = {}) {
+    /**
+     * The person's own steps on a Run desk. Giving it back ('back') is the person's own act, so it reaches Run with their
+     * own sign-in (opts.token, a Network user token) and never Actor's service token: Run then records the person, not
+     * svc:actor, as the one who handed the desk over, and an AI can never grant itself a desk its person took back
+     * (Run's RUN_SESSION_GRANT_OWNER_ONLY). Without their token the give back is refused, never sent as the service.
+     */
+    async function personSession(subject, id, action, body = {}, { token = null, signal } = {}) {
         const paths = { take: ['POST', '/control/take'], back: ['POST', '/control/grant'], input: ['POST', '/person-commands'], history: ['GET', '/timeline'], save: ['POST', '/profile/save'] };
         const spec = paths[action];
         if (!spec || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) throw Object.assign(new Error('Choose the Actor’s open screen.'), { status: 422 });
-        const payload = action === 'back' ? { holder: { kind: 'ai', subject: 'svc:actor' } } : body;
-        const r = await runCall(spec[0], `/sessions/${id}${spec[1]}`, subject, { body: spec[0] === 'POST' ? payload : undefined });
-        if (!r.ok) throw Object.assign(new Error('The computer could not complete that step. Please try again.'), { status: r.status || 502 });
+        if (action === 'back') {
+            if (!sessionsOn) throw Object.assign(new Error('No desk host is reachable from here.'), { status: 503 });
+            if (typeof token !== 'string' || !token) throw Object.assign(new Error('Sign in again: your own sign-in is needed to give the desk back.'), { status: 401, code: 'actor.session.sign_in' });
+            const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+            let res;
+            try {
+                res = await fetchImpl(`${runBase}/api/v1/sessions/${id}/control/grant`, {
+                    method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                    body: JSON.stringify({ holder: AGENT_HOLDER }), signal: sig,
+                });
+            } catch { throw sessionStepFailed({ status: 502 }); }
+            const data = await res.json().catch(() => null);
+            if (!res.ok) throw sessionStepFailed(res);
+            return data;
+        }
+        const r = await runCall(spec[0], `/sessions/${id}${spec[1]}`, subject, { body: spec[0] === 'POST' ? body : undefined });
+        if (!r.ok) throw sessionStepFailed(r);
         return r.data;
     }
     async function fillLogin(subject, machine, origin, { signal, timeoutMs = 125_000 } = {}) {
