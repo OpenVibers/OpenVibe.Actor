@@ -188,6 +188,48 @@ const details = async (tool, o = {}) => {
         assert.ok(fnOf(first, 'tool_details'), 'the tool the short line names can be called');
     });
 
+    // Main's assignment tree (plan 246) narrows a sub-agent's tools to what its node issued: that subset is settled too.
+    const NODE = 'asg_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const childOf = (chats) => offeredIn(chats).find((c) => /You are a sub-agent/.test(String((c.messages[0] || {}).content || '')));
+    await ok('a sub-agent whose node issues a computer tool without tool_details gets its full schema, and tool_details never goes alone', async () => {
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('delegate', { goal: 'Read the notes file', tools: ['computer_read', 'computer_list', 'tool_details'] }, 'd1')] } : { text: 'Done.' }));
+        const asked = [];
+        const args = m.args({ mode: 'best' });
+        args.assign = async (spec) => { asked.push(spec.grant.tools); return { id: NODE, grant_tools: ['computer_read'], grant_files: null, grant_budget_usd: 0.1, effective_level: 'ask' }; };
+        args.closeAssignment = async () => {};
+        await m.loop.run(args);
+        assert.ok(asked[0].includes('tool_details') && asked[0].includes('computer_read'), 'the child asked for the short lines with tool_details');
+        const child = childOf(m.chats);
+        assert.ok(child, 'the sub-agent was asked');
+        assert.deepStrictEqual(child.tools.map((t) => t.function.name), ['computer_read'], 'only what the node issued');
+        assert.deepStrictEqual(fnOf(child, 'computer_read').parameters, reg.get('computer_read').input, 'with its full schema, not a short line it cannot load');
+
+        const alone = loopWith((req, n) => (n === 0 ? { tools: [call('delegate', { goal: 'Look it up', tools: ['computer_read', 'tool_details', 'calculate'] }, 'd2')] } : { text: 'Done.' }));
+        const a2 = alone.args({ mode: 'best' });
+        a2.assign = async () => ({ id: NODE, grant_tools: ['tool_details', 'calculate'], grant_files: null, grant_budget_usd: 0.1, effective_level: 'ask' });
+        a2.closeAssignment = async () => {};
+        await alone.loop.run(a2);
+        const c2 = childOf(alone.chats);
+        assert.ok(c2, 'the second sub-agent was asked');
+        assert.ok(!fnOf(c2, 'tool_details'), 'no computer tool issued, so no tool_details');
+    });
+
+    await ok('a code-mode checkpoint whose one saved read is a computer tool resumes it with its full schema', async () => {
+        const m = loopWith(() => ({ text: 'Done.' }));
+        const saved = checkpointState.snapshot({
+            task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(['computer_browser']),
+            codeTools: [{ type: 'function', function: { name: 'computer_list' } }],
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+        });
+        await m.loop.run(m.args({ resume: { state: saved } }));
+        const first = offeredIn(m.chats)[0];
+        assert.ok(fnOf(first, 'computer_list'), 'the saved read is back as a plain tool (fewer than two reads)');
+        assert.deepStrictEqual(fnOf(first, 'computer_list').parameters, reg.get('computer_list').input);
+        assert.deepStrictEqual(fnOf(first, 'computer_browser').parameters, reg.get('computer_browser').input);
+        assert.ok(!fnOf(first, 'tool_details'), 'the checkpoint\'s allow-list is not widened');
+        assert.strictEqual(first.tools.filter((t) => t.function.name === 'computer_list').length, 1, 'offered once');
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();
