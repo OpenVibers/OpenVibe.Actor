@@ -56,6 +56,25 @@
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
 
+## Unreleased — a run's own reads and actions on its page (plan 18, AW-06)
+
+- **Per-session account:** a finished or waiting task's details page (`/tasks/<id>?view=details`) now shows its owner
+  "What this run read and did": the finished tool reads and actions its newest checkpoint credits to this task (a fork
+  is its own task), split by attempt when it was picked up again. A replayed step is counted once; a fork's inherited
+  work and work whose run is not known are named apart, never counted here; a checkpoint that does not open says so.
+  Owner only, nothing in the API or the Vibe delivery changes (`platform.task@1` and `chat.vibe-deliver-request@1`
+  allow no new field). Test: `test/session-account.test.js`.
+- **Never a full count it does not have:** an action the newest checkpoint holds as started but not returned (a stop or a
+  cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
+  1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
+  the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
+- **Settled by the task's own record, as boot recovery settles it (#886):** before naming a started action as unrecorded,
+  the page reads the task's event log the way boot recovery and the resume do (`store.actionOutcomes`). One that
+  finished is counted as done by the attempt that started it, one Actor refused before the tool ran is not counted,
+  one that ended in an error, a timeout or a wait for the person is named as "ended without a clear result", and an
+  older result of a reused call id settles nothing. A log that cannot be read settles nothing. Test:
+  `test/session-account.test.js`.
+
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
 - **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has

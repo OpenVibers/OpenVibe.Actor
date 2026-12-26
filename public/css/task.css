@@ -294,6 +294,9 @@ html[data-ov-motion="off"] .saved-fold > summary::after, html[data-ov-motion="of
 /* A retry after an action whose result is unsure waits for the person's check (plan AW-06); only this page draws it. */
 .retry-check { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .retry-check label { display: flex; gap: 10px; flex-basis: 100%; min-height: 44px; }
+/* What this run read and did (plan 18, AW-06) */
+.account-total { margin: .2rem 0; font-weight: 650; }
+.account-attempts { margin: .35rem 0 0; padding-left: 1.1rem; }
 
 /* The run header on a phone (plan 247): state, cost and Stop, one line that sticks under the site bar (or at the top
    while the bar is tucked away). It is in the page's flow, so it covers nothing at rest; a plan step, its evidence or

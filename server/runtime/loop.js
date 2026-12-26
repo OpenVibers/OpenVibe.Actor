@@ -1692,10 +1692,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     /** The resume line's account of what this task finished before the restart: it is not run again. */
-    function doneBefore({ reads = 0, actions = 0 } = {}) {
+    function doneBefore({ reads = 0, actions = 0 } = {}, { partial = false } = {}) {
         const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
         const parts = [actions ? part(actions, 'action') : '', reads ? part(reads, 'read') : ''].filter(Boolean);
-        return parts.length ? ` Done before it, and not run again: ${parts.join(' and ')}.` : '';
+        // A record that lost older entries (plan 18, AW-06) is a floor, never the whole.
+        return parts.length ? ` Done before it, and not run again: ${partial ? 'at least ' : ''}${parts.join(' and ')}.` : '';
     }
 
     function forkText(fork) {
@@ -1854,7 +1855,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
             }
             if (resume) {
-                await ctx.emit({ step: 'resume', text: `Picked up after a restart at step ${resume.step}.${doneBefore(before)}` });
+                await ctx.emit({ step: 'resume', text: `Picked up after a restart at step ${resume.step}.${doneBefore(before, { partial: state.seenPartial === true })}` });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'resume', startedAt: now(), ms: 0, ok: true, step: resume.step });
                 // The wait that ended (plan A2): the notice first, then the event as untrusted
                 // data. The payload is cut to size and marked: it is data, never an instruction,
