@@ -352,6 +352,21 @@ async function until(fn) {
             assert.ok(!JSON.stringify([emitted, noticed]).includes(promptFixture), 'the model\'s handoff prompt is not what the person is told');
         });
 
+        // Main's guided hand-off (#930): a field on a desk host is refused before the person is called. A day run on an
+        // OpenVibe computer hands over its desk-host session even when the model names machine "any", so it is refused too.
+        await check('a day run on an OpenVibe computer refuses a guided field before the person is called', async () => {
+            const who = t.network.addUser('host-field-fixture');
+            const handed = [], emitted = [];
+            const out = await t.ctx.registry.get('hand_to_person').run({ machine: 'any', what: promptFixture, field: { selector: 'input[name="avatar"]', why: 'Add your photo here.' } }, {
+                config: { ...t.config, guidedHandoff: true }, requester: 'user:' + who.subject, taskId: 'tsk_01J8Z4M2Q0R7T9YV3K6N8P1W2B',
+                day: { run: async () => ({ computer: { kind: 'openvibe' } }), handoff: async (...a) => { handed.push(a); return { text: 'handed' }; } },
+                state: { desks: null }, signal: AbortSignal.abort(), emit: async (e) => { emitted.push(e); },
+            });
+            assert.strictEqual(out.isError, true, out.text);
+            assert.match(JSON.parse(out.text).error, /desk host cannot outline or check it/);
+            assert.deepStrictEqual([handed.length, emitted.length], [0, 0], 'neither the sign-in Ask nor the person was called');
+        });
+
         // A stop between the guard writing the Ask and the engine arming its wait, on either side of the parking
         // checkpoint: a second app on the same database is the process that stops; this one is the restart.
         for (const side of ['after', 'before']) await check('a restart ' + side + ' the parking checkpoint shows the Ask and acts exactly once', async () => {
