@@ -103,6 +103,21 @@ const codingTasks = async (t, user, work) => (await t.ctx.s.db.many("SELECT id F
             assert.deepStrictEqual(await codingTasks(t, ada, 'Drop the table'), []);
         });
 
+        await check('a request still pending but already linked to another task (main #934\'s early link) starts nothing', async () => {
+            // Main's hand-off notes link the task before the yes is written; a request left that way (its yes stopped at
+            // the always-allow grant) is answered another way: a later yes never starts a second task for it.
+            const owner = `user:${ada.subject}`;
+            const apr = await ask(t, ada, root, 'Rename the module');
+            const earlier = (await approvals.decide(t.ctx, owner, (await ask(t, ada, root, 'Earlier work')).id, 'approve')).task.id;
+            await t.ctx.s.db.query('UPDATE actor_approvals SET result_task_id = $2 WHERE id = $1', [apr.id, earlier]);
+            const yes = await approvals.decide(t.ctx, owner, apr.id, 'approve');
+            assert.deepStrictEqual([yes.status, yes.task], [409, undefined], JSON.stringify(yes));
+            assert.deepStrictEqual(await codingTasks(t, ada, 'Rename the module'), [], 'no second task');
+            const row = await t.ctx.s.db.one('SELECT state, result_task_id FROM actor_approvals WHERE id = $1', [apr.id]);
+            assert.deepStrictEqual([row.state, row.result_task_id], ['pending', earlier], 'the link it had stays');
+            await t.waitFor(earlier);
+        });
+
         await check('a yes given on the approvals page: the step follows that task as its own conversation', async () => {
             const apr = await ask(t, ada, root, 'Fix the build');
             const out = await approvals.decide(t.ctx, `user:${ada.subject}`, apr.id, 'approve');

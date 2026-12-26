@@ -8,7 +8,7 @@
  * the machine's own keys, so Actor meters nothing for it.
  *
  *   createCodes({ config, fetchImpl, tokens?, sleep?, pollMs?, now? }) → { enabled, adapter }
- *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent? }) → { text, sources, model, handoff }
+ *     adapter({ task, requester, signal, emit, meter, budgetLeft, taskId, agent?, repo?, handoffNote? }) → { text, sources, model, handoff }
  *     stop({ requester, taskId }) → { state } | null   the Stop passed on to one Codes task (the state Codes answers)
  *
  * The adapter starts the task (the Actor task id is its idempotency key, so a retry never starts a second one),
@@ -28,6 +28,8 @@
  * not known. Only an error raised before anything reached Codes, or after Codes answered and took nothing, carries none.
  * `agent` names the harness that runs it (Codes validates it; absent, Codes' router picks). 'muse' runs it through
  * Muse Code on the person's own machine, on their own Muse sign-in with contributor mode off.
+ * `handoffNote` is what an earlier run of the same task leaves for Codes (today: its approvals still waiting for the
+ * person, agents/open-approvals.js): it follows the task in the prompt only, whole or not at all (promptWith).
  * Off (enabled false) without ACTOR_CODES_URL or without Actor's client secret.
  */
 const { serviceAuth } = require('openvibe-contracts');
@@ -61,6 +63,21 @@ function repoIn(text) {
     const m = REPO.exec(String(text || ''));
     if (!m) return null;
     return m[0].replace(/[.,;:!?)]+$/, '').replace(/\.git$/, '');
+}
+
+const PROMPT_MAX = 8000;
+
+/**
+ * The prompt Codes gets (codes.task-start-request@1 holds 8,000 characters): the task first, then a hand-off note. The
+ * note is never cut and never left out (a cut or missing note loses the line that says what not to do): a task too long
+ * for both gives up its end instead, as a task over 8,000 characters always has. A note that could never fit (it holds
+ * at most ten ids and links, so not one this server writes) is left out. The repository is read from the task alone,
+ * never from the note, so a link in the note never picks the repository.
+ */
+function promptWith(task, note) {
+    const add = typeof note === 'string' ? note : '';
+    if (!add || add.length + 2 >= PROMPT_MAX) return String(task).slice(0, PROMPT_MAX);
+    return `${String(task).slice(0, PROMPT_MAX - 2 - add.length)}\n\n${add}`;
 }
 
 /** The ended task's answer for the person, in Markdown. */
@@ -199,7 +216,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         return url;
     }
 
-    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null }) {
+    async function adapter({ task, requester, signal, emit, taskId = null, agent = null, repo: sentRepo = null, handoffNote = null }) {
         /** The task ends cancelled, after one step saying how the stop went (said plainly when nothing can be running). */
         const stopped = async (text, handoff, sure = false) => {
             try { await emit({ step: 'text', text, ...(sure ? {} : { is_error: true }) }); } catch { /* the task is ending */ }
@@ -227,7 +244,7 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         await emit({ step: 'tool_call', tool: 'codes.task.start', input: repo });
         // A Stop given while that step was being written: nothing has been sent, and nothing may be.
         if (stopAsked(signal)) throw await stopped('Stopped before anything was sent to your machine.', { state: 'cancelled', task_id: null, url: `${pages}/run` }, true);
-        const startBody = { repo, prompt: String(task).slice(0, 8000), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
+        const startBody = { repo, prompt: promptWith(task, handoffNote), ...(harness ? { agent: harness } : {}), ...(taskId ? { idempotency_key: String(taskId).slice(0, 128) } : {}) };
         // The start is not cut by the person's Stop: a Stop accepted while it is in flight must still reach the task Codes
         // took, so the start runs to its answer (its own 20 s limit) and the Stop is passed on with the task id it names.
         // A start that never left Actor (its service token could not be had) is `unsent`: Codes cannot have it.
@@ -348,4 +365,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { REPO, createCodes, repoIn, answerOf, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };

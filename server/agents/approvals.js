@@ -207,11 +207,15 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // moves the request, and a yes that lost leaves it on the task it had.
     const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
     const fromFeed = !!origin && origin.via === feedReview.VIA;
+    // The claim is also the link plan 249's hand-off notes read (engine.js waitingBehindApproval): it is written in the
+    // task's own insert, before the engine can start it, so the engine finds the asking task's approvals still waiting
+    // and tells Codes about them. Only the owner's request, still pending and linked to no other task, is claimed: one
+    // answered another way meanwhile (declined, expired, or linked to another task) starts nothing.
     let claimed = null;
     const claim = async (task) => {
         const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
         if (always && !allow.row) throw new Refused(allow.error || 'This step could not be allowed.', 422);
-        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND state = 'pending' RETURNING *",
+        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND owner = $3 AND state = 'pending' AND result_task_id IS NULL RETURNING *",
             [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, task.id]);
         if (!claimed) throw new Refused('This request was already answered.', 409);
         if (fromFeed) await feedReview.follow(s, owner, row.task_id, task.id);
