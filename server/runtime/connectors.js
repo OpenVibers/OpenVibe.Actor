@@ -202,11 +202,25 @@ function offMessage(id, why = null) {
     return `${name} is off for your agent: turn it on in Settings → Connectors`;
 }
 
-/** The line the loop shows when a person used up the day's calls of a connector. */
-function capMessage(id, cap) {
+/**
+ * The line the loop shows when a person used up the day's calls of a connector. `left` is callsLeft() read just after
+ * the refusal (plan 380), so the agent's reply can say how many calls the person has left today: null when the counts
+ * could not be read (it says so, never "none left"), undefined for a caller that did not read them.
+ */
+function capMessage(id, cap, left) {
     const c = BY_ID.get(id);
     const name = c ? c.name : 'That connector';
-    return `${name} has had all ${cap} calls of today. Ask the owner to raise the limit, or wait for tomorrow.`;
+    const head = `${name} has had all ${cap} calls of today. Ask the owner to raise the limit, or wait for tomorrow.`;
+    if (left === undefined) return head;
+    return `${head} ${leftLine(left)}`;
+}
+
+/** The calls left today in one line for the model: "Calls left today: Your robots none of 3; Files 2 of 5. …" */
+function leftLine(left) {
+    if (!Array.isArray(left)) return 'The calls left today could not be read just now.';
+    if (!left.length) return 'None of your connectors has a daily limit now.';
+    const each = left.map((c) => `${c.name} ${c.left === 0 ? 'none' : String(c.left)} of ${c.cap}`).join('; ');
+    return `Calls left today: ${each}. Counts start again at midnight UTC.`;
 }
 
 /**
@@ -307,12 +321,13 @@ async function load(s, { requester = null, now = null } = {}) {
      * the UTC day it is made (a run that crosses midnight counts on the new day). One statement both checks the limit
      * and counts, so two calls at the same moment can never both take the last one. Every call is counted, with a
      * limit or not, so a limit set later in the day sees the calls already made.
-     * Returns { ok, used, cap, off }: `off` when the owner turned it off (or its limit cannot be counted).
+     * Returns { ok, used, cap, off, left }: `off` when the owner turned it off (or its limit cannot be counted); `left`
+     * only on a refusal for the limit (callsLeft(), or null when the counts could not be read).
      */
     async function take(id, { now: at = null } = {}) {
         const clockNow = at != null ? at : (typeof s.now === 'function' ? s.now() : Date.now());
         const today = dayOf(clockNow);
-        return await s.tx(async () => {
+        const out = await s.tx(async () => {
             const own = await s.db.maybe('SELECT enabled, daily_cap FROM actor_connector_settings WHERE connector_id = $1', [id]);
             const stored = own && own.daily_cap != null ? Number(own.daily_cap) : null;
             const limit = stored == null ? null : (Number.isInteger(stored) && stored > 0 ? stored : 0);
@@ -331,6 +346,29 @@ async function load(s, { requester = null, now = null } = {}) {
             const full = await s.db.maybe('SELECT calls FROM actor_connector_calls WHERE requester = $1 AND connector_id = $2 AND day = $3', [requester, id, today]);
             return { ok: false, used: full ? Number(full.calls) || 0 : 0, cap: limit };
         });
+        // Refused for its limit (plan 380): the calls left today of every capped connector, read now, after the refusal
+        // and on the same UTC day, so the agent can tell the person. A read that fails is null, never "none left".
+        if (out && out.ok === false && !out.off) out.left = await leftToday(today).catch(() => null);
+        return out;
+    }
+
+    /**
+     * callsLeft() of this person on one UTC day, from the owner's switches and the counts as they are now. A connector
+     * this run refuses before any count (`off`: the person's own switch, a connector off until they turn it on, or one
+     * the owner had off when the run began) is left out: the agent can make none of its calls, so it is no call left.
+     */
+    async function leftToday(today) {
+        const owners = await s.db.many('SELECT connector_id, enabled, daily_cap FROM actor_connector_settings');
+        const calls = await s.db.many('SELECT connector_id, calls FROM actor_connector_calls WHERE requester = $1 AND day = $2', [requester, today]);
+        const used = new Map(calls.map((r) => [r.connector_id, Number(r.calls) || 0]));
+        const now = {};
+        for (const r of owners) {
+            if (off.has(r.connector_id)) continue;
+            const stored = r.daily_cap != null ? Number(r.daily_cap) : null;
+            const cap = stored == null ? null : (Number.isInteger(stored) && stored > 0 ? stored : 0);
+            now[r.connector_id] = { cap, offForEveryone: r.enabled === false || cap === 0, calls: used.get(r.connector_id) || 0 };
+        }
+        return callsLeft({ connectors: now });
     }
 
     return { requester, connectors, off, take };
