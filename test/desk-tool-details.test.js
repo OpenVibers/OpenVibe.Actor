@@ -233,6 +233,28 @@ module.exports = { name: 'computer_stub', description: 'A stub computer tool.', 
         }
     });
 
+    await ok('a placement fork (plan 129) narrows first: "no computer" keeps no tool_details, a terminal\'s tool_details refuses the desk it lost', async () => {
+        const saved = () => checkpointState.snapshot({
+            task: 'Look at my computer and answer', tier: 'smart', tools: ['computer_desk', 'computer_run', 'tool_details', 'search_web'],
+            allow: new Set(['computer_desk', 'computer_run', 'tool_details', 'search_web']),
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+        });
+        const api = loopWith(() => ({ text: 'Done.' }));
+        await api.loop.run(api.args({ fork: { step: 1, checkpoint: { state: saved() }, change: { kind: 'placement', placement: 'api', from: 'fork' } } }));
+        const none = offeredIn(api.chats)[0];
+        assert.ok(none && fnOf(none, 'search_web'), 'the fork ran with its other tools');
+        assert.ok(!none.tools.some((t) => /^computer_/.test(t.function.name)), 'no computer tool on "no computer"');
+        assert.ok(!fnOf(none, 'tool_details'), 'and no tool_details without a computer tool');
+        const term = loopWith((req, n) => (n === 0 ? { tools: [call('tool_details', { tool: 'computer_desk' }, 'dk'), call('tool_details', { tool: 'computer_run' }, 'rn')] } : { text: 'Done.' }));
+        await term.loop.run(term.args({ fork: { step: 1, checkpoint: { state: saved() }, change: { kind: 'placement', placement: 'terminal', from: 'fork' } } }));
+        const first = offeredIn(term.chats)[0];
+        assert.ok(!fnOf(first, 'computer_desk'), 'a terminal has no desk');
+        assert.match(fnOf(first, 'computer_run').description, /Call tool_details first/, 'computer_run is still a short line');
+        assert.ok(fnOf(first, 'tool_details'), 'with the tool_details it names');
+        assert.match(toolAnswer(term.chats, 'dk').error, /not one of the computer tools offered/);
+        assert.deepStrictEqual(toolAnswer(term.chats, 'rn').input, reg.get('computer_run').input);
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();
