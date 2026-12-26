@@ -107,9 +107,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
-    // The end of each run this process is executing (plan 18, AW-06): a wait that ends while its run is still parking
-    // is counted as a newer attempt only once that run has ended (see resumeWithEvent).
-    const ending = new Map();       // id → promise settled when execute() has ended
+    const finished = new Map();     // id → the promise of its run, until the run has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -370,10 +368,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            const ended = execute(id, ac.signal)
+            const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); if (ending.get(id) === ended) ending.delete(id); pump(); });
-            ending.set(id, ended);
+                .finally(() => { running.delete(id); finished.delete(id); pump(); });
+            finished.set(id, run);
         }
     }
 
@@ -599,7 +597,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
             const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
             if (!decision.ask) return { asked: false, decision };
-            const ask = await approvals.request(s, { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget, categories });
+            const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : payload, target: scopedTarget };
+            // The same step of this task already waits for the person (the model tried it again, or a resumed turn after
+            // a restart did): that card is the answer, so the person never gets a second one, nor a second notice.
+            const waiting = await approvals.pendingSame(s, asking);
+            if (waiting) return { asked: true, decision, ask: waiting, url: `${config.baseUrl}/me/approvals/${waiting.id}` };
+            const ask = await approvals.request(s, { ...asking, categories });
             const url = `${config.baseUrl}/me/approvals/${ask.id}`;
             const shown = money ? money.summary : summary;
             await emit(id, { kind: 'output', step: 'text', agent, ui_approval: { id: ask.id, question: String(shown), actions: [{ id: 'review', label: 'Review approval', url }] }, text: `Your agent wants to ${String(shown).toLowerCase()} Nothing runs until you approve it: ${url}` });
@@ -1370,6 +1373,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
     }
 
+    /** The end of a task's run in this process: resolved when it is over (at once for a task that is not running here). */
+    const settled = (id) => finished.get(id) || Promise.resolve();
+
     /** The public base of OpenVibe.Codes: only a page of it is kept as a link (the start's answer names the task there). */
     const codesPages = () => String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
 
@@ -1615,7 +1621,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // comes before the step it parks on is saved). Counting the newer attempt now would fence that run's last
         // checkpoint (plan 18, AW-06) and the woken run would start before the wait, or find no step at all. So the
         // attempt is counted once that run has ended; the caller is not held (the run may be what woke it).
-        const finishing = ending.get(taskId);
+        const finishing = finished.get(taskId);
         if (finishing) {
             finishing.then(() => resumeWithEvent(taskId, payload))
                 .catch((err) => log.warn && log.warn('[Actor] wait resume:', taskId, (err && err.message) || err));
@@ -1653,7 +1659,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
