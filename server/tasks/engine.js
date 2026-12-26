@@ -115,6 +115,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // The waits (plan A2): the notice and the event of a wait that ended, waiting for the run it
     // resumes. One per task: the task is queued again and the payload is taken when it starts.
     const wakes = new Map();
+    // A wake that came while the run that parked was still live (plan 18, AW-06): the wait row is written inside the
+    // tool, so an event, a tap or a deadline can end it before the run has saved its paused step. It is held here
+    // and the task is queued again only when that run has let go of it, so the resumed attempt starts from that step.
+    const held = new Map();
     // Approved coding tasks the boot follows again on the person's machine (resumeInterrupted), until each runs.
     const refollows = new Set();
     // How many times the boot resumes (or follows again) one task; a coding task past it keeps its Codes link instead.
@@ -370,9 +374,34 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             running.set(id, ac);
             const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); finished.delete(id); pump(); });
+                // A wake held for this run (release) is part of its end: settled() resolves once the task is queued
+                // again or ended, so a Take over reads the row the cancel left. A run the wake starts keeps its own entry.
+                .finally(() => { running.delete(id); const after = release(id); pump(); return after; })
+                .finally(() => { if (finished.get(id) === run) finished.delete(id); });
             finished.set(id, run);
         }
+    }
+    /**
+     * The run let go of the task: a wake held for it now queues it (resumeWithEvent reads the row again). → a promise
+     * that resolves when that is done (at once when nothing was held); it never rejects.
+     */
+    function release(id) {
+        const payload = held.get(id);
+        if (!payload) return Promise.resolve();
+        held.delete(id);
+        // Shutting down: the row stays as the run left it, and the boot resumes it from its checkpoint.
+        if (stopped) return Promise.resolve();
+        return wakeHeld(id, payload).catch((err) => log.warn && log.warn('[Actor] held wake not resumed:', id, (err && err.message) || err));
+    }
+    /**
+     * A held wake, once its run has ended. The person may have cancelled the task meanwhile: that cancel aborted a run
+     * already saving its paused step, which ends without a state, so the task ends cancelled here and is not queued. It
+     * ends as every cancel does (endStopped): a Codes task its events name gets the Stop, and the row keeps its link.
+     */
+    async function wakeHeld(id, payload) {
+        const row = await store.getTask(s, id);
+        if (row && store.OPEN.includes(row.state) && row.cancel_at) return endStopped(id);
+        return resumeWithEvent(id, payload);
     }
 
     /**
@@ -1016,7 +1045,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         if (dayRun) await day.segmentEnd(id);
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});
-                        await emit(id, { kind: 'output', step: 'text', agent: agentId, text: 'Waiting: ' + (wait ? wait.line : 'for something') + '. Nothing runs until it arrives or the deadline passes.' });
+                        // A wake that already came is held for the end of this run: the page is not told it still waits.
+                        if (!held.has(id)) await emit(id, { kind: 'output', step: 'text', agent: agentId, text: 'Waiting: ' + (wait ? wait.line : 'for something') + '. Nothing runs until it arrives or the deadline passes.' });
                         if (wait) await waits.setRemaining(wait.id, left);
                         // A goal's ask answered before the run finished parking found no parked run to wake
                         // (resumeAnswers needs remaining_ms): wake it now, past the checkpoint, not at the next tick.
@@ -1619,6 +1649,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function resumeWithEvent(taskId, payload) {
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
+        // The run that parked is still live here (it has not saved its paused step yet): hold the wake until it ends.
+        if (running.has(taskId)) {
+            held.set(taskId, payload || {});
+            return row;
+        }
         const resumes = Number(row.resumes) || 0;
         await store.updateTask(s, taskId, { state: 'queued', resumes: resumes + 1, finished_at: null });
         wakes.set(taskId, payload || {});
