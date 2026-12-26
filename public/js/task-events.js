@@ -80,11 +80,14 @@
     // A plan as the loop states it (server/runtime/loop.js planText): an optional "Assumptions: a; b" line, then one line
     // a step, "\u2713 1. goal" (done), "\u2192 2. goal" (in hand) or "\u00b7 3. goal" (next). → { assumptions, steps } or null.
     var PLAN_LINE = /^([\u2713\u00b7]|Now|\u2192) (\d+)\. (.+)$/;
+    // What a step found (plan 247): "Step 2 found: E3, E4", after the steps. A text without these lines has no evidence.
+    var FOUND_LINE = /^Step (\d{1,2}) found: (.+)$/;
     function plan(text) {
-        var out = { assumptions: [], steps: [] };
+        var out = { assumptions: [], steps: [] }, found = [];
         String(text || '').split('\n').forEach(function (raw) {
-            var line = raw.trim(), m = PLAN_LINE.exec(line);
+            var line = raw.trim(), m = PLAN_LINE.exec(line), f = m ? null : FOUND_LINE.exec(line);
             if (m) out.steps.push({ goal: m[3], state: m[1] === '\u2713' ? 'done' : m[1] === '\u00b7' ? 'todo' : 'active' });
+            else if (f) found.push(f);
             else if (/^Assumptions: /.test(line)) out.assumptions = line.slice(13).split('; ').filter(Boolean);
             // The brain's ledgers (stage V2-8) ride in the plan event: "Task ledger: given … · find … · derive …" and
             // "Progress: done/not done; looping/not looping; moving/no progress; next …". Parsed here so both the
@@ -114,6 +117,11 @@
                 });
                 out.progress = progress;
             }
+        });
+        found.forEach(function (f) {
+            var step = out.steps[Number(f[1]) - 1];
+            var ids = f[2].split(', ').filter(function (id, i, all) { return /^E\d{1,3}$/.test(id) && all.indexOf(id) === i; });
+            if (step && ids.length) step.evidence = ids;
         });
         return out.steps.length || out.ledger ? out : null;
     }
@@ -310,5 +318,13 @@
         return out.replace(/[.?!]*$/, '') + '.';
     }
 
-    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows };
+    // How a check step ended (plan 258): "failed" (is_error), "unchecked" (no checker could read the answer: the engine
+    // says "Not checked: …" and delivers it as written) or "passed". A not-checked step is never drawn as passed.
+    function checkOutcome(e) {
+        if (!e) return 'passed';
+        if (e.is_error) return 'failed';
+        return /^Not checked\b/.test(String(e.text == null ? '' : e.text)) ? 'unchecked' : 'passed';
+    }
+
+    return { lines: lines, firstAt: firstAt, duration: duration, attachments: attachments, plan: plan, planLine: planLine, assumingLine: assumingLine, lowerFirst: lowerFirst, progressRows: progressRows, checkOutcome: checkOutcome };
 });

@@ -38,7 +38,8 @@
  * }
  * `definitions(ctx)` answers the OpenAI function tools the model may call, filtered by scope: private mode sees only
  * private-ok tools; a task with no signed-in requester never sees `person` tools. A module may also export
- * `available(ctx)` to narrow itself further (a service that is not connected this boot).
+ * `available(ctx)` to narrow itself further (a service that is not connected this boot), and `inputFor(ctx)` to offer a
+ * wider input for this task than its plain `input` (a field behind a switch that is off).
  *
  * A module says what it `needs` of the person's files and of the open web (plan 11c, runtime/run-policy.js):
  * `needs: { files: 'none' | 'read' | 'write', network: true | false }`; without it, files none and network on. A run
@@ -57,6 +58,7 @@ const path = require('path');
 const { stepFor } = require('../../agents/actions');
 const connectors = require('../connectors');
 const runPolicy = require('../run-policy');
+const details = require('../tool-details');
 
 const SCOPES = ['public', 'person', 'private-ok'];
 const NAME = /^[a-z][a-z0-9_]{1,63}$/;
@@ -156,19 +158,53 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         return Boolean(d && d.decision === 'deny');
     };
 
-    /** The OpenAI function definitions for this task, filtered by scope, by the module's optional `available(ctx)` and by the connectors that are off. */
+    /** Is this tool offered to this task: its scope, the chat's policy, its optional `available(ctx)`, its connector and the run's rules. */
+    const offeredTo = (t, ctx) => allowedBy(t.scope, { requester: ctx.requester || null, mode: ctx.mode || null })
+        && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy)
+        && (typeof t.available === 'function' ? t.available(ctx) !== false : true)
+        && (!t.connector || !connectorOff(ctx, t.connector))
+        && (!policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)));
+
+    /**
+     * The OpenAI function definitions for this task, filtered by offeredTo. With compact desk tools on (plan 255), each
+     * computer tool is one short line and tool_details loads its input, permission rules and what is kept on demand.
+     */
     function definitions(ctx = {}) {
-        const { requester = null, mode = null } = ctx;
-        return [...byName.values()]
-            .filter((t) => allowedBy(t.scope, { requester, mode }) && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy))
-            .filter((t) => (typeof t.available === 'function' ? t.available(ctx) !== false : true))
-            .filter((t) => !t.connector || !connectorOff(ctx, t.connector))
-            .filter((t) => !policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)))
-            .map((t) => ({
-                type: 'function',
-                function: { name: t.name, description: t.description, parameters: t.input },
-            }));
+        const offered = [...byName.values()].filter((t) => offeredTo(t, ctx));
+        const compact = details.compactOn(ctx) && offered.some((t) => details.isDeskTool(t.name));
+        const defs = offered.map((t) => (compact && details.isDeskTool(t.name) ? details.shortEntry(t) : {
+            type: 'function',
+            // A module may widen its input for this task (inputFor(ctx)), so a field behind a switch stays out of sight.
+            function: { name: t.name, description: t.description, parameters: typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input },
+        }));
+        return compact ? defs.concat(details.DEFINITION) : defs;
     }
+
+    /** tool_details (plan 255): one computer tool offered to this task, described from the gates that enforce it. */
+    function toolDetails(input, ctx) {
+        const want = String((input && input.tool) || '').trim();
+        const tool = byName.get(want);
+        if (!tool || !details.isDeskTool(want) || !offeredTo(tool, ctx)) {
+            return normalize({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
+        }
+        const data = details.describe(tool, ctx);
+        return normalize({ text: JSON.stringify(data), data });
+    }
+
+    /**
+     * A call Actor refused before the tool ran (plan AW-06): a rule, a setting, a connector that is off, an approval not
+     * given. Only this registry sets notRun, never a tool's own output (normalize drops it), so boot recovery may say
+     * such an action did not happen; any other error leaves it unsure.
+     */
+    const notRun = (out) => ({ ...normalize(out), notRun: true });
+    /**
+     * A step that waits for the person (a pending approval card, a Day goal's ask): not run yet, but not refused either,
+     * because approving it later can still do it (a tip is paid, a mail reply sent, a coding task started from the
+     * approvals page). Boot recovery counts it as unsure, never as done or as did not happen.
+     */
+    const awaiting = (out) => ({ ...normalize(out), awaiting: true });
+    /** What the approval gate answered, as the run's result: a pending card waits, a refusal did not run. */
+    const gateResult = (ask, stopped) => (ask && ask.pending ? awaiting(stopped) : notRun(stopped));
 
     /**
      * Run one tool by name with a per-tool timeout, composing it with the task's abort signal. Errors come back as
@@ -179,43 +215,51 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         // A connector tool (stage V2-11: an MCP server or an A2A agent) is not a file in this folder: the run built
         // it for this person and passes it in the context, so only the tools this run may use are here.
         const dynamic = ctx && ctx.dynamicTools ? ctx.dynamicTools.get(name) : null;
+        if (name === details.NAME && !byName.has(name) && !dynamic && details.compactOn(ctx)) return toolDetails(input, ctx);
         const tool = byName.get(name) || dynamic;
-        if (!tool) return { text: JSON.stringify({ error: `unknown tool ${name}` }), data: null, sources: [], isError: true };
-        if (!allowedBy(tool.scope, ctx)) return { text: JSON.stringify({ error: `tool ${name} is not available for this task` }), data: null, sources: [], isError: true };
+        if (!tool) return notRun({ text: JSON.stringify({ error: `unknown tool ${name}` }), isError: true });
+        if (!allowedBy(tool.scope, ctx)) return notRun({ text: JSON.stringify({ error: `tool ${name} is not available for this task` }), isError: true });
         // The connectors (plan §Z.6): a tool whose connector is off for this requester does not run, and the model is
         // told in one plain line why and where it can be turned on. A connector that is not in the manifest never runs.
         const sw = tool.connector != null ? (ctx && ctx.connectorSwitches) : null;
         if (tool.connector != null) {
             if (!connectors.isConnectorId(tool.connector)) {
-                return normalize({ text: JSON.stringify({ error: `tool ${name} names no known connector, so it does not run` }), isError: true });
+                return notRun({ text: JSON.stringify({ error: `tool ${name} names no known connector, so it does not run` }), isError: true });
             }
             const state = sw && sw.connectors ? sw.connectors[tool.connector] : null;
             if (sw && sw.off && sw.off.has(tool.connector)) {
                 const why = sw.unknown ? 'unknown' : (state && state.offForEveryone ? 'everyone' : null);
-                return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, why) }), isError: true });
+                return notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, why) }), isError: true });
             }
         }
-        if (!require('../../chat-apps/policy').allowed(tool, ctx.chatPolicy)) return normalize({ text: 'This tool is unavailable in this chat.', isError: true });
+        if (!require('../../chat-apps/policy').allowed(tool, ctx.chatPolicy)) return notRun({ text: 'This tool is unavailable in this chat.', isError: true });
         // The run's settings and the permission rules (plan 11c): what the run may touch, then the site's rules and
         // the person's. A deny ends here with its reason; an allow or an ask goes on to the approval gate below.
         const policy = policyOf(ctx);
         let rule = null;
         if (policy) {
             const refused = runPolicy.settingsRefusal(policy.settings, tool);
-            if (refused) return normalize({ text: JSON.stringify({ error: `not run: ${refused}` }), data: { refused, setting: true }, isError: true });
+            if (refused) return notRun({ text: JSON.stringify({ error: `not run: ${refused}` }), data: { refused, setting: true }, isError: true });
             rule = runPolicy.decide(policy, { tool, args: input && typeof input === 'object' ? input : {} });
             if (rule && rule.decision === 'deny') {
-                return normalize({ text: JSON.stringify({ error: `not run: ${rule.why}` }), data: { refused: rule.why, rule: { source: rule.source, index: rule.index } }, isError: true });
+                return notRun({ text: JSON.stringify({ error: `not run: ${rule.why}` }), data: { refused: rule.why, rule: { source: rule.source, index: rule.index } }, isError: true });
             }
         }
         let dayApproved = false;
         if (ctx.day) {
             const gate = await ctx.day.guardTool(ctx.taskId, name, input, tool);
-            if (gate && !gate.approved) return normalize(gate);
+            // A call held for the person's approval did not run (held): once they approve, the run offers this exact call
+            // again, so the loop does not count the held one toward its repeat limit. A parked one waits (awaiting), any
+            // other refusal did not run (notRun).
+            if (gate && !gate.approved) {
+                if (!gate.park) return notRun(gate);
+                const out = awaiting(gate);
+                return out.park ? { ...out, park: { ...out.park, held: true } } : out;
+            }
             dayApproved = Boolean(gate && gate.approved);
         }
         if (ctx.chatPolicy && tool.acts === true) {
-            if (!ctx.approveChatTool || !await ctx.approveChatTool(name, input)) return normalize({ text: 'The action was not approved. Nothing ran.', isError: true });
+            if (!ctx.approveChatTool || !await ctx.approveChatTool(name, input)) return notRun({ text: 'The action was not approved. Nothing ran.', isError: true });
         }
         // A rule that asks before a call the approval gate would not see (a read, a step with no approval kind, a chat
         // read): there is nobody to ask here, so it does not run, and the model is told why.
@@ -223,16 +267,16 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
             && Boolean(typeof tool.step === 'function' ? tool.step(input) : stepFor(name, input));
         if (rule && rule.decision === 'ask' && !dayApproved && !(ctx.chatPolicy && tool.acts === true) && !gated) {
             if (typeof ctx.requestApproval !== 'function' || ctx.chatPolicy) {
-                return normalize({ text: JSON.stringify({ error: `not run: ${rule.why}, and this run has nobody to ask` }), data: { refused: rule.why }, isError: true });
+                return notRun({ text: JSON.stringify({ error: `not run: ${rule.why}, and this run has nobody to ask` }), data: { refused: rule.why }, isError: true });
             }
             let ask;
             try {
                 ask = await ctx.requestApproval({ kind: 'actor.action', summary: `Use ${name.replace(/_/g, ' ')}`, payload: input, target: name, act: 'act', rule });
             } catch (err) {
-                return normalize({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
+                return notRun({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
             }
             const stopped = gateAnswer(ask);
-            if (stopped) return stopped;
+            if (stopped) return gateResult(ask, stopped);
         }
         // The approval gate (plan §12 A-2): every acting tool sees levels.decide with its act and its
         // always-ask category before it changes anything. A tool that only writes Actor's own working
@@ -247,10 +291,10 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
                     // The step says which kind of act it is (plan HO1); an unknown tool is an action of a connected tool.
                     ask = await ctx.requestApproval({ ...step, kind: step.kind || 'actor.action', rule });
                 } catch (err) {
-                    return normalize({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
+                    return notRun({ text: JSON.stringify({ error: `the approval gate could not be asked, so nothing ran: ${(err && err.message) || err}`.slice(0, 300) }), isError: true });
                 }
                 const stopped = gateAnswer(ask);
-                if (stopped) return stopped;
+                if (stopped) return gateResult(ask, stopped);
             }
         }
         // The call is authorized: only now is it counted against the connector's daily limit (a call refused by a rule,
@@ -259,9 +303,9 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         if (sw && typeof sw.take === 'function') {
             const taken = await sw.take(tool.connector);
             if (!taken || taken.ok !== true) {
-                if (taken && taken.off) return normalize({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true });
+                if (taken && taken.off) return notRun({ text: JSON.stringify({ error: connectors.offMessage(tool.connector, sw.unknown ? 'unknown' : 'everyone') }), isError: true });
                 const cap = taken && taken.cap != null ? taken.cap : (sw.connectors && sw.connectors[tool.connector] ? sw.connectors[tool.connector].cap : null);
-                return normalize({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
+                return notRun({ text: JSON.stringify({ error: connectors.capMessage(tool.connector, cap) }), isError: true });
             }
         }
         const signal = ctx.signal;
@@ -274,7 +318,10 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         } catch (err) {
             if (signal && signal.aborted) throw err;
             const why = timeout.aborted ? `timed out after ${timeoutMs} ms` : ((err && err.message) || String(err));
-            return { text: JSON.stringify({ error: why.slice(0, 300) }), data: null, sources: [], isError: true };
+            // A Codes hand-off the tool stopped on its own time limit (codes_task: the error carries where the Codes task
+            // stands): the step keeps that link, so the run never reads it as work that never started.
+            const handoff = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff : null;
+            return { text: JSON.stringify({ error: why.slice(0, 300), ...(handoff ? { handoff } : {}) }), data: handoff ? { handoff } : null, sources: [], isError: true };
         }
     }
 

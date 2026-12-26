@@ -59,6 +59,18 @@ function exchange(catalog = CATALOG) {
         assert.strictEqual(priceOf(stock, choicesOf({ models: [CATALOG.models[2]] })), null, 'nothing it may use: no price at all');
     });
 
+    await check('cheapest-weighted-offer: two live offers of one model are ranked by the run they price, not by in+out', async () => {
+        // $2/$1 sums to 3 and $1/$2.20 to 3.2, but four turns of 2000 in and 800 out cost $0.0192 on the first and
+        // $0.01504 on the second: the card says about $0.016, never $0.020.
+        const twoOffers = { models: [{ ...CATALOG.models[0], offers: [offer(2, 1), offer(1, 2.2)] }] };
+        assert.deepStrictEqual(choicesOf(twoOffers).map((c) => [c.rung, c.price.in, c.price.out]), [['credits', 1, 2.2]]);
+        const p = priceOf(stock, choicesOf(twoOffers));
+        assert.deepStrictEqual(p, { usd: 0.01504, model: 'Cheap One', turns: 4, free: false });
+        assert.strictEqual(dollars(p.usd), '$0.016');
+        const reversed = { models: [{ ...CATALOG.models[0], offers: [offer(1, 2.2), offer(2, 1)] }] };
+        assert.deepStrictEqual(priceOf(stock, choicesOf(reversed)), p, 'the order Exchange lists them in does not matter');
+    });
+
     await check('an exact pick is priced on its own model, or not at all, never on a cheaper one', async () => {
         const pinned = (model) => ({ ...stock, brain: { ...stock.brain, pick: 'exact', model } });
         // The run is on the pinned model (blueprints.contactOf), so the page prices that one: Eyes, $0.0432.
