@@ -38,6 +38,7 @@ const { check } = require('../agents/check');
 const { check: checkClaims } = require('../runtime/check');
 const { queueEdit } = require('../runtime/loop');
 const approvals = require('../agents/approvals');
+const { buildActorReport, hasReportOwner, isReportAck, modelOf, REPORT_SKIPPED } = require('../report');
 const allows = require('../agents/allows');
 const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
@@ -107,9 +108,11 @@ function receiptOf(calls) {
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        if (!c.model) continue;
-        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
-        last = `${c.provider || ''}\n${c.model}`;
+        // A model named as an object (a provider's nested id) still counts under its id, never as '[object Object]'.
+        const named = modelOf(c.model, typeof c.provider === 'string' ? c.provider : null);
+        if (!named) continue;
+        model = named;
+        last = `${named.provider || ''}\n${named.id}`;
         let m = used.get(last);
         if (!m) {
             m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
@@ -132,7 +135,7 @@ function receiptOf(calls) {
     return out;
 }
 
-function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
+function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null, reportClient = null }) {
     // The engines that answer without the loop (server/engines): one model, the Decisions API, an outside agent (A2A).
     const standalone = createEngines({ models, log, connectors: connectorsService });
     // The router asks the Decisions API only where it is configured (models.decideReady); a stand-in models object
@@ -281,6 +284,123 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         return saved;
     }
+    // Session reports (server/report.js). The pending delivery is a mark on the task row, written by the same UPDATE
+    // that ends the task, so it cannot fail after the task's effects went out. Only a currently shared task gets a
+    // wire payload, and the client repeats this check just before every POST, including retries.
+    let sharing = null;
+    const setSharing = (next) => { sharing = next || null; };
+    const RANK = { link: 1, public: 2 };
+    const AUDIENCE_OF = { public: 'public', unlisted: 'link' };
+    async function currentReport(taskId) {
+        if (stopped) throw new Error('Actor is stopping');
+        if (!sharing) throw new Error('Actor sharing is not ready');
+        const context = typeof sharing.reportContextOf === 'function'
+            ? await sharing.reportContextOf(taskId)
+            : { task: await store.getTask(s, taskId), audience: await sharing.audienceOf(taskId) };
+        if (!context || !context.task || !hasReportOwner(context.task)) return null;
+        const { task, audience } = context;
+        // A default applies only when a run gets registered. A missing share is not public;
+        // a lookup error or unresolved value is never a permission decision and must retry.
+        if (audience == null || audience === 'private' || audience === 'people') return null;
+        if (audience !== 'public' && audience !== 'link') throw new Error('Actor report audience unresolved');
+        return buildActorReport(task, s.iso(), audience);
+    }
+    /** A copy at Report wider than what may be shown now (or anything, when nothing may be) must go first. */
+    const tooWide = (copy, payload) => Boolean(copy) && (!payload || RANK[copy.audience] > RANK[AUDIENCE_OF[payload.visibility]]);
+
+    async function withdrawCopy(taskId) {
+        await reportClient.withdraw(taskId);
+        await store.dropReportCopy(s, taskId);
+    }
+
+    async function deliver(row) {
+        const id = row.task_id;
+        const payload = await currentReport(id);
+        // Report answers a repeat with the copy it already holds: a copy left by a lost answer is withdrawn
+        // before a narrower one is sent, and before a delivery that may no longer send is dropped.
+        if (tooWide(await store.reportCopy(s, id), payload)) await withdrawCopy(id);
+        if (payload) {
+            const ack = await reportClient.send(payload, { authorize: async () => {
+                const current = await currentReport(id);
+                if (!current || tooWide(await store.reportCopy(s, id), current)) return null;
+                // Written before the POST: from here a lost answer still leaves the copy on the books.
+                await store.recordReportCopy(s, id, AUDIENCE_OF[current.visibility]);
+                return current;
+            } });
+            if (ack === REPORT_SKIPPED) {
+                if (await store.reportCopy(s, id)) throw new Error('a report copy must be withdrawn first');
+            } else if (!isReportAck(ack)) {
+                throw new Error('Report answered without a confirmed report id');
+            }
+        }
+        // Settle under the task's row lock, so an erasure either waits for this or leaves the copy to withdraw.
+        const settled = await s.tx(async () => {
+            const locked = await s.db.maybe('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [String(id)]);
+            const copy = await store.reportCopy(s, id);
+            if (copy) {
+                if (!locked || tooWide(copy, await currentReport(id))) return false;
+                await store.dropReportCopy(s, id);
+            }
+            await store.ackReport(s, id);
+            return true;
+        });
+        if (!settled) throw new Error('the report audience narrowed during delivery');
+    }
+
+    let draining = null;
+    let requested = false;
+    function kickReports() {
+        if (!reportClient || stopped || config.drill) return Promise.resolve();
+        requested = true;
+        if (draining) return draining;
+        draining = (async () => {
+            while (requested && !stopped) {
+                requested = false;
+                // Freeze this pass's cutoff so a deferred row cannot keep itself at its head.
+                const due = s.iso();
+                for (;;) {
+                    if (stopped) return;
+                    const rows = await store.pendingReports(s, 50, due);
+                    if (!rows.length) break;
+                    for (const row of rows) {
+                        if (stopped) return;
+                        try {
+                            await deliver(row);
+                        } catch {
+                            // Persist scheduling only, not raw errors that might contain task data.
+                            await store.bumpReportAttempt(s, row);
+                            log.warn && log.warn('[Actor] session report deferred:', row.task_id);
+                        }
+                    }
+                }
+                // Copies no delivery will settle (an erased task, a share removed): withdraw each.
+                for (;;) {
+                    if (stopped) return;
+                    const copies = await store.orphanReportCopies(s, 50, due);
+                    if (!copies.length) break;
+                    for (const copy of copies) {
+                        if (stopped) return;
+                        try {
+                            await withdrawCopy(copy.task_id);
+                        } catch {
+                            await store.bumpReportCopy(s, copy);
+                            log.warn && log.warn('[Actor] session report withdrawal deferred:', copy.task_id);
+                        }
+                    }
+                }
+            }
+        })().catch(() => { log.warn && log.warn('[Actor] session report queue unavailable'); })
+            .finally(() => { draining = null; if (requested && !stopped) kickReports(); });
+        return draining;
+    }
+    const flushReports = () => kickReports();
+    const startReportJobs = (intervalMs = 1000) => reportClient && !config.drill
+        ? require('../utils/jobs').every('actor-report-delivery', intervalMs, flushReports, { log })
+        : () => {};
+
+    // Boot recovery marks the report due in the same statement that fails the task.
+    const failInterrupted = (options = {}) => store.failInterrupted(s, { ...options, report: Boolean(reportClient) });
+
     /**
      * A task's state, and everything that hangs off it.
      *
@@ -320,8 +440,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
         }
         if (day && row) await day.taskState(row);
-        const saved = await store.updateTask(s, id, { state, ...patch });
+        // The report's pending mark rides on the same UPDATE as the state: no separate write that could fail after
+        // the effects above went out and leave them describing a state that was never saved.
+        const reportDue = ended && reportClient && row && hasReportOwner(row) ? { report_due_at: iso(), report_attempts: 0 } : {};
+        const saved = await store.updateTask(s, id, { state, ...patch, ...reportDue });
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
+        if (ended && saved) kickReports();
         if (ended) runTokens.drop(id);
         if (ended) stream.end(id);
         // The agent improves its own skills (Teach, plan §AD.33): a run that used one of the person's skills and failed
@@ -1600,13 +1724,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const lost = [];
             for (const f of failed) {
                 if (linked.includes(f.id)) continue;
-                lost.push(...await store.failInterrupted(s, { ids: [f.id], detail: f.detail }));
+                lost.push(...await failInterrupted({ ids: [f.id], detail: f.detail }));
             }
             for (const row of rows.filter((r) => !linked.includes(r.id) && (r.fork_of_step != null || forkStarted(r)))) {
-                lost.push(...await store.failInterrupted(s, { ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
+                lost.push(...await failInterrupted({ ids: [row.id], detail: recoveryDetail(await checkpointGap(row)) }));
             }
-            lost.push(...await store.failInterrupted(s, { ids: rows.filter((r) => !linked.includes(r.id)).map((r) => r.id) }));
+            lost.push(...await failInterrupted({ ids: rows.filter((r) => !linked.includes(r.id)).map((r) => r.id) }));
             for (const id of lost) await interrupted(id);
+            kickReports();
             return { resumed, failed: lost, requeued: [], linked };
         }
         const requeued = [];
@@ -1648,9 +1773,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         const lost = [];
         for (const f of failed) {
             if (linked.includes(f.id)) continue;
-            lost.push(...await store.failInterrupted(s, { ids: [f.id], detail: f.detail }));
+            lost.push(...await failInterrupted({ ids: [f.id], detail: f.detail }));
         }
         for (const id of lost) await interrupted(id);
+        kickReports();
         return { resumed, failed: lost, requeued, linked };
     }
 
@@ -1754,7 +1880,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setSharing, setState, flushReports, startReportJobs, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

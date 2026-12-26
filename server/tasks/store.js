@@ -462,15 +462,18 @@ const openTasks = (s) => s.db.many(
  * At boot: the tasks the resume pass could not continue (no checkpoint, the resume cap, checkpoints off) are failed
  * rather than re-run behind the person's back. `ids` narrows it to those; `detail` says why when it is not the default.
  */
-async function failInterrupted(s, { ids = null, detail = null } = {}) {
+async function failInterrupted(s, { ids = null, detail = null, report = false } = {}) {
     const args = [s.iso(), detail || 'Actor restarted while this task was running. Nothing was charged after the restart; ask again.'];
+    // With session reports on, the same statement marks the report due: the failure and its delivery are one write.
+    // The due time is its own parameter ($3): finished_at is text and report_due_at a timestamptz.
+    if (report) args.push(args[0]);
     let sql = `UPDATE tasks SET state = 'failed', error_code = 'actor.task.interrupted',
-                error_detail = $2, finished_at = $1, result = NULL
+                error_detail = $2, finished_at = $1, result = NULL${report ? ', report_due_at = $3, report_attempts = 0' : ''}
          WHERE state IN ('queued', 'running', 'verifying', 'needs_you')`;
     if (Array.isArray(ids)) {
         if (!ids.length) return [];
         args.push(ids);
-        sql += ' AND id = ANY($3::text[])';
+        sql += ' AND id = ANY($' + args.length + '::text[])';
     }
     sql += ' RETURNING id';
     const rows = await s.db.many(sql, args);
@@ -518,4 +521,50 @@ function toWire(row, { baseUrl }) {
     return t;
 }
 
-module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, lastHandoff, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded };
+/** Ended tasks whose session report is due: the mark is on the task row, written with its terminal state. */
+async function pendingReports(s, limit = 50, due = s.iso()) {
+    return s.db.many(
+        'SELECT id AS task_id, COALESCE(report_attempts, 0) AS attempts FROM tasks WHERE report_due_at IS NOT NULL AND report_due_at <= $1 ORDER BY report_due_at, id LIMIT $2',
+        [due, limit]);
+}
+
+async function ackReport(s, taskId) {
+    await s.db.query('UPDATE tasks SET report_due_at = NULL, report_attempts = 0 WHERE id = $1', [String(taskId)]);
+}
+
+const backoff = (attempts) => Math.min(300_000, 1000 * 2 ** Math.min(10, Number(attempts) || 0));
+
+async function bumpReportAttempt(s, { task_id, attempts }) {
+    await s.db.query('UPDATE tasks SET report_attempts = COALESCE(report_attempts, 0) + 1, report_due_at = $2 WHERE id = $1 AND report_due_at IS NOT NULL',
+        [String(task_id), new Date(s.now() + backoff(attempts)).toISOString()]);
+}
+
+/** The copy Report may hold for a task: { task_id, audience, attempts } or null. */
+const reportCopy = (s, taskId) => s.db.maybe('SELECT task_id, audience, attempts FROM report_copies WHERE task_id = $1', [String(taskId)]);
+
+/** Before a POST: remember the widest audience that may now exist at Report. */
+async function recordReportCopy(s, taskId, audience) {
+    if (audience !== 'public' && audience !== 'link') throw new Error('a report copy is public or link');
+    await s.db.query(`INSERT INTO report_copies (task_id, audience, next_attempt_at) VALUES ($1, $2, $3)
+        ON CONFLICT (task_id) DO UPDATE SET audience = CASE WHEN report_copies.audience = 'public' OR excluded.audience = 'public' THEN 'public' ELSE 'link' END`,
+        [String(taskId), audience, s.iso()]);
+}
+
+async function dropReportCopy(s, taskId) {
+    await s.db.query('DELETE FROM report_copies WHERE task_id = $1', [String(taskId)]);
+}
+
+/** Copies with no delivery left to settle them (the task was erased, or its delivery ended): each must be withdrawn. */
+async function orphanReportCopies(s, limit = 50, due = s.iso()) {
+    return s.db.many(`SELECT c.task_id, c.audience, c.attempts FROM report_copies c
+        LEFT JOIN tasks t ON t.id = c.task_id
+        WHERE (t.id IS NULL OR t.report_due_at IS NULL) AND c.next_attempt_at <= $1
+        ORDER BY c.next_attempt_at, c.task_id LIMIT $2`, [due, limit]);
+}
+
+async function bumpReportCopy(s, { task_id, attempts }) {
+    await s.db.query('UPDATE report_copies SET attempts = attempts + 1, next_attempt_at = $2 WHERE task_id = $1',
+        [String(task_id), new Date(s.now() + backoff(attempts)).toISOString()]);
+}
+
+module.exports = { insertTask, getTask, byIdempotency, listTasks, liveCount, hideConversation, updateTask, appendEvent, eventsAfter, eventsDetailed, actionOutcomes, lastEvent, lastHandoff, needsYou, deskFrom, deskPlace, taskDesk, computerFrom, taskComputer, addSpend, spendToday, spendDays, usageOf, sumUsage, lockSpendToday, failInterrupted, openTasks, prune, toWire, subjectRef, dayOf, parseJson: parse, OPEN, RETENTION_DAYS, followContext, followUps, forks, recentSucceeded, pendingReports, ackReport, bumpReportAttempt, reportCopy, recordReportCopy, dropReportCopy, orphanReportCopies, bumpReportCopy };
