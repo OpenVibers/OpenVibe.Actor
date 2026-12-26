@@ -17,7 +17,8 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
 
 (async () => {
     // Checkpoints on, so a fork from a saved step (the durable runs' twin of Try again) can be tried too.
-    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') } });
+    // Desk pick-up on too (plan 129): Resume and Fork of a stopped desk run are one more way to start its words again.
+    const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex'), ACTOR_DESK_PICKUP: '1' } });
     try {
         const alice = t.network.addUser('retry-alice');
         const bob = t.network.addUser('retry-bob');
@@ -206,6 +207,26 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
                 assert.strictEqual(await count(), before, 'no task was made');
                 const dialog = await t.get(String(res.headers.get('location')), { as: alice });
                 assert.ok(dialog.text.includes('not offered any more'), 'the dialog says why');
+            } finally {
+                await setCurator('active');
+            }
+        });
+
+        await check('a desk skill run picked up after its skill was archived: no Pick up card, and its Resume starts nothing', async () => {
+            const id = await failedRun(undefined, { code: 'actor.task.interrupted', detail: 'Actor restarted.' });
+            await store.appendEvent(t.ctx.s, id, { kind: 'output', step: 'tool_result', tool: 'computer_desk', text: JSON.stringify({ watch: 'https://openvibe.link/machines/dev_01JZ0000000000000000000AAA/screen?desk=desk-a', running: true, kind: 'browser' }) });
+            await t.ctx.checkpoints.save({ taskId: id, step: 1, state: { v: 1, allow: ['computer_desk', 'computer_screen', 'computer_input'] } });
+            assert.ok((await taskPage(id)).includes('Pick up this desk run'), 'offered while the skill is offered');
+            await setCurator('archived');
+            try {
+                const page = await taskPage(id);
+                assert.ok(!page.includes('Pick up this desk run'), 'no Pick up card for an archived skill');
+                assert.ok(page.includes('not offered any more'), 'the page says why');
+                const before = await count();
+                const res = await t.get(`/tasks/${id}/pick-up`, { as: alice, form: { do: 'resume', placement: 'browser', key: 'k'.repeat(16) }, headers: SAME });
+                assert.strictEqual(res.status, 303, res.text);
+                assert.ok(String(res.headers.get('location')).startsWith(`/tasks/${id}?view=details&pickup=actor.skill.not_runnable`), `sent back to the task (${res.headers.get('location')})`);
+                assert.strictEqual(await count(), before, 'no task was made');
             } finally {
                 await setCurator('active');
             }

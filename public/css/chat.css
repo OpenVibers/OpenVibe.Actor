@@ -24,6 +24,15 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-follow:hover { border-color: var(--accent, #f97316); }
 .ct-stopped { margin: 0; color: var(--text-muted, #7386a3); font-size: 14px; }
 
+/* Calls left today (plan 380): under a turn whose connector call was refused. */
+.ct-limits { margin-top: 10px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font-size: 14px; overflow-wrap: anywhere; }
+.ct-limits p { margin: 0; }
+.ct-limits-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 4px; }
+.ct-limits-list li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.ct-limits-list span, .ct-limits-none, .ct-limits-foot > span { color: var(--text-secondary, #b4c0d4); }
+.ct-limits p.ct-limits-none { margin: 8px 0; }
+.ct-limits-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+
 /* An empty chat: what Actor does, and starters from what people really hand agents like it. */
 .ct-hello { max-width: 720px; margin: 6vh auto 0; text-align: center; }
 .ct-hello-mark { display: inline-block; width: 52px; height: 52px; border-radius: 16px; background: radial-gradient(circle at 30% 30%, color-mix(in srgb, var(--accent, #f97316) 70%, #fff), var(--accent, #f97316) 55%, color-mix(in srgb, var(--accent, #f97316) 40%, #6d28d9));

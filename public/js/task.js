@@ -303,7 +303,8 @@
       if (e.step === 'plan') return undefined;
       if (e.step === 'check') {
         lastCheckFailed = !!e.is_error;
-        return item('Check', e.is_error ? 'tl-err' : 'tl-ok', String(e.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, ''));
+        var how = window.OpenVibeTaskEvents && window.OpenVibeTaskEvents.checkOutcome ? window.OpenVibeTaskEvents.checkOutcome(e) : (e.is_error ? 'failed' : /^Not checked\b/.test(String(e.text || '')) ? 'unchecked' : 'passed');
+        return item('Check', how === 'failed' ? 'tl-err' : how === 'unchecked' ? 'tl-unchecked' : 'tl-ok', String(e.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, ''));
       }
       if (e.step === 'text' && e.is_error && lastCheckFailed) return item('Refused', 'tl-err', 'The answer did not pass its check; trying a stronger agent.');
       if (e.step === 'text' && e.is_error) return item('Stopped', 'tl-err', e.text);

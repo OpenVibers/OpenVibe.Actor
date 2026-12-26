@@ -36,6 +36,7 @@ const { sameOrigin } = require('./principal');
 const looks = require('../agents/looks');
 const inputs = require('../tasks/inputs');
 const handoffs = require('../tasks/handoff');
+const { reliabilityOf } = require('../tasks/reliability');
 const modelPrefs = require('../runtime/model-prefs');
 const aiCatalog = require('../runtime/ai-catalog');
 const canvases = require('../canvases');
@@ -614,7 +615,8 @@ ${w.nApprovals > w.approvalRows.length ? html`<p class="ct-waiting-more"><a href
             .replace(/<(\w+) class="evs/g, '<$1 data-ovt-whole data-ovt-nocopy class="evs');
         const artifacts = Array.isArray(result.artifacts) ? result.artifacts : [];
         const sources = Array.isArray(result.sources) ? result.sources.slice(0, 8) : [];
-        const claims = Number((result.checked || {}).claims) || 0;
+        // Plan 258: the claim count is said only when a passed check had tool results to read them against.
+        const claims = reliabilityOf(result).show ? Number(result.checked.claims) || 0 : 0;
         const took = tookOf(row);
         return raw(thread.answer({
             html: `<div class="prose">${body}</div>`,
@@ -875,6 +877,30 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
 
     // A catalogue that cannot be read offers no Try again for a skill run, rather than a false one.
     const rerunOf = async (row) => { try { return await skills.rerunnable(s, row, row.requester); } catch (err) { return { ok: false, why: 'The skills catalogue could not be read, so this run cannot start again right now.' }; } };
+
+    /**
+     * Calls left today (plan 380): when a run's connector call was refused (off, or its daily limit used up), the turn
+     * shows the person, and only them, how many calls they have left today of every connector with a daily limit, as
+     * they are now, and links to Settings → Connectors. A turn with no refusal shows nothing.
+     */
+    async function limitsBlock(row, events) {
+        const refused = connectors.refusedIn(events);
+        if (!refused.length) return '';
+        const state = await connectors.load(s, { requester: row.requester }).catch(() => null);
+        const left = state ? connectors.callsLeft(state) : null;
+        const names = refused.map((id) => connectors.get(id).name).join(', ');
+        const list = !left
+            ? html`<p class="ct-limits-none">The counts could not be read just now.</p>`
+            : left.length
+                ? html`<ul class="ct-limits-list">${left.map((c) => html`<li><b>${c.name}</b><span>${c.left === 0 ? 'none' : String(c.left)} of ${String(c.cap)} left</span></li>`)}</ul>`
+                : html`<p class="ct-limits-none">None of your connectors has a daily limit.</p>`;
+        return html`<section class="ct-limits" aria-label="Calls left today">
+<p class="ct-limits-head">Not used in this turn: ${names}. Calls left today:</p>
+${list}
+<p class="ct-limits-foot"><span>Counts start again at midnight UTC.</span><a class="ct-follow" href="/chat/settings#ct-set-connectors">Settings → Connectors</a></p>
+</section>`;
+    }
+
     async function turnHtml(row, { events = null, files = null, readOnly = false, viewer = null } = {}) {
         const attached = files || (await inputs.list(s, [row.id])).get(row.id) || [];
         const t = store.toWire(row, { baseUrl: config.baseUrl });
@@ -897,6 +923,11 @@ ${shown.length ? html`<div class="ct-trig-runs">${shown}</div>` : ''}`;
             // The desk's own tile is the live picture (See it work, W1): the old separate screen panel stays only for a
             // run that has no desk to stream (a single look), so there is never a second, empty Live box under the card.
             reply = html`${runCard(row, evs, readOnly)}${deskContext(evs) ? '' : screenBlock(row, evs, true)}${waitBlock(row, parked, readOnly)}`;
+        }
+        // Plan 380: a turn whose run was refused a connector says what the person has left today of every capped one.
+        if (!readOnly && !open) {
+            const limits = await limitsBlock(row, evs);
+            if (limits) reply = html`${reply}${limits}`;
         }
         // See it work (W1): a finished run keeps a replay of the pictures its steps saw.
         if (!readOnly && ['succeeded', 'failed', 'cancelled'].includes(row.state)) {
