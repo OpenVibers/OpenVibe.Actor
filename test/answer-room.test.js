@@ -72,7 +72,7 @@ async function modelsWith(replies) {
         const firstCost = priceUsage(rates, { input: 1000, output: 6024 });
         const want = firstCost + priceUsage(rates, { input: 1000, output: 900 });
         assert.ok(want > 0 && Math.abs(r.cost_usd - want) < 1e-12, `both calls priced: ${r.cost_usd} vs ${want}`);
-        assert.deepStrictEqual(r.answer_room, { asked: 5000, raised: 5000 + ANSWER_ROOM, admitted: true, answered: true });
+        assert.deepStrictEqual(r.answer_room, { asked: 5000, raised: 5000 + ANSWER_ROOM, admitted: true, answered: true, sent: 5000 + 1024, sent_raised: 5000 + ANSWER_ROOM + 1024 });
         assert.strictEqual(admitted.length, 1, 'admitted once');
         assert.ok(Math.abs(admitted[0].cost_usd - firstCost) < 1e-12, 'the admission is told what the first call cost');
     });
@@ -82,7 +82,7 @@ async function modelsWith(replies) {
             const { models, calls } = await modelsWith([ATE, { text: 'never', finish: 'stop', out: 10 }]);
             const r = await models.chat({ tier: 'smart', messages: msg, maxTokens: 5000, ...(admit !== undefined ? { admit } : {}) });
             assert.strictEqual(calls.length, 1, String(admit));
-            assert.deepStrictEqual(r.answer_room, { asked: 5000, raised: 5000 + ANSWER_ROOM, admitted: false, answered: false });
+            assert.deepStrictEqual(r.answer_room, { asked: 5000, raised: 5000 + ANSWER_ROOM, admitted: false, answered: false, sent: 5000 + 1024, sent_raised: 5000 + ANSWER_ROOM + 1024 });
             assert.strictEqual(r.text, '');
         }
     });
