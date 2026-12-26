@@ -1935,6 +1935,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 };
                 control.pending = Array.isArray(control.pending) ? control.pending : [];
                 control.steer = steerOf(state, ctx);
+                // Words steered while the run was being prepared (engine.js) come after the wake it resumed with.
+                for (const text of (Array.isArray(control.steers) ? control.steers.splice(0) : [])) await control.steer(text);
                 control.plan = () => state.plan;
                 await drainEdits(control, state, ctx, applyAssumptions);
             }
@@ -2038,6 +2040,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             control.assume = async (text) => queueEdit(control.pending, text);
             control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
             control.steer = steerOf(state, ctx);
+            for (const text of (Array.isArray(control.steers) ? control.steers.splice(0) : [])) await control.steer(text);
         }
         try {
             // Understand first (stage V2-8): one cheap call, before any tool, that sets the deliverable, the risk and
