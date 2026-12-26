@@ -164,16 +164,25 @@ function createApi(ctx) {
                     WHEN t.state = ANY($2) THEN 1 WHEN t.state IN ('failed', 'cancelled') THEN 2 ELSE 3 END,
                 COALESCE(t.finished_at, le.at, t.created_at) DESC
             LIMIT 50`, [requester, LISTED_OPEN, cutoff]);
-        // The waits (plan A2): a task that waits shows the quiet line the person reads.
-        const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
-        const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
-        const tasks = rows.map((row) => items.taskItem(row, {
-            lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now,
-        }));
         // A waiting approval reaches the Action Center as an item a person can read: the kind in plain words, the
         // agent's own name (never its id) and the thread it came from (plan HO1).
         const pending = (await approvals.list(s, requester)).filter((a) => a.state === 'pending');
+        // A task that stopped at one of these approvals (it says succeeded, nothing ran) is not done: it is listed
+        // once, as that approval, with its spend and the step it stopped at. Once decided or expired it is a task again.
+        const pendingById = new Map(pending.map((a) => [a.id, a]));
+        const held = new Map();
+        for (const row of rows) {
+            const at = items.stoppedAtApproval(row);
+            if (at && pendingById.has(at) && pendingById.get(at).task_id === row.id) held.set(at, { row, steps: Number(row.tool_steps) });
+        }
+        const heldTasks = new Set([...held.values()].map((h) => h.row.id));
+        // The waits (plan A2): a task that waits shows the quiet line the person reads.
+        const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
+        const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
+        const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
+            lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
+            wait: waitFor.get(row.id) || null, now: s.now,
+        }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
         const threadIds = pending.map((a) => a.task_id).filter(Boolean);
@@ -184,6 +193,7 @@ function createApi(ctx) {
         const asks = pending.map((a) => items.approvalItem(a, {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
+            held: held.get(a.id) || null,
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.

@@ -159,7 +159,19 @@ function taskItem(row, { lastEvent = null, steps = null, wait = null, now = () =
     };
 }
 
-function approvalItem(row, { agentName = null, thread = null } = {}) {
+/**
+ * The approval a finished task stopped at, if it did (tasks/engine.js: a coding task that must be approved first ends
+ * 'succeeded' with result.approval and nothing run). That row says succeeded, but the work has not started: the
+ * person's yes is what it waits for. An answer that only mentions an approval does not count.
+ */
+function stoppedAtApproval(row) {
+    if (!row || row.state !== 'succeeded') return null;
+    const r = parse(row.result);
+    const id = r && r.approval && typeof r.approval.id === 'string' ? r.approval.id : null;
+    return id && r.checked && r.checked.by === 'none' ? id : null;
+}
+
+function approvalItem(row, { agentName = null, thread = null, held = null } = {}) {
     const bucket = bucketFor(row.state);
     const payload = parse(row.payload) || {};
     // A payment (plan HO7): once approved, the item says what was paid and who received it, not what it would do.
@@ -184,8 +196,11 @@ function approvalItem(row, { agentName = null, thread = null } = {}) {
         bucket,
         state: row.state,
         agent: agentName ? plain(agentName, 80) : null,
-        cost_usd: null,
-        steps: null,
+        // The task that stopped here (held): one item for one decision, carrying what that task already spent and did,
+        // and the step its worker stopped at, so the queue counts it once and never as done.
+        cost_usd: held && held.row.cost_usd != null ? Number(held.row.cost_usd) : null,
+        steps: held && held.steps != null ? Number(held.steps) : null,
+        ...(held ? { step: plain(`Stopped at: ${row.summary || kinds.label(row.kind)}. Nothing has run yet.`, 240) } : {}),
         error: row.state === 'expired' ? 'This approval expired before it was decided.' : null,
         created_at: row.created_at,
         updated_at: row.decided_at || row.created_at,
@@ -225,4 +240,4 @@ function scheduledItem(agent) {
     };
 }
 
-module.exports = { PUBLIC_ORIGIN, OPEN, STAGE_ORDER, bucketFor, byStage, actionsFor, plain, needsYou, waitLineOf, taskItem, approvalItem, deviceNotice, scheduledItem };
+module.exports = { PUBLIC_ORIGIN, OPEN, STAGE_ORDER, bucketFor, byStage, actionsFor, plain, needsYou, waitLineOf, taskItem, stoppedAtApproval, approvalItem, deviceNotice, scheduledItem };
