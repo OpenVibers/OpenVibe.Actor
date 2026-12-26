@@ -166,16 +166,25 @@ function createApi(ctx) {
                     WHEN t.state = ANY($2) THEN 1 WHEN t.state IN ('failed', 'cancelled') THEN 2 ELSE 3 END,
                 COALESCE(t.finished_at, le.at, t.created_at) DESC
             LIMIT 50`, [requester, LISTED_OPEN, cutoff]);
-        // The waits (plan A2): a task that waits shows the quiet line the person reads.
-        const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
-        const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
-        const tasks = rows.map((row) => items.taskItem(row, {
-            lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now,
-        }));
         // A waiting approval reaches the Action Center as an item a person can read: the kind in plain words, the
         // agent's own name (never its id) and the thread it came from (plan HO1).
         const pending = (await approvals.list(s, requester)).filter((a) => a.state === 'pending');
+        // A task that stopped at one of these approvals (it says succeeded, nothing ran) is not done: it is listed
+        // once, as that approval, with its spend and the step it stopped at. Once decided or expired it is a task again.
+        const pendingById = new Map(pending.map((a) => [a.id, a]));
+        const held = new Map();
+        for (const row of rows) {
+            const at = items.stoppedAtApproval(row);
+            if (at && pendingById.has(at) && pendingById.get(at).task_id === row.id) held.set(at, { row, steps: Number(row.tool_steps) });
+        }
+        const heldTasks = new Set([...held.values()].map((h) => h.row.id));
+        // The waits (plan A2): a task that waits shows the quiet line the person reads.
+        const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
+        const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
+        const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
+            lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
+            wait: waitFor.get(row.id) || null, now: s.now,
+        }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
         const threadIds = pending.map((a) => a.task_id).filter(Boolean);
@@ -186,6 +195,7 @@ function createApi(ctx) {
         const asks = pending.map((a) => items.approvalItem(a, {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
+            held: held.get(a.id) || null,
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.
@@ -696,6 +706,7 @@ function createApi(ctx) {
         if (out.error) return problem(req, res, out.status || 404, 'actor.skill.not_found', out.error);
         res.status(204).end();
     });
+    const BLUEPRINT_PIN = /^(bp_[A-Za-z0-9_]{1,64})@([1-9][0-9]{0,5})$/;
     const isWatchRun = (req) => Boolean(req.principal && req.principal.kind === 'app' && req.principal.via === 'service:watch');
     const validWatchKey = (key) => typeof key === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(key);
     // Authenticated read-only replay is not a new run. The app's per-address limit still covers this route.
@@ -741,7 +752,15 @@ function createApi(ctx) {
             key: priorLookup?.key, hash: priorLookup?.hash,
             binding: trigger && { id: trigger.id, agentId: row.id, watchId: trigger.watch_id },
         } : null;
+        // A run asked for by blueprint version (plan 254, Link's `agent run`): that version or nothing.
+        let pin = null;
+        if (body.blueprint != null) {
+            const m = typeof body.blueprint === 'string' ? BLUEPRINT_PIN.exec(body.blueprint) : null;
+            if (!m) return problem(req, res, 422, 'actor.install.pin', 'blueprint is the installed version, as bp_…@N (GET /api/v1/agents/:id/install).');
+            pin = { blueprint: m[1], version: Number(m[2]) };
+        }
         const out = await personal.run(ctx, row, body.input || '', {
+            pin,
             origin: viaWatch ? 'routine' : 'person',
             watchDelivery, idempotencyKey: watchDelivery && watchDelivery.key,
             level: trigger ? trigger.level : null,
@@ -752,7 +771,7 @@ function createApi(ctx) {
         });
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         res.set('Location', `/api/v1/tasks/${out.task.id}`);
-        res.status(out.status).json(await wireTask(out.task));
+        res.status(out.status).json({ ...(await wireTask(out.task)), ...(pin ? { blueprint: `${pin.blueprint}@${pin.version}` } : {}) });
     });
     r.get('/me/agents/:id/runs', principal.requireCapability('actor.agent.run'), owner, limits.reads('actor.agent.run'), async (req, res) => {
         const row = await loadAgent(req, res); if (!row) return;
