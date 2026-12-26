@@ -16,29 +16,20 @@ const MAX_PENDING = 3;   // suggestions waiting for the person, per agent
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SOUL_MD_MAX = 20 * 1024;
 
-// A soul is jsonb, which arrives parsed from PostgreSQL and as text in a fixture or an old export.
-const parseSoul = (v) => {
-    if (v == null) return null;
-    if (typeof v !== 'string') return v;
-    try { return JSON.parse(v); } catch { return null; }
-};
-const soulError = (v) => (v.errors && v.errors[0] ? `${v.errors[0].at}: ${v.errors[0].why}` : 'soul is invalid.');
+const { parseSoul, classifySoul, soulErrorOf: soulError, soulForWrite } = require('./soul-state');
 /**
  * The stored soul as the prompt may use it (W8): 'ok' renders, 'none' is no soul, and anything else — the
  * stored shape no longer validates after an SDK upgrade, or it cannot even be parsed — is 'invalid' with the
- * reason. An invalid soul never reaches a prompt, but it is never dropped silently either: promptLayers
- * names it with its error so the person can see and repair what an upgrade stranded, while their say-so
- * instructions (a separate column, never rewritten by a soul change) ride on untouched.
+ * reason. Classification is shared with the SDK contacts API (server/agents/soul-state.js). An invalid soul
+ * never reaches a prompt, but it is never dropped silently either: promptLayers names it with its error so
+ * the person can see and repair what an upgrade stranded, while their say-so instructions (a separate
+ * column, never rewritten by a soul change) ride on untouched.
  */
 const soulState = (agent) => {
-    if (agent == null || agent.soul == null) return { state: 'none', text: '', error: null };
-    if (typeof agent.soul === 'string' && !agent.soul.trim()) return { state: 'none', text: '', error: null };
-    const soul = parseSoul(agent.soul);
-    if (!soul) return { state: 'invalid', text: '', error: 'soul is not readable JSON.' };
+    const c = classifySoul(agent && agent.soul);
+    if (c.state !== 'ok') return { state: c.state, text: '', error: c.error };
     try {
-        const v = soulSdk.validate(soul);
-        if (!v.ok) return { state: 'invalid', text: '', error: soulError(v) };
-        return { state: 'ok', text: soulSdk.toPrompt(soul, { name: agent.name }), error: null };
+        return { state: 'ok', text: soulSdk.toPrompt(c.parsed, { name: agent.name }), error: null };
     } catch (e) { return { state: 'invalid', text: '', error: String((e && e.message) || e).slice(0, 300) }; }
 };
 const soulPrompt = (agent) => soulState(agent).text;
@@ -84,10 +75,13 @@ function validate(input, config, current = null) {
     const a = { ...current, ...input };
     if (typeof a.name !== 'string' || a.name.trim().length < 1 || a.name.length > 60) return 'name must be 1–60 characters.';
     if (typeof a.instructions !== 'string' || a.instructions.trim().length < 1 || a.instructions.length > 4000) return 'instructions must be 1–4000 characters.';
-    if (a.soul != null) {
-        const soul = parseSoul(a.soul);
-        const v = soulSdk.validate(soul);
-        if (!v.ok) return soulError(v);
+    // Only a soul being set is validated: a stranded soul inherited from the stored row never blocks an
+    // unrelated edit (instructions, schedule), and repairing one means sending a validated replacement. A
+    // write goes through soulForWrite, not the legacy read classifier: only JSON null clears, so blank text
+    // or the text 'null' is refused instead of erasing a valid soul.
+    if (input.soul !== undefined) {
+        const w = soulForWrite(input.soul);
+        if (w.error) return w.error;
     }
     if (!MODES.includes(a.mode)) return 'mode is invalid.';
     if (typeof a.budget_per_run_usd !== 'number' || !Number.isFinite(a.budget_per_run_usd) || a.budget_per_run_usd <= 0 || a.budget_per_run_usd > config.allowance.perTaskUsd) return 'budget_per_run_usd exceeds the per-task allowance or is invalid.';
@@ -106,8 +100,14 @@ function validate(input, config, current = null) {
     return null;
 }
 
-const get = (s, owner, id) => ID.test(id) ? s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2', [id, owner]) : null;
-const list = (s, owner) => s.db.many('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of IS NULL ORDER BY id DESC', [owner]);
+/** A stranded soul is visible on the ordinary read, not only in the prompt-layers view: invalid rows carry soul_error. */
+const withSoulState = (row) => {
+    if (!row) return row;
+    const st = soulState(row);
+    return st.state === 'invalid' ? { ...row, soul_error: st.error } : row;
+};
+const get = async (s, owner, id) => withSoulState(ID.test(id) ? await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2', [id, owner]) : null);
+const list = async (s, owner) => (await s.db.many('SELECT * FROM actor_agents WHERE owner = $1 AND trial_of IS NULL ORDER BY id DESC', [owner])).map(withSoulState);
 const memory = (s, owner, id) => memoryStore.forAgent(s, owner, id);
 
 async function create(s, config, owner, input) {
@@ -124,28 +124,38 @@ async function create(s, config, owner, input) {
         const now = s.iso();
         const row = await s.db.maybe(`INSERT INTO actor_agents (id, owner, name, instructions, mode, budget_per_run_usd, daily_runs_max, schedule, schedule_at, schedule_dow, quiet_from, quiet_to, next_run_at, status, created_at, updated_at, send_to_vibe, soul)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17) RETURNING *`,
-        [s.newId('agt'), owner, body.name, body.instructions, body.mode, body.budget_per_run_usd, body.daily_runs_max, body.schedule, body.schedule_at, body.schedule_dow, body.quiet_from, body.quiet_to, nextRun(body, now), body.status, now, body.send_to_vibe, parseSoul(body.soul) ? JSON.stringify(parseSoul(body.soul)) : null]);
-        return { row };
+        [s.newId('agt'), owner, body.name, body.instructions, body.mode, body.budget_per_run_usd, body.daily_runs_max, body.schedule, body.schedule_at, body.schedule_dow, body.quiet_from, body.quiet_to, nextRun(body, now), body.status, now, body.send_to_vibe, body.soul != null ? JSON.stringify(soulForWrite(body.soul).soul) : null]);
+        return { row: withSoulState(row) };
     });
 }
 
+// A rename of your first agent renames your Actor too, with a canonical (trimmed) name and no stale read: see
+// contacts.lockActor/renameActor. Settings (agent-pages.js) and PATCH /api/v1/me/agents/:id both come here.
 async function update(s, config, owner, id, patch) {
-    const row = await get(s, owner, id);
-    if (!row) return null;
-    const invalid = validate(patch, config, row);
-    if (invalid) return { error: invalid };
-    const now = s.iso();
-    const values = { ...patch };
-    // A tick may have claimed the slot since get(). Never write the old slot back on a profile edit.
-    if (['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(patch, k))) {
-        values.next_run_at = nextRun({ ...row, ...patch }, now);
-    }
-    values.updated_at = now;
-    const cols = Object.keys(values);
-    const args = cols.map((k) => (k === 'soul' ? (parseSoul(values[k]) == null ? null : JSON.stringify(parseSoul(values[k]))) : values[k]));
-    args.push(id, owner);
-    const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${cols.length + 1} AND owner = $${cols.length + 2} RETURNING *`, args);
-    return { row: updated };
+    if (!ID.test(id)) return null;
+    const named = patch && typeof patch === 'object' && !Array.isArray(patch) && typeof patch.name === 'string';
+    const input = named ? { ...patch, name: patch.name.trim() } : patch;
+    return s.tx(async () => {
+        if (named) await contacts.lockActor(s, owner);
+        const row = await s.db.maybe('SELECT * FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [id, owner]);
+        if (!row) return null;
+        const invalid = validate(input, config, row);
+        if (invalid) return { error: invalid };
+        const now = s.iso();
+        // An absent soul (undefined) is no soul edit; a written one is the validated object, and only null clears.
+        const values = Object.fromEntries(Object.entries(input).filter(([k, v]) => !(k === 'soul' && v === undefined)));
+        // A tick may have claimed the slot since the edit began. Never write the old slot back on a profile edit.
+        if (['schedule', 'schedule_at', 'schedule_dow', 'quiet_from', 'quiet_to'].some((k) => Object.hasOwn(input, k))) {
+            values.next_run_at = nextRun({ ...row, ...input }, now);
+        }
+        values.updated_at = now;
+        const cols = Object.keys(values);
+        const args = cols.map((k) => (k === 'soul' ? (values.soul === null ? null : JSON.stringify(soulForWrite(values.soul).soul)) : values[k]));
+        args.push(id, owner);
+        const updated = await s.db.maybe(`UPDATE actor_agents SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${cols.length + 1} AND owner = $${cols.length + 2} RETURNING *`, args);
+        if (updated && updated.is_vibe && named) await contacts.renameActor(s, owner, updated.name);
+        return { row: withSoulState(updated) };
+    });
 }
 
 /**
