@@ -86,8 +86,9 @@ function parseTurnTools(value) {
 
 /**
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
- * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A long run's oldest
- * calls arrive folded into one entry per model (runtime/receipt-calls.js); its numbers add up the same way.
+ * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
+ * counts in none of them. A long run's oldest calls arrive folded into one entry per model (runtime/receipt-calls.js);
+ * its numbers add up the same way.
  *
  * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
  * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
@@ -97,14 +98,25 @@ function parseTurnTools(value) {
  * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
  * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
  * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
+ * A call that threw is on no model's line either: it took nothing, and before calls said why they ended it was not noted.
+ *
+ * `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model, rung and why it ended
+ * (runtime/models.js endOfCall), so every switch of model or rung says why the call before it stopped; `calls_more`
+ * counts the earlier ones, folded ones too. Notes from before a call said why it ended list nothing.
  */
 const MAX_RECEIPT_MODELS = 20;
+const RECEIPT_CALLS = 40;
 function receiptOf(calls) {
     const by = {};
     const used = new Map();
     let tokens = 0, usd = 0, ms = 0, model = null, last = null;
+    const ends = [];
+    let foldedCalls = 0;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
+        if (c.folded) foldedCalls += Math.max(0, Number(c.calls) || 0);
+        else if (typeof c.ended === 'string' && c.ended) ends.push({ ...(c.tier ? { tier: c.tier } : {}), model: c.model || null, rung: c.rung, ended: c.ended });
+        if (c.failed) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
@@ -132,6 +144,11 @@ function receiptOf(calls) {
     }
     if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
     if (used.size > kept.length) out.models_more = used.size - kept.length;
+    if (ends.length) {
+        out.calls = ends.slice(-RECEIPT_CALLS);
+        const more = Math.max(0, ends.length - RECEIPT_CALLS) + foldedCalls;
+        if (more) out.calls_more = more;
+    }
     return out;
 }
 
@@ -267,13 +284,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (id) assignmentIds.set(taskId, id);
         return id || null;
     }
-    async function emit(id, body) {
+    async function emit(id, body, { attempt } = {}) {
         const event = { at: iso(), ...body };
         if (event.kind === 'output' && !event.assignment_id) {
             const assignmentId = await assignmentIdFor(id);
             if (assignmentId) event.assignment_id = assignmentId;
         }
-        const saved = await store.appendEvent(s, id, event);
+        // With an attempt (plan 18, AW-06) the event is written only while the row still counts it: null when refused.
+        const saved = await store.appendEvent(s, id, event, { attempt });
+        if (!saved) return null;
         if (day) await day.event(id, event);
         stream.publish(id, saved);
         // See it work (W1): every computer step keeps the picture it saw, for the finished run's replay. The desk's
@@ -413,37 +432,66 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      */
     // The receipt calls of each task in flight (execute's receiptCalls): the turn's end writes its receipt with its state.
     const turnReceipts = new Map();
-    async function setState(id, state, { agentForEvent, ...patch } = {}) {
+    // A run's states name the attempt it is (plan 18, AW-06): the task row's `resumes` when the run started. Once a
+    // newer attempt of the task has started (a restart elsewhere, a wait that ended, a person's answer), the older run
+    // that is still finishing writes no state, and above all no end: no event, no notification, no trigger or Day
+    // state, no row, no webhook, no fabric report. The newer attempt is the one that moves and ends the task (an old
+    // "verifying" over its "queued" would also keep it from starting). The event and the row are fenced in the
+    // statement that writes them; the trigger's card, a mail reply, the person's notice and Day's state are checked again
+    // right before they go out.
+    async function setState(id, state, { agentForEvent, attempt = null, ...patch } = {}) {
         const ended = ['succeeded', 'failed', 'cancelled'].includes(state);
+        const fence = attempt !== null && attempt !== undefined ? attempt : null;
+        const refused = async () => {
+            log.warn && log.warn(`[Actor] task state not written: a newer attempt of this task has started (stale attempt ${fence}, ${state}):`, id);
+            return await store.getTask(s, id).catch(() => null);
+        };
+        const stale = async () => fence !== null && !(await store.isAttempt(s, id, fence));
         const calls = ended ? turnReceipts.get(id) : null;
         // `written` counts calls, not entries: past the cap a new call folds an old one and the length stays the same.
         if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = callCount(calls); }
         // The row as it will be once this state is written: the trigger's card and the notification read it.
         const before = await store.getTask(s, id);
+        if (fence !== null && (!before || await stale())) return refused();
         const row = before ? { ...before, ...patch, state } : null;
         if (row) {
-            await emit(id, { kind: ended ? 'end' : 'state', state, ...(agentForEvent ? { agent: agentForEvent } : {}) });
+            const said = await emit(id, { kind: ended ? 'end' : 'state', state, ...(agentForEvent ? { agent: agentForEvent } : {}) }, { attempt: fence });
+            if (!said) return refused();
             // The assignment tree follows the task it runs (plan §12 A-2), and its root's spend is written with it.
             await assignments.syncTaskState(s, row).catch((err) => log.warn && log.warn('[Actor] assignment state:', id, (err && err.message) || err));
             // A trigger's card follows its run: a failure streak grows, five in a row pause it, a success clears it.
-            if (triggers) await triggers.taskState(row).catch((err) => log.warn && log.warn('[Actor] trigger state:', id, (err && err.message) || err));
+            if (triggers) {
+                if (await stale()) return refused();
+                await triggers.taskState(row).catch((err) => log.warn && log.warn('[Actor] trigger state:', id, (err && err.message) || err));
+            }
             // A run that answered a letter settles that letter: sent, waiting for the person, or failed. Only a run
             // the mail consumer started has a row, so this is a no-op for every other task.
-            if (mailReplies) await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
+            if (mailReplies) {
+                if (await stale()) return refused();
+                await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
+            }
             // "Tell me when it's done" (stage V2-6): done or failed, once per task. Cancelled is the person's own action.
             // A routine's run is the exception (plan HO4): its answer already goes into the conversation that made the
             // trigger, so the person is told through notifications only when the routine asked for it. Work still on
             // their machine (an unfinished Codes hand-off) is not done, so no "done" notice goes out for it.
             if (ended && (state === 'failed' || (state === 'succeeded' && !handoffs.isUnfinished(patch.result)))) {
                 const routine = triggers && typeof triggers.tellsPerson === 'function' ? await triggers.tellsPerson(row).catch(() => null) : null;
-                if (routine !== false) await tellPerson(row, state);
+                if (routine !== false) {
+                    if (await stale()) return refused();
+                    await tellPerson(row, state);
+                }
             }
         }
-        if (day && row) await day.taskState(row);
+        if (day && row) {
+            if (await stale()) return refused();
+            await day.taskState(row);
+        }
         // The report's pending mark rides on the same UPDATE as the state: no separate write that could fail after
-        // the effects above went out and leave them describing a state that was never saved.
+        // the effects above went out and leave them describing a state that was never saved. That UPDATE is fenced on
+        // the run's attempt (plan 18, AW-06), so a stale run's end marks no report either.
         const reportDue = ended && reportClient && row && hasReportOwner(row) ? { report_due_at: iso(), report_attempts: 0 } : {};
-        const saved = await store.updateTask(s, id, { state, ...patch, ...reportDue });
+        const saved = await store.updateTask(s, id, { state, ...patch, ...reportDue }, { attempt: fence });
+        if (fence !== null && !saved) return refused();
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
         if (ended && saved) kickReports();
         if (ended) runTokens.drop(id);
@@ -566,6 +614,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
+    // Every state a run writes goes through its own setState below, which names the run's attempt (plan 18, AW-06).
+    const setTaskState = setState;
+
     /** A task (or fork) that has run (a running row at boot, or one the boot already resumed), not one only ever queued. */
     function forkStarted(row) {
         return row.state !== 'queued' || Number(row.resumes) > 0;
@@ -587,6 +638,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function execute(id, signal) {
         const row = await store.getTask(s, id);
         if (!row || row.state !== 'queued') return;
+        // The attempt this run is (plan 18, AW-06): the row's `resumes` now; a row from before resumes were counted is
+        // attempt 0. Its states, its end and the receipt written after it land only while the row still counts it.
+        const runAttempt = Number(row.resumes || 0);
+        const setState = (taskId, state, opts = {}) => setTaskState(taskId, state, { ...opts, attempt: taskId === id ? runAttempt : null });
         // The turn's receipt (agents.step@1 1.3.0): every model call notes what paid for it (models.js noteReceipt);
         // written on the task (tasks.receipt) with the state that ends the turn, for the answer to carry.
         const receiptCalls = [];
@@ -828,7 +883,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it either: ${String((e2 && e2.message) || e2).slice(0, 400)}`, is_error: true });
                 return null;
             }
-            noteCall(receiptCalls, { rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt) });
+            noteCall(receiptCalls, { rung: 'machine', provider: 'machine', model: String(got.model || '').slice(0, 200), tokens: Math.max(0, Math.round(Number(got.tokens) || 0)), usd: 0, ms: Math.max(0, now() - turnAt), ended: 'answered' });
             const result = withHandoff({ answer: got.text, sources: got.sources || [], agent: 'codes', model: got.model || null, class: cls,
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
@@ -1137,6 +1192,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const control = { pending: [] };
                 control.assume = async (text) => queueEdit(control.pending, text);
                 control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
+                // Words steered at the run before the loop's own handler exists wait here too, and the loop hears them
+                // at its first turn (runtime/loop.js). Taking back a device answer relies on this (plan item 166): the
+                // queued wake is screened below, so a taking-back after that screen must still reach this run.
+                control.steers = [];
+                control.steer = async (text) => {
+                    if (control.steers.length >= 20) return { ok: false, reason: 'this task is not running yet' };
+                    control.steers.push(String(text == null ? '' : text));
+                    return { ok: true, queued: true };
+                };
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -1155,8 +1219,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     return { pending: true, id: out.ask.id, url: out.url, unattended: runSettings.unattended || null };
                 } : null;
                 // The wait that ended (plan A2), if this run was woken by one: the notice, and the event as data.
-                const wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
+                let wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
                 if (wakePayload) wakes.delete(id);
+                // A photo or location the person took back after its answer was queued is not delivered, and a
+                // taking-back this run has not heard yet is said first (plan item 166). Only a resumed run carries
+                // the wake (and what it read before) into the model.
+                if (resume) wakePayload = await approvals.screenWake(s, id, wakePayload);
                 let out = null;
                 // The AI meter (ai-metrics.md): every model call of this task carries its id and wall clock, wherever
                 // the call is made — the run, its plan, its check, its revision. A product without a model layer or
@@ -1222,6 +1290,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (out && out.parked) {
                         const wait = waits ? await waits.get(out.parked.wait_id) : null;
                         const left = Math.max(0, ends - Date.now());
+                        // The parked run hears nothing more: words steered at it now would land in a closed run and be
+                        // lost while the caller is told they arrived. Without a control, steer says "not running" and
+                        // what must reach the run waits for its resume (approvals.screenWake).
+                        controls.delete(id);
                         if (dayRun) await day.segmentEnd(id);
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});
@@ -1343,6 +1415,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         await meter(verdict.cost_usd);
                         await showCheck(verdict);
                     }
+                    // The answer the last check turned down (no pass left, no budget, nothing changed) says so on the
+                    // receipt too (plan 249), not only the ones a step-up or a revision came after.
+                    if (!verdict.ok && !verdict.unavailable && typeof loop.turnedDown === 'function') loop.turnedDown(out);
                     // Contested claims (stage V2-7b), "best" mode only: where the evidence disagrees, one judgement per
                     // claim (two at most) lays out the sides and picks the better-supported one; the page shows both.
                     let contested = [];
@@ -1598,7 +1673,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             clearTimeout(timer);
             turnReceipts.delete(id);
             // A call after the state was written (a late check), or a turn that ended without one: written here.
-            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
+            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }, { attempt: runAttempt }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
 
@@ -1848,10 +1923,22 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * allow-list and its permissions are exactly what they were: a wait never widens anything.
      */
     async function resumeWithEvent(taskId, payload) {
+        // The wait may end while the run that wrote it is still parking here (an event, "Wake now" or a deadline that
+        // comes before the step it parks on is saved). Counting the newer attempt now would fence that run's last
+        // checkpoint (plan 18, AW-06) and the woken run would start before the wait, or find no step at all. So the
+        // attempt is counted once that run has ended; the caller is not held (the run may be what woke it).
+        const finishing = finished.get(taskId);
+        if (finishing) {
+            finishing.then(() => resumeWithEvent(taskId, payload))
+                .catch((err) => log.warn && log.warn('[Actor] wait resume:', taskId, (err && err.message) || err));
+            return store.getTask(s, taskId);
+        }
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
-        const resumes = Number(row.resumes) || 0;
-        await store.updateTask(s, taskId, { state: 'queued', resumes: resumes + 1, finished_at: null });
+        // Not while the attempt it counts is writing its end (plan 18, AW-06): that end goes out whole, as if this
+        // wake came just after it. Else the end event and the notice went out, the row stayed open for a second run,
+        // and the task ended twice.
+        if (!(await store.requeue(s, taskId))) return null;
         wakes.set(taskId, payload || {});
         await emit(taskId, { kind: 'state', state: 'queued' });
         submit(taskId);
@@ -1883,4 +1970,4 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, setSharing, setState, flushReports, startReportJobs, MAX_ATTEMPTS };
 }
 
-module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };
+module.exports = { createEngine, MAX_ATTEMPTS, receiptOf, RECEIPT_CALLS };

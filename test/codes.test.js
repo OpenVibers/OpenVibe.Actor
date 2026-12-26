@@ -90,8 +90,12 @@ const run = (codes, extra = {}) => {
         const { out, events } = await run(createCodes({ config:{...config,codesSessionBridge:true}, fetchImpl:codes.fetchImpl, tokens, sleep:async()=>{}, pollMs:0 }));
         assert.ok(codes.calls.some(c=>c.path===`/run/tasks/${TASK}/session.json` && c.subject===ME && c.auth==='Bearer svc-token'));
         assert.ok(codes.calls.some(c=>c.path===`/run/tasks/${TASK}/session.json` && c.query==='after=3'), 'the client follows session pagination');
-        assert.ok(events.some(e=>e.tool==='codes.session.tool' && e.step==='tool_result'));
-        assert.ok(events.some(e=>e.tool==='codes.session.tool_result' && e.text.includes('README contents')));
+        assert.ok(events.some(e=>e.tool==='codes.session.tool' && e.step==='tool_call' && e.call_id==='tool-1' && e.args.file_path==='README'));
+        assert.ok(events.some(e=>e.tool==='codes.session.tool_result' && e.step==='tool_result' && e.call_id==='tool-1' && e.text.includes('README contents')));
+        const start = events.filter(e=>e.tool==='codes.task.start');
+        assert.deepStrictEqual(start.map(e=>e.step), ['tool_call','tool_result']);
+        assert.ok(start[0].call_id && start[0].call_id===start[1].call_id, 'the start call and its result share a call id');
+        assert.ok(events.some(e=>e.step==='plan' && e.text==='Reading README'));
         assert.match(out.text,/Codes session result: Finished the README edit\./);
     });
 

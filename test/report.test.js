@@ -495,6 +495,33 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         }
     });
 
+    // Merged with main's attempt fence (plan 18, AW-06, #1008): the report mark rides on the fenced UPDATE, so an older
+    // run still finishing after a newer attempt started marks no report and sends nothing; the newer attempt's end does.
+    await check('a stale attempt ends nothing and marks no report; the attempt the row counts marks it', async () => {
+        const { boot } = require('./helpers/boot');
+        const store = require('../server/tasks/store');
+        const sent = [];
+        const t = await boot({ reportClient: { send: async (body) => { sent.push(body); return { id: 'rep_' + sent.length }; }, withdraw: async () => true } });
+        const { s, engine } = t.ctx;
+        try {
+            engine.setSharing({ audienceOf: async () => 'public' });
+            const owner = 'user:' + t.network.addUser('fenced').subject;
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: owner, task: 'fenced', mode: 'balanced', budget_task: 0.05, budget_day: 0.5, created_at: s.iso() });
+            await store.updateTask(s, id, { state: 'running', resumes: 1 });
+            await engine.setState(id, 'succeeded', { attempt: 0, result: { answer: 'late, from the old run' }, finished_at: s.iso() });
+            await engine.flushReports();
+            const kept = await store.getTask(s, id);
+            assert.equal(kept.state, 'running', 'the old attempt did not end the task');
+            assert.equal(kept.report_due_at, null, 'and marked no report');
+            assert.equal(sent.length, 0, 'and nothing went to Report');
+            await engine.setState(id, 'succeeded', { attempt: 1, result: { answer: 'from the newer run' }, finished_at: s.iso() });
+            const ended = await store.getTask(s, id);
+            assert.equal(ended.state, 'succeeded');
+            assert.ok(ended.report_due_at, 'the attempt the row counts marks its report due with its end');
+        } finally { await t.close(); }
+    });
+
     // Merged with main's AW-06 boot recovery (#886): a task failed at boot keeps the words that say why it was not
     // continued, and its report is still marked due in that same statement and carries those words, with and without
     // a checkpoint key.

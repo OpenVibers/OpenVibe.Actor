@@ -106,7 +106,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0104).
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0107).
             'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
@@ -135,6 +135,8 @@ const TABLES = [
     { table: 'actor_agent_proposals', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-suggestions.json' },
     // What they taught their agents, lesson by lesson (Teach, plan §AD.33); the steps themselves are task events.
     { table: 'actor_teach_sessions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-lessons.json', erase: 'delete' },
+    // The routines their agents replay on their machines, version by version, and where a run of each stopped (plan 310).
+    { table: 'actor_routine_versions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-routines.json', erase: 'delete' },
     // Which of their agents' runs went to their Vibe chats (agents/vibe-deliver.js).
     { table: 'actor_vibe_deliveries', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-runs-sent-to-vibe.json' },
     { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },

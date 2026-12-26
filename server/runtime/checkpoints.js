@@ -16,8 +16,15 @@
  *
  *   createCheckpoints({ store, config, log, now }) → {
  *     enabled, seal(plain, aad), open(sealed, aad), aad(taskId, step),
- *     save({ taskId, step, state }), at(taskId, step), last(taskId), list(taskId), prune(taskId), count(taskId)
+ *     save({ taskId, step, state, attempt? }), at(taskId, step), last(taskId), list(taskId), prune(taskId), count(taskId)
  *   }
+ *
+ * A save that names its attempt (the task row's `resumes` when the run started; plan 18, AW-06) lands only while the
+ * row still counts that attempt. Once a newer attempt has started (a restart, a wait that ended, a person's answer),
+ * an older run that is still finishing writes nothing: it cannot replace the step the newer attempt resumed from, or
+ * hide an action it started. The row is read FOR SHARE in the same statement, so a resume that counts a new attempt
+ * either waits for the write (and the new attempt reads it) or makes it fail. A save without an attempt (a caller that
+ * does not know it) is not fenced, as before.
  *
  * The last `config.checkpoints.keep` rows per task are kept (50 by default); a row goes with its task (ON DELETE
  * CASCADE) and is exported and erased with the person.
@@ -119,19 +126,39 @@ function createCheckpoints({ store, config = {}, log = console, now = () => Date
 
     const rowOf = (row) => (row ? { task_id: row.task_id, step: Number(row.step), created_at: row.created_at, state: JSON.parse(open(row.state_enc, aad(row.task_id, Number(row.step)))) } : null);
 
-    /** Write (or replace) the checkpoint for one step, then keep only the newest `keep`. A failure never fails the task. */
-    async function save({ taskId, step, state } = {}) {
+    /**
+     * Write (or replace) the checkpoint for one step, then keep only the newest `keep`. A failure never fails the task.
+     * With an `attempt`, nothing is written once the task row counts a newer one (see the header): null is returned.
+     */
+    async function save({ taskId, step, state, attempt = null } = {}) {
         if (!enabled || !store || !taskId) return null;
         const n = Number(step);
         if (!Number.isInteger(n) || n < 0) return null;
+        const fenced = attempt !== null && attempt !== undefined;
+        const a = fenced ? Number(attempt) : null;
+        if (fenced && !(Number.isInteger(a) && a >= 0)) return null; // an attempt that is not one proves nothing
         const plain = stripSecrets(state == null ? {} : state);
         const sealed = seal(JSON.stringify(plain), aad(taskId, n));
         try {
-            await store.db.query(
-                `INSERT INTO actor_checkpoints (task_id, step, created_at, state_enc) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (task_id, step) DO UPDATE SET created_at = EXCLUDED.created_at, state_enc = EXCLUDED.state_enc`,
-                [taskId, n, new Date(now()).toISOString(), sealed],
-            );
+            const params = [taskId, n, new Date(now()).toISOString(), sealed];
+            const written = fenced
+                ? await store.db.maybe(
+                    `INSERT INTO actor_checkpoints (task_id, step, created_at, state_enc)
+                     SELECT $1, $2, $3, $4
+                      WHERE EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND COALESCE(resumes, 0) = $5 FOR SHARE)
+                     ON CONFLICT (task_id, step) DO UPDATE SET created_at = EXCLUDED.created_at, state_enc = EXCLUDED.state_enc
+                     RETURNING step`,
+                    [...params, a],
+                )
+                : await store.db.query(
+                    `INSERT INTO actor_checkpoints (task_id, step, created_at, state_enc) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (task_id, step) DO UPDATE SET created_at = EXCLUDED.created_at, state_enc = EXCLUDED.state_enc`,
+                    params,
+                );
+            if (fenced && !written) {
+                if (log && log.warn) log.warn('[Actor] checkpoint not stored: a newer attempt of this task has started (stale attempt ' + a + ', step ' + n + ')');
+                return null;
+            }
             await prune(taskId);
             return n;
         } catch (err) {
