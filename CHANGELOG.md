@@ -115,6 +115,16 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — run an installed Expert by its version (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
+  names, for a caller that runs an Expert when asked to (Link's `agent run`, next). The run starts only while the
+  agent's install is still that version of that blueprint and the agent is the row its prompt was made from, both read
+  under lock in the run's own transaction: a version moved on answers 409 `actor.install.version_moved`, a change as it
+  started 409 `actor.agent.changed`, another blueprint or an agent made by hand 404 `actor.install.not_found`, a bad pin
+  422 `actor.install.pin`, and none of them runs anything. The answer names the version it ran. Without `blueprint` a
+  run is as before. Test: `test/agent-run-pinned.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
