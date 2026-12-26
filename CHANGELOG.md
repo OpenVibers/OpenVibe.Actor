@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — an input says what it did, in desk.v1 (plan 47)
+
+- **Desk receipts on `computer_input`:** every mouse or keyboard step an agent sends now answers a
+  `link.desk-receipt@1` receipt, the desk.v1 contract in `openvibe-contracts` (checked against it before it is
+  returned). Link's ack only says the input went out, so the receipt is `unverifiable` (sent, not checked) and never
+  `confirmed`. A refusal that never reached the machine is `refused` with a desk.v1 code and a hint: `user_control`
+  (the person has the screen or took the desk over), `session_ended`, `no_route`, `session_owned_by_other` or
+  `control_denied`. Bot's or Run's own `delivery` decides; a code desk.v1 does not name gets no receipt.
+- **A lost answer is never a refusal:** no answer in time, an answer still in flight, a failed upstream or a timeout
+  has no receipt and says `uncertain: true` ("it may still have happened, so look before you send it again"). The
+  machine's own no is passed on as before, since part of an input may already have run. A stopped task still ends;
+  the runtime tool's own time limit (40 s, while Bot still holds the input for an approval) is a lost answer, not a stop.
+- The same answer reaches the agents' tool, the runtime's tool and a desk on a desk host. The "did not answer in time"
+  error of every computer command now says it may still run. Test: `test/desk-receipt.test.js`.
+
 ## Unreleased — take back a shared photo or location (plan 166)
 
 - **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
