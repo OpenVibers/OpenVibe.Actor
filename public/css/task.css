@@ -245,6 +245,9 @@ span.ev:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 15%, trans
 .cmp-foot { margin-top: 1rem; }
 .cmp-answer { max-height: 28rem; overflow-y: auto; overscroll-behavior: contain; }
 .cmp-answer .prose { font-size: .95rem; }
+.cmp-unfinished { display: grid; gap: .5rem; margin: 0 0 .8rem; }
+.cmp-unfinished p { margin: 0; overflow-wrap: anywhere; }
+.cmp-unfinished .sc-btn { justify-self: start; min-height: 44px; }
 
 @media (max-width: 640px) {
   .saved, .related-runs, .fork-card { padding: 12px 13px; }

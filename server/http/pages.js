@@ -420,7 +420,9 @@ function relatedRunsBlock(row, { forks = [], others = [] } = {}) {
  * screen shows all three. Every panel is server-rendered and works without JavaScript.
  */
 function comparePage(rowA, rowB, cmp, { spansA = [], spansB = [] } = {}) {
-    const answer = (run) => html`<div class="cmp-answer prose" data-ov-scroll="overlay">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
+    // A run handed to the person's machine that Actor did not see end: "Not finished" and where to follow it, never "Done".
+    const unfinished = (run) => (run.unfinished ? html`<div class="cmp-unfinished" role="status"><p><b>Not finished.</b> ${handoffs.words(run.handoff)} Actor has stopped following it here.</p><a class="sc-btn" href="${run.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div>` : '');
+    const answer = (run) => html`${unfinished(run)}<div class="cmp-answer prose" data-ov-scroll="overlay">${run.answer ? raw(markdown(run.answer, { headingOffset: 3 })) : html`<p class="muted">No answer: this run ended ${run.state}.</p>`}</div>
 ${run.claims.length && run.check.reliable ? html`<p class="muted small">${run.claims.length} claim${run.claims.length === 1 ? '' : 's'} checked${run.check.by ? ` by ${modelName(run.check.by)}` : ''} · ${run.check.grounded} grounded</p>` : ''}`;
     const claimLine = (c) => html`<li><span class="cmp-claim">${c.claim}</span> <span class="ev-conf is-${c.confidence || 'unverified'}">${CONF_TEXT[c.confidence] || c.confidence || 'unverified'}</span>${Array.isArray(c.evidence) && c.evidence.length ? html` <span class="muted small">${c.evidence.join(', ')}</span>` : ''}</li>`;
     const diff = cmp.claims;
@@ -459,7 +461,7 @@ ${[['a', cmp.a, rowA], ['b', cmp.b, rowB]].map(([side, run, row]) => html`<secti
 <tr><th>Cost</th><td>${usd(run.cost_usd)} of ${usd(Number(row.budget_task) || 0)}</td></tr>
 <tr><th>Time</th><td>${msText(run.time_ms)}</td></tr>
 <tr><th>Steps</th><td>${run.turns} model turn${run.turns === 1 ? '' : 's'} · ${run.tool_calls} tool call${run.tool_calls === 1 ? '' : 's'}</td></tr>
-<tr><th>State</th><td>${run.state}</td></tr>
+<tr><th>State</th><td>${run.unfinished ? 'Not finished' : (TASK_STATE_WORD[run.state] || run.state)}</td></tr>
 <tr><th>Bench</th><td>${bench(run)}</td></tr>
 </tbody></table></section>`)}
 </div>
@@ -1690,6 +1692,7 @@ ${a.refused ? html`<details class="refused"><summary>See the answer that didn't 
         if (e.step === 'answer') return html`<li class="tl-item tl-answer"><span class="tl-k">You said</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'resume') return html`<li class="tl-item tl-resume"><span class="tl-k">Resumed</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'fork') return html`<li class="tl-item tl-fork"><span class="tl-k">Forked</span><span class="tl-v">${e.text}</span></li>`;
+        if (e.step === 'answer_room') return html`<li class="tl-item tl-say${e.answered ? '' : ' tl-err'}"><span class="tl-k">${e.answered ? 'More room' : 'No answer'}</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'escalation') return html`<li class="tl-item tl-esc"><span class="tl-k">Escalated</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'challenge') return html`<li class="tl-item tl-challenge"><span class="tl-k">Challenged</span><span class="tl-v">${e.text}</span></li>`;
         if (e.step === 'tool_call') return html`<li class="tl-item tl-tool"><span class="tl-k">Used</span><span class="tl-v"><code>${e.tool}</code> ${e.input || ''}</span></li>`;
