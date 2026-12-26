@@ -87,20 +87,49 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A long run's oldest
  * calls arrive folded into one entry per model (runtime/receipt-calls.js); its numbers add up the same way.
+ *
+ * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
+ * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
+ * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * A folded entry counts its `calls`; folding keeps first-used order, because the oldest calls fold first. Calls folded
+ * into a total that names no model (past receipt-calls' MAX_FOLDED) count in the totals but for no model.
+ * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
+ * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
+ * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
  */
+const MAX_RECEIPT_MODELS = 20;
 function receiptOf(calls) {
     const by = {};
-    let tokens = 0, usd = 0, ms = 0, model = null;
+    const used = new Map();
+    let tokens = 0, usd = 0, ms = 0, model = null, last = null;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        if (c.model) model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        if (!c.model) continue;
+        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        last = `${c.provider || ''}\n${c.model}`;
+        let m = used.get(last);
+        if (!m) {
+            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(last, m);
+        }
+        if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
+        m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
-    return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    let kept = [...used.keys()];
+    if (kept.length > MAX_RECEIPT_MODELS) {
+        kept = kept.slice(0, MAX_RECEIPT_MODELS);
+        // First used first still holds: a model that is not among the first ones was first called after all of them.
+        if (!kept.includes(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
+    }
+    if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
+    if (used.size > kept.length) out.models_more = used.size - kept.length;
+    return out;
 }
 
 function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
@@ -984,6 +1013,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const control = { pending: [] };
                 control.assume = async (text) => queueEdit(control.pending, text);
                 control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
+                // Words steered at the run before the loop's own handler exists wait here too, and the loop hears them
+                // at its first turn (runtime/loop.js). Taking back a device answer relies on this (plan item 166): the
+                // queued wake is screened below, so a taking-back after that screen must still reach this run.
+                control.steers = [];
+                control.steer = async (text) => {
+                    if (control.steers.length >= 20) return { ok: false, reason: 'this task is not running yet' };
+                    control.steers.push(String(text == null ? '' : text));
+                    return { ok: true, queued: true };
+                };
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -1002,8 +1040,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     return { pending: true, id: out.ask.id, url: out.url, unattended: runSettings.unattended || null };
                 } : null;
                 // The wait that ended (plan A2), if this run was woken by one: the notice, and the event as data.
-                const wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
+                let wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
                 if (wakePayload) wakes.delete(id);
+                // A photo or location the person took back after its answer was queued is not delivered, and a
+                // taking-back this run has not heard yet is said first (plan item 166). Only a resumed run carries
+                // the wake (and what it read before) into the model.
+                if (resume) wakePayload = await approvals.screenWake(s, id, wakePayload);
                 let out = null;
                 // The AI meter (ai-metrics.md): every model call of this task carries its id and wall clock, wherever
                 // the call is made — the run, its plan, its check, its revision. A product without a model layer or
@@ -1069,6 +1111,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (out && out.parked) {
                         const wait = waits ? await waits.get(out.parked.wait_id) : null;
                         const left = Math.max(0, ends - Date.now());
+                        // The parked run hears nothing more: words steered at it now would land in a closed run and be
+                        // lost while the caller is told they arrived. Without a control, steer says "not running" and
+                        // what must reach the run waits for its resume (approvals.screenWake).
+                        controls.delete(id);
                         if (dayRun) await day.segmentEnd(id);
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});

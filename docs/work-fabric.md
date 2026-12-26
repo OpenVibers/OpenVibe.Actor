@@ -64,6 +64,17 @@ observe with `The gate could not decide: <reason>.`; a task report that reaches 
 Ticket's matched lanes back with `The job used its whole budget of $X.` Neither cancels work already running; the owner
 re-promotes after reading the records.
 
+No new run starts on a Ticket unless its mandate still stands. This is checked when a follow-up or an `attach` would
+reopen an ended Ticket. It is checked again from fresh state right before each `launch` or `input` run starts. The
+mandate stands when it is not stopped, its USD budget is not used up and, for inferred work, every lane it matched is
+enabled and in auto. A lane in auto elsewhere does not count. A refused reopen leaves the Ticket ended, and the message
+goes through the gate as new work. A refused run is a `failed` report in words, and nothing is sent to the Source. Each
+run gets only the budget the mandate has left. A spent budget keeps holding the Ticket after the lane is promoted again.
+The check is made once more inside the run's own task insert, so a stop, a demotion or spend that lands while the run is
+being prepared refuses it, or lowers its cap, before the task commits. A run of the Ticket still going holds its whole
+cap: two runs at once never get the same budget left, and a run that would have nothing left waits for the others and
+retries with what they left.
+
 ### Endpoints for the panel
 
 All are owner-only (`actor.agent.manage`); a foreign agent is 404. `GET /api/v1/fabric/:agent/lanes`:
