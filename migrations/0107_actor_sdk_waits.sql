@@ -5,6 +5,7 @@
 -- actor_waits in step in the same transaction. Off by default; with it off this table is never written.
 --
 -- owner is the person (user:usr_…), ref the task. Nothing here is a credential; no event payload is ever kept.
+-- The http/next_check_ms/checks/last_check columns are the SDK's http waits (since openvibe-sdk 0.256.0); Actor makes none.
 -- Expand only: one new table. An older release ignores it.
 CREATE TABLE IF NOT EXISTS actor_sdk_waits (
     id          text PRIMARY KEY,
@@ -30,3 +31,8 @@ CREATE INDEX IF NOT EXISTS actor_sdk_waits_topic ON actor_sdk_waits (split_part(
 CREATE INDEX IF NOT EXISTS actor_sdk_waits_due ON actor_sdk_waits (deadline_ms) WHERE status = 'waiting';
 CREATE INDEX IF NOT EXISTS actor_sdk_waits_owner ON actor_sdk_waits (owner, created_at) WHERE status = 'waiting';
 CREATE INDEX IF NOT EXISTS actor_sdk_waits_unacked ON actor_sdk_waits (lease_until) WHERE status <> 'waiting' AND acked_at IS NULL;
+ALTER TABLE actor_sdk_waits ADD COLUMN IF NOT EXISTS http jsonb;
+ALTER TABLE actor_sdk_waits ADD COLUMN IF NOT EXISTS next_check_ms bigint;
+ALTER TABLE actor_sdk_waits ADD COLUMN IF NOT EXISTS checks integer NOT NULL DEFAULT 0;
+ALTER TABLE actor_sdk_waits ADD COLUMN IF NOT EXISTS last_check jsonb;
+CREATE INDEX IF NOT EXISTS actor_sdk_waits_check ON actor_sdk_waits (next_check_ms) WHERE status = 'waiting' AND kind = 'http';
