@@ -300,6 +300,38 @@ function planText(plan, brain = null, opts = {}) {
     return text;
 }
 
+/**
+ * Each evidence item belongs to the plan step that was in hand when it was gathered (plan 247): the ids not yet on a
+ * step go on the step in hand (else the first one still to do, else the last). A step keeps its ids across a replan,
+ * and the result and the checkpoint carry them with the plan, so the task page shows them under that step. The items
+ * before `from` were gathered when no step kept ids (a checkpoint of an earlier release): which step found them is
+ * not known, so they go on none rather than on the step in hand.
+ */
+function linkStepEvidence(plan, ledger, from = 0) {
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    if (!steps.length || !ledger || !Array.isArray(ledger.items)) return;
+    const linked = new Set(steps.flatMap((s) => (Array.isArray(s.evidence) ? s.evidence : [])));
+    const fresh = ledger.items.slice(Math.max(0, Number(from) || 0)).map((e) => e.id).filter((id) => !linked.has(id));
+    if (!fresh.length) return;
+    const at = steps.findIndex((s) => s.state === 'active');
+    const todo = steps.findIndex((s) => s.state !== 'done');
+    const step = steps[at >= 0 ? at : todo >= 0 ? todo : steps.length - 1];
+    step.evidence = [...(Array.isArray(step.evidence) ? step.evidence : []), ...fresh];
+}
+
+/**
+ * After a tool turn of the top run (the loop's own, or the one a resume finishes): what it found goes on the step in
+ * hand, before the plan moves on. A turn asked under a plan revision the person has since replaced (`editsSeen`, the
+ * same rule that keeps it from moving a step) found it for the replaced steps, so none of the new steps claims it.
+ */
+function bindStepEvidence(state, editsSeen) {
+    if ((state.planEdits || 0) !== (editsSeen || 0)) {
+        state.stepEvidenceFrom = state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0;
+        return;
+    }
+    linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
+}
+
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -584,6 +616,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
         state.plan.steps = steps;
         state.plan.quick = false;
+        // What the run found so far stays on the done steps it kept (plan 247); what a replaced step found is none of
+        // the new steps' evidence, so no new step claims it.
+        state.stepEvidenceFrom = Math.max(Number(state.stepEvidenceFrom) || 0, state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0);
         // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
         state.planEdits = (state.planEdits || 0) + 1;
         // Heard at the start of the next turn (like steering words), never between a tool call and its result.
@@ -954,6 +989,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function resultOf(state) {
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
         const text = withoutMeta(state.lastText);
         const cits = state.ledger.citations(text);
         return {
@@ -1153,6 +1189,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
+            // What this turn found belongs to the step in hand, before the plan moves on (plan 247). A turn asked under
+            // steps the person has since replaced found it for those steps: none of the new steps claims it.
+            if (state.depth === 0) bindStepEvidence(state, editsSeen);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
                 // A turn asked under steps the person has since replaced moves nothing (main's plan-edit rule).
                 const upd = await turnProgress(state, ctx, actOut, editsSeen);
@@ -1339,7 +1378,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const base = state.savedCheckpoint;
             if (!base || !base.state || (Number(base.state.planEdits) || 0) >= rev) return null;
             const plan = { ...(base.state.plan || { assumptions: [] }), steps, quick: false };
-            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev } };
+            // As on the live run: a resume from here gives none of the person's new steps what this checkpoint's
+            // ledger already holds (a replaced step found it).
+            const from = Math.max(Number(base.state.stepEvidence && base.state.stepEvidence.from) || 0, Array.isArray(base.state.ledger) ? base.state.ledger.length : 0);
+            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev, stepEvidence: { from } } };
         });
     }
 
@@ -1635,6 +1677,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        // What the resume recorded belongs to the step that was in hand when the action started, before the turn moves
+        // it on, and the checkpoint keeps it there; a turn asked under steps since replaced gives none of the new ones it.
+        if (state.depth === 0) bindStepEvidence(state, state.planHeard || 0);
         // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
         // of the loop that makes no progress is past three stalls too, and stops there.
         // The turn was asked under the plan revision the checkpoint says the model heard; a step edit written onto the
@@ -2109,6 +2154,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push(r.message);
             if (r.toolCalls && r.toolCalls.length) {
                 await act(state, ctx, r.toolCalls);
+                // What the revision fetched belongs to the step in hand as well (the last one: the plan is done).
+                linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
                 state.messages.push({ role: 'user', content: 'Give the final answer now from the evidence you have, citing [E#] for every live fact, and remove anything still unsupported.' });
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {
