@@ -264,6 +264,29 @@ const details = async (tool, o = {}) => {
         assert.ok(toolAnswer(m.chats, 'rd').error, 'tool_details is not callable on this turn');
     });
 
+    // A desk run picked up on another placement (plan 129) loses that placement's tools first; tool_details follows
+    // what is left, so it never goes alone and a kept computer tool keeps the tool that loads it.
+    await ok('a desk run picked up on another placement keeps tool_details only beside a computer tool it still has', async () => {
+        const pickUp = async (placement) => {
+            const m = loopWith(() => ({ text: 'Done.' }));
+            const saved = checkpointState.snapshot({
+                task: 'Look at my computer and answer', tier: 'smart', tools: [],
+                allow: new Set(['computer_browser', 'computer_desk', 'computer_run', 'tool_details', 'calculate']),
+                messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+            });
+            await m.loop.run(m.args({ resume: { state: saved }, fork: { step: 1, change: { kind: 'placement', placement, from: 'fork' } } }));
+            return offeredIn(m.chats)[0];
+        };
+        const api = await pickUp('api');
+        assert.ok(fnOf(api, 'calculate'), 'the other tools stay');
+        assert.ok(!api.tools.some((t) => /^computer_/.test(t.function.name)), '"no computer" drops every computer tool');
+        assert.ok(!fnOf(api, 'tool_details'), 'and tool_details with them');
+        const terminal = await pickUp('terminal');
+        assert.ok(!fnOf(terminal, 'computer_browser') && !fnOf(terminal, 'computer_desk'), 'a terminal drops the desk tools');
+        assert.match(fnOf(terminal, 'computer_run').description, /Call tool_details first/, 'computer_run stays a short line');
+        assert.ok(fnOf(terminal, 'tool_details'), 'beside the tool that loads it');
+    });
+
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
     console.log('\nall passed');
 })();
