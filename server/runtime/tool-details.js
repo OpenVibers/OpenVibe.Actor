@@ -12,7 +12,11 @@
  * runtime/run-policy.js. Only what is kept, and the level the person sets on the machine (enforced by OpenVibe.Bot and
  * the Link, not here), are words.
  *
- *   compactOn(ctx) · isDeskTool(name) · shortEntry(tool) · DEFINITION · describe(tool, ctx)
+ * The older runtime (agents/tools.js, the openvibe-runtime adapter) offers the same computer tools as plain function
+ * definitions; fromDefinition gives them the registry's shape, so both paths show the same short lines, and each shows
+ * the answers of its own gate.
+ *
+ *   compactOn(ctx) · isDeskTool(name) · shortEntry(tool) · fromDefinition(def) · DEFINITION · describe(tool, ctx)
  */
 
 const { stepFor } = require('../agents/actions');
@@ -71,12 +75,14 @@ const DEFINITION = { type: 'function', function: {
 // One input per action, enough for stepFor to name a target the way a real call would.
 const SAMPLE = { machine: 'dev_example', url: 'https://example.com/', argv: ['ls'], path: '/home/example/notes.txt', mode: 'create', ref: 'e1', text: 'Next' };
 
+const actionsOf = (input) => (input && input.properties && input.properties.action && Array.isArray(input.properties.action.enum)
+    ? input.properties.action.enum : [null]);
+const sampleFor = (action) => (action ? { ...SAMPLE, action } : { ...SAMPLE });
+
 /** The approval gate's answer for each action this tool takes, read from the gate itself. */
 function approvals(tool) {
-    const actions = tool.input && tool.input.properties && tool.input.properties.action && Array.isArray(tool.input.properties.action.enum)
-        ? tool.input.properties.action.enum : [null];
-    return actions.map((action) => {
-        const input = action ? { ...SAMPLE, action } : { ...SAMPLE };
+    return actionsOf(tool.input).map((action) => {
+        const input = sampleFor(action);
         const step = tool.acts === true ? (typeof tool.step === 'function' ? tool.step(input) : stepFor(tool.name, input)) : null;
         return {
             ...(action ? { action } : {}),
@@ -84,6 +90,16 @@ function approvals(tool) {
             ...(step ? { what: kinds.label(step.kind), always_allow: Boolean(step.target) && kinds.allowable(step.kind) } : {}),
         };
     });
+}
+
+/**
+ * An older runtime definition ({ type: 'function', function }) in the registry's shape. That runtime asks the gate
+ * with stepFor before every call, reads included, so a tool goes to its gate when stepFor names a step for any action.
+ */
+function fromDefinition(def) {
+    const f = (def && def.function) || {};
+    const acts = actionsOf(f.parameters).some((action) => Boolean(stepFor(f.name, sampleFor(action))));
+    return { name: f.name, description: f.description, input: f.parameters, acts };
 }
 
 /** This run's own settings and rules for the tool (plan 11c), when the run has them. */
@@ -122,4 +138,4 @@ function describe(tool, ctx = {}) {
     };
 }
 
-module.exports = { NAME, DEFINITION, SHORT, KEPT, compactOn, isDeskTool, shortEntry, describe };
+module.exports = { NAME, DEFINITION, SHORT, KEPT, compactOn, isDeskTool, shortEntry, fromDefinition, describe };

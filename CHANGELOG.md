@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — take back a shared photo or location (plan 166)
+
+- **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
+  the approximate location to about 1 km unless precise was asked for and chosen) and has a Take it back button. It
+  deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
+  the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
+  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link; its answer says
+  whether the run heard it (`run_told`). Migration `0104_device_answer_revoke.sql` adds `answer_revoked_at` and
+  `answer_revoke_told_at`.
+- **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
+  An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
+  the run has not heard yet is said first. Taking it back again tries again to tell a run that has not heard it.
+  A taking-back that comes after that check, while the run is still starting, is held for the run and heard at its
+  first turn: words steered at a starting run (the chat composer's too) now wait for it instead of being refused.
+- **One photo per request in Media:** a second upload to the same request is refused before it is stored, and a
+  photo stored by an upload that lost a race is deleted again, so every kept photo can be taken back.
+
 ## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
 
 - **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
@@ -32,6 +49,51 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — a routine's versions and its repair on the agent's Teach tab (plan 310)
+
+- **Its routines:** the Teach tab lists each routine the agent's Link replays, with every version newest first: waiting
+  for you, approved, or in use, when it last worked, its steps, and for a repair the one match it changes. A version
+  that waits has an **Approve** button. Pressing it twice is one approval.
+- **Repair:** after a step stopped as not found or ambiguous, the tab offers **Use what worked in vN** (the match is read
+  on the server from that earlier version, which must be approved, older and have worked) or a selector you write.
+  Either one makes the next version, which waits for Approve. The same repair sent twice is one version, and a run that
+  worked after the page was shown turns the form down. A failed read says so on the tab and is never shown as "no
+  routines". Buttons are 44 px tall at 390 and 1280 px, and long selectors wrap. Test: `test/teach-routines-page.test.js`.
+- **Migration renumbered** from `0092_actor_routines` to `0105_actor_routines`: main already has a `0092`
+  (`task_model_source`), `0097` to `0099` (`actor_spans_answer_room`, `actor_day_usage_counts`,
+  `actor_day_ask_answering`) and `0100` to `0102` (`assignment_grants`, `actor_feed_approvals`,
+  `actor_feed_approval_tasks`), and the migration runner refuses two migrations with one number.
+- **Only the version in use is repaired:** a repair form (or API call) sent after a later version was approved is
+  refused (`409`, "look again") instead of making a version out of the replaced one's steps, and a late stop of a
+  replaced version offers no repair. A routine named `.` or `..` is refused (its address would lose that segment, so it
+  could never be approved). A routine whose versions went while the tab was read is left out, not a server error.
+- **Two identical repairs at once are one version:** a repair now carries its identity (`repair_key`, the sha256 of its
+  document without the version number) under a unique index. The insert checks it in the same statement that takes
+  the next number, so a second press that arrives while the first is being kept gets the first's version, not a v3.
+  Tests: `test/teach-routines.test.js`.
+- **A routine keeps only the fields Actor reads:** a step with any other field (a fill step's `value`, say) or a routine
+  with an extra field is refused (`422`) before it is stored, so a typed password never reaches the table, the API or
+  the account export. A fill step names its input; the text typed is never kept.
+- **Each version says its own site:** every version on the Teach tab shows its origin, and one that waits on a site other
+  than the version in use says so beside its Approve. The routine's line shows where the version in use runs.
+- **Ten routines a page:** the tab shows ten routines, latest first, with **Older routines** and **Newer routines**
+  links (`?routines=2`). No routine, and nothing waiting on one, drops off the tab. Approve and Repair go back to the
+  page they were pressed on. Test: `test/teach-routines-page.test.js`.
+
+## Unreleased — approved routines keep every version, and a stopped step is repaired by the person (plan 310)
+
+- **Routine versions:** `POST /api/v1/me/agents/:id/routines` keeps one version of a routine the agent's Link replays
+  without a model (the Link computer plugin's browser `routine`). It is kept as proposed until the person approves it
+  (`…/routines/:name/:version/approve`, the person only). A version never changes after that. Its digest is the Link's
+  own revision id, and the same number with other steps is refused (`409`), so an earlier version that worked stays.
+- **Receipts:** `…/:version/receipt` takes a run's masked receipt. `done` marks the version as worked. A hold keeps only
+  its reason, its step, the candidate counts and the tries, never an input value or page text.
+- **Person-approved repair:** after a `not_found` or `ambiguous` stop, the answer and `GET …/routines/:name` offer a
+  repair of that one step, with the match an earlier version that worked had for it. `…/:version/repair` (the person
+  only) makes the next version with only that step's match changed. It waits for their approval, and nothing repairs
+  itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
+  Test: `test/teach-routines.test.js`.
+
 ## Unreleased — calls left today, in the chat (plan 380)
 
 - **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
@@ -53,6 +115,16 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — run an installed Expert by its version (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
+  names, for a caller that runs an Expert when asked to (Link's `agent run`, next). The run starts only while the
+  agent's install is still that version of that blueprint and the agent is the row its prompt was made from, both read
+  under lock in the run's own transaction: a version moved on answers 409 `actor.install.version_moved`, a change as it
+  started 409 `actor.agent.changed`, another blueprint or an agent made by hand 404 `actor.install.not_found`, a bad pin
+  422 `actor.install.pin`, and none of them runs anything. The answer names the version it ran. Without `blueprint` a
+  run is as before. Test: `test/agent-run-pinned.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
@@ -62,6 +134,19 @@
   the same two fields, `answer_room` and `room_tokens`.
 - Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
   and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
+
+## Unreleased — an old attempt no longer writes over a newer one's checkpoint (plan 18, AW-06)
+
+- **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
+  started). Once a newer attempt of the same task has started (a restart, a wait that ended, a person's answer), an
+  older run that is still finishing writes nothing (neither its own step nor a step edit made on it), so it can no
+  longer replace the step the newer attempt resumed from or hide an action it started. The task row is read
+  `FOR SHARE` in the same statement as the write, and the refusal is logged. A caller that names no attempt writes as
+  before. No new setting. Test: `test/checkpoint-stale-attempt.test.js`.
+- **A wait that ends while its run parks:** an event, a "Wake now" or a deadline that ends a wait before its run has saved
+  the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
+  failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
+  holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
@@ -92,6 +177,17 @@
   answer-room retry is admitted on its own price. Self-hosted: set both
   `ACTOR_RUNTIME_INPUT_USD_PER_MTOK` and `…_OUTPUT_…` (`selfhost-init` writes 0 for both).
 
+## Unreleased — a task waiting for your yes is not done (plan 61)
+
+- **One item for one decision:** in the Action Center feed (`GET /api/v1/actions`), a coding task that the engine
+  stopped at its approval no longer shows as a done item. The row says `succeeded`, but nothing has run: its result
+  names the approval and was never checked. The task is now listed once, as its pending approval (bucket `waiting`,
+  approve, decline or open). That item carries the task's cost and step count, and a `step` that names where the
+  worker stopped ("Stopped at: Start a coding task on your machine in … Nothing has run yet."). The queue's waiting
+  count is one per decision. Once the approval is approved, declined or expired, the task is its own item again. A
+  task whose answer only mentions an approval, a failed task, and an approval for another task are left as they
+  were. Test: `test/actions-approval-stop.test.js`.
+
 ## Unreleased — the chat's Now strip says what a run has cost (plan 247)
 
 - **Cost in the Now strip:** each running task in the strip at the top of the chat (`/chat/:id`) now says what it has
@@ -101,6 +197,22 @@
 - **Steps below the strip:** a turn, the run card or one of its steps brought into view lands below the head and the
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
+
+## Unreleased — why each model call ended, on the task's receipt (plan 249)
+
+- **Every call says why it ended:** each model call on a task's receipt (`tasks.receipt`) now has its tier, its model,
+  the rung that paid and why it ended: `answered`, `tool_calls`, `refused`, `cut`, `no_answer`, or for a call that
+  threw `unavailable` (rate limit, outage, spent free allowance), `cancelled` or `error`. The receipt lists the last 40
+  calls in order as `calls` (`calls_more` counts earlier ones, the folded ones too). A call that threw counts in no
+  total, as before; at the 500-call cap it goes through the same fold as any call (`runtime/receipt-calls.js`), so a
+  failure never pushes a counted call off the receipt, and it folds only with other failed calls.
+  Receipts written before this change list nothing.
+- **Step-up after a failed check:** the call whose answer the check turned down reads `failed_check` (on the step-up,
+  on the plain revision pass, and the last answer before the task fails), always the call that wrote the answer's
+  words, never a later reflection that gave nothing; the step on the page names that call's model and says so: "The check turned down the answer from
+  <model>. Tried a stronger model for this step (from smart to best)." The free allowance running out before the
+  person's own key or computer answers shows as an `unavailable` allowance call. Nothing is switched on or off.
+  Test: `test/call-ends-receipt.test.js`.
 
 ## Unreleased — pick up a desk run on another placement (plan 129)
 
@@ -158,6 +270,11 @@
   code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
   reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
   Test: `test/desk-tool-details.test.js`.
+- **The older runtime too:** with the same switch, the `openvibe-runtime` adapter (`agents/tools.js`) offers the same
+  short lines and its own `tool_details`, describing only the computer tools that task is offered. The approval answers
+  come from the gate that runtime really asks: it asks before every call, so its `computer_list`, `computer_read` and
+  `computer_screen` say they go to the gate, where the loop's say they do not. Test:
+  `test/desk-tool-details-runtime.test.js`.
 
 ## Unreleased — the task says when Actor raised a call's token limit (plan 258)
 
@@ -179,6 +296,21 @@
   to write a second line that could never be removed; now the same key from the same person answers with the line
   already written, and the same key for a different line is a 409. Without a key nothing changes. Migration 0093 adds
   the key column. Test: `test/actor-worklog.test.js`.
+
+## Unreleased — a deleted memory takes the tidy's words with it (plan 19)
+
+- **Forget means forgotten:** deleting a note (on `/memory`, on an agent's page, by the token API, or with "Forget
+  everything") now also clears what the night's tidy kept about it (the merged text or the retire reason in
+  `actor_memory_changes.detail`, which is in the account export), in one place (`memory.forget`) for every path. A
+  change whose note was deleted says so and offers no Undo, and `tidy.undo` refuses it: before, it dropped the merged
+  note and brought nothing back. A note deleted while the night's model call is out is no longer merged into a new
+  note. `migrations/0106_actor_memory_forgotten.sql` cleans changes made before this release once. Test:
+  `test/memory-forget.test.js`.
+- **The night reads its notes again:** a note rewritten or pinned by hand while the night's model call is out is judged
+  as it is now (its old words are never merged back; a pinned note is not retired), and the night keeps no diary
+  written over a note deleted or rewritten meanwhile. Forget everything and the night take the agent's lock, so a
+  merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
+  words of notes the previous release deleted while it ran beside this one, or after a rollback.
 
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
