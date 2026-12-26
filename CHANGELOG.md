@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
+
+- **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
+  turn had picked a model, run in mode best, had its own budget, and asked to approve an action. The model layer is
+  Actor's own with OpenVibe.AI's router on, over a stand-in AI that prices each call. After a new process resumes the
+  task, the test checks that:
+  - every call that leaves the process names that model, for the person, and is made at the best tier;
+  - the budget is the one the person set; the spend is what was spent before the restart plus what each resumed call
+    cost, and the resumed calls stay inside what the budget had left;
+  - the same single approval is still pending, was not asked again, and its action has not run;
+  - the model is still told that the action waits for the person.
+- **One step, one card:** a step the run asks approval for again while its first card still waits (the model retries
+  the same note, typically after a restart) gets that card back, not a second one and no second notice. Only the same
+  task, kind, target, words and input count as the same step; anything else asks anew. No change to who may decide.
+- **A restart no longer widens a code-mode run's tools:** a resumed or forked run in code mode offered its script every
+  read the registry had, so a turn limited to some tools (`tools`) got the others after a restart (the person's memory,
+  a paid web search), and a fork that took a read tool off got it back. The checkpoint now keeps the names of the reads
+  behind tools_code, and the resume offers at most those, within the turn's `tools` and without the fork's removed
+  tool; a checkpoint from the previous release is bounded by the turn's `tools`. The fork form now lists those reads
+  too, so the owner can take one off (before, it offered only the allow-list and refused a read on submit).
+  A fork goes on in code mode when its checkpoint names those reads: the fork's own row names no engine, so it used to
+  start with no tools at all (taking `lookup` off also took `calculate` and `convert` away). A fork from a checkpoint
+  of the previous release still gets no reads, never more than it had. `test/resume-code-mode-allow.test.js`.
+
+## Unreleased — a run header on a phone that never covers the plan (plan 247)
+
+- **Run header:** on a phone (up to 760 px), a task that is still running or waiting shows one line under the site bar
+  with its state, what it has cost of its budget and Stop (for its owner only). It stays at the top while you scroll and
+  follows the live state and cost. It sits in the page's flow, and a plan step or evidence item brought into view lands
+  below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
+  Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
+
+## Unreleased — calls left today, in the chat (plan 380)
+
+- **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
+  the finished turn now shows its person a short box: which connector was not used, how many calls they have left today
+  of every connector the owner gave a daily limit ("2 of 3 left", "none of 4 left"), that the counts start again at
+  midnight UTC, and a link to Settings → Connectors. It shows only to the turn's own person (never on a shared view),
+  and only on a turn that had a refusal. Nothing is turned on and no limit changes. Test: `test/connectors.test.js`.
+  A refusal is the one Actor's registry wrote: it marks the step beside the event (off the wire), so a tool or a
+  connected server whose error uses the same words shows no box.
+
+## Unreleased — every model a run used stays on its receipt (plan 249)
+
+- **Model switches keep their evidence:** a turn's receipt (`tasks.receipt`) now lists every model the run used, in
+  the order each was first called, with its rungs, calls, tokens, dollars and seconds (`models`, at most 20, always with
+  the model that wrote the answer; how many models were left off is `models_more`). Before, it named only the last model, so a run that switched mid-way (a fallback, the
+  person's key, their computer) hid the earlier ones. `model` is still the one that wrote the answer, and the answer
+  step (agents.step@1) is unchanged. `GET /api/v1/me/usage` now gives each model its own share of a task instead of
+  putting the whole task on the last model; older receipts count as before.
+  With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
+  calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
 ## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
 
@@ -45,6 +97,22 @@
   strip instead of under them (the strip's measured height). Test: `test/chat-now-cost.test.js` (server markup, and
   headless Chrome at 390 and 1280, dark and light, with a refresh held back until a newer one was painted).
 
+## Unreleased — pick up a desk run on another placement (plan 129)
+
+- **Resume or fork a desk run:** the task page of a desk run that was stopped (paused) or interrupted by a restart
+  shows "Pick up this desk run": Resume goes on from the newest saved step that did not stop mid-action, Fork starts
+  from the step picked. Either one is a new task with its own budget; the old task stays as it is. A placement picker
+  lists the seven typed placements (a browser, apps, a whole desktop, an app you have open, a terminal, no computer,
+  another agent's computer). The one the run had is picked; one the run had no tool for is greyed out with the reason,
+  and "an app you have open" and "another agent's computer" say "Not here yet." A placement only takes tools away
+  (a terminal drops the desk tools, no computer drops every computer tool) and the new run is told where to go on.
+  Owner-only, same-origin, a plain form. Off unless `ACTOR_DESK_PICKUP=1`, and it needs checkpoints. Test:
+  `test/desk-pickup.test.js`.
+- **Before a run that can act again:** when an action was done after the chosen step, or was still running when the
+  run stopped, Resume and Fork first list those actions and start only on "Start it anyway", as the fork dialog warns
+  (which now lists a running action too). A saved step that cannot be read refuses (503) instead of falling back to an
+  older one, and the same pick-up or fork form sent twice starts one run.
+
 ## Unreleased — main is green again: the home's size budget and the /you browser tests
 
 - **Size budget:** `test/perf-budget.test.js` read the home's tools from the live OpenVibe.Tools, so the measured size
@@ -72,6 +140,32 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
+
+## Unreleased — computer tools in one line, their details on demand (plan 255)
+
+- **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
+  model as one short line each, without their input schemas, plus `tool_details`, which loads one of them just before
+  it is used: its full input, the approval gate's answer for each of its actions (read from `agents/actions.js`, with
+  whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
+  this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
+  keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
+  Test: `test/desk-tool-details.test.js`.
+
+## Unreleased — the task says when Actor raised a call's token limit (plan 258)
+
+- **A raised limit is said:** when a model's reasoning used its whole allowance with no answer and Actor raised the
+  call's token limit, the task's steps now say so in one note: the limit it had, the limit it was given, and whether
+  the model then answered. When even the second call gave nothing, the note says that plainly (a warning on the task
+  page, and both calls count in the cost); when the budget could not pay for the second call, it says that instead;
+  when the second call failed (the provider answered an error or timed out), it says that, and that the first call
+  counts in the cost.
+  The Run API and the run stream read the note as a Thought. A call whose limit was not raised, or a stopped task, adds
+  nothing. The note names the limits the provider was really sent (a reasoning model's 6,024 and 10,120, not Actor's
+  own 5,000 and 9,096), and the calls are counted before it is written, so a note that cannot be stored loses no cost.
+  Test: `test/answer-room-notice.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 
@@ -102,6 +196,15 @@
   order each was first folded; at most 50 totals name a model, and any further models fold into one total per rung.
   The turn's end now marks what it wrote by calls, not list length, so a late call past the cap is still written.
   Nothing is switched on. Test: `test/receipt-fold.test.js`.
+
+## Unreleased — the Action Center list in order of what needs you (plan 61)
+
+- **By stage, not by time:** `GET /api/v1/actions` now lists a person's items by stage: what waits on them first (an
+  approval, a task that needs them), then what is running, then what failed or was interrupted, then the next
+  scheduled runs (soonest first), then what is done. Inside a stage the newest comes first. Tasks are read open first,
+  then failed, so a wait or a running task is never cut by the 50 behind newer finished work. A task asking its one
+  question (stored as `needs_you`) and a running task whose newest line is "Needs you:" are read before every other
+  task, so they are not cut behind newer running or done work either. Nothing to turn on. Test: `test/actions.test.js`.
 
 ## Unreleased — an error on /you stands by what failed (plan 55)
 

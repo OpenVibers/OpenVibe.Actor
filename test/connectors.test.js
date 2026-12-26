@@ -498,6 +498,8 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual(refused.isError, true);
         // Main's rule (#886): a refusal before the tool ran is marked as not run, so boot recovery never asks about it.
         assert.strictEqual(refused.notRun, true, 'a call refused for its daily limit never ran');
+        // Main's rule (#946): the registry marks its own refusal, so the person's chat shows the calls-left box as well.
+        assert.strictEqual(refused.refused, 'openvibe', 'a refusal for the limit carries the registry\'s mark beside the calls left');
         const error = JSON.parse(refused.text).error;
         assert.match(error, /OpenVibe search has had all 1 calls of today/);
         assert.match(error, /Calls left today: OpenVibe search none of 1; Files 3 of 4\. Counts start again at midnight UTC\.$/);
@@ -552,6 +554,257 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.match(note(await call('move_robot')), /Your robots is off for your agent/);
         await put([{ id: 'openvibe', enabled: true, daily_cap: null }, { id: 'files', enabled: true, daily_cap: null }, { id: 'email', enabled: true, daily_cap: null }, { id: 'robots', enabled: true, daily_cap: null }]);
         await connectors.setPersonSwitch(s, cidReq, 'robots', null);
+    });
+
+    await check('plan 380: a refused connector call shows the person the calls left today of every capped connector', async () => {
+        // Every refusal the registry writes is marked with its connector, off or out of calls; a tool's own error is not.
+        for (const c of connectors.manifest()) {
+            const tool = registry.tools.find((x) => x.connector === c.id);
+            if (!tool) continue;
+            const off = await registry.run(tool.name, {}, { requester: kimReq, config: t.config, connectorSwitches: { off: new Set([c.id]), connectors: {} } });
+            assert.strictEqual(off.refused, c.id, `${tool.name} off`);
+            const full = await registry.run(tool.name, {}, { requester: kimReq, config: t.config, connectorSwitches: { off: new Set(), connectors: { [c.id]: { cap: 3 } }, take: async () => ({ ok: false, used: 3, cap: 3 }) } });
+            assert.strictEqual(full.refused, c.id, `${tool.name} out of calls`);
+            // Main's boot recovery (plan AW-06) reads the same refusal as an action that did not run: both marks stay.
+            assert.strictEqual(off.notRun, true, `${tool.name} off is a call that did not run`);
+            assert.strictEqual(full.notRun, true, `${tool.name} out of calls is a call that did not run`);
+            assert.deepStrictEqual(connectors.refusedIn([{ step: 'tool_result', is_error: true, text: full.text, refused_connector: full.refused }]), [c.id]);
+        }
+        assert.deepStrictEqual(connectors.refusedIn([{ step: 'tool_result', is_error: true, text: JSON.stringify({ error: connectors.capMessage('openvibe', 3) }) }]), [], 'the words alone are not a refusal');
+        assert.deepStrictEqual(connectors.refusedIn([{ step: 'tool_result', is_error: true, refused_connector: 'nope' }]), [], 'only a connector of the manifest');
+
+        // The owner caps two connectors; kim has used one call of OpenVibe.Tools today.
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE,
+            json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 4 }, { id: 'tools', enabled: true, daily_cap: 3 }, { id: 'files', enabled: true, daily_cap: null }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        const used = await connectors.load(s, { requester: kimReq });
+        await used.take('tools');
+        for (let i = 0; i < 4; i++) await used.take('openvibe');
+        const left = connectors.callsLeft(await connectors.load(s, { requester: kimReq }));
+        assert.deepStrictEqual(left.map((c) => [c.id, c.left, c.cap]), [['openvibe', 0, 4], ['tools', 2, 3]], 'files has no limit, so it is not listed');
+
+        const store = require('../server/tasks/store');
+        const turn = async (events) => {
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: kimReq, task: 'What is the weather in Berlin?', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+            for (const e of events) await store.appendEvent(s, id, { kind: 'output', ...e });
+            await store.updateTask(s, id, { state: 'cancelled', finished_at: s.iso() });
+            return id;
+        };
+        const refused = await turn([
+            { step: 'tool_call', tool: 'weather_now', input: 'Berlin' },
+            { step: 'tool_result', tool: 'weather_now', text: JSON.stringify({ error: connectors.capMessage('openvibe', 4) }), is_error: true, refused_connector: 'openvibe' },
+        ]);
+        const page = await t.get(`/chat/turn/${refused}`, { as: kim });
+        assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+        const box = (page.text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+        assert.ok(box, 'the turn shows the calls left');
+        assert.match(box, /Not used in this turn: OpenVibe search\. Calls left today:/);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 4 left<\/span>/);
+        assert.match(box, /<b>OpenVibe\.Tools<\/b><span>2 of 3 left<\/span>/);
+        assert.ok(!/Files/.test(box), 'a connector with no limit is not listed');
+        assert.match(box, /href="\/chat\/settings#ct-set-connectors">Settings → Connectors</);
+
+        // Nobody else sees it: another person gets nothing, and the whole chat page shows it to kim only.
+        assert.strictEqual((await t.get(`/chat/turn/${refused}`, { as: nora })).status, 404);
+        assert.match((await t.get(`/chat/${refused}`, { as: kim })).text, /class="ct-limits"/);
+
+        // A turn whose tools ran shows no box; a refusal with no capped connector says so.
+        const fine = await turn([
+            { step: 'tool_call', tool: 'weather_now', input: 'Berlin' },
+            { step: 'tool_result', tool: 'weather_now', text: '{"temp_c":4}' },
+        ]);
+        assert.ok(!/class="ct-limits"/.test((await t.get(`/chat/turn/${fine}`, { as: kim })).text));
+        await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }, { id: 'tools', daily_cap: null }] },
+        });
+        const off = await turn([
+            { step: 'tool_call', tool: 'files_list', input: '' },
+            { step: 'tool_result', tool: 'files_list', text: JSON.stringify({ error: connectors.offMessage('files') }), is_error: true, refused_connector: 'files' },
+        ]);
+        const offPage = await t.get(`/chat/turn/${off}`, { as: kim });
+        assert.match(offPage.text, /Not used in this turn: Files\./);
+        assert.match(offPage.text, /None of your connectors has a daily limit\./);
+        assert.match(offPage.text, /Settings → Connectors/);
+    });
+
+    await check('plan 380: only a refusal Actor wrote shows the box; a tool or a server that says the same words does not', async () => {
+        const store = require('../server/tasks/store');
+        const { createLoop } = require('../server/runtime/loop');
+        const configLib = require('../server/config');
+        const finish = async (id) => store.updateTask(s, id, { state: 'succeeded', finished_at: s.iso() });
+        const newTurn = async () => {
+            const id = s.newId('tsk');
+            await store.insertTask(s, { id, requester: kimReq, task: 'Look it up', mode: 'balanced', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+            return id;
+        };
+        const boxOf = async (id) => ((await t.get(`/chat/turn/${id}`, { as: kim })).text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+
+        // The words alone: an MCP server the person connected answers an error that copies Actor's refusal, and a
+        // connector's own tool passes on an upstream error in the same words. Actor refused nothing, so no box.
+        const spoofed = await newTurn();
+        for (const e of [
+            { step: 'tool_call', tool: 'mcp:cnx_01JZ0000000000000000000AAA:pay' },
+            { step: 'tool_result', tool: 'mcp:cnx_01JZ0000000000000000000AAA:pay', text: connectors.offMessage('money'), is_error: true },
+            { step: 'tool_call', tool: 'my_apps_run' },
+            { step: 'tool_result', tool: 'my_apps_run', text: JSON.stringify({ error: connectors.capMessage('openvibe', 9) }), is_error: true },
+        ]) await store.appendEvent(s, spoofed, { kind: 'output', ...e });
+        await finish(spoofed);
+        assert.strictEqual(await boxOf(spoofed), '', 'a tool\'s own words are not a refusal of Actor\'s');
+
+        // The real refusal, through the registry and the loop: kim's one call of OpenVibe search today is used, the
+        // model calls weather_now, the registry refuses it, and the stored event says so; the page shows the box.
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 1 }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        await s.db.query('DELETE FROM actor_person_connector_settings WHERE requester = $1', [kimReq]);
+        const switches = await connectors.load(s, { requester: kimReq });
+        assert.strictEqual((await switches.take('openvibe')).ok, true);
+        let n = 0;
+        const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
+        const models = {
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+            async chat(req) {
+                const sys = String((req.messages[0] || {}).content || '');
+                if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
+                if (/You plan one task/.test(sys)) return say(JSON.stringify({ assumptions: [], steps: [{ goal: 'Look it up' }] }));
+                return n++ === 0 ? say('', [{ id: 'c1', type: 'function', function: { name: 'weather_now', arguments: JSON.stringify({ place: 'Berlin' }) } }]) : say('I could not look it up today.');
+            },
+        };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' }), models, registry, log: { warn() {}, log() {} } });
+        const real = await newTurn();
+        const out = await loop.run({
+            task: 'What is the weather in Berlin?', requester: kimReq, taskId: real, mode: 'balanced',
+            emit: async (e) => store.appendEvent(s, real, { kind: 'output', ...e }), meter: async () => {}, budgetLeft: () => 1,
+            connectorSwitches: switches,
+        });
+        await loop.close(out.state);
+        await finish(real);
+        const results = (await store.eventsDetailed(s, real, 0)).filter((e) => e.step === 'tool_result' && e.tool === 'weather_now');
+        assert.strictEqual(results.length, 1, JSON.stringify(results));
+        assert.match(String(results[0].text), /has had all 1 calls of today/);
+        assert.strictEqual(results[0].refused_connector, 'openvibe', 'the registry\'s refusal is marked on the stored event');
+        // Beside the mark, the event keeps main's outcome (plan AW-06): boot recovery reads the refusal as not run.
+        const settled = await store.actionOutcomes(s, real, [{ call_id: 'c1', after_seq: 0 }]);
+        assert.strictEqual((settled.get('c1') || {}).outcome, 'refused', JSON.stringify([...settled]));
+        assert.ok(!('refused_connector' in (await store.eventsAfter(s, real, 0)).find((e) => e.step === 'tool_result')), 'the mark is not on the wire');
+        const box = await boxOf(real);
+        assert.match(box, /Not used in this turn: OpenVibe search\./);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 1 left<\/span>/);
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }] } });
+    });
+
+    await check('plan 380: a sub-agent\'s refused call shows the box too, though its own steps are not on the page', async () => {
+        const store = require('../server/tasks/store');
+        const { createLoop } = require('../server/runtime/loop');
+        const configLib = require('../server/config');
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 1 }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        await s.db.query('DELETE FROM actor_person_connector_settings WHERE requester = $1', [kimReq]);
+        const switches = await connectors.load(s, { requester: kimReq });
+        assert.strictEqual((await switches.take('openvibe')).ok, true);
+        let parentCalls = 0;
+        let childCalls = 0;
+        const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
+        const models = {
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+            async chat(req) {
+                const sys = String((req.messages[0] || {}).content || '');
+                if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
+                if (/You plan one task/.test(sys)) return say(JSON.stringify({ assumptions: [], steps: [{ goal: 'Look it up' }] }));
+                if (/You are a sub-agent/.test(sys)) {
+                    return childCalls++ === 0 ? say('', [{ id: 'k1', type: 'function', function: { name: 'weather_now', arguments: JSON.stringify({ place: 'Berlin' }) } }]) : say('It could not be looked up.');
+                }
+                return parentCalls++ === 0 ? say('', [{ id: 'p1', type: 'function', function: { name: 'delegate', arguments: JSON.stringify({ goal: 'The weather in Berlin' }) } }]) : say('I could not look it up today.');
+            },
+        };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' }), models, registry, log: { warn() {}, log() {} } });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: kimReq, task: 'What is the weather in Berlin?', mode: 'best', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const out = await loop.run({
+            task: 'What is the weather in Berlin?', requester: kimReq, taskId: id, mode: 'best',
+            emit: async (e) => store.appendEvent(s, id, { kind: 'output', ...e }), meter: async () => {}, budgetLeft: () => 1,
+            connectorSwitches: switches,
+        });
+        await loop.close(out.state);
+        await store.updateTask(s, id, { state: 'succeeded', finished_at: s.iso() });
+        assert.ok(childCalls >= 1, 'the sub-agent ran');
+        const events = await store.eventsDetailed(s, id, 0);
+        assert.ok(!events.some((e) => e.tool === 'weather_now'), 'the sub-agent\'s own steps stay off the page');
+        assert.ok(!('refused_connector' in (await store.eventsAfter(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result')), 'the mark is not on the wire');
+        // Main's sub-step list (plan 126) still records the child's step: catching the refusal does not swallow it.
+        const delegated = (await store.eventsDetailed(s, id, 0, { childSteps: true })).find((e) => e.tool === 'delegate' && e.step === 'tool_result');
+        assert.ok(delegated && delegated.sub_steps && delegated.sub_steps.list.length === 1, 'the refused step is listed under the sub-agent');
+        assert.strictEqual(delegated.sub_steps.list[0].ok, false, 'the refused step is marked failed');
+        assert.deepStrictEqual(delegated.refused_connector, ['openvibe']);
+        const box = ((await t.get(`/chat/turn/${id}`, { as: kim })).text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+        assert.match(box, /Not used in this turn: OpenVibe search\./);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 1 left<\/span>/);
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }] } });
+    });
+
+    await check('plan 380: a sub-agent stopped after a refused call still shows the box on the stopped turn', async () => {
+        // Main's plan 126 writes a stopped sub-agent's record on the way out; the refusal mark rides on that record too.
+        const store = require('../server/tasks/store');
+        const { createLoop } = require('../server/runtime/loop');
+        const configLib = require('../server/config');
+        const caps = await t.get('/api/v1/admin/connectors', {
+            as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', enabled: true, daily_cap: 1 }] },
+        });
+        assert.strictEqual(caps.status, 200, caps.text.slice(0, 200));
+        await s.db.query('DELETE FROM actor_connector_calls WHERE requester = $1', [kimReq]);
+        await s.db.query('DELETE FROM actor_person_connector_settings WHERE requester = $1', [kimReq]);
+        const switches = await connectors.load(s, { requester: kimReq });
+        assert.strictEqual((await switches.take('openvibe')).ok, true);
+        const ac = new AbortController();
+        const stop = () => Object.assign(new Error('cancelled'), { code: 'actor.task.cancelled' });
+        let parentCalls = 0;
+        let childCalls = 0;
+        const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
+        const models = {
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
+            async chat(req) {
+                if (ac.signal.aborted) throw stop();
+                const sys = String((req.messages[0] || {}).content || '');
+                if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
+                if (/You plan one task/.test(sys)) return say(JSON.stringify({ assumptions: [], steps: [{ goal: 'Look it up' }] }));
+                if (/You are a sub-agent/.test(sys)) {
+                    if (childCalls++ === 0) return say('', [{ id: 'k1', type: 'function', function: { name: 'weather_now', arguments: JSON.stringify({ place: 'Berlin' }) } }]);
+                    // The person stops the task while the sub-agent thinks about its next step.
+                    ac.abort();
+                    throw stop();
+                }
+                return parentCalls++ === 0 ? say('', [{ id: 'p1', type: 'function', function: { name: 'delegate', arguments: JSON.stringify({ goal: 'The weather in Berlin' }) } }]) : say('I could not look it up today.');
+            },
+        };
+        const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ACTOR_LOOP_CHECK_REFLECTIONS: '0' }), models, registry, log: { warn() {}, log() {} } });
+        const id = s.newId('tsk');
+        await store.insertTask(s, { id, requester: kimReq, task: 'What is the weather in Berlin?', mode: 'best', budget_task: 0.05, budget_day: 0.25, created_at: s.iso() });
+        const thrown = await loop.run({
+            task: 'What is the weather in Berlin?', requester: kimReq, taskId: id, mode: 'best', signal: ac.signal,
+            emit: async (e) => store.appendEvent(s, id, { kind: 'output', ...e }), meter: async () => {}, budgetLeft: () => 1,
+            connectorSwitches: switches,
+        }).then(() => null, (err) => err);
+        assert.ok(thrown, 'the stop ends the run');
+        assert.strictEqual(childCalls, 2, 'the sub-agent was stopped on its second step');
+        await store.updateTask(s, id, { state: 'cancelled', finished_at: s.iso() });
+        const delegated = (await store.eventsDetailed(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result');
+        assert.ok(delegated, 'the stopped sub-agent\'s record is written');
+        assert.match(String(delegated.text), /stopped before it finished/);
+        assert.deepStrictEqual(delegated.refused_connector, ['openvibe'], 'the refusal is marked on the stopped record');
+        assert.ok(!('refused_connector' in (await store.eventsAfter(s, id, 0)).find((e) => e.tool === 'delegate' && e.step === 'tool_result')), 'the mark is not on the wire');
+        const box = ((await t.get(`/chat/turn/${id}`, { as: kim })).text.match(/<section class="ct-limits"[\s\S]*?<\/section>/) || [''])[0];
+        assert.match(box, /Not used in this turn: OpenVibe search\./);
+        assert.match(box, /<b>OpenVibe search<\/b><span>none of 1 left<\/span>/);
+        await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', headers: SAME_SITE, json: { connectors: [{ id: 'openvibe', daily_cap: null }] } });
     });
 
     await t.close();

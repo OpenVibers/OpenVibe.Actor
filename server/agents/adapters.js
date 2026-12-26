@@ -151,6 +151,8 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
             await emit({ step: 'tool_call', tool, input: query });
             await emit({ step: 'tool_result', tool, text: searchFound(query, r.sources, r.citations) });
         }
+        // An explicit refusal is the provider refusing the request (agents/attempt-end.js), never "no answer".
+        if (!r.text && r.refusal) throw new ProviderError(`OpenAI refused the request: ${r.refusal.replace(/\s+/g, ' ').slice(0, 300)}`, { code: 'actor.provider.refused' });
         if (!r.text) throw new ProviderError('the agent finished without an answer', { code: 'actor.agent.no_answer' });
         return { text: r.text, sources: r.sources, model: r.model };
     }
@@ -166,7 +168,14 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         const subject = typeof requester === 'string' && requester.startsWith('user:') ? requester.slice(5) : null;
         const r = await ask({ messages: [{ role: 'system', content: `You are a helpful assistant. Today is ${today()}. Answer briefly in Markdown. If you are not sure, say so.` }, { role: 'user', content: task }], maxTokens: 700, signal, subject });
         await meter(r.cost_usd);
-        if (!String(r.text || '').trim()) throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
+        if (!String(r.text || '').trim()) {
+            // An explicit refusal, or a stop by the provider's content filter, is the provider refusing (agents/attempt-end.js),
+            // never "no answer": the same reading as the OpenAI agent's.
+            const refusal = r.message && typeof r.message.refusal === 'string' ? r.message.refusal.replace(/\s+/g, ' ').trim() : '';
+            if (refusal) throw new ProviderError(`the open model refused the request: ${refusal.slice(0, 300)}`, { code: 'actor.provider.refused' });
+            if (r.finish === 'content_filter') throw new ProviderError('the open model\'s provider stopped the answer with its content filter', { code: 'actor.provider.refused' });
+            throw new ProviderError('the open model gave no answer', { code: 'actor.agent.no_answer' });
+        }
         return { text: String(r.text).trim(), sources: [], model: r.model, offer: r.offer || null };
     }
 
@@ -185,7 +194,8 @@ function createAdapters({ config, rates, fetchImpl = globalThis.fetch, log = con
         runtime: own ? chatClient({ baseUrl: own.url, apiKey: own.apiKey, model: own.model, rates: ownRates, fetchImpl, timeoutMs: 120_000 }) : null,
     };
 
-    return { run, checkers, tools: ovTools };
+    // stop: the Stop passed on to a Codes task the run left (a repeat Stop, a restart cut its ledger) — absent when Codes is off.
+    return { run, checkers, tools: ovTools, stop: { codes: typeof codes.stop === 'function' ? codes.stop : null } };
 }
 
 module.exports = { createAdapters, MAX_TURNS };
