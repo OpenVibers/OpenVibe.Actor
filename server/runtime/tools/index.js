@@ -38,7 +38,8 @@
  * }
  * `definitions(ctx)` answers the OpenAI function tools the model may call, filtered by scope: private mode sees only
  * private-ok tools; a task with no signed-in requester never sees `person` tools. A module may also export
- * `available(ctx)` to narrow itself further (a service that is not connected this boot).
+ * `available(ctx)` to narrow itself further (a service that is not connected this boot), and `inputFor(ctx)` to offer a
+ * wider input for this task than its plain `input` (a field behind a switch that is off).
  *
  * A module says what it `needs` of the person's files and of the open web (plan 11c, runtime/run-policy.js):
  * `needs: { files: 'none' | 'read' | 'write', network: true | false }`; without it, files none and network on. A run
@@ -58,6 +59,7 @@ const { stepFor } = require('../../agents/actions');
 const connectors = require('../connectors');
 const runPolicy = require('../run-policy');
 const { watchingOf } = require('../watching');
+const details = require('../tool-details');
 
 const SCOPES = ['public', 'person', 'private-ok'];
 const NAME = /^[a-z][a-z0-9_]{1,63}$/;
@@ -157,18 +159,37 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         return Boolean(d && d.decision === 'deny');
     };
 
-    /** The OpenAI function definitions for this task, filtered by scope, by the module's optional `available(ctx)` and by the connectors that are off. */
+    /** Is this tool offered to this task: its scope, the chat's policy, its optional `available(ctx)`, its connector and the run's rules. */
+    const offeredTo = (t, ctx) => allowedBy(t.scope, { requester: ctx.requester || null, mode: ctx.mode || null })
+        && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy)
+        && (typeof t.available === 'function' ? t.available(ctx) !== false : true)
+        && (!t.connector || !connectorOff(ctx, t.connector))
+        && (!policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)));
+
+    /**
+     * The OpenAI function definitions for this task, filtered by offeredTo. With compact desk tools on (plan 255), each
+     * computer tool is one short line and tool_details loads its input, permission rules and what is kept on demand.
+     */
     function definitions(ctx = {}) {
-        const { requester = null, mode = null } = ctx;
-        return [...byName.values()]
-            .filter((t) => allowedBy(t.scope, { requester, mode }) && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy))
-            .filter((t) => (typeof t.available === 'function' ? t.available(ctx) !== false : true))
-            .filter((t) => !t.connector || !connectorOff(ctx, t.connector))
-            .filter((t) => !policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)))
-            .map((t) => ({
-                type: 'function',
-                function: { name: t.name, description: t.description, parameters: t.input },
-            }));
+        const offered = [...byName.values()].filter((t) => offeredTo(t, ctx));
+        const compact = details.compactOn(ctx) && offered.some((t) => details.isDeskTool(t.name));
+        const defs = offered.map((t) => (compact && details.isDeskTool(t.name) ? details.shortEntry(t) : {
+            type: 'function',
+            // A module may widen its input for this task (inputFor(ctx)), so a field behind a switch stays out of sight.
+            function: { name: t.name, description: t.description, parameters: typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input },
+        }));
+        return compact ? defs.concat(details.DEFINITION) : defs;
+    }
+
+    /** tool_details (plan 255): one computer tool offered to this task, described from the gates that enforce it. */
+    function toolDetails(input, ctx) {
+        const want = String((input && input.tool) || '').trim();
+        const tool = byName.get(want);
+        if (!tool || !details.isDeskTool(want) || !offeredTo(tool, ctx)) {
+            return normalize({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
+        }
+        const data = details.describe(tool, ctx);
+        return normalize({ text: JSON.stringify(data), data });
     }
 
     /**
@@ -195,6 +216,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         // A connector tool (stage V2-11: an MCP server or an A2A agent) is not a file in this folder: the run built
         // it for this person and passes it in the context, so only the tools this run may use are here.
         const dynamic = ctx && ctx.dynamicTools ? ctx.dynamicTools.get(name) : null;
+        if (name === details.NAME && !byName.has(name) && !dynamic && details.compactOn(ctx)) return toolDetails(input, ctx);
         const tool = byName.get(name) || dynamic;
         if (!tool) return notRun({ text: JSON.stringify({ error: `unknown tool ${name}` }), isError: true });
         if (!allowedBy(tool.scope, ctx)) return notRun({ text: JSON.stringify({ error: `tool ${name} is not available for this task` }), isError: true });

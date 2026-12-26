@@ -203,7 +203,25 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // request, so the owner keeps seeing its progress there.
     const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
     const fromFeed = !!origin && origin.via === feedReview.VIA;
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
+    // With hand-off notes on (plan 249), the task is also linked to this request in its own insert, before the engine can
+    // start it: the engine reads the asking task's approvals still waiting through that link and tells Codes about them.
+    // A yes that finds the task by its key inserts nothing and links nothing again; one whose request was answered
+    // another way meanwhile (declined, or linked to another task) starts nothing.
+    const TAKEN = 'actor.approval.taken';
+    const linkFirst = config.handoffNotes === true && row.task_id
+        ? async (task) => {
+            const claimed = await s.db.maybe("UPDATE actor_approvals SET result_task_id = $2 WHERE id = $1 AND owner = $3 AND state = 'pending' AND result_task_id IS NULL RETURNING id", [id, task.id, owner]);
+            if (!claimed) throw Object.assign(new Error('This request was already answered.'), { code: TAKEN });
+        }
+        : null;
+    let out;
+    try {
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), ...(linkFirst ? { afterInsert: linkFirst } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true });
+    } catch (err) {
+        if (!err || err.code !== TAKEN) throw err;
+        const now = await get(s, owner, id);
+        return idempotent && now ? { row: now } : { error: 'This request was already answered.', status: 409 };
+    }
     if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
     if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
     const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
