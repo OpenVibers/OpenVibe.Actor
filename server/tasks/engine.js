@@ -47,7 +47,10 @@ const runPolicy = require('../runtime/run-policy');
 const { recoveryDetail } = require('../runtime/checkpoint-state');
 const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
+const openApprovals = require('../agents/open-approvals');
 const handoffs = require('./handoff');
+// Why each agent's attempt ended (plan 249).
+const attemptEnd = require('../agents/attempt-end');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
 const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
@@ -84,20 +87,49 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A long run's oldest
  * calls arrive folded into one entry per model (runtime/receipt-calls.js); its numbers add up the same way.
+ *
+ * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
+ * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
+ * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * A folded entry counts its `calls`; folding keeps first-used order, because the oldest calls fold first. Calls folded
+ * into a total that names no model (past receipt-calls' MAX_FOLDED) count in the totals but for no model.
+ * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
+ * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
+ * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
  */
+const MAX_RECEIPT_MODELS = 20;
 function receiptOf(calls) {
     const by = {};
-    let tokens = 0, usd = 0, ms = 0, model = null;
+    const used = new Map();
+    let tokens = 0, usd = 0, ms = 0, model = null, last = null;
     for (const c of calls || []) {
         if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        if (c.model) model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        if (!c.model) continue;
+        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        last = `${c.provider || ''}\n${c.model}`;
+        let m = used.get(last);
+        if (!m) {
+            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(last, m);
+        }
+        if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
+        m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
-    return { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    let kept = [...used.keys()];
+    if (kept.length > MAX_RECEIPT_MODELS) {
+        kept = kept.slice(0, MAX_RECEIPT_MODELS);
+        // First used first still holds: a model that is not among the first ones was first called after all of them.
+        if (!kept.includes(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
+    }
+    if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
+    if (used.size > kept.length) out.models_more = used.size - kept.length;
+    return out;
 }
 
 function createEngine({ config, s, adapters, stream, webhooks = null, now = () => Date.now(), log = console, models = null, loop = null, notifier = null, registry = null, checkpoints = null, waits: waitsArg = null, triggers: triggersArg = null, computersOf = null, connectors: connectorsService = null }) {
@@ -107,6 +139,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     // (a test's) without it never does.
     const decisionsHere = () => Boolean(models && typeof models.decide === 'function' && typeof models.decideReady === 'function' && models.decideReady());
     const running = new Map();      // id → AbortController
+    const finished = new Map();     // id → the promise of its run, until the run has ended
     const waiting = [];
     // A question the loop asked before any tool ran (stage V2-8): the task waits in needs_you, the page shows the
     // question, and POST /tasks/:id/answer resumes this same run with the person's words.
@@ -367,9 +400,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const [id] = waiting.splice(index, 1);
             const ac = new AbortController();
             running.set(id, ac);
-            execute(id, ac.signal)
+            const run = execute(id, ac.signal)
                 .catch((err) => log.error('[Actor] task crashed:', id, err && err.message))
-                .finally(() => { running.delete(id); pump(); });
+                .finally(() => { running.delete(id); finished.delete(id); pump(); });
+            finished.set(id, run);
         }
     }
 
@@ -640,12 +674,26 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const where = String(online[0].name || 'your computer').slice(0, 60);
             const paused = await askBeforeCodesTask('codes', cls);
             if (paused) return paused;
-            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.` });
-            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`], candidates: [], decided_at: iso() });
+            // The approvals this task's run asked for that still wait for the person (plan 249, ACTOR_HANDOFF_NOTES=1, off by
+            // default): Codes reads them by id and link after the task, so it never does or asks for those actions again.
+            // When they cannot be read, the task is not handed on: Codes told nothing could do an action still waiting.
+            let waiting;
+            try {
+                waiting = await waitingFor(id);
+            } catch (e) {
+                log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e);
+                await emit(id, { kind: 'output', step: 'text', agent: 'codes', text: `${where} could not take it: the approvals this task still waits on could not be read, so it was not handed on.`, is_error: true });
+                return null;
+            }
+            const handoffNote = waiting.note;
+            const waitingCount = waiting.total;
+            const waitingWords = openApprovals.wordsOf(waitingCount);
+            await emit(id, { kind: 'output', step: 'handoff', agent: 'codes', text: `OpenVibe's free AI is used up for today, so ${where} takes it: a coding agent there, on your own sign-in.${waitingWords}` });
+            explanation.push({ selected: 'codes', objective: 'route', reasons: [`the free AI was used up (${String((err && err.message) || '').slice(0, 120)}), and ${where} is online`, ...(handoffNote ? [`${waitingCount} open approval${waitingCount === 1 ? '' : 's'} named by id`] : [])], candidates: [], decided_at: iso() });
             await store.updateTask(s, id, { explanation });
             let got;
             try {
-                got = await adapters.run.codes({ task: row.task, requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
+                got = await adapters.run.codes({ task: row.task, ...(handoffNote ? { handoffNote } : {}), requester: row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: 'codes', ...e }) });
             } catch (e2) {
                 if (signal.aborted) throw e2;
                 // Not known whether the machine got it: it stays open, linked, never a failure that lets the task be sent again.
@@ -661,17 +709,43 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 route: { road: 'own-computer', where, because: 'the free AI was used up' } }, got);
             return await setState(id, 'succeeded', { result, finished_at: iso() });
         }
+        /**
+         * Codes' hand-off note (plan 249, ACTOR_HANDOFF_NOTES=1): the approvals of `taskId` still waiting for the person, by
+         * id and link, and how many wait in all; `except` is left out (the approval being answered now). Off, nothing.
+         * A failed read throws: the caller never reads it as "none is waiting".
+         */
+        const waitingFor = async (taskId, except = null) => {
+            if (config.handoffNotes !== true || !taskId) return { note: '', total: 0 };
+            const waiting = await openApprovals.openFor(s, { owner: row.requester, taskId, baseUrl: config.baseUrl, now: iso(), except });
+            const note = openApprovals.noteOf(waiting.open, waiting.total);
+            return { note, total: note ? waiting.total : 0 };
+        };
+        /**
+         * A task the person started by approving a codes.task request (agents/approvals.js): the approvals still waiting
+         * on the task that asked go with it, as they would have when that task's own road handed it on (ownComputerRoad).
+         */
+        const waitingBehindApproval = async () => {
+            if (config.handoffNotes !== true || row.agent !== 'codes') return { note: '', total: 0 };
+            const from = await s.db.maybe("SELECT id, task_id FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task'", [id, row.requester]);
+            return from && from.task_id && from.task_id !== id ? await waitingFor(from.task_id, from.id) : { note: '', total: 0 };
+        };
         const askBeforeCodesTask = async (agentId, cls) => {
             const repo = codesRepoIn(row.task);
-            if (!taskAgent || !repo) return null;
+            if (!taskAgent) return null;
+            const where = repo || 'a new private repository';
+            const summary = `Start a coding task on your machine in ${where}`;
+            // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
+            // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
+            // that delete or pay never reach their machine unasked, at any level, with or without a repository.
+            if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
             const asked = await askForApproval({
-                kind: 'codes.task', summary: `Start a coding task on your machine in ${repo}`,
+                kind: 'codes.task', summary,
                 payload: { task: row.task }, act: 'edit', agent: agentId,
-                target: require('../agents/actions').repoTarget(repo),
+                target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });
             if (!asked.asked) return null;
             const result = {
-                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${repo}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
+                answer: `Your agent asked to start a coding task on your own machine (OpenVibe.Codes) in ${where}. Nothing has run: approve or decline it at ${asked.url}. The request expires in ${approvals.EXPIRES_DAYS} days.`,
                 sources: [asked.url], agent: agentId, model: null, class: cls,
                 approval: { id: asked.ask.id, url: asked.url },
                 checked: { by: 'none', cross_family: false, reason: 'Nothing was run: its owner decides first.' },
@@ -808,10 +882,23 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const turnAllowed = parseTurnTools(row.tools);
             const standaloneRun = !resume && !fork && ['model', 'decisions', 'a2a'].includes(chosenEngine?.kind);
             const pinnedAway = Boolean(row.agent && row.agent !== LOOP_AGENT && (row.agent !== 'codes' || chosenEngine?.kind === 'harness'));
+            // Coding work the person approved from a task that still has approvals waiting (plan 249, ACTOR_HANDOFF_NOTES=1):
+            // Codes is told them. It goes to the Codes adapter directly, which carries the note (the loop's codes_task does
+            // not); when they cannot be read it does not start there either (the attempt below says why). A task the boot
+            // follows again (refollow) is not read: Codes already has it under the same key and answers with the task it
+            // has, so a note would change nothing, and a failed read must not end work the machine goes on with.
+            let behind = { note: '', total: 0 };
+            let behindUnread = null;
+            if (row.agent === 'codes' && config.handoffNotes === true && !refollow) {
+                try { behind = await waitingBehindApproval(); } catch (e) {
+                    log.warn && log.warn('[Actor] open approvals:', id, (e && e.message) || e);
+                    behindUnread = new Error('the approvals still waiting for you on the task that asked could not be read, so it was not started');
+                }
+            }
             // An approved $0 Codes task uses its adapter directly: the unified loop needs budget to call codes_task.
             const unifiedCode = cls === 'code' && config.unifiedCodeRuns === true && !fromChat && !dayRun && !refollow
                 && !row.via && (!row.agent || row.agent === 'codes') && Boolean(subjectOf(row.requester))
-                && !(ownWork && budget <= 1e-9) && !explicitModel;
+                && !(ownWork && budget <= 1e-9) && !explicitModel && !behind.note && !behindUnread;
             const useLoop = !standaloneRun && loop && models && row.mode !== 'private' && !pinnedAway
                 && (cls !== 'code' || chatPolicy || dayRun || turnAllowed || unifiedCode || explicitModel);
             // Resolve the model the loop will actually use before considering the allowance road.
@@ -926,6 +1013,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const control = { pending: [] };
                 control.assume = async (text) => queueEdit(control.pending, text);
                 control.editSteps = async (text) => queueEdit(control.pending, { steps: text });
+                // Words steered at the run before the loop's own handler exists wait here too, and the loop hears them
+                // at its first turn (runtime/loop.js). Taking back a device answer relies on this (plan item 166): the
+                // queued wake is screened below, so a taking-back after that screen must still reach this run.
+                control.steers = [];
+                control.steer = async (text) => {
+                    if (control.steers.length >= 20) return { ok: false, reason: 'this task is not running yet' };
+                    control.steers.push(String(text == null ? '' : text));
+                    return { ok: true, queued: true };
+                };
                 controls.set(id, control);
                 if (!resume && !fork) await emit(id, { kind: 'output', step: 'plan', agent: agentId, text: 'The agent starts with a plan, then works through it.' });
                 // The run's settings on its card (plan 11c): what it may touch, the network, how it asks. A plan step in
@@ -944,8 +1040,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     return { pending: true, id: out.ask.id, url: out.url, unattended: runSettings.unattended || null };
                 } : null;
                 // The wait that ended (plan A2), if this run was woken by one: the notice, and the event as data.
-                const wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
+                let wakePayload = wakes.get(id) || (dayRun ? await day.wakePayload(id) : null);
                 if (wakePayload) wakes.delete(id);
+                // A photo or location the person took back after its answer was queued is not delivered, and a
+                // taking-back this run has not heard yet is said first (plan item 166). Only a resumed run carries
+                // the wake (and what it read before) into the model.
+                if (resume) wakePayload = await approvals.screenWake(s, id, wakePayload);
                 let out = null;
                 // The AI meter (ai-metrics.md): every model call of this task carries its id and wall clock, wherever
                 // the call is made — the run, its plan, its check, its revision. A product without a model layer or
@@ -1011,6 +1111,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     if (out && out.parked) {
                         const wait = waits ? await waits.get(out.parked.wait_id) : null;
                         const left = Math.max(0, ends - Date.now());
+                        // The parked run hears nothing more: words steered at it now would land in a closed run and be
+                        // lost while the caller is told they arrived. Without a control, steer says "not running" and
+                        // what must reach the run waits for its resume (approvals.screenWake).
+                        controls.delete(id);
                         if (dayRun) await day.segmentEnd(id);
                         // The desk goes with the run: while the task waits, nothing holds it.
                         await loop.close(out && out.state).catch(() => {});
@@ -1255,6 +1359,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // own paired machine, unless the task already names its agent.
             const pinnedAgent = row.agent || (runsOn === 'computer' && cls === 'code' ? 'codes' : null);
             let noneLeft = null;   // the router's answer when nothing else could take the task after a failure
+            // Each attempt that ended without delivering (plan 249): why it ended, named on its own placement in the
+            // explanation. Only the reason: nothing of the attempt is passed to the next agent.
+            const endings = [];
+            const endAttempt = async (placement, end) => {
+                endings.push(end);
+                placement.reasons = [...(placement.reasons || []), `this attempt ended: ${end.label}`];
+                await store.updateTask(s, id, { explanation });
+            };
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 const placement = route({ cls, mode: row.mode, agent: pinnedAgent, budgetUsd: Math.max(0, budgetLeft()), config, tried, now: now(), floor: row.mode === 'private' ? null : floor });
                 explanation.push(placement);
@@ -1275,11 +1387,18 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const paused = await askBeforeCodesTask(agentId, cls);
                     if (paused) return paused;
                 }
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.` });
+                // The approvals still waiting behind an approved coding task (read above): Codes is told them, and when they
+                // could not be read it does not start (the catch below says why).
+                const waiting = agentId === 'codes' ? behind : { note: '', total: 0 };
+                const unread = agentId === 'codes' ? behindUnread : null;
+                const lastEnd = endings.length ? endings[endings.length - 1] : null;
+                const endWords = lastEnd ? ` The last attempt ended with ${lastEnd.reason === 'error' ? 'an error' : `a ${lastEnd.label}`}.` : '';
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}${unread ? '' : openApprovals.wordsOf(waiting.total)}` });
                 let out;
                 try {
+                    if (unread) throw unread;
                     // From chat the runtime is never offered the person's own robots or computers (no requester for its tools).
-                    out = await adapters.run[agentId]({ task: row.task, requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                    out = await adapters.run[agentId]({ task: row.task, ...(waiting.note ? { handoffNote: waiting.note } : {}), requester: fromChat ? null : row.requester, taskId: id, cls, mode: row.mode, signal, meter, budgetLeft, waitForPerson, requestApproval, assign, closeAssignment, emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
                         // The harness the person chose (Codes validates it; absent, Codes' router picks).
                         ...(agentId === 'codes' && chosenEngine && chosenEngine.harness ? { agent: chosenEngine.harness } : {}),
                         ...(agentId === 'codes' && sentRepo ? { repo: sentRepo } : {}) });
@@ -1292,10 +1411,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
                     if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
                     const why = (err && err.message) || String(err);
-                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped: ${why}`.slice(0, 2000), is_error: true });
+                    const end = attemptEnd.ofError(err);
+                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
                     if (err && err.code === 'actor.budget.exceeded') {
                         return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: `The task used its whole $${budget.toFixed(3)} budget before an agent finished.`, finished_at: iso() });
                     }
+                    await endAttempt(placement, end);
                     tried.set(agentId, why);
                     raise(agent);
                     continue;
@@ -1330,6 +1451,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 }
                 // The refused answer, right after its failed check: the task page shows it folded away, never as the answer.
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: out.text.slice(0, 8000), is_error: true });
+                await endAttempt(placement, attemptEnd.ofAnswer(out));
                 tried.set(agentId, `its answer failed the check: ${verdict.reason}`);
                 raise(agent);
                 await setState(id, 'running');
@@ -1341,9 +1463,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const checkFailed = !!last && /^its answer failed the check/.test(String(last[1]));
             const overBudget = !!noneLeft && (noneLeft.candidates || []).some((c) => /over \$/.test(c.excluded_because || ''));
             const lastName = last ? ((catalog.byId(last[0]) || {}).name || last[0]) : '';
+            const lastStop = endings.length ? endings[endings.length - 1] : null;
+            const stopTag = lastStop && lastStop.reason !== 'error' ? ` (${lastStop.label})` : '';
             const detail = !last || checkFailed
                 ? `No agent finished this task with an answer that passed its check${last ? ` (last: ${last[0]}, ${last[1]})` : ''}.`
-                : `${lastName} stopped before it answered: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
+                : `${lastName} stopped before it answered${stopTag}: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
             return await setState(id, 'failed', { error_code: 'actor.agents.exhausted', error_detail: detail.slice(0, 2000), finished_at: iso() });
         } catch (err) {
             if (signal.aborted) {
@@ -1370,6 +1494,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
+
+    /** The end of a task's run in this process: resolved when it is over (at once for a task that is not running here). */
+    const settled = (id) => finished.get(id) || Promise.resolve();
 
     /** The public base of OpenVibe.Codes: only a page of it is kept as a link (the start's answer names the task there). */
     const codesPages = () => String((config.services && config.services.codesPublicUrl) || 'https://openvibe.codes').replace(/\/+$/, '');
@@ -1644,7 +1771,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
 
     const status = () => ({ running: running.size, waiting: waiting.length });
 
-    return { submit, cancel, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
+    return { submit, cancel, settled, stop, status, answer, assume, editSteps, steer, resumeInterrupted, resumeWithEvent, resumeWithNotice, failTask, notifyWaitTimeout, setWaits, setTriggers, setMailReplies, setFabric, setDay, MAX_ATTEMPTS };
 }
 
 module.exports = { createEngine, MAX_ATTEMPTS, receiptOf };

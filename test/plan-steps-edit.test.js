@@ -358,7 +358,10 @@ const SAME = { origin: 'https://openvibe.actor' };
                 assert.strictEqual(heard(h.chats[0]).length, 0, 'the first turn was asked under the old steps');
                 assert.deepStrictEqual(seen[1], ['active:Search two shops', 'pending:Compare the prices'], 'its result advanced none of the new steps');
                 assert.strictEqual(heard(h.chats[1]).length, 1, 'the next turn hears the new steps');
-                assert.deepStrictEqual(seen[2], ['done:Search two shops', 'active:Compare the prices'], 'the turn that heard them moves them on, and no replan rewrote them');
+                // The turn that heard them moves them on when it made progress; one whose calls all failed leaves the
+                // step in hand (plan steps, #928: only progress moves a step). Either way no replan rewrote them.
+                const after = outcome === 'error' ? ['active:Search two shops', 'pending:Compare the prices'] : ['done:Search two shops', 'active:Compare the prices'];
+                assert.deepStrictEqual(seen[2], after, 'the turn that heard them moves them on only on progress, and no replan rewrote them');
             });
         }
     }
@@ -434,6 +437,37 @@ const SAME = { origin: 'https://openvibe.actor' };
         const after2 = table2.last();
         assert.deepStrictEqual(firstRead(after2.state), firstRead(before.state), 'the resumed attempt does not take the first attempt\'s read');
         assert.strictEqual(after2.state.planEdits, 1, 'and its own later checkpoint keeps the plan revision');
+    });
+
+    await check('step evidence: what a replaced step or a turn under the old steps found goes on none of the new steps', async () => {
+        // Two reads fill both old steps (the last stays in hand, so it keeps E2); the person edits while the third read
+        // runs. E2 was the replaced step's and E3 answers the old steps: only the next read, E4, is the new step's.
+        const table = checkpointRows();
+        const inTool = gate();
+        const release = gate();
+        const h = harness({
+            checkpoints: table,
+            smart: async (req, n) => (n < 4 ? { tools: [lookup(`q${n}`)] } : { text: 'Done [E1][E4].' }),
+            tool: async (input) => { if (input.q === 'q2') { inTool.open(); await release.promise; } return { ok: true }; },
+        });
+        const running = h.loop.run(h.args());
+        await inTool.promise;
+        const before = table.last();
+        assert.deepStrictEqual(before.state.plan.steps.map((st) => st.evidence), [['E1'], ['E2']], 'the old steps kept their reads');
+        assert.strictEqual((await h.control.editSteps('Search two shops\nCompare the prices')).ok, true);
+        const cut = table.last();
+        release.open();
+        const out = await running;
+        await h.loop.close(out.state);
+        assert.deepStrictEqual(out.plan.steps.map((st) => `${st.goal}:${(st.evidence || []).join(',')}`),
+            ['Find the facts:E1', 'Search two shops:E4', 'Compare the prices:'], 'the done step keeps E1; E2 and E3 are on no new step');
+
+        // A restart from the checkpoint the edit was written into: its ledger's E2 is the replaced step's too.
+        const again = harness({ checkpoints: checkpointRows(), smart: async (req, n) => (n === 0 ? { tools: [lookup('r0')] } : { text: 'Done [E3].' }) });
+        const resumed = await again.loop.run(again.args({ resume: cut }));
+        await again.loop.close(resumed.state);
+        assert.deepStrictEqual(resumed.plan.steps.map((st) => `${st.goal}:${(st.evidence || []).join(',')}`),
+            ['Find the facts:E1', 'Search two shops:E3', 'Compare the prices:'], 'the resumed run gives the new step only its own read');
     });
 
     const t = await boot();

@@ -152,13 +152,19 @@ function createApi(ctx) {
         if (!USER_ID.test(subject)) return problem(req, res, 400, 'subject.invalid', 'subject must be a usr_… subject id');
         const requester = `user:${subject}`;
         const cutoff = new Date(s.now() - 30 * 86_400_000).toISOString();
+        // Read open first, and what waits on the person before all else: a task asking its one question is stored as
+        // needs_you (engine.js), which store.OPEN does not list, and a running task can wait on a "Needs you:" line.
+        // Neither may be cut by the 50 behind newer finished or running work (plan 61).
+        const LISTED_OPEN = [...store.OPEN, 'needs_you'];
         const rows = await s.db.many(`SELECT t.*, le.at AS last_at, le.body AS last_event,
                 (SELECT count(*) FROM task_events e WHERE e.task_id = t.id AND e.body->>'step' = 'tool_call') AS tool_steps
             FROM tasks t
             LEFT JOIN LATERAL (SELECT body, body->>'at' AS at FROM task_events e WHERE e.task_id = t.id ORDER BY e.seq DESC LIMIT 1) le ON true
             WHERE t.requester = $1 AND (t.state = ANY($2) OR COALESCE(t.finished_at, t.created_at) >= $3)
-            ORDER BY COALESCE(t.finished_at, le.at, t.created_at) DESC
-            LIMIT 50`, [requester, store.OPEN, cutoff]);
+            ORDER BY CASE WHEN t.state = 'needs_you' OR (t.state = ANY($2) AND le.body->>'step' = 'text' AND le.body->>'text' LIKE 'Needs you: %') THEN 0
+                    WHEN t.state = ANY($2) THEN 1 WHEN t.state IN ('failed', 'cancelled') THEN 2 ELSE 3 END,
+                COALESCE(t.finished_at, le.at, t.created_at) DESC
+            LIMIT 50`, [requester, LISTED_OPEN, cutoff]);
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
         const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
@@ -195,7 +201,9 @@ function createApi(ctx) {
             .map(items.scheduledItem);
         const noticeRows = await s.db.many('SELECT * FROM actor_device_notices WHERE owner = $1 ORDER BY created_at DESC LIMIT 50', [requester]);
         const notices = noticeRows.map((n) => items.deviceNotice(n, agentName.get(n.agent_id) || null));
-        const all = [...tasks, ...asks, ...paidAsks, ...scheduled, ...notices].sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : a.id < b.id ? 1 : -1));
+        // By stage, not by time (plan 61): what waits on the person comes first and is never cut by the 50, then what
+        // runs, what failed or was interrupted, what is coming up, and what is done. The tasks are read open first too.
+        const all = [...tasks, ...asks, ...paidAsks, ...scheduled, ...notices].sort(items.byStage);
         res.json({ items: all.slice(0, 50) });
     });
 
@@ -284,7 +292,7 @@ function createApi(ctx) {
         const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
         const agent = row.agent_id ? await s.db.maybe('SELECT name FROM actor_agents WHERE id = $1 AND owner = $2', [row.agent_id, req.principal.requester]) : null;
         res.json({ id: row.id, kind: row.kind, state: row.state, summary: row.summary, why: payload && payload.why || null,
-            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null });
+            precise: Boolean(payload && payload.precise), agent: agent && agent.name || null, revoked_at: row.answer_revoked_at || null });
     });
     r.post('/me/approvals/:id/photo', principal.requireCapability('actor.approval.decide'), personOnly,
         express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '10mb' }), async (req, res) => {
@@ -292,12 +300,21 @@ function createApi(ctx) {
             if (!row || row.kind !== 'device.camera') return problem(req, res, 404, 'actor.approval.not_found', 'No photo request of yours.');
             if (row.state !== 'pending') return problem(req, res, 409, 'actor.approval.decided', 'This request is no longer waiting.');
             if (!Buffer.isBuffer(req.body)) return problem(req, res, 422, 'actor.photo.invalid', 'Choose one JPEG, PNG or WebP photo.');
+            // One photo per request, and every photo kept in Media is linked to its request, so taking it back can
+            // delete it (plan item 166): a second upload is refused before it is stored, and a photo stored by an
+            // upload that lost a race is deleted again.
+            const taken = () => problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (await s.db.maybe('SELECT 1 FROM actor_device_photos WHERE approval_id = $1', [row.id])) return taken();
             const out = await ctx.media.putPhoto(req.body, { mimeType: String(req.get('content-type') || '').split(';')[0].trim() });
             if (out.error) return problem(req, res, 422, 'actor.photo.invalid', out.error);
             const saved = await s.db.maybe(`INSERT INTO actor_device_photos (approval_id, owner, media_id, created_at)
                 SELECT id, owner, $2, $3 FROM actor_approvals WHERE id = $1 AND owner = $4 AND state = 'pending'
                 ON CONFLICT (approval_id) DO NOTHING RETURNING media_id`, [row.id, out.id, s.iso(), req.principal.requester]);
-            if (!saved) return problem(req, res, 409, 'actor.photo.already_uploaded', 'This request already has a photo or was answered.');
+            if (!saved) {
+                const gone = typeof ctx.media.deletePhoto === 'function' && await ctx.media.deletePhoto(out.id);
+                if (!gone) (ctx.log || console).warn('[Actor] an unlinked device photo could not be deleted from Media:', out.id);
+                return taken();
+            }
             res.status(201).json({ media_id: saved.media_id });
         });
     r.post('/me/approvals/:id/answer', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
@@ -311,6 +328,12 @@ function createApi(ctx) {
         const out = await approvals.answer(ctx, req.principal.requester, req.params.id, body);
         if (out.error) return problem(req, res, out.status, 'actor.approval.invalid', out.error);
         res.json({ id: out.row.id, state: out.row.state });
+    });
+    // Plan item 166: take back a one-time photo or location (deleted from Media, erased here, the run told).
+    r.post('/me/approvals/:id/revoke', principal.requireCapability('actor.approval.decide'), personOnly, async (req, res) => {
+        const out = await approvals.revokeAnswer(ctx, req.principal.requester, req.params.id);
+        if (out.error) return problem(req, res, out.status, out.status === 503 ? 'actor.approval.revoke_failed' : 'actor.approval.invalid', out.error);
+        res.json({ id: out.row.id, state: out.row.state, revoked_at: out.row.answer_revoked_at, run_told: Boolean(out.told) });
     });
 
     // ── Make your own agent: blueprints (agents.blueprint@1, agents.install@1; 2026-11-12) ──
@@ -1197,6 +1220,9 @@ function createApi(ctx) {
     async function handoff(req, res, { take, deskId = null, note = null }) {
         const row = await load(req, res);
         if (!row) return;
+        // The desk is the person's own: the person themselves (their session or their own token), never a service or
+        // app acting for them, even one that started this task. It would take or free their Run lease and steer the task.
+        if (!req.principal || req.principal.kind !== 'user' || req.principal.requester !== row.requester) return problem(req, res, 403, 'actor.task.person_only', 'Only the person whose task this is can take over its desk or hand it back.');
         if (!store.OPEN.includes(row.state)) return problem(req, res, 409, 'actor.task.ended', 'This task has ended: its Computer is gone.');
         const computer = await store.taskComputer(s, row);
         const desk = await store.taskDesk(s, row);
@@ -1213,14 +1239,29 @@ function createApi(ctx) {
         }
         const at = s.iso();
         const now = take ? (driving.take(row.id, s.now()), true) : (driving.give(row.id), false);
+        // The same call again (a double click, a retry, a replay) changes nothing more: one step per hand-off, and a
+        // hand-back steers the task once. The lease above is idempotent and stays. The task's row is locked while the
+        // newest hand-off is read and the new one written, so two calls at once are one after the other: the second
+        // sees the first's step. Only the call that wrote it steers.
+        const event = await s.tx(async () => {
+            await s.db.query('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            const last = await store.lastHandoff(s, row.id);
+            if (take ? last === 'take' : last !== 'take') return null;
+            return store.appendEvent(s, row.id, {
+                at, kind: 'output', step: 'handoff',
+                text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
+                ...(computer ? { computer } : {}),
+            });
+        });
+        if (!event) {
+            const same = await wireTask(row);
+            if (computer) same.computer = { ...computer, driving: Boolean(now) };
+            if (desk) same.desk = desk;
+            return res.json(same);
+        }
         if (!take && typeof note === 'string' && note.trim()) {
             await engine.steer(row.id, note.trim().slice(0, 1000)).catch(() => null);
         }
-        const event = await store.appendEvent(s, row.id, {
-            at, kind: 'output', step: 'handoff',
-            text: now ? 'You took over the desk. The agent waits until you give it back.' : 'You gave the desk back. The agent goes on.',
-            ...(computer ? { computer } : {}),
-        });
         stream.publish(row.id, event);
         try {
             await timeline.upsert(s, row.requester, {
