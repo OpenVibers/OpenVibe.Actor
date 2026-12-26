@@ -34,6 +34,9 @@ const { createLedger } = require('./evidence');
 const { createTracer, codeOf } = require('./trace');
 const { createArtifactStore } = require('./artifacts');
 const { deskRun, closeDesks } = require('./tools/_person');
+const placements = require('../agents/placements');
+const toolDetails = require('./tool-details');
+const TOOL_DETAILS = toolDetails.NAME;
 const { understand } = require('./brain/understand');
 const { taskLedger, createProgress, replan, ledgerText } = require('./brain/ledger');
 const { allowedTiers, loadPrior, chooseTier, orderTools, STEP_KINDS } = require('./brain/choose');
@@ -297,6 +300,38 @@ function planText(plan, brain = null, opts = {}) {
     return text;
 }
 
+/**
+ * Each evidence item belongs to the plan step that was in hand when it was gathered (plan 247): the ids not yet on a
+ * step go on the step in hand (else the first one still to do, else the last). A step keeps its ids across a replan,
+ * and the result and the checkpoint carry them with the plan, so the task page shows them under that step. The items
+ * before `from` were gathered when no step kept ids (a checkpoint of an earlier release): which step found them is
+ * not known, so they go on none rather than on the step in hand.
+ */
+function linkStepEvidence(plan, ledger, from = 0) {
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    if (!steps.length || !ledger || !Array.isArray(ledger.items)) return;
+    const linked = new Set(steps.flatMap((s) => (Array.isArray(s.evidence) ? s.evidence : [])));
+    const fresh = ledger.items.slice(Math.max(0, Number(from) || 0)).map((e) => e.id).filter((id) => !linked.has(id));
+    if (!fresh.length) return;
+    const at = steps.findIndex((s) => s.state === 'active');
+    const todo = steps.findIndex((s) => s.state !== 'done');
+    const step = steps[at >= 0 ? at : todo >= 0 ? todo : steps.length - 1];
+    step.evidence = [...(Array.isArray(step.evidence) ? step.evidence : []), ...fresh];
+}
+
+/**
+ * After a tool turn of the top run (the loop's own, or the one a resume finishes): what it found goes on the step in
+ * hand, before the plan moves on. A turn asked under a plan revision the person has since replaced (`editsSeen`, the
+ * same rule that keeps it from moving a step) found it for the replaced steps, so none of the new steps claims it.
+ */
+function bindStepEvidence(state, editsSeen) {
+    if ((state.planEdits || 0) !== (editsSeen || 0)) {
+        state.stepEvidenceFrom = state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0;
+        return;
+    }
+    linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
+}
+
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -410,7 +445,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
      * hidden list is kept off the checkpoint (non-enumerable): a resume builds it again from what is offered.
      */
     function applyCodeMode(state, ctx, defs) {
-        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && !isActing(t.function.name, ctx));
+        const reads = defs.filter((t) => t && t.function && t.function.name !== DELEGATE.function.name && t.function.name !== WORK_LIST.function.name && t.function.name !== TOOL_DETAILS && !isActing(t.function.name, ctx));
         if (reads.length < 2) return false;
         Object.defineProperty(state, 'codeTools', { value: reads, enumerable: false, writable: true, configurable: true });
         state.tools = defs.filter((t) => !reads.includes(t)).concat([CODE_MODE.SEARCH_DEF, CODE_MODE.CODE_DEF]);
@@ -473,7 +508,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             const o = out || {};
-            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true });
+            const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy });
@@ -604,6 +639,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const todo = steps.filter((st) => st.state !== 'done').map((st, i) => `${i + 1}. ${st.goal}`);
         state.plan.steps = steps;
         state.plan.quick = false;
+        // What the run found so far stays on the done steps it kept (plan 247); what a replaced step found is none of
+        // the new steps' evidence, so no new step claims it.
+        state.stepEvidenceFrom = Math.max(Number(state.stepEvidenceFrom) || 0, state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items.length : 0);
         // The plan's revision: a model turn's results belong to the revision it heard (state.planHeard), not to this one.
         state.planEdits = (state.planEdits || 0) + 1;
         // Heard at the start of the next turn (like steering words), never between a tool call and its result.
@@ -761,7 +799,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
         // Did this run read anything outside Actor (a page, a search, a file, another service)? Then an agent's own
         // memory of it is only a suggestion (stage V2-6): a page must not be able to write an active memory.
-        const TRUSTED = new Set(['recall', 'remember', 'calculate', WORK_LIST.function.name]);
+        const TRUSTED = new Set(['recall', 'remember', 'calculate', TOOL_DETAILS, WORK_LIST.function.name]);
         for (const p of planned) {
             if (p.skipped) continue;
             const tool = typeof registry.get === 'function' ? registry.get(p.name) : null;
@@ -857,6 +895,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 return { text: JSON.stringify(found.length ? { tools: found } : { tools: [], note: 'nothing matches: try other words' }), sources: [], data: null };
             }
             if (p.name === CODE_MODE.CODE_DEF.function.name) return runScript(state, ctx, p);
+            // tool_details (plan 255) describes only a tool this run offers: its lane, its turn's allow-list, its pick.
+            if (p.name === TOOL_DETAILS && state.allow) {
+                const want = String((p.args && p.args.tool) || '').trim();
+                if (!state.allow.has(want) && !(state.codeTools || []).some((d) => d.function.name === want)) {
+                    return { text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), data: null, sources: [], isError: true };
+                }
+            }
             const startedAt = now();
             try {
                 const out = await registry.run(p.name, p.args, ctx);
@@ -924,7 +969,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, p.name, p.args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, p.name, p.args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -967,6 +1012,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
     }
 
     function resultOf(state) {
+        if (state.depth === 0) linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
         const text = withoutMeta(state.lastText);
         const cits = state.ledger.citations(text);
         return {
@@ -1166,6 +1212,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
             if (r.text && r.text.trim() && r.text.trim() !== state.shownText) { state.shownText = r.text.trim(); await ctx.emit({ step: 'text', text: clip(r.text.trim(), 2000) }); }
             const actOut = await act(state, ctx, r.toolCalls);
+            // What this turn found belongs to the step in hand, before the plan moves on (plan 247). A turn asked under
+            // steps the person has since replaced found it for those steps: none of the new steps claims it.
+            if (state.depth === 0) bindStepEvidence(state, editsSeen);
             if (state.depth === 0 && state.brain && state.brain.progressLedger) {
                 // A turn asked under steps the person has since replaced moves nothing (main's plan-edit rule).
                 const upd = await turnProgress(state, ctx, actOut, editsSeen);
@@ -1204,9 +1253,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Never wider than the parent: its offered tools, narrowed by the call, and never `delegate` (depth 1).
         // A child never gets an acting tool (stage V2-9): it has no checkpoint of its own, so a crash inside it could
         // repeat the action without the person's card. The parent keeps its acting tools and is the one that acts.
-        const tools = parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
+        const tools = settleDetails(parent.tools.filter((t) => t.function.name !== DELEGATE.function.name
             && (!want || want.has(t.function.name))
-            && !isActing(t.function.name, ctx));
+            && !isActing(t.function.name, ctx)), ctx);
         const share = config.loop && config.loop.subAgentShare != null ? config.loop.subAgentShare : 0.25;
         const startLeft = ctx.budgetLeft ? ctx.budgetLeft() : Infinity;
         let slice = Number.isFinite(startLeft) ? Math.max(0, startLeft) * share : Infinity;
@@ -1242,7 +1291,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let childLevel = ctx.level;
         let childApproval = ctx.requestApproval;
         if (issued) {
-            childTools = tools.filter((t) => issued.tools.has(t.function.name));
+            // Plan 255: the issued subset is settled again, so a short computer entry never travels without tool_details.
+            childTools = settleDetails(tools.filter((t) => issued.tools.has(t.function.name)), ctx);
             slice = Math.min(slice, issued.budgetUsd);
             childLevel = levels.LEVELS.includes(ctx.level) ? levels.minLevel(ctx.level, issued.level) : issued.level;
             childApproval = typeof ctx.requestApproval === 'function' ? (step) => ctx.requestApproval({ ...step, level: childLevel }) : ctx.requestApproval;
@@ -1290,7 +1340,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // Its evidence joins the parent's ledger, renumbered; its answer's citations follow the new ids.
         const ids = new Map();
         for (const item of child.ledger.items) {
-            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, at: item.at });
+            const next = parent.ledger.add({ tool: item.tool, input: item.input, text: item.text, data: item.data, sources: item.sources, artifacts: item.artifacts, refs: item.refs, secret: item.secret, error: item.error === true, at: item.at });
             ids.set(item.id, next.id);
         }
         const answer = clip(withoutMeta(child.lastText).replace(/\[E(\d{1,3})\]/g, (all, n) => (ids.has(`E${n}`) ? `[${ids.get(`E${n}`)}]` : '')), 3000);
@@ -1353,7 +1403,10 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const base = state.savedCheckpoint;
             if (!base || !base.state || (Number(base.state.planEdits) || 0) >= rev) return null;
             const plan = { ...(base.state.plan || { assumptions: [] }), steps, quick: false };
-            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev } };
+            // As on the live run: a resume from here gives none of the person's new steps what this checkpoint's
+            // ledger already holds (a replaced step found it).
+            const from = Math.max(Number(base.state.stepEvidence && base.state.stepEvidence.from) || 0, Array.isArray(base.state.ledger) ? base.state.ledger.length : 0);
+            return { step: base.step, state: { ...base.state, plan, planNote: note, planEdits: rev, stepEvidence: { from } } };
         });
     }
 
@@ -1436,6 +1489,25 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (dynamic) return dynamic.acts === true;
         const tool = typeof registry.get === 'function' ? registry.get(name) : null;
         return Boolean(tool && tool.acts === true);
+    }
+
+    /**
+     * Plan 255: a computer tool's short entry only travels with tool_details. A list narrowed to computer tools without it
+     * (a product turn's allow-list, a checkpoint saved before the switch, a sub-agent's pick) gets their full schemas
+     * back, and tool_details is never offered without a computer tool beside it (a day lane with none).
+     */
+    function settleDetails(defs, ctx) {
+        if (!toolDetails.compactOn(ctx) || typeof registry.get !== 'function') return defs;
+        const desk = (d) => Boolean(d && d.function && toolDetails.isDeskTool(d.function.name) && registry.get(d.function.name));
+        const hasDetails = defs.some((d) => d && d.function && d.function.name === TOOL_DETAILS);
+        const hasDesk = defs.some(desk);
+        if (hasDetails && !hasDesk) return defs.filter((d) => !(d && d.function && d.function.name === TOOL_DETAILS));
+        if (hasDetails || !hasDesk) return defs;
+        return defs.map((d) => {
+            if (!desk(d)) return d;
+            const t = registry.get(d.function.name);
+            return { type: 'function', function: { name: t.name, description: t.description, parameters: t.input } };
+        });
     }
 
     /** One line for an acting card: the tool input with credential-shaped fields and tokens removed. */
@@ -1537,7 +1609,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, name, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, name, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1546,7 +1618,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text: clean, data: null });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text: clean, data: null, error: true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
             await ctx.emit({ step: 'tool_result', tool: name, text: clean, is_error: true });
             note(name, false);
@@ -1604,7 +1676,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = redactText(done
                     ? `It finished before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}`
                     : `Actor refused it before it ran, so it did not happen.${was ? ` ${was}` : ''}`);
-                const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text, data: done ? { recorded_before_restart: true } : null });
+                // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
+                const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
                 if (done) noteSeen(state, { call_id: id, step: intent.step, tool: name, kind: 'action', outcome: 'done', evidence: item.id, owner });
                 await ctx.emit({ step: 'tool_result', tool: name, call_id: id, outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
@@ -1641,6 +1714,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             }
         }
         if (state.brain) state.brain.withheld = null;
+        // What the resume recorded belongs to the step that was in hand when the action started, before the turn moves
+        // it on, and the checkpoint keeps it there; a turn asked under steps since replaced gives none of the new ones it.
+        if (state.depth === 0) bindStepEvidence(state, state.planHeard || 0);
         // The resumed turn counts in the progress ledger like any other. Its `stuck` is not acted on here: the next turn
         // of the loop that makes no progress is past three stalls too, and stops there.
         // The turn was asked under the plan revision the checkpoint says the model heard; a step edit written onto the
@@ -1690,7 +1766,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             out = { text: redactText(clip(`the tool failed: ${(err && err.message) || err}`, 300)), data: null, sources: [], isError: true };
         }
         await spanCall(ctx.trace, { kind: 'tool', name: call.tool, startedAt, ms: now() - startedAt, ok: !out.isError, errorCode: out.isError ? 'actor.tool.failed' : null, step: state.calls });
-        const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, call.tool, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true });
+        const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, call.tool, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
         state.messages.splice(at, 0, { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
         noteSeen(state, { call_id: call.id, step: state.calls, tool: call.tool, kind: 'action', outcome: out.isError ? 'error' : 'done', evidence: item.id });
         await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1712,6 +1788,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
 
     function forkText(fork) {
         const change = (fork && fork.change) || {};
+        // Picked up from a paused or interrupted desk run (plan 129): the placement the person chose.
+        if (change.kind === 'placement') {
+            const where = (placements.label(change.placement) || 'its placement').toLowerCase();
+            return change.from === 'resume' ? `Resumed from step ${fork.step} on ${where}.` : `Forked from step ${fork.step} to run on ${where}.`;
+        }
         const what = change.kind === 'tier' ? `a different tier (${change.tier})`
             : change.kind === 'tool' ? `one tool off the allowed list (${change.tool})`
                 : 'an edited instruction for this step';
@@ -1785,7 +1866,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (resume && dayRun && ctx.state.desks) ctx.state.desks.placed = await day.resumedDesk(taskId, signal);
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
         // The connector tools of this person (stage V2-11), at most the checkpoint's allow-list.
         const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
         const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });
@@ -1799,7 +1880,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         let names = savedNames.filter((name) => byName.has(name) && (allowedNames.size ? allowedNames.has(name) : true));
         if (mode !== 'best') names = names.filter((name) => name !== DELEGATE.function.name);
         if (fork && fork.change && fork.change.kind === 'tool') names = names.filter((name) => name !== fork.change.tool);
-        state.tools = names.map((name) => byName.get(name));
+        if (fork && fork.change && fork.change.kind === 'placement') { const off = new Set(placements.drops(fork.change.placement)); names = names.filter((name) => !off.has(name)); }
+        state.tools = settleDetails(names.map((name) => byName.get(name)), ctx);
         const delegate = savedNames.includes(DELEGATE.function.name) && mode === 'best' && !(config.loop && config.loop.subAgents === false);
         if (delegate) state.tools.push(DELEGATE);
         if (savedNames.includes(WORK_LIST.function.name)) state.tools.push(WORK_LIST);
@@ -1813,13 +1895,26 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const savedReads = Array.isArray(state.codeReads) ? new Set(state.codeReads) : null;
             const turnAllowed = Array.isArray(allowedTools) ? new Set(allowedTools) : null;
             const takenOff = fork && fork.change && fork.change.kind === 'tool' ? fork.change.tool : null;
-            const reads = offeredAll.filter((d) => !state.tools.includes(d) && !isActing(d.function.name, ctx)
+            const reads = offeredAll.filter((d) => !state.tools.some((t) => t.function.name === d.function.name) && !isActing(d.function.name, ctx)
                 && (!savedReads || savedReads.has(d.function.name))
                 && (!turnAllowed || turnAllowed.has(d.function.name))
                 && d.function.name !== takenOff);
             // Fewer than two reads stay plain tools, as on a fresh run.
-            if (!applyCodeMode(state, ctx, state.tools.concat(reads))) {
-                state.tools = state.tools.concat(reads);
+            if (applyCodeMode(state, ctx, state.tools.concat(reads))) {
+                // Plan 255: a computer read hidden behind run_code is a short line whose input only tool_details gives,
+                // and a checkpoint saved before the switch (or one whose direct tools hold no computer tool) has no
+                // tool_details beside it. It comes back as a direct tool, as on a fresh run, unless this turn's
+                // allow-list leaves it out; then those hidden reads get their full schemas back instead.
+                const hiddenDesk = toolDetails.compactOn(ctx) && state.codeTools.some((d) => toolDetails.isDeskTool(d.function.name));
+                if (hiddenDesk && !state.tools.some((d) => d.function.name === TOOL_DETAILS)) {
+                    const detailsDef = byName.get(TOOL_DETAILS);
+                    if (detailsDef && (!turnAllowed || turnAllowed.has(TOOL_DETAILS))) state.tools = [detailsDef].concat(state.tools);
+                    else state.codeTools = settleDetails(state.codeTools, ctx);
+                    state.allow = new Set(state.tools.map((t) => t.function.name));
+                }
+            } else {
+                // Plan 255: a read added back here may be a short computer entry; it never travels without tool_details.
+                state.tools = settleDetails(state.tools.concat(reads), ctx);
                 state.allow = new Set(state.tools.map((t) => t.function.name));
             }
         }
@@ -1844,6 +1939,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     state.messages.push({ role: 'user', content: `The person took ${change.tool} off the tools you may use from this step on. Continue without it, and do not ask for it.` });
                 } else if (change.kind === 'instruction') {
                     state.messages.push({ role: 'user', content: `The person edited step ${fork.step}'s instruction for this run: ${clip(change.instruction, 2000)}\nContinue from here with that change.` });
+                } else if (change.kind === 'placement' && placements.instruction(change.placement)) {
+                    state.messages.push({ role: 'user', content: `${placements.instruction(change.placement)}\nThe desk the run had before is gone: start a new one if this placement needs one, and continue from here.` });
                 }
                 await ctx.emit({ step: 'fork', text: forkText(fork) });
                 await spanCall(ctx.trace, { kind: 'tool', name: 'fork', startedAt: now(), ms: 0, ok: true, step: fork.step });
@@ -2024,7 +2121,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const dayRun = day ? await day.run(taskId) : null;
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
-            .filter((d) => !dayTools || dayTools.includes(d.function.name));
+            .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
             // The connections of this person (stage V2-11): the MCP tools they turned on and ask_agent for their agents.
             const dynamic = day ? { definitions: [], byAlias: new Map() } : await connectorTools({ requester, mode });
             const installed = day ? { definitions: [], byAlias: new Map() } : await installedSkillTools({ requester, agentId, mode });
@@ -2052,6 +2149,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 state.allow = new Set(state.tools.map((t) => t.function.name));
                 if (unknown.length) await emit({ step: 'plan', text: `The caller allowed ${unknown.length === 1 ? 'a tool' : 'tools'} this run does not offer (${unknown.slice(0, 8).join(', ')}): it runs without ${unknown.length === 1 ? 'it' : 'them'}.` });
             }
+            state.tools = settleDetails(state.tools, ctx);
+            state.allow = new Set(state.tools.map((t) => t.function.name));
             // The run's own open work (plan 1.7): a loop tool like delegate, offered at the top level only, and not on a
             // product turn that named its tools (the caller's allow-list is never widened).
             if (!allowedTools && !(config.loop && config.loop.workList === false)) {
@@ -2160,6 +2259,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push(r.message);
             if (r.toolCalls && r.toolCalls.length) {
                 await act(state, ctx, r.toolCalls);
+                // What the revision fetched belongs to the step in hand as well (the last one: the plan is done).
+                linkStepEvidence(state.plan, state.ledger, state.stepEvidenceFrom);
                 state.messages.push({ role: 'user', content: 'Give the final answer now from the evidence you have, citing [E#] for every live fact, and remove anything still unsupported.' });
                 const final = await callModel(state, ctx, { tools: null, forceNoTools: true });
                 if (final) {

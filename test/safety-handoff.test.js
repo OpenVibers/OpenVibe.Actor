@@ -285,6 +285,27 @@ async function until(fn) {
             } finally { Object.assign(reg, original); }
         });
 
+        // Main's reliability rule (#940): a failed tool call backs no claim, so its evidence item is marked error. The
+        // approved call that runs in its own place (runParkedCall) follows it, and its evidence stays the safe input.
+        await check('an approved call that fails is marked error in the evidence and keeps its safe input', async () => {
+            const reg = t.ctx.registry.get('computer_run'), original = { run: reg.run, available: reg.available }, executed = [];
+            reg.available = () => true;
+            reg.run = async (input) => { executed.push(input); return { text: 'Inert call failed.', isError: true }; };
+            try {
+                const args = { machine: 'any', argv: ['fixture', '--label', cmdFixture] };
+                const r = await newRun([call('computer_run', args), reply('Fixture step finished.')]);
+                const q = await pending(r, 'approve_action');
+                assert.equal((await choose(r, q, {})).status, 200);
+                await terminal(r);
+                assert.deepStrictEqual(executed, [args], 'the approved call ran once');
+                const evidence = (await t.waitFor(r.id)).result.evidence || [];
+                const ran = evidence.filter((e) => e.text === 'Inert call failed.');
+                assert.equal(ran.length, 1, JSON.stringify(evidence));
+                assert.strictEqual(ran[0].error, true, 'the failed approved call backs no claim');
+                assert.ok(!JSON.stringify(evidence).includes(cmdFixture), 'its evidence is the safe input');
+            } finally { Object.assign(reg, original); }
+        });
+
         await check('the real handoff rejects an unattached but syntactically valid session', async () => {
             const r = await newRun([call('hand_to_person', { machine: SES_MACHINE, what: 'Fixture only' }), reply('Nothing was handed over.')]);
             await terminal(r);
