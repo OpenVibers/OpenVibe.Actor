@@ -400,4 +400,4 @@ function installWire(inst) {
     };
 }
 
-module.exports = { create, list, get, saveDraft, publish, remove, remix, asks, install, trial, sampleInput, update, installOf, wire, installWire, contactOf, BlueprintError, check, gallery, card };
+module.exports = { create, list, get, saveDraft, publish, remove, remix, asks, install, trial, sampleInput, update, installOf, versionOf, wire, installWire, contactOf, BlueprintError, check, gallery, card };

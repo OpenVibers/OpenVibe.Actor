@@ -16,7 +16,8 @@
  *     the model to load each step's tool first, on a fresh run and on a resume, and its steps still run;
  *   • a step that failed, or was refused before a restart, backs no claim: its evidence line is an error (plan 258);
  *   • boot recovery (plan AW-06) reads a step's own recorded result: a step whose result the task's log holds is
- *     settled without asking, below the cap and at it; a step with no result is still asked about and named.
+ *     settled without asking, below the cap and at it; a step with no result is still asked about and named;
+ *   • a step the connector's daily count refuses carries main's refusal mark (refused_connector, plan 380).
  *   node test/computer-batch.test.js
  */
 const assert = require('assert');
@@ -47,6 +48,10 @@ fs.writeFileSync(path.join(dir, 'computer_browser.js'), fixture('computer_browse
 fs.writeFileSync(path.join(dir, 'computer_list.js'), fixture('computer_list', false));
 fs.writeFileSync(path.join(dir, 'weather_now.js'), fixture('weather_now', false).replace("scope: 'person'", "scope: 'public'"));
 const registry = createRegistry({ dir, strict: true, log: { warn() {} } });
+// The same computer tool under its real connector (computers), for main's daily-count refusal (plan 380).
+const connDir = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-batch-conn-'));
+fs.writeFileSync(path.join(connDir, 'computer_browser.js'), fixture('computer_browser', true).replace("scope: 'person',", "scope: 'person', connector: 'computers',"));
+const connRegistry = createRegistry({ dir: connDir, strict: true, log: { warn() {} } });
 const onlyWeather = { ...registry, definitions: (ctx) => registry.definitions(ctx).filter((d) => d.function.name === 'weather_now') };
 
 const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
@@ -352,7 +357,24 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         assert.ok(batchText(plain.models) && !/tool_details/.test(batchText(plain.models)));
     });
 
+    await ok('a step the computers connector\'s daily count refuses carries the refusal mark, so the turn shows the calls left (plan 380)', async () => {
+        let taken = 0;
+        const switches = { off: new Set(), connectors: { computers: { cap: 1 } }, take: async (id) => (id === 'computers' && taken++ < 1 ? { ok: true } : { ok: false, cap: 1 }) };
+        const h = harness({ reg: connRegistry, steps: [read, open] });
+        await h.loop.run({ ...h.base, task: 'Read and open the page on my computer.', connectorSwitches: switches });
+        assert.deepStrictEqual(h.ran.map((r) => r.input.action), ['read'], 'the second step is refused by the count and never runs');
+        const second = h.events.find((e) => e.step === 'tool_result' && e.call_id === 'c1.2');
+        assert.ok(second && second.is_error, 'step 2 has its own failed result');
+        assert.match(String(second.text), /has had all 1 calls of today/);
+        assert.strictEqual(second.refused_connector, 'computers', 'the registry\'s refusal is marked on the step\'s own result');
+        assert.strictEqual(h.events.find((e) => e.step === 'tool_result' && e.call_id === 'c1.1').refused_connector, undefined, 'a step that ran is not marked');
+        assert.deepStrictEqual(require('../server/runtime/connectors').refusedIn(h.events), ['computers'], 'the turn\'s box names the connector');
+        const said = JSON.parse(toolMessage(h.models, 'c1').result);
+        assert.match(said.stopped, /stopped at step 2/);
+    });
+
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(connDir, { recursive: true, force: true });
     console.log(results.length ? `\n${results.length} failed` : '\nall passed');
     process.exit(results.length ? 1 : 0);
 })();

@@ -11,6 +11,8 @@ function line(e) {
     // "Step 2 found: E3" (plan 247) is for the task page's plan card; the run view reads the plan without it.
     if (e.step === 'plan') return { t: 'plan', text: String(e.text || '').split('\n').filter((l) => !/^Step \d+ found:/.test(l.trim())).join('\n'), plan: e.plan };
     if (e.step === 'handoff') return { t: 'handoff', reason: e.text };
+    // A raised token limit (plan 258) is Actor's note on the call, a Thought as in the Run API: never the agent's words.
+    if (e.step === 'answer_room') return { t: 'think', text: e.text || '' };
     if (e.step === 'question' || e.step === 'approval') return { t: 'approval', id: e.approval_id, text: e.text, actions: e.options };
     return { t: 'text', text: e.text || '' };
 }
