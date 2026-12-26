@@ -13,6 +13,7 @@
  *     read  → { path, size, text | bytes, truncated }                   (a file, as text when it is UTF-8)
  *     run   → { exit_code, stdout, stderr, truncated, timed_out }       (a program and its arguments, never a shell line)
  *     write → { path, written }                                          (create, overwrite or append)
+ *     copy  → { from, to, bytes }                                        (one file to another computer, never replacing)
  *     screen → { format, width, height, content_b64 }                    (the screen now, scaled to max_width)
  *     input → { done, action, x?, y? }                                  (mouse, scroll, typing or a key, as the person)
  *     desk  → { running, kind?, display?, width?, height? }             (a desk: start, stop, status; kind browser|desktop)
@@ -35,6 +36,8 @@ const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ACT_WINDOW_MS = 120_000;
 const READ_WINDOW_MS = 30_000;
 const MAX_READ = 64 * 1024;
+// computer_copy_file: one file, at most one write's worth (bot.command@1 fs write: 256 KB).
+const MAX_COPY = 256 * 1024;
 // Wide enough to read a window's text, small enough that one look stays a few cents.
 const SCREEN_WIDTH = 1280;
 const INPUT_ACTIONS = new Set(['move', 'click', 'double_click', 'right_click', 'scroll', 'type', 'key']);
@@ -243,7 +246,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return null;
     };
     /** One command through Bot; the machine's answer, or its refusal (a nack's reason), as an error. */
-    async function command(subject, machine, kind, value, { signal, windowMs }) {
+    async function command(subject, machine, kind, value, { signal, windowMs, settled = false }) {
         const ses = SESSION_MACHINE.exec(String(machine || ''));
         if (ses) {
             // A desk on a desk host: only its page (screen, input, browser), through Run, which names the desk itself.
@@ -266,6 +269,22 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
             return { error: r.data.reason || `the desk host refused it (${r.data.result})` };
         }
         const r = await call('POST', `/machines/${machine}/commands`, subject, { body: { kind, value, ms: windowMs }, signal, timeoutMs: windowMs + 10_000 });
+        if (settled) {
+            // `settled`: the caller must know whether the machine may have run it (copy's write). Only Bot's refusal
+            // before sending (delivery not_delivered, or a 4xx that names no delivery: auth, ownership, input) and the
+            // machine's own nack are sure; everything else is marked uncertain.
+            const d = r.data && typeof r.data === 'object' ? r.data : null;
+            const delivery = d && typeof d.delivery === 'string' ? d.delivery : null;
+            if (!r.ok) {
+                const sure = r.status < 500 && d && (delivery === 'not_delivered' || (!delivery && d.code !== 'bot.command_pending'));
+                return sure ? problem(r, `the ${kind} command`) : { ...problem(r, `the ${kind} command`), uncertain: true };
+            }
+            if (!d) return { error: `Bot answered ${r.status} with no result for the ${kind} command`, uncertain: true };
+            if (d.result === 'ack') return { data: d.data || {} };
+            if (d.result === 'nack') return { error: d.reason || 'the machine refused it (nack)' };
+            if (d.result === 'refused' && delivery !== 'uncertain' && d.code !== 'bot.command_pending') return { error: d.reason || 'Bot refused it' };
+            return { error: d.result === 'expired' ? 'the machine did not answer in time' : (d.reason || `the machine's answer was ${d.result}`), uncertain: true };
+        }
         if (!r.ok) return problem(r, `the ${kind} command`);
         if (r.data.result === 'ack') return { data: r.data.data || {} };
         if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there)' };
@@ -348,6 +367,65 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         const r = await command(subject, machine, 'fs', { op: 'write', path: String(path || ''), content_b64: content.toString('base64'), mode }, { signal, windowMs: ACT_WINDOW_MS });
         if (r.error) return r;
         return { path: r.data.path, written: r.data.written };
+    }
+
+    /**
+     * One file handed from one of the person's computers to another (plan 129: deliberately transfer a selected file
+     * between placements): read in 64 KB pieces with the machine's own `fs` read, then written once on the other machine
+     * in create mode, so an existing file is never replaced. The bytes go Bot → Actor → Bot and nowhere else: they are
+     * never in the answer, so the model never sees them. At most 256 KB (the contract's one write). Nothing is written
+     * when any read fails, comes back short, or the file changes size while it is read; a stop before the write sends
+     * nothing. A write whose outcome is not known (expired, a 5xx, a lost reply) is { error, uncertain: true }: the
+     * file may be there. → { from, to, bytes } or { error, uncertain? }
+     */
+    async function copy(subject, from, fromPath, to, toPath, { signal } = {}) {
+        for (const m of [from, to]) {
+            const bad = guard(subject, m);
+            if (bad) return bad;
+            if (SESSION_MACHINE.test(String(m))) return { error: 'a desk on a desk host has no files: copy between your own computers (dev_…)' };
+        }
+        if (typeof fromPath !== 'string' || !fromPath || typeof toPath !== 'string' || !toPath) return { error: 'from_path and to_path are the file\'s full paths' };
+        if (from === to && fromPath === toPath) return { error: 'the file is there already: pick another computer or path' };
+        const parts = [];
+        let size = null;
+        let got = 0;
+        do {
+            const r = await command(subject, from, 'fs', { op: 'read', path: fromPath, offset: got, length: MAX_READ }, { signal, windowMs: READ_WINDOW_MS });
+            if (r.error) return { error: `nothing was copied: ${r.error}` };
+            // Only a number is a size: Number(null), Number('') and Number(false) are 0, and would copy an empty file.
+            const n = r.data.size;
+            if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return { error: 'nothing was copied: the machine did not say how big the file is' };
+            if (n > MAX_COPY) return { error: `nothing was copied: the file is ${n} bytes, and at most ${MAX_COPY} (256 KB) can be copied` };
+            if (size != null && n !== size) return { error: 'nothing was copied: the file changed while it was read' };
+            size = n;
+            const piece = Buffer.from(String(r.data.content_b64 || ''), 'base64');
+            if (!piece.length && got < size) return { error: 'nothing was copied: the machine sent less of the file than its size' };
+            parts.push(piece);
+            got += piece.length;
+        } while (got < size);
+        if (got !== size) return { error: 'nothing was copied: the machine sent more of the file than its size' };
+        // The person may have pressed Stop while the file was read: nothing is written after that.
+        if (signal && signal.aborted) return { error: 'nothing was copied: the task was stopped' };
+        const content = Buffer.concat(parts);
+        // Bot says whether a command reached the machine (bot.command-result@1 delivery): only a refusal before sending
+        // or the machine's own no means nothing was written. A timeout, a 5xx, an answer that is not Bot's or a lost
+        // reply may come after the machine wrote the file, so the copy is then reported as perhaps there, never as not.
+        let w;
+        try {
+            w = await command(subject, to, 'fs', { op: 'write', path: toPath, content_b64: content.toString('base64'), mode: 'create' }, { signal, windowMs: ACT_WINDOW_MS, settled: true });
+        } catch (err) {
+            if (signal && signal.aborted) throw err;
+            w = { error: (err && err.message) || String(err), uncertain: true };
+        }
+        if (w.error && w.uncertain) {
+            return { error: `the copy may be on the other computer already: ${w.error}. Look for ${toPath} there with computer_list before you copy it again, and do not copy it to another path instead`, uncertain: true };
+        }
+        if (w.error) return { error: `the copy was not written: ${w.error}` };
+        if (typeof w.data.written !== 'number') {
+            return { error: `the copy may be on the other computer: it took the write but did not say how much it wrote. Look at ${toPath} there with computer_list before you copy it again`, uncertain: true };
+        }
+        if (Number(w.data.written) !== content.length) return { error: `the copy is not whole: the other computer wrote ${Number(w.data.written) || 0} of ${content.length} bytes` };
+        return { from: { machine: from, path: fromPath }, to: { machine: to, path: w.data.path || toPath }, bytes: content.length };
     }
 
     /** The machine's screen now, as an image (JPEG when the machine has Pillow, else PNG), at most `maxWidth` wide. */
@@ -626,7 +704,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
 module.exports = { guideField, createComputers };

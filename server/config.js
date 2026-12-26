@@ -85,6 +85,10 @@ function load(env = process.env) {
             ])],
         },
 
+        // computer_copy_file (plan 129): an agent copies one file from one of the person's computers to another. Off
+        // unless ACTOR_COMPUTER_FILE_COPY=1.
+        computerFileCopy: env.ACTOR_COMPUTER_FILE_COPY === '1',
+
         // A drill (ACTOR_DRILL=1) keeps every background loop off, the network's convention: the wait deadlines
         // and the sweep do not run in a drill.
         drill: env.ACTOR_DRILL === '1' || env.ACTOR_DRILL === 'true',

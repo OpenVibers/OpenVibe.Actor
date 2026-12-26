@@ -43,6 +43,25 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — copy a file from one of your computers to another (plan 129, off by default)
+
+- **`computer_copy_file`:** an agent can copy one file of up to 256 KB, text or not, from one of the person's computers
+  to another. It reads the file through Bot in 64 KB pieces with the `fs` read, then writes it once on the other
+  computer with the `fs` write in create mode, so it never replaces a file. The model never sees the file's bytes: the
+  answer gives only where the file went and its size. Approval works as for `computer_write` (kind `computer.write`,
+  and one exact copy may be always allowed); at level "ask" the person approves the write on that computer.
+- **Nothing is written** when a read fails, comes back short or says no size, when the file changes size between
+  pieces, when it is larger than 256 KB, or when the task was stopped during the read; a size that is not a number
+  counts as no size. A short write says the copy is not whole.
+- **A write whose outcome Bot cannot vouch for** (it expired, Bot answered 5xx or something that is not its answer, the
+  reply was lost, or the machine took it without saying how much it wrote) is reported as perhaps already there, with
+  `uncertain: true`, never as not written: the agent looks before it copies again. Only Bot's refusal before sending
+  and the machine's own no say nothing was written.
+- **Off by default:** `ACTOR_COMPUTER_FILE_COPY=1` offers it. With the switch off, the tool is not in the list, and a
+  call that names it anyway sends nothing. It is in no Day lane and not in the old runtime.
+- **Compact desk tools (plan 255):** with `ACTOR_DESK_TOOLS_COMPACT=1` it is one short line like the other computer tools,
+  and `tool_details` gives its input, that one exact copy may be always allowed, and that its content is never kept.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The

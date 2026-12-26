@@ -38,7 +38,7 @@ async function until(fn, what) {
         assert.deepEqual(gated, ['codes_task', 'computer_browser', 'computer_desk', 'computer_input', 'computer_run', 'computer_write', 'muse_run'],
             'the approval-gated day-lane tools are exactly the classified set');
         const unreachable = [...registry.entries()].filter(([, d]) => d.acts === true && !laneTools.has(d.name)).map(([n]) => n).sort();
-        assert.deepEqual(unreachable, ['ask_location', 'ask_photo', 'computer_page_check', 'files_save', 'git_change_open', 'git_files_write', 'git_repo_create', 'learn_from_person', 'my_apps_run', 'notify_phone', 'robot_steps', 'run_tool', 'schedule_trigger', 'setup_save_key', 'shared_node_check', 'space_create', 'space_files_write', 'space_publish', 'space_site_from_repo', 'spare_usage', 'spend_vibes', 'watch_web'],
+        assert.deepEqual(unreachable, ['ask_location', 'ask_photo', 'computer_copy_file', 'computer_page_check', 'files_save', 'git_change_open', 'git_files_write', 'git_repo_create', 'learn_from_person', 'my_apps_run', 'notify_phone', 'robot_steps', 'run_tool', 'schedule_trigger', 'setup_save_key', 'shared_node_check', 'space_create', 'space_files_write', 'space_publish', 'space_site_from_repo', 'spare_usage', 'spend_vibes', 'watch_web'],
             'outward tools outside every day lane are classified by name, not silently omitted');
 
         const bea = t.network.addUser('bea');

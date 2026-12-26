@@ -35,6 +35,7 @@ const SHORT = {
     computer_browser: 'Use your own browser on one of the person\'s computers: open, click, fill, press, back, read, close.',
     computer_desk: 'Start, stop or check your own private desk on one of the person\'s computers.',
     computer_page_check: 'Draw a web page as a phone and a desktop see it, dark and light, and say what is wrong.',
+    computer_copy_file: 'Copy one file (at most 256 KB) from one of the person\'s computers to another, never replacing a file.',
 };
 
 const STEPS_KEPT = `Its input (secrets removed; text typed or filled on a desk replaced) and its answer are kept as steps of this task for ${RETENTION_DAYS} days, seen only by the person, then deleted with the task.`;
@@ -49,6 +50,7 @@ const KEPT = {
     computer_browser: 'Your browser profile on that machine keeps sign-ins and cookies from task to task (so the person signs in once). Filled text is not shown on the approval card or in the task\'s steps.',
     computer_desk: 'Your desk stops when the task ends, and its browser profile is saved back on the machine.',
     computer_page_check: 'The pictures stay on the machine\'s answer; only the findings in words come back.',
+    computer_copy_file: 'The copy stays on the other computer. The file\'s content is never in the task\'s steps and never reaches a model: the answer is only where it went and its size.',
 };
 
 const FLOOR_WORDS = { money: 'money', password: 'a password', delete: 'a deletion', new_recipient: 'a new recipient' };
@@ -69,7 +71,8 @@ const DEFINITION = { type: 'function', function: {
 } };
 
 // One input per action, enough for stepFor to name a target the way a real call would.
-const SAMPLE = { machine: 'dev_example', url: 'https://example.com/', argv: ['ls'], path: '/home/example/notes.txt', mode: 'create', ref: 'e1', text: 'Next' };
+const SAMPLE = { machine: 'dev_example', url: 'https://example.com/', argv: ['ls'], path: '/home/example/notes.txt', mode: 'create', ref: 'e1', text: 'Next',
+    from: 'dev_example', from_path: '/home/example/notes.txt', to: 'dev_other', to_path: '/home/example/copy.txt' };
 
 /** The approval gate's answer for each action this tool takes, read from the gate itself. */
 function approvals(tool) {
