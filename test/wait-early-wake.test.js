@@ -25,6 +25,8 @@ const REPO = 'OpenVibers/OpenVibe.Actor';
         const realSave = t.ctx.checkpoints.save;
         t.ctx.checkpoints.save = async (args) => { const out = await realSave(args); saved.push(args.step); return out; };
         let atWake = null;
+        // The row when engine.settled() says the run that parked is over (what a Feed request's Take over reads).
+        let atSettled = null;
         const realCreate = t.ctx.waits.create;
         t.ctx.waits.create = async (args) => {
             const row = await realCreate(args);
@@ -33,6 +35,7 @@ const REPO = 'OpenVibers/OpenVibe.Actor';
             assert.strictEqual(both.filter(Boolean).length, 1, 'the wait is woken once');
             const task = await store.getTask(t.ctx.s, args.taskId);
             atWake = { state: task.state, resumes: Number(task.resumes) || 0, saved: saved.length };
+            atSettled = t.ctx.engine.settled(args.taskId).then(() => store.getTask(t.ctx.s, args.taskId));
             return row;
         };
 
@@ -52,6 +55,9 @@ const REPO = 'OpenVibers/OpenVibe.Actor';
         assert.deepStrictEqual({ state: atWake.state, resumes: atWake.resumes }, { state: 'running', resumes: 0 },
             'a wake before the paused step is saved does not requeue the task under the live run');
         assert.strictEqual(Number(ended.resumes), 1, 'the task resumed once, for the one wake');
+        // The held wake is part of that run's end: it has queued the task again before settled() resolves, in one
+        // step, not chained onto the run's end a second time (main's own deferral, which this hold replaces).
+        assert.strictEqual(Number((await atSettled).resumes), 1, 'engine.settled() resolves after the held wake queued the task again');
 
         const events = (await t.ctx.s.db.query('SELECT body FROM task_events WHERE task_id = $1 ORDER BY seq', [id])).rows.map((r) => r.body);
         const queuedAt = events.findIndex((e, i) => i > 0 && e.kind === 'state' && e.state === 'queued');
