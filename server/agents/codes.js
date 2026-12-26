@@ -365,4 +365,4 @@ function createCodes({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
     return { enabled, adapter, call, stop };
 }
 
-module.exports = { createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };
+module.exports = { REPO, createCodes, repoIn, answerOf, promptWith, personOf, sessionEventsOf, harnessSetup };

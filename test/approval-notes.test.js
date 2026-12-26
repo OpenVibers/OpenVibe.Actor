@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const { boot, check, done } = require('./helpers/boot');
 const openApprovals = require('../server/agents/open-approvals');
 const approvals = require('../server/agents/approvals');
+const personal = require('../server/agents/personal');
 const { createCodes, promptWith } = require('../server/agents/codes');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
@@ -227,6 +228,37 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
                 const calls = state.asked.filter((a) => a.task === work);
                 assert.strictEqual(calls.length, 1, JSON.stringify(state.asked));
                 assert.ok(calls[0].note && calls[0].note.includes(waitingId), String(calls[0].note));
+            } finally {
+                t.config.handoffNotes = false;
+            }
+        });
+
+        await check('a Feed task\'s approved coding task stays a Feed task, the request follows it, and it is told what waits', async () => {
+            // main's rule (#924): a task a Feed request started keeps its via and the request follows the new task; the
+            // hand-off note's link in the same insert does not change either.
+            t.config.handoffNotes = true;
+            state.asked = [];
+            try {
+                const s = t.ctx.s;
+                const owner = `user:${ada.subject}`;
+                const src = await t.waitFor(await create('Bill the client for December'));
+                const waitingId = state.extra.open;
+                await s.db.query("UPDATE tasks SET via = 'feed' WHERE id = $1", [src.id]);
+                const scout = (await personal.create(s, t.config, owner, { name: 'Scout', instructions: 'Watch the Feed.', mode: 'balanced', budget_per_run_usd: 0.02, daily_runs_max: 5, schedule: 'off', status: 'active' })).row;
+                await s.db.query('INSERT INTO actor_feed_approvals (owner, observe_id, agent_id, task_id, approved_at) VALUES ($1, $2, $3, $4, $5)', [owner, 'obs_note', scout.id, src.id, s.iso()]);
+                const work = 'In https://github.com/octocat/Hello-World, fix the title in the README.';
+                const ask = await approvals.request(s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Hello-World', payload: { task: work } });
+                state.asked = [];
+                const out = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                await t.waitFor(out.task.id);
+                assert.strictEqual((await s.db.maybe('SELECT via FROM tasks WHERE id = $1', [out.task.id])).via, 'feed', 'still a Feed task');
+                assert.strictEqual((await s.db.maybe('SELECT task_id FROM actor_feed_approvals WHERE owner = $1 AND observe_id = $2', [owner, 'obs_note'])).task_id, out.task.id, 'the request follows the new task');
+                assert.strictEqual((await approvals.get(s, owner, ask.id)).result_task_id, out.task.id, 'the approval links it');
+                const calls = state.asked.filter((a) => a.task === work);
+                assert.strictEqual(calls.length, 1, JSON.stringify(state.asked));
+                assert.ok(calls[0].note && calls[0].note.includes(`- ${waitingId}: ${t.config.baseUrl}/me/approvals/${waitingId}`), String(calls[0].note));
+                assert.doesNotMatch(calls[0].note, PRIVATE);
             } finally {
                 t.config.handoffNotes = false;
             }
