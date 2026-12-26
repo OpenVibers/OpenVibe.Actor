@@ -55,6 +55,32 @@ const DESK_ACTIONS = new Set(['start', 'stop', 'status']);
 const DESK_KINDS = new Set(['desktop', 'browser']);
 const DESK_NAME = /^desk-[a-z0-9][a-z0-9-]{0,23}$/;
 const onDesk = (a) => (a && (a.desk === 'private' || DESK_NAME.test(String(a.desk || ''))) ? { desk: a.desk } : {});
+// A guided takeover (plan item 24, Link's guide.py): one field outlined for the person, with why, and how far they got.
+const GUIDE_ACTIONS = new Set(['guide', 'guide_check', 'guide_end']);
+const GUIDE_STATES = new Set(['waiting', 'checking', 'ready', 'wrong_crop', 'not_image', 'unreadable', 'other_slot', 'gone']);
+const GUIDE_WHY = 160;
+const ASPECT = /^[1-9][0-9]{0,3}:[1-9][0-9]{0,3}$/;
+const pixels = (v) => Number.isInteger(v) && v >= 1 && v <= 20000;
+
+/** The field a hand-off guides the person to, checked as Link checks it; { error } when it is not one. */
+function guideField(field) {
+    const f = field && typeof field === 'object' && !Array.isArray(field) ? field : null;
+    if (!f) return { error: 'field is { selector, why, expect? }' };
+    if (typeof f.selector !== 'string' || !f.selector.trim() || f.selector.length > 500) return { error: 'field.selector is the CSS selector of the one field the person should use' };
+    const why = typeof f.why === 'string' ? f.why.replace(/\s+/g, ' ').trim() : '';
+    if (!why || why.length > GUIDE_WHY) return { error: `field.why is one sentence of at most ${GUIDE_WHY} characters` };
+    if (f.expect == null) return { selector: f.selector, why };
+    const e = f.expect;
+    if (typeof e !== 'object' || Array.isArray(e) || Object.keys(e).some((k) => !['image', 'aspect', 'min_width', 'min_height'].includes(k))) return { error: 'field.expect has image, aspect, min_width and min_height only' };
+    if (e.image != null && typeof e.image !== 'boolean') return { error: 'field.expect.image is true or false' };
+    if (e.aspect != null && !(typeof e.aspect === 'string' && ASPECT.test(e.aspect))) return { error: 'field.expect.aspect is a shape such as "1:1" or "16:9"' };
+    for (const k of ['min_width', 'min_height']) if (e[k] != null && !pixels(e[k])) return { error: `field.expect.${k} is a whole number of pixels from 1 to 20000` };
+    if (e.image === false && (e.aspect != null || e.min_width != null || e.min_height != null)) return { error: 'a shape or a size is for an image slot: leave field.expect.image true' };
+    const expect = {};
+    for (const k of ['image', 'aspect', 'min_width', 'min_height']) if (e[k] != null) expect[k] = e[k];
+    return { selector: f.selector, why, expect };
+}
+
 const BROWSER_KEYS = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', 'Space']);
 
 function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensOverride = null }) {
@@ -610,6 +636,31 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
     }
 
     /** Whether the person is using a desk now, and when they last did (Bot's desk turn, Desks plan D4). */
+    /**
+     * A guided takeover on the agent's browser (plan item 24, Link's guide): `guide` outlines one field for the person
+     * with why, `guide_check` answers how far they got (one of GUIDE_STATES, with a picture's pixel size) and `guide_end`
+     * takes the outline away. Link runs them at every level without an approval: they draw, they never act on the site.
+     * Only facts come back, never a file name or a typed value.
+     */
+    async function guide(subject, machine, args, { signal } = {}) {
+        const bad = guard(subject, machine);
+        if (bad) return bad;
+        const a = args && typeof args === 'object' ? args : {};
+        if (!GUIDE_ACTIONS.has(a.action)) return { error: `action is one of ${[...GUIDE_ACTIONS].join(', ')}` };
+        const value = { action: a.action, ...onDesk(a) };
+        if (a.action === 'guide') {
+            const f = guideField(a.field);
+            if (f.error) return f;
+            Object.assign(value, f);
+        }
+        const r = await command(subject, machine, 'browser', value, { signal, windowMs: READ_WINDOW_MS });
+        if (r.error) return r;
+        if (a.action === 'guide_end') return { done: true };
+        const d = r.data || {};
+        if (!GUIDE_STATES.has(d.state)) return { error: 'the computer did not say how far the person got' };
+        return { state: d.state, ...(pixels(d.width) && pixels(d.height) ? { width: d.width, height: d.height } : {}) };
+    }
+
     async function deskTurn(subject, machine, desk, { signal } = {}) {
         const bad = guard(subject, machine);
         if (bad) return bad;
@@ -653,7 +704,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
-module.exports = { createComputers };
+module.exports = { guideField, createComputers };

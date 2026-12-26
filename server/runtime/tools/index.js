@@ -38,7 +38,8 @@
  * }
  * `definitions(ctx)` answers the OpenAI function tools the model may call, filtered by scope: private mode sees only
  * private-ok tools; a task with no signed-in requester never sees `person` tools. A module may also export
- * `available(ctx)` to narrow itself further (a service that is not connected this boot).
+ * `available(ctx)` to narrow itself further (a service that is not connected this boot), and `inputFor(ctx)` to offer a
+ * wider input for this task than its plain `input` (a field behind a switch that is off).
  *
  * A module says what it `needs` of the person's files and of the open web (plan 11c, runtime/run-policy.js):
  * `needs: { files: 'none' | 'read' | 'write', network: true | false }`; without it, files none and network on. A run
@@ -166,7 +167,8 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
             .filter((t) => !policyOf(ctx) || (!runPolicy.settingsRefusal(policyOf(ctx).settings, t) && !deniedOutright(policyOf(ctx), t)))
             .map((t) => ({
                 type: 'function',
-                function: { name: t.name, description: t.description, parameters: t.input },
+                // A module may widen its input for this task (inputFor(ctx)), so a field behind a switch stays out of sight.
+                function: { name: t.name, description: t.description, parameters: typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input },
             }));
     }
 
@@ -296,7 +298,10 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         } catch (err) {
             if (signal && signal.aborted) throw err;
             const why = timeout.aborted ? `timed out after ${timeoutMs} ms` : ((err && err.message) || String(err));
-            return { text: JSON.stringify({ error: why.slice(0, 300) }), data: null, sources: [], isError: true };
+            // A Codes hand-off the tool stopped on its own time limit (codes_task: the error carries where the Codes task
+            // stands): the step keeps that link, so the run never reads it as work that never started.
+            const handoff = err && typeof err === 'object' && err.handoff && typeof err.handoff === 'object' ? err.handoff : null;
+            return { text: JSON.stringify({ error: why.slice(0, 300), ...(handoff ? { handoff } : {}) }), data: handoff ? { handoff } : null, sources: [], isError: true };
         }
     }
 
