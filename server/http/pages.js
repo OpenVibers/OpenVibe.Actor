@@ -1358,7 +1358,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const desk = !shared && open ? store.deskFrom(events) : null;
         const look = shared ? null : looks.get(row.id);
         const parentRow = row.parent_id ? await store.getTask(s, row.parent_id) : null;
-        const parentTask = parentRow && parentRow.requester === row.requester ? parentRow : null;
+        // A reader it was shared with sees the run it follows only when they may open it: a private parent's words never
+        // show on its shared follow-up (nor its compare link, its owner's page).
+        const parentTask = parentRow && parentRow.requester === row.requester
+            && (!shared || (sharing ? await sharing.canView(req.viewer, parentRow.id).catch(() => false) : false)) ? parentRow : null;
         const follows = !shared && t.state === 'succeeded' ? await store.followUps(s, row) : [];
         // The saved steps (stage V2-9) and the runs this one can be compared with. A running task has no fork dialog.
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
@@ -1409,7 +1412,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
 <header class="task-head">
 <p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
-            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
+            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>${shared ? '' : html` · ${compareLink(row, parentTask)}`}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>

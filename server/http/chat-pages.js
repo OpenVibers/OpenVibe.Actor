@@ -79,6 +79,15 @@ const REVIEW_FIRST = {
 const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'Best'], ['cheapest', 'Cheapest'], ['private', 'Private']];
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
 const CHAIN_MAX = 60;         // turns one conversation shows
+const ANCESTRY_MAX = 1000;    // turns a shared reader's view looks back past those for one it may not see
+// The turns before the first one shown (from $1 up, the same person's, follow-ups only), each saying whether the
+// approvals page started it (tasks.handoff_note) and whether it continues further up.
+const ANCESTRY = `WITH RECURSIVE up AS (
+        SELECT id, parent_id, fork_of_step, handoff_note IS NOT NULL AS noted, 1 AS depth FROM tasks WHERE id = $1 AND requester = $2
+        UNION ALL
+        SELECT p.id, p.parent_id, p.fork_of_step, p.handoff_note IS NOT NULL, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+        WHERE up.fork_of_step IS NULL AND p.requester = $2 AND up.depth < $3
+    ) SELECT id, noted, depth, (parent_id IS NOT NULL AND fork_of_step IS NULL) AS more FROM up WHERE noted OR depth >= $3`;
 const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -1043,11 +1052,21 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      * given away from it: it is the owner's own run, shown only as its own Share says. A reader who may not see it sees
      * neither it nor a turn after it (a later turn answers from it, and can repeat its answer), wherever the turn they
      * were given stands: before it or after it. The turn they were given is always theirs, the one its owner shared.
-     * A share that cannot be read counts as not shared.
+     * A share that cannot be read counts as not shared. Such a turn further back than the conversation shows (CHAIN_MAX)
+     * still hides every turn shown, all of them after it; so does an earlier conversation that cannot be read to its
+     * first turn (a failed query, or longer than ANCESTRY_MAX): what a reader may see before the turn they were given
+     * is then not known, and they see that turn alone.
      */
     async function sharedTurns(req, row, turns) {
-        const hidden = await Promise.all(turns.map(async (t) => t.id !== row.id && t.handoff_note != null
-            && !(sharing ? await sharing.canView(req.viewer, t.id).catch(() => false) : false)));
+        const viewable = async (id) => (sharing ? sharing.canView(req.viewer, id).catch(() => false) : false);
+        const alone = turns.filter((t) => t.id === row.id);
+        if (isFollow(turns[0])) {
+            const before = await s.db.many(ANCESTRY, [turns[0].parent_id, row.requester, ANCESTRY_MAX]).catch(() => null);
+            if (!before || before.some((t) => Number(t.depth) >= ANCESTRY_MAX && t.more)) return alone;
+            const seen = await Promise.all(before.filter((t) => t.noted).map((t) => viewable(t.id)));
+            if (seen.includes(false)) return alone;
+        }
+        const hidden = await Promise.all(turns.map(async (t) => t.id !== row.id && t.handoff_note != null && !(await viewable(t.id))));
         const cut = hidden.indexOf(true);
         return turns.filter((t, i) => t.id === row.id || (cut < 0 || i < cut));
     }

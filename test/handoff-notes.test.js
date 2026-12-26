@@ -23,7 +23,9 @@
  *   shared-reader-page-yes  a coding task approved on the page joins the shared conversation that asked, but a reader
  *                        sees its answer only when its own Share lets them
  *   shared-reader-before-private  a turn shared after the private one shows without it and without a later turn that
- *                        repeats its answer
+ *                        repeats its answer, also when the private one is further back than the chat shows; an earlier
+ *                        conversation that cannot be read shows the shared turn alone; its details name a parent only
+ *                        the reader may open
  *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
  *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
@@ -823,7 +825,56 @@ function fakeCodes(start) {
                 assert.ok(!page.text.includes(`data-task="${turnB}"`) && !page.text.includes(`data-task="${turnC}"`), 'nor their turns');
                 const root = await t.get(`/chat/${a.task_id}`, as ? { as } : {});
                 assert.ok(!root.text.includes(ANSWER) && !root.text.includes(BENIGN), 'opening A shows A alone');
+                // D's details name the turn it follows only to a reader who may open it: C is Only me.
+                const details = await t.get(`/tasks/${turnD}`, as ? { as } : {});
+                assert.strictEqual(details.status, 200, details.text);
+                assert.ok(details.text.includes(BENIGN), 'D\'s own details are there');
+                assert.ok(!details.text.includes('Say that list again') && !details.text.includes('follows-on'), 'never its private parent\'s words');
             }
+            // Further back than the conversation shows (60 turns before D): B is still the private turn C copies.
+            const PAD = 'A turn between them';
+            let parent = turnC;
+            const pad = [];
+            for (let i = 0; i < 59; i++) {
+                const id = t.ctx.s.newId('tsk');
+                await t.ctx.s.db.query(`INSERT INTO tasks SELECT (jsonb_populate_record(NULL::tasks, to_jsonb(d)
+                    || jsonb_build_object('id', $2::text, 'parent_id', $3::text, 'task', $4::text, 'idem_key', NULL, 'handoff_note', NULL))).*
+                    FROM tasks d WHERE d.id = $1`, [turnD, id, parent, `${PAD} ${i}`]);
+                pad.push(id);
+                parent = id;
+            }
+            await t.ctx.s.db.query('UPDATE tasks SET parent_id = $2 WHERE id = $1', [turnD, parent]);
+            const ownFar = await t.get(`/chat/${turnD}`, { as: mo });
+            assert.ok(ownFar.text.includes(`data-task="${turnC}"`) && !ownFar.text.includes(`data-task="${turnB}"`), 'C is the first of the 61 turns shown, B the one before');
+            for (const as of [undefined, reader]) {
+                const page = await t.get(`/chat/${turnD}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(`data-task="${turnD}"`), 'the shared turn is there');
+                assert.ok(!page.text.includes(ANSWER), 'never C\'s copy of the private answer');
+                assert.ok(!page.text.includes(`data-task="${turnC}"`) && !page.text.includes(PAD), 'nor a turn after the private one');
+            }
+            // An earlier conversation that cannot be read is not known to be shareable: D alone.
+            const many = t.ctx.s.db.many;
+            t.ctx.s.db.many = async (sql, params) => (/WITH RECURSIVE up AS/.test(sql) && /noted/.test(sql) ? Promise.reject(new Error('db down')) : many.call(t.ctx.s.db, sql, params));
+            // B out of the way: A, X, the 59 between, D. D's 60 turns back end at X, a follow-up of A.
+            const turnX = t.ctx.s.newId('tsk');
+            await t.ctx.s.db.query(`INSERT INTO tasks SELECT (jsonb_populate_record(NULL::tasks, to_jsonb(d)
+                || jsonb_build_object('id', $2::text, 'parent_id', $3::text, 'task', $4::text, 'idem_key', NULL, 'handoff_note', NULL))).*
+                FROM tasks d WHERE d.id = $1`, [turnD, turnX, a.task_id, 'The turn X']);
+            await t.ctx.s.db.query('UPDATE tasks SET parent_id = $2 WHERE id = $1', [pad[0], turnX]);
+            try {
+                const page = await t.get(`/chat/${turnD}`, { as: reader });
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(`data-task="${turnD}"`) && !page.text.includes(PAD), 'a failed look back shows D alone');
+            } finally { t.ctx.s.db.many = many; }
+            // The look back working, the turns shown are back: nothing private before them.
+            const page = await t.get(`/chat/${turnD}`, { as: reader });
+            assert.ok(page.text.includes(`data-task="${turnX}"`) && page.text.includes(`${PAD} 58`) && !page.text.includes(ANSWER), 'with no private turn before them, the turns show');
+            // Shared itself, the parent is named on D's details.
+            await t.ctx.s.db.query('UPDATE tasks SET parent_id = $2 WHERE id = $1', [turnD, turnC]);
+            await shareOf(turnC, 'link');
+            const named = await t.get(`/tasks/${turnD}`, { as: reader });
+            assert.ok(named.text.includes('Say that list again') && named.text.includes('follows-on') && !named.text.includes('cmp-link'), 'a parent the reader may open is named, without its owner\'s compare link');
         });
 
         await check('timed-out-later-turn-refresh', async () => {
