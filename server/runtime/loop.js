@@ -1402,7 +1402,11 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const next = make();
             if (!next) return null;
             try {
-                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state });
+                // The attempt that runs now (plan 18, AW-06): once a newer attempt of this task has started, this run's
+                // late write (its own step or a step edit) is refused, so it never replaces the step the newer attempt
+                // resumed from.
+                const by = state.seenBy && state.seenBy.task_id === state.taskId ? state.seenBy.attempt : null;
+                const n = await checkpoints.save({ taskId: state.taskId, step: next.step, state: next.state, attempt: by });
                 if (n != null) state.savedCheckpoint = { step: n, state: next.state };
                 return n;
             } catch (err) {

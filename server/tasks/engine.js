@@ -1739,6 +1739,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      * allow-list and its permissions are exactly what they were: a wait never widens anything.
      */
     async function resumeWithEvent(taskId, payload) {
+        // The wait may end while the run that wrote it is still parking here (an event, "Wake now" or a deadline that
+        // comes before the step it parks on is saved). Counting the newer attempt now would fence that run's last
+        // checkpoint (plan 18, AW-06) and the woken run would start before the wait, or find no step at all. So the
+        // attempt is counted once that run has ended; the caller is not held (the run may be what woke it).
+        const finishing = finished.get(taskId);
+        if (finishing) {
+            finishing.then(() => resumeWithEvent(taskId, payload))
+                .catch((err) => log.warn && log.warn('[Actor] wait resume:', taskId, (err && err.message) || err));
+            return store.getTask(s, taskId);
+        }
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
         const resumes = Number(row.resumes) || 0;
