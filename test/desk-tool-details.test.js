@@ -97,6 +97,7 @@ const details = async (tool, o = {}) => {
         const denied = await details('computer_write', { runPolicy });
         assert.strictEqual(denied.out.isError, true);
         assert.match(denied.out.text, /not one of the computer tools offered/);
+        assert.strictEqual(denied.out.notRun, true, 'a refusal by the registry says it did not run (plan AW-06)');
         const readOnly = await details('computer_run', { runPolicy: { settings: { files: 'read', network: 'on' }, site: [], person: [] } });
         assert.strictEqual(readOnly.out.isError, true, 'a run that may only read is not offered computer_run');
         for (const name of ['search_web', 'list_my_computers', 'nothing']) assert.strictEqual((await details(name)).out.isError, true, name);
@@ -186,6 +187,21 @@ const details = async (tool, o = {}) => {
         const first = offeredIn(m.chats)[0];
         assert.match(fnOf(first, 'computer_browser').description, /Call tool_details first/);
         assert.ok(fnOf(first, 'tool_details'), 'the tool the short line names can be called');
+    });
+
+    await ok('a code-mode resume from a checkpoint without tool_details hides each read once, under its full schema', async () => {
+        // The checkpoint's computer_read comes back with its full schema (a new object), so the reads rebuilt from what is
+        // offered now must leave out the short entry of the same name: one tool, never two.
+        const m = loopWith((req, n) => (n === 0 ? { tools: [call('tools_search', { query: 'computer_read', limit: 3 }, 'ts')] } : { text: 'Done.' }));
+        const saved = checkpointState.snapshot({
+            task: 'Look at my computer and answer', tier: 'smart', tools: [], allow: new Set(['computer_read', 'search_web']),
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Look at my computer and answer' }],
+        });
+        await m.loop.run(m.args({ resume: { state: saved }, codeMode: true }));
+        assert.ok(fnOf(offeredIn(m.chats)[0], 'tools_search'), 'the resumed run is in code mode');
+        const found = toolAnswer(m.chats, 'ts').tools.filter((t) => t.name === 'computer_read');
+        assert.strictEqual(found.length, 1, 'computer_read is behind tools_code once');
+        assert.doesNotMatch(found[0].description, /Call tool_details first/, 'with its full schema, not a short line it cannot load');
     });
 
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }
