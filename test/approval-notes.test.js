@@ -12,6 +12,7 @@ const { boot, check, done } = require('./helpers/boot');
 const openApprovals = require('../server/agents/open-approvals');
 const approvals = require('../server/agents/approvals');
 const personal = require('../server/agents/personal');
+const levels = require('../server/agents/levels');
 const { createCodes, promptWith } = require('../server/agents/codes');
 
 const SAME = { 'sec-fetch-site': 'same-origin', accept: 'application/json' };
@@ -143,8 +144,11 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             t.config.handoffNotes = true;
             state.asked = [];
             try {
-                // Filler without money or deletion words: those always ask before Codes (engine askBeforeCodesTask).
-                const words = `Bill the client for June. ${'Line the report up. '.repeat(400)}`.slice(0, 7800);
+                // Words that trip no always-ask rule (an "invoice" is money): a Codes task with no repository named then
+                // starts at once, so this test reaches the note, not an approval asked before the hand-off.
+                const words = `Bill the client for June. ${'Line the dates up. '.repeat(420)}`.slice(0, 7800);
+                assert.strictEqual(words.length, 7800, 'too long for the task and the note together');
+                assert.deepStrictEqual(levels.floorFor(levels.classify({ payload: { task: words } })), [], 'the words ask nothing first');
                 const row = await t.waitFor(await create(words));
                 assert.strictEqual(row.state, 'succeeded', row.error_detail);
                 const { note } = state.asked[0];
