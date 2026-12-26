@@ -264,13 +264,15 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         if (id) assignmentIds.set(taskId, id);
         return id || null;
     }
-    async function emit(id, body) {
+    async function emit(id, body, { attempt } = {}) {
         const event = { at: iso(), ...body };
         if (event.kind === 'output' && !event.assignment_id) {
             const assignmentId = await assignmentIdFor(id);
             if (assignmentId) event.assignment_id = assignmentId;
         }
-        const saved = await store.appendEvent(s, id, event);
+        // With an attempt (plan 18, AW-06) the event is written only while the row still counts it: null when refused.
+        const saved = await store.appendEvent(s, id, event, { attempt });
+        if (!saved) return null;
         if (day) await day.event(id, event);
         stream.publish(id, saved);
         // See it work (W1): every computer step keeps the picture it saw, for the finished run's replay. The desk's
@@ -293,34 +295,62 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
      */
     // The receipt calls of each task in flight (execute's receiptCalls): the turn's end writes its receipt with its state.
     const turnReceipts = new Map();
-    async function setState(id, state, { agentForEvent, ...patch } = {}) {
+    // A run's states name the attempt it is (plan 18, AW-06): the task row's `resumes` when the run started. Once a
+    // newer attempt of the task has started (a restart elsewhere, a wait that ended, a person's answer), the older run
+    // that is still finishing writes no state, and above all no end: no event, no notification, no trigger or Day
+    // state, no row, no webhook, no fabric report. The newer attempt is the one that moves and ends the task (an old
+    // "verifying" over its "queued" would also keep it from starting). The event and the row are fenced in the
+    // statement that writes them; the trigger's card, a mail reply, the person's notice and Day's state are checked again
+    // right before they go out.
+    async function setState(id, state, { agentForEvent, attempt = null, ...patch } = {}) {
         const ended = ['succeeded', 'failed', 'cancelled'].includes(state);
+        const fence = attempt !== null && attempt !== undefined ? attempt : null;
+        const refused = async () => {
+            log.warn && log.warn(`[Actor] task state not written: a newer attempt of this task has started (stale attempt ${fence}, ${state}):`, id);
+            return await store.getTask(s, id).catch(() => null);
+        };
+        const stale = async () => fence !== null && !(await store.isAttempt(s, id, fence));
         const calls = ended ? turnReceipts.get(id) : null;
         // `written` counts calls, not entries: past the cap a new call folds an old one and the length stays the same.
         if (calls && calls.length) { patch.receipt = receiptOf(calls); calls.written = callCount(calls); }
         // The row as it will be once this state is written: the trigger's card and the notification read it.
         const before = await store.getTask(s, id);
+        if (fence !== null && (!before || await stale())) return refused();
         const row = before ? { ...before, ...patch, state } : null;
         if (row) {
-            await emit(id, { kind: ended ? 'end' : 'state', state, ...(agentForEvent ? { agent: agentForEvent } : {}) });
+            const said = await emit(id, { kind: ended ? 'end' : 'state', state, ...(agentForEvent ? { agent: agentForEvent } : {}) }, { attempt: fence });
+            if (!said) return refused();
             // The assignment tree follows the task it runs (plan §12 A-2), and its root's spend is written with it.
             await assignments.syncTaskState(s, row).catch((err) => log.warn && log.warn('[Actor] assignment state:', id, (err && err.message) || err));
             // A trigger's card follows its run: a failure streak grows, five in a row pause it, a success clears it.
-            if (triggers) await triggers.taskState(row).catch((err) => log.warn && log.warn('[Actor] trigger state:', id, (err && err.message) || err));
+            if (triggers) {
+                if (await stale()) return refused();
+                await triggers.taskState(row).catch((err) => log.warn && log.warn('[Actor] trigger state:', id, (err && err.message) || err));
+            }
             // A run that answered a letter settles that letter: sent, waiting for the person, or failed. Only a run
             // the mail consumer started has a row, so this is a no-op for every other task.
-            if (mailReplies) await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
+            if (mailReplies) {
+                if (await stale()) return refused();
+                await mailReplies(row).catch((err) => log.warn && log.warn('[Actor] mail reply:', id, (err && err.message) || err));
+            }
             // "Tell me when it's done" (stage V2-6): done or failed, once per task. Cancelled is the person's own action.
             // A routine's run is the exception (plan HO4): its answer already goes into the conversation that made the
             // trigger, so the person is told through notifications only when the routine asked for it. Work still on
             // their machine (an unfinished Codes hand-off) is not done, so no "done" notice goes out for it.
             if (ended && (state === 'failed' || (state === 'succeeded' && !handoffs.isUnfinished(patch.result)))) {
                 const routine = triggers && typeof triggers.tellsPerson === 'function' ? await triggers.tellsPerson(row).catch(() => null) : null;
-                if (routine !== false) await tellPerson(row, state);
+                if (routine !== false) {
+                    if (await stale()) return refused();
+                    await tellPerson(row, state);
+                }
             }
         }
-        if (day && row) await day.taskState(row);
-        const saved = await store.updateTask(s, id, { state, ...patch });
+        if (day && row) {
+            if (await stale()) return refused();
+            await day.taskState(row);
+        }
+        const saved = await store.updateTask(s, id, { state, ...patch }, { attempt: fence });
+        if (fence !== null && !saved) return refused();
         if (ended && fabric) await fabric(saved).catch((err) => log.warn && log.warn('[Actor] fabric task report:', id, (err && err.message) || err));
         if (ended) runTokens.drop(id);
         if (ended) stream.end(id);
@@ -442,6 +472,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
+    // Every state a run writes goes through its own setState below, which names the run's attempt (plan 18, AW-06).
+    const setTaskState = setState;
+
     /** A task (or fork) that has run (a running row at boot, or one the boot already resumed), not one only ever queued. */
     function forkStarted(row) {
         return row.state !== 'queued' || Number(row.resumes) > 0;
@@ -463,6 +496,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     async function execute(id, signal) {
         const row = await store.getTask(s, id);
         if (!row || row.state !== 'queued') return;
+        // The attempt this run is (plan 18, AW-06): the row's `resumes` now; a row from before resumes were counted is
+        // attempt 0. Its states, its end and the receipt written after it land only while the row still counts it.
+        const runAttempt = Number(row.resumes || 0);
+        const setState = (taskId, state, opts = {}) => setTaskState(taskId, state, { ...opts, attempt: taskId === id ? runAttempt : null });
         // The turn's receipt (agents.step@1 1.3.0): every model call notes what paid for it (models.js noteReceipt);
         // written on the task (tasks.receipt) with the state that ends the turn, for the answer to carry.
         const receiptCalls = [];
@@ -1491,7 +1528,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             clearTimeout(timer);
             turnReceipts.delete(id);
             // A call after the state was written (a late check), or a turn that ended without one: written here.
-            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
+            if (receiptCalls.length && receiptCalls.written !== callCount(receiptCalls)) await store.updateTask(s, id, { receipt: receiptOf(receiptCalls) }, { attempt: runAttempt }).catch((err) => log.warn('[Actor] receipt not written:', (err && err.message) || err));
         }
     }
 
@@ -1751,8 +1788,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         const row = await store.getTask(s, taskId);
         if (!row || !store.OPEN.includes(row.state)) return null;
-        const resumes = Number(row.resumes) || 0;
-        await store.updateTask(s, taskId, { state: 'queued', resumes: resumes + 1, finished_at: null });
+        // Not while the attempt it counts is writing its end (plan 18, AW-06): that end goes out whole, as if this
+        // wake came just after it. Else the end event and the notice went out, the row stayed open for a second run,
+        // and the task ended twice.
+        if (!(await store.requeue(s, taskId))) return null;
         wakes.set(taskId, payload || {});
         await emit(taskId, { kind: 'state', state: 'queued' });
         submit(taskId);
