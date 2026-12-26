@@ -96,9 +96,23 @@ function cardPrice(p) {
 
 /** The price of a run of the version shown (expert-price.js): what Exchange's credits cost, and the free allowance. */
 function priceLine(doc, p) {
+    if (p.own) return ownLine(doc, p);
     if (p.usd == null) return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} runs on your free allowance</b></p>`;
     const note = `${p.turns} model calls${p.model ? ` on ${p.model}` : ''}, at OpenVibe.Exchange prices.${p.free ? ' Free while your free allowance lasts.' : ''}`;
     return html`<p class="ex-check ex-price"><b>Version ${String(doc.version)} costs about ${dollars(p.usd)} a run</b><small>${note}</small></p>`;
+}
+
+/**
+ * Signed in, the price on the person's own choice when the Dispatcher would run it there (expert-price.js ownOf): their
+ * computer, or their own key. Said as the price of that choice, with Exchange's credits price beside it, since a run goes
+ * there only when their settings send it there.
+ */
+function ownLine(doc, p) {
+    const v = `version ${String(doc.version)}`;
+    const head = p.own.rung === 'machine' ? `On your computer ${p.own.machine}, ${v} runs free` : `With your own key, ${v} costs you no Vibes`;
+    const calls = `${p.turns} model calls on ${p.own.model}${p.own.rung === 'key' ? ', which your provider bills to your key' : ''}.`;
+    const credits = p.usd != null ? ` On OpenVibe.Exchange credits it is about ${dollars(p.usd)} a run.` : '';
+    return html`<p class="ex-check ex-price"><b>${head}</b><small>${calls}${credits}${p.free ? ' Free while your free allowance lasts.' : ''}</small></p>`;
 }
 
 /**
@@ -206,8 +220,10 @@ ${(doc.starters || []).length ? html`<span class="ex-try">${raw(glyphs.svg('spar
         // Checked on its own examples (plan §AD.28 item 9): the mean and each graded answer, when this version has them.
         const check = await checks.scoreOf(s, row.id, Number(doc.version) || row.latest).catch(() => null);
         const graded = new Map(((check && check.rows) || []).map((x) => [x.example, x]));
-        // A retired version takes no new run (as runCommand), so it shows no price a run.
-        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc).catch(() => null) : null;
+        // A retired version takes no new run (as runCommand), so it shows no price a run. Signed in, also on the person's
+        // own keys and computers (their own session token, to OpenVibe.AI only).
+        const person = signedIn ? { subject: req.viewer.subject, token: req.token || req.viewer.token || null } : null;
+        const price = ctx.expertPrices && (got.state || doc.state) === 'published' ? await ctx.expertPrices.perRun(doc, person).catch(() => null) : null;
         const run = config.expert && config.expert.runCommand ? runCommand(doc, got.state) : '';
         const body = html`<header class="ex-head">
 ${face(doc, 72)}

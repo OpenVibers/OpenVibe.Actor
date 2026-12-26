@@ -172,6 +172,9 @@ function load(env = process.env) {
             // An Expert's price a run (plan 254, server/agents/expert-price.js), off by default: Exchange's catalog read at
             // exchangeUrl with this service's token, priced by openvibe-sdk/agents/blueprint's estimate(). Off: no price shown.
             expertPrices: bool(env.ACTOR_EXPERT_PRICES),
+            // With it, signed in, also on the person's own keys and computers: OpenVibe.AI's GET /api/v1/choices read at
+            // url with the person's own session token. Off by default: Exchange's price alone.
+            expertOwnPrices: bool(env.ACTOR_EXPERT_OWN_PRICES),
         },
         // The model providers behind the agent systems (server/agents/catalog.js). A provider without its key is
         // listed as unavailable, with the reason; nothing is invented. Keys are the operator's.
