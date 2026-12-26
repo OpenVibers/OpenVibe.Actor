@@ -174,7 +174,9 @@ const until = async (fn, ms = 10_000) => {
         // A wait that ends (engine.resumeWithEvent, the real wake) while the run is writing its end: the end event is
         // out, the person is being told "done", the row is not written yet. Before, the wake counted a newer attempt,
         // the old row was refused, and the task ran again and ended a second time (two end events; a reader of the
-        // stream stops at the first). The end goes out whole; the wake finds the task ending.
+        // stream stops at the first). The end goes out whole. In this process the wake waits for the run to end
+        // (main's rule, test/wait-wake-while-parking.test.js) and then finds the task ended; a wake from another
+        // process is refused by store.requeue (the last check below).
         await check('a wake while the run writes its end does not start the task again: one end, one run', async () => {
             const id = await start('What is the capital of Sweden?');
             let woke;
@@ -185,7 +187,7 @@ const until = async (fn, ms = 10_000) => {
                 await until(async () => woke !== undefined && t.ctx.engine.status().running === 0 && t.ctx.engine.status().waiting === 0);
             } finally { straight = false; duringNotice = null; }
             const row = await store.getTask(s, id);
-            assert.strictEqual(woke, null, 'the wake finds the task ending');
+            assert.ok(woke && woke.id === id && woke.resumes === null, 'the wake waits for the run, counting no newer attempt');
             assert.strictEqual(row.state, 'succeeded', row.error_detail || '');
             assert.strictEqual(row.resumes, null, 'no newer attempt was counted');
             assert.ok(row.finished_at && row.result);
@@ -194,25 +196,30 @@ const until = async (fn, ms = 10_000) => {
             assert.strictEqual(ended.filter((n) => n.taskId === id).length, 1, 'told once');
         });
 
-        // The other order: the wake comes before the end event. The newer attempt is counted, the old end writes
-        // nothing, and the newer attempt is the one run that ends the task.
-        await check('a wake before the end: the newer attempt runs and is the one that ends the task', async () => {
+        // The other order: the wake comes before the end event, while the run is still in this process. The wake
+        // counts no newer attempt until the run has ended (main's rule, plan 18 AW-06: else the run's last checkpoint
+        // is fenced); the run then ends the task once, and the wake finds it ended. A newer attempt counted before the
+        // end (a restart elsewhere) is the first checks above: the old end writes nothing.
+        await check('a wake before the end waits for the run: the run ends the task once, no second run', async () => {
             const id = await start('What is the capital of Finland?');
             const woke = await t.ctx.engine.resumeWithEvent(id, { event: null, notice: 'The wait is over.' });
-            assert.ok(woke, 'the wake counts a newer attempt');
+            assert.ok(woke && woke.id === id, 'the wake is taken');
+            assert.strictEqual((await store.getTask(s, id)).resumes, null, 'no newer attempt is counted while the run is in flight');
             straight = true;
             try {
                 held.gate.go('answer');
                 await until(async () => t.ctx.engine.status().running === 0 && t.ctx.engine.status().waiting === 0 && (await ends(id)).length > 0);
+                await idle();
             } finally { straight = false; }
             const row = await store.getTask(s, id);
-            assert.strictEqual(Number(row.resumes), 1);
-            // Without a checkpoint key here the newer attempt ends at once ("the saved step could not be read").
+            assert.strictEqual(row.state, 'succeeded', row.error_detail || '');
+            assert.strictEqual(row.resumes, null, 'the deferred wake found the task ended and counted nothing');
+            assert.ok(row.finished_at && row.result);
             const last = await ends(id);
-            assert.strictEqual(last.length, 1, 'one end event, the newer attempt\'s');
-            assert.strictEqual(last[0].state, row.state);
-            assert.strictEqual(row.error_code, 'actor.task.interrupted', 'the newer attempt\'s end, not the old run\'s answer');
-            assert.match(t.logs(), /stale attempt 0, (succeeded|verifying)/);
+            assert.strictEqual(last.length, 1, 'one end event');
+            assert.strictEqual(last[0].state, 'succeeded');
+            assert.strictEqual(runs.filter((r) => r === id).length, 1, 'the task ran once');
+            assert.strictEqual(ended.filter((n) => n.taskId === id).length, 1, 'told once');
         });
 
         await check('the store: a task whose attempt wrote its end is not queued again; one queued after it is', async () => {
