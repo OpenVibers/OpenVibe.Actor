@@ -10,6 +10,7 @@
 
 const crypto = require('crypto');
 const looks = require('../../agents/looks');
+const { WATCHING, withWatching } = require('../watching');
 const { personOf } = require('./_openvibe');
 const { guideField } = require('../../agents/computers');
 
@@ -122,12 +123,6 @@ async function lookAtScreen(person, a, ctx, core) {
     // What the agent last saw, for the person's own task page (in memory only).
     const desks = ctx.state && ctx.state.desks;
     if (desks && desks.taskId) looks.put(desks.taskId, shot);
-    if (ctx.day && ctx.artifacts && ctx.artifacts.available) {
-        const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
-            .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
-        const artifact = await ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
-        await ctx.day.screen(ctx.taskId, artifact, a.question);
-    }
     const question = String(a.question || '').trim().slice(0, 500) || 'Describe what is on the screen: the windows, what each shows, and any message or error in full.';
     const r = await ctx.models.chat({
         tier: 'vision',
@@ -138,7 +133,26 @@ async function lookAtScreen(person, a, ctx, core) {
         maxTokens: 900, signal: ctx.signal,
     });
     if (ctx.meter) await ctx.meter(r.cost_usd);
-    return { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height, answer: (r.text || '').trim() || 'The vision model gave no answer.' };
+    const answer = typeof r.text === 'string' ? r.text.trim() : '';
+    const result = { machine: a.machine, ...(a.desk && a.desk !== 'main' ? { desk: 'private' } : {}), width: shot.width, height: shot.height };
+    if (!answer) return { ...result, answer: 'The vision model gave no answer.' };
+    // The paid answer is independent of optional storage. Day decides whether this look needs a picture before
+    // invoking the saver, and journals the label (or clears an old one) even when no picture can be stored.
+    // The capture is named by its bytes: a genuine repeat (the same picture under the same name) folds into its row,
+    // a different picture of the same window does not.
+    // The picture is the owner's alone (their own Day journal row): it never rides the result, its data or its event,
+    // which a shared run's page, the stream and the task result carry.
+    if (ctx.day) await ctx.day.screen(ctx.taskId, {
+        label: shot[WATCHING]?.label,
+        capture: crypto.createHash('sha256').update(String(shot.content_b64 || '')).digest('hex'),
+        saveThumbnail: ctx.artifacts?.available ? async () => {
+            const bytes = await require('sharp')(Buffer.from(shot.content_b64, 'base64'))
+                .resize({ width: 320, withoutEnlargement: true }).webp({ quality: 65 }).toBuffer();
+            return ctx.artifacts.save({ name: `screen-${Date.now()}.webp`, mime: 'image/webp', bytes });
+        } : null,
+    });
+    // The window's name stays under its symbol: the tool hands it to the owner's journal, never to the JSON.
+    return withWatching({ ...result, answer }, shot[WATCHING]);
 }
 
 // A guided hand-off (plan item 24): what the field's state at hand-back tells the agent. Only "ready" goes on.

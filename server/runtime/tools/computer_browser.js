@@ -1,6 +1,7 @@
 'use strict';
 
 const { serviceFor, json, personOf } = require('./_openvibe');
+const { WATCHING } = require('../watching');
 const { prepareDesk } = require('./_person');
 const driving = require('../../agents/driving');
 const operator = require('openvibe-sdk/operator');
@@ -55,6 +56,9 @@ module.exports = {
                 page: { url_changed: shown.changed.url, text_added: shown.changed.appeared || [], text_removed: shown.changed.gone ? ['…'] : [] } });
             if (v.rc) shown.looks_wrong = v.why;
         }
-        return { text: json(shown), data: shown, sources: shown && shown.url ? [{ url: shown.url, title: shown.title || '' }] : [] };
+        // The page's watching name (from the machine, under its symbol) goes to the owner's journal only, masked like the page.
+        const named = data && typeof data === 'object' ? data[WATCHING] : null;
+        const watching = named ? operator.maskDeep(setup.guardFor(ctx.taskId) ? setup.maskDeep(named, '[a key: hidden]') : named) : null;
+        return { text: json(shown), data: shown, sources: shown && shown.url ? [{ url: shown.url, title: shown.title || '' }] : [], watching };
     },
 };

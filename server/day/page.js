@@ -3,6 +3,7 @@ const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
 const taskEvents = require('../../public/js/task-events');
 const { send, raw } = require('../render/layout');
+const { journalThumbnailPath } = require('../runtime/artifacts');
 const { AUDIENCE_TEXT } = require('../sharing');
 const e = kit.esc;
 const money = n => '$' + Number(n || 0).toFixed(2);
@@ -109,10 +110,14 @@ function render(data, viewer = {}) {
     // Only what a run has read: every unread message is the queue's, also those past the 50 it lists.
     const told = messages.filter(m => m.task_id || m.read_at);
     const said = '<section id="ay-tell" class="ay-card ovk-answer ay-said"' + (told.length ? '' : ' hidden') + '><header class="ay-section-head"><h2>You told it</h2></header><div class="ovt ay-thread"><div id="ay-replies">' + told.slice().reverse().map(m => thread.turn({ id:m.id,you:{text:m.text},reply:m.reply ? thread.answer({html:'<p>' + e(m.reply.answer || m.reply.text || '') + '</p>'}) : '<p class="ay-muted">Kept for the next step.</p>' })).join('') + '</div></div></section>';
+    const thumbnail = (j) => {
+        const src = journalThumbnailPath(j.task_id, j.thumbnail);
+        return src ? '<img loading="lazy" alt="Screen from this step" src="' + e(src) + '">' : '';
+    };
     function timeline(list) {
         const groups = new Map();
         for (const j of list) { const g = groups.get(j.goal_id) || []; g.push(j); groups.set(j.goal_id,g); }
-        return [...groups].map(([id,rows]) => '<div class="ay-goal-journal"><h3>' + e(goals.find(g => g.id === id)?.text || 'Earlier goal') + '</h3><ol class="ay-journal">' + rows.map(j => '<li>' + time(j.created_at) + '<div>' + (j.thumbnail?.media_id && j.task_id ? '<img loading="lazy" alt="Screen from this step" src="/api/v1/tasks/' + e(j.task_id) + '/artifacts/' + e(j.thumbnail.media_id) + '">' : '') + '<p>' + e(j.text) + '</p>' + (j.task_id ? '<a href="/tasks/' + e(j.task_id) + '">See this step ' + kit.icon('open') + '</a>' : '') + '</div><small>' + money(j.cost_usd) + '</small></li>').join('') + '</ol></div>').join('') || '<p class="ay-muted">Your Actor’s steps will appear here.</p>';
+        return [...groups].map(([id,rows]) => '<div class="ay-goal-journal"><h3>' + e(goals.find(g => g.id === id)?.text || 'Earlier goal') + '</h3><ol class="ay-journal">' + rows.map(j => '<li>' + time(j.created_at) + '<div>' + thumbnail(j) + '<p>' + e(j.text) + '</p>' + (j.task_id ? '<a href="/tasks/' + e(j.task_id) + '">See this step ' + kit.icon('open') + '</a>' : '') + '</div><small>' + money(j.cost_usd) + '</small></li>').join('') + '</ol></div>').join('') || '<p class="ay-muted">Your Actor’s steps will appear here.</p>';
     }
     const earlier = journal.filter(j => j.created_at.slice(0,10) !== today);
     const todayHtml = card('ay-today','Today',timeline(journal.filter(j => j.created_at.slice(0,10) === today)) + (earlier.length ? '<details><summary>Earlier days <span class="ovk-badge">' + earlier.length + '</span></summary>' + timeline(earlier) + button('Load earlier steps','data-earlier data-before="' + e(journal.at(-1)?.id || '') + '"') + '</details>' : ''));

@@ -32,7 +32,7 @@ const looks = require('../agents/looks');
 const placements = require('../agents/placements');
 const { MODES } = require('../agents/router');
 const seo = require('openvibe-shared/seo');
-const { findArtifact, sendArtifact } = require('../runtime/artifacts');
+const { findArtifact, sendArtifact, isJournalPicture } = require('../runtime/artifacts');
 const trace = require('../runtime/trace');
 const { MAX_EDITED_STEPS } = require('../runtime/loop');
 
@@ -1202,6 +1202,8 @@ ${table(['Case', 'Offered', ''], offers.map((o) => [
         if (!allowed) return res.status(404).type('text').send('No such file');
         const found = await findArtifact(s.db, row.id, req.params.artifact);
         if (!found) return res.status(404).type('text').send('No such file');
+        // A picture of the owner's screen (their Day journal's) is theirs alone, not the shared run's.
+        if (!mine && await isJournalPicture(s.db, row.id, found.id).catch(() => true)) return res.status(404).type('text').send('No such file');
         return sendArtifact(res, found);
     });
 

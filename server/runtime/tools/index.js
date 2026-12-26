@@ -58,6 +58,7 @@ const path = require('path');
 const { stepFor } = require('../../agents/actions');
 const connectors = require('../connectors');
 const runPolicy = require('../run-policy');
+const { watchingOf } = require('../watching');
 const details = require('../tool-details');
 
 const SCOPES = ['public', 'person', 'private-ok'];
@@ -386,7 +387,11 @@ function normalize(out) {
     const computer = out.computer === null ? null : out.computer && typeof out.computer === 'object' && !Array.isArray(out.computer)
         ? Object.fromEntries(['session_id', 'machine', 'where', 'cost_hint'].filter((k) => out.computer[k] != null).map((k) => [k, String(out.computer[k]).slice(0, 200)]))
         : undefined;
-    return { text, data, sources, artifacts, refs, isError: out.isError === true, secret: out.secret === true, park, ...(computer !== undefined ? { computer } : {}) };
+    // What the result was looking at, by name (item 16): carried apart from sources (URL citations only) and never
+    // inside data or text, which events, scripts and shared pages carry. Only the tool's own `watching` counts, and a
+    // result that failed (data.error) names nothing. The loop hands it on to the owner's journal only.
+    const watching = data && typeof data === 'object' && data.error ? null : watchingOf(out.watching);
+    return { text, data, sources, artifacts, refs, isError: out.isError === true, secret: out.secret === true, park, watching, ...(computer !== undefined ? { computer } : {}) };
 }
 
 module.exports = { createRegistry, validateTool, allowedBy, normalize, SCOPES, MAX_TIMEOUT_MS, DEFAULT_TIMEOUT_MS };

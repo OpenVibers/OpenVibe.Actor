@@ -30,6 +30,9 @@ const SESSION_ID = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 // A desk on a desk host, through an OpenVibe.Run session (Desks plan D6): the task's "machine" is then run:<session id>.
 const SESSION_MACHINE = /^run:(ses_[0-9A-HJKMNP-TV-Z]{26})$/;
 const SESSION_KINDS = new Set(['screen', 'input', 'browser']);
+// What the machine says the agent is looking at (Link watching, item 16): clamped, and kept under a symbol key that
+// no JSON carries, so it reaches only the owner's journal (runtime/watching.js).
+const { withWatching } = require('../runtime/watching');
 const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 // A command waits on the machine for its owner's approval at level "ask", then runs: two minutes, inside a task's three.
 const ACT_WINDOW_MS = 120_000;
@@ -313,7 +316,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         const bytes = Buffer.from(String(r.data.content_b64 || ''), 'base64');
         const text = bytes.toString('utf8');
         const binary = text.includes('�') || /[\u0000-\u0008\u000e-\u001f]/.test(text);
-        return { path: r.data.path, size: r.data.size, offset: off, ...(binary ? { bytes: bytes.length, note: 'not text' } : { text }), truncated: !!r.data.truncated };
+        return withWatching({ path: r.data.path, size: r.data.size, offset: off, ...(binary ? { bytes: bytes.length, note: 'not text' } : { text }), truncated: !!r.data.truncated }, r.data.watching);
     }
 
     async function run(subject, machine, argv, { cwd = null, timeoutS = null, desk = null, detach = false, signal } = {}) {
@@ -358,7 +361,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (r.error) return r;
         const d = r.data;
         if (!d.content_b64 || !/^(jpeg|png)$/.test(String(d.format || ''))) return { error: 'the machine sent no picture of its screen' };
-        return { format: d.format, width: d.width, height: d.height, content_b64: d.content_b64 };
+        return withWatching({ format: d.format, width: d.width, height: d.height, content_b64: d.content_b64 }, d.watching);
     }
 
     /**
@@ -518,12 +521,12 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         const elements = Array.isArray(d.elements) ? d.elements.slice(0, PAGE_ELEMENTS).map((e) => String(e).slice(0, 110)) : null;
         const room = elements ? PAGE_TEXT_WITH_ELEMENTS : PAGE_TEXT;
         const text = typeof d.text === 'string' ? d.text : '';
-        return {
+        return withWatching({
             url: d.url, title: d.title,
             ...(d.receipt && typeof d.receipt === 'object' ? { changed: { url: !!d.receipt.url_changed, appeared: (d.receipt.appeared || []).slice(0, 8), gone: d.receipt.gone | 0 } } : {}),
             ...(elements ? { elements } : { links: Array.isArray(d.links) ? d.links.slice(0, PAGE_LINKS).map((l) => ({ text: String(l.text || '').slice(0, 60), href: String(l.href || '').slice(0, 200) })) : [] }),
             text: text.slice(0, room), truncated: !!d.truncated || text.length > room,
-        };
+        }, d.watching);
     }
 
     /**

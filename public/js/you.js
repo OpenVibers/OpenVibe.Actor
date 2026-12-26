@@ -263,7 +263,32 @@
         else if (b.dataset.signOut) { await request('/sites/' + encodeURIComponent(b.dataset.signOut),undefined,'DELETE'); await showSites(); }
         else if (b.hasAttribute('data-computer-time')) { const h=await request('/computer-log'); const list=document.createElement('ul'); for(const row of h.sessions) { const li=document.createElement('li'); li.textContent=new Date(row.timings.created_at).toLocaleDateString()+' · '+Math.ceil(row.usage.desk_seconds/60)+' minutes'; list.append(li); } $('#ay-computer-time').replaceChildren(list); if(!h.sessions.length) $('#ay-computer-time').textContent='No computer time yet.'; }
         else if (b.hasAttribute('data-history')) { const h = await request('/computer-log'); $('#ay-history').textContent = h.actions.map(x => new Date(x.at).toLocaleTimeString() + ' · ' + (x.actor.kind === 'person' ? 'You took over' : x.actor.kind === 'ai' ? 'Handed back to your Actor' : 'Control ended')).join('\n') || 'No take-overs yet.'; }
-        else if (b.hasAttribute('data-earlier')) { const before=cursor || b.dataset.before; const result = await request('/journal?limit=100' + (before ? '&before=' + encodeURIComponent(before) : '')); cursor = result.next_cursor; const list = document.createElement('ul'); for (const j of result.items) { const li = document.createElement('li'); li.textContent = new Date(j.created_at).toLocaleString() + ' · ' + j.text; list.append(li); } b.before(list); b.hidden = !result.next_cursor || !result.items.length; }
+        else if (b.hasAttribute('data-earlier')) {
+            const before = cursor || b.dataset.before;
+            const result = await request('/journal?limit=100' + (before ? '&before=' + encodeURIComponent(before) : ''));
+            cursor = result.next_cursor;
+            const list = document.createElement('ul');
+            list.className = 'ay-journal ay-journal--earlier';
+            for (const j of result.items) {
+                const li = document.createElement('li'), time = document.createElement('time'), body = document.createElement('div');
+                time.dateTime = j.created_at;
+                time.textContent = new Date(j.created_at).toLocaleString();
+                if (j.thumbnail_src) {
+                    const img = document.createElement('img');
+                    img.loading = 'lazy';
+                    img.alt = 'Screen from this step';
+                    img.src = j.thumbnail_src;
+                    body.append(img);
+                }
+                const text = document.createElement('p');
+                text.append(time, ' · ' + j.text);
+                body.append(text);
+                li.append(body);
+                list.append(li);
+            }
+            b.before(list);
+            b.hidden = !result.next_cursor || !result.items.length;
+        }
     }));
     document.addEventListener('change', handle(async ev => {
         const n = ev.target;

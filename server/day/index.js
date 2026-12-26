@@ -6,8 +6,44 @@ const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
+const { WATCHING } = require('../runtime/watching');
 const limits = require('./limit-today');
 const plain = (x, n = 2000) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+// What a result was looking at, by name: the page title (a post names itself), the file, the window. The sources
+// ride the output event (ui_sources); only the name is kept, as display text for the owner's own Now card.
+const namedLooking = (e) => {
+    // The result's own watching name first (file, window, page): it rides apart from URL citations, which a
+    // file or window name is not. A citation title is the fallback; a bare address is stripped to origin+path.
+    // It rides the run's own event under a symbol key only (runtime/watching.js), so it never comes from a stored event.
+    const w = e && e[WATCHING];
+    const wl = w && typeof w.label === 'string' ? plain(w.label, 300) : '';
+    if (wl) return wl;
+    const s = e && Array.isArray(e.ui_sources) ? e.ui_sources[0] : null;
+    if (!s) return '';
+    const title = plain(s.title, 300);
+    if (title) return title;
+    // No title: the address, without credentials, query or fragment — those carry tokens and are never the name.
+    if (typeof s.url !== 'string') return '';
+    try {
+        const u = new URL(s.url);
+        return /^https?:$/.test(u.protocol) ? plain(`${u.origin}${u.pathname}`, 300) : '';
+    } catch { return ''; }
+};
+// Journal writes are serialized per task; random ULID suffixes alone don't order two writes in one millisecond.
+function journalId(id, previous) {
+    if (!previous || id > previous) return id;
+    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    for (let i = previous.length - 1; i >= 4; i--) {
+        const digit = alphabet.indexOf(previous[i]);
+        if (digit < alphabet.length - 1) return previous.slice(0, i) + alphabet[digit + 1] + '0'.repeat(previous.length - i - 1);
+    }
+    return id;
+}
+const LOOKING_TEXT = { read_page: 'Reading a page.', search_web: 'Looking for useful information.',
+    search_openvibe: 'Looking for useful information.', computer_read: 'Reading a file.',
+    computer_browser: 'Looking at the browser.', computer_screen: 'Looked at the screen.' };
+// A stored journal thumbnail that is a picture (an artifact), not only a capture's hash.
+const pictured = (t) => Boolean(t && typeof t === 'object' && (t.media_id || t.url));
 // What Run's reply must say for a sign-in Ask's screen step to count as done (AW-02): a save says it saved, and a
 // hand-back names the Actor as the screen's holder. An empty, partial or other reply is not taken as done.
 const CONFIRMED = {
@@ -263,17 +299,43 @@ function createDay(ctx) {
         if (r) await addUsage(r, dayOf(s.now()), usd, 0);
     }
     async function journal(r, text, extra = {}) {
-        await s.tx(async () => {
-            // Serialise journal charges for parallel tool results. Each row owns only the cost since the last row.
+        return s.tx(async () => {
+            // The same lock covers look selection, optional file creation and cost, even across workers.
             const locked = await s.db.maybe('SELECT task_id FROM actor_day_runs WHERE task_id=$1 FOR UPDATE', [r.task_id]);
-            if (!locked) return;
+            if (!locked) return null;
             const totals = await s.db.maybe(`SELECT t.cost_usd,
                 (SELECT COALESCE(sum(j.cost_usd),0) FROM actor_day_journal j WHERE j.task_id=t.id) AS recorded
                 FROM tasks t WHERE t.id=$1`, [r.task_id]);
+            if (!totals) return null;
             const cost = Math.max(0, Number(extra.cost_usd == null ? totals.cost_usd : extra.cost_usd) - Number(totals.recorded));
+            const label = extra.looking_at ?? null; // empty is a successful unnamed screen, not an unrelated step
+            // A screen capture is known by its bytes' hash (kept beside its picture). A genuine repeat is the latest look
+            // again: the same step, the same name (or the same lack of one) and, for a capture, the same picture. An
+            // unnamed capture never folds into a named row (that would bring the old name back), and a capture without
+            // a hash, or a different picture of the same window, is a step of its own.
+            const capture = typeof extra.capture === 'string' && extra.capture ? extra.capture.slice(0, 64) : null;
+            const latest = label !== null ? await s.db.maybe('SELECT id,text,looking_at,thumbnail FROM actor_day_journal WHERE task_id=$1 AND looking_at IS NOT NULL ORDER BY id DESC LIMIT 1', [r.task_id]) : null;
+            const latestCapture = latest && latest.thumbnail && typeof latest.thumbnail === 'object' ? latest.thumbnail.capture || null : null;
+            const repeated = Boolean(latest && latest.text === plain(text) && latest.looking_at === label
+                && latestCapture === capture && (label !== '' || capture));
+            let thumbnail = null;
+            // Reuse the row, not an old picture as a result of this capture. If the last save failed, a repeat can fill it.
+            if (extra.saveThumbnail && (!repeated || !pictured(latest.thumbnail))) {
+                // An insert that fails must not abort the journal transaction or discard the metered answer.
+                thumbnail = await s.tx(extra.saveThumbnail).catch(() => null);
+            }
+            const kept = capture ? { ...(thumbnail || {}), capture } : thumbnail;
+            if (repeated) {
+                if (thumbnail || cost) await s.db.query(
+                    'UPDATE actor_day_journal SET thumbnail=COALESCE($2::jsonb,thumbnail),cost_usd=cost_usd+$3 WHERE id=$1',
+                    [latest.id, thumbnail ? JSON.stringify(kept) : null, cost]);
+                return thumbnail;
+            }
+            const prior = await s.db.maybe('SELECT id FROM actor_day_journal WHERE task_id=$1 ORDER BY id DESC LIMIT 1', [r.task_id]);
             await s.db.query(`INSERT INTO actor_day_journal (id,actor_id,goal_id,owner,task_id,text,looking_at,thumbnail,cost_usd,created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [s.newId('ajr'), r.actor_id, r.goal_id, r.owner, r.task_id,
-                plain(text), extra.looking_at || null, JSON.stringify(extra.thumbnail || null), cost, s.iso()]);
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`, [journalId(s.newId('ajr'), prior?.id), r.actor_id, r.goal_id, r.owner, r.task_id,
+                plain(text), label, JSON.stringify(kept), cost, s.iso()]);
+            return thumbnail;
         });
     }
     // A page limit from the wire must be a whole number: a fractional LIMIT errors in PostgreSQL
@@ -284,9 +346,14 @@ function createDay(ctx) {
         if (!Number.isInteger(n) || n < 1) fail('limit must be a whole number between 1 and 100.');
         return Math.min(100, n);
     };
+    // A row's capture hash is for dedupe only: a reader gets the picture, or no thumbnail at all.
     const journalPage = (owner, before = '', limit = 30) => s.db.many(`SELECT j.*,(SELECT r.model_switches FROM actor_day_runs r WHERE r.task_id=j.task_id) AS model_switches
         FROM actor_day_journal j WHERE j.owner=$1 AND ($2='' OR j.id<$2) ORDER BY j.id DESC LIMIT $3`,
-        [owner, before, pageLimit(limit)]);
+        [owner, before, pageLimit(limit)]).then((rows) => rows.map((j) => {
+        if (!j.thumbnail || typeof j.thumbnail !== 'object' || !('capture' in j.thumbnail)) return j;
+        const { capture, ...picture } = j.thumbnail;
+        return { ...j, thumbnail: pictured(picture) ? picture : null };
+    }));
     // The complete receipt ledger (A8): one row per journalled task, joining what the journal
     // recorded step by step with the task's measured cost and state and the run's model switches.
     // Owner-scoped like the journal; another person's tasks never appear.
@@ -337,7 +404,7 @@ function createDay(ctx) {
         const stop = await limitStop(a);
         return { ...a, avatar: a.avatar || { person: owner.slice(5) }, avatar_url: avatarUrl, now: {
             current_step: pending.length ? pending[0].text : stop ? `Stopped by today’s ${stop.limit === 'usd' ? 'money' : 'minutes'} limit.` : a.status === 'working' && recent[0] ? recent[0].text : a.enabled ? 'Resting until the next goal is due.' : 'Paused',
-            looking_at: looking ? looking.looking_at : null, last_three_steps: recent,
+            looking_at: looking?.looking_at || null, last_three_steps: recent,
             next: next ? { goal: next.id, text: next.text, at: next.next_due_at } : null,
             cost_today: (await usage(a.id)).cost_usd, minutes_today: await minutesToday(a.id), runs_today: await runsToday(a.id),
             caps_today: limits.capsToday(a, dayOf(s.now())), limit_stop: stop }, asks: pending };
@@ -556,19 +623,22 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         const r = await run(taskId);
         if (!r) return;
         // Tool payloads may include secrets or raw HTML. Only the model's progress line and image reference belong here.
-        if (e.step === 'tool_call' && ['read_page', 'search_web', 'search_openvibe', 'computer_browser', 'computer_read'].includes(e.tool)) {
-            const text = e.tool === 'read_page' ? 'Reading a page.' : e.tool.startsWith('search') ? 'Looking for useful information.' : e.tool === 'computer_read' ? 'Reading a file.' : 'Looking at the browser.';
-            await journal(r, text, { looking_at: plain(e.input, 300) });
-        }
         if (e.step === 'text' && plain(e.text)) await journal(r, e.text);
-        if (e.step === 'tool_result' && e.tool === 'computer_screen') {
-            const image = (e.artifacts || []).find((x) => x.media_id);
-            if (image) await journal(r, 'Looked at the screen.', { thumbnail: { media_id: image.media_id } });
+        // The screen tool journals directly, with its picture kept in this owner-only row (never on the result). Other looks use
+        // the result only, never its raw input. An error can record generic progress, but names nothing.
+        if (e.step === 'tool_result' && e.tool !== 'computer_screen' && LOOKING_TEXT[e.tool]) {
+            const named = e.is_error ? '' : namedLooking(e);
+            await journal(r, LOOKING_TEXT[e.tool], { looking_at: named || null });
         }
     }
-    async function screen(taskId, artifact, question) {
-        const r = await run(taskId);
-        if (r) await journal(r, 'Looked at the screen.', { thumbnail: artifact, looking_at: plain(question, 300) });
+    async function screen(taskId, { label, capture, saveThumbnail }) {
+        try {
+            const r = await run(taskId);
+            if (r) return await journal(r, LOOKING_TEXT.computer_screen, { looking_at: plain(label, 300), capture, saveThumbnail });
+        } catch {
+            ctx.log.warn('[Actor] could not journal a screen look');
+        }
+        return null;
     }
     // Pending: unanswered, its run still open and its wait still answerable (answer() refuses an ended or expired wait).
     const asks = async (owner, all = false) => (await s.db.many(`SELECT q.* FROM actor_day_asks q JOIN tasks t ON t.id=q.task_id JOIN actor_waits w ON w.id=q.wait_id
