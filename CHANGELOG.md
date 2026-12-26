@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — take back a shared photo or location (plan 166)
+
+- **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
+  the approximate location to about 1 km unless precise was asked for and chosen) and has a Take it back button. It
+  deletes the photo from OpenVibe.Media and its link, or erases the location from the request, marks when, and tells
+  the asking run, if it still works, to stop using it. If Media cannot delete the photo, nothing changes and the page
+  says so. The same is `POST /api/v1/me/approvals/:id/revoke` under `actor.approval.decide` for Link; its answer says
+  whether the run heard it (`run_told`). Migration `0104_device_answer_revoke.sql` adds `answer_revoked_at` and
+  `answer_revoke_told_at`.
+- **A run that is not working when it is taken back:** the engine checks before a resumed run takes its queued wake.
+  An answer taken back after it was queued is not delivered (the run is told it was taken back), and a taking-back
+  the run has not heard yet is said first. Taking it back again tries again to tell a run that has not heard it.
+  A taking-back that comes after that check, while the run is still starting, is held for the run and heard at its
+  first turn: words steered at a starting run (the chat composer's too) now wait for it instead of being refused.
+- **One photo per request in Media:** a second upload to the same request is refused before it is stored, and a
+  photo stored by an upload that lost a race is deleted again, so every kept photo can be taken back.
+
 ## Unreleased — a restart mid-turn keeps the person's choices (plan 59)
 
 - **Restart test:** `test/resume-keeps-choices.test.js` stops the worker inside a tool call. Before the stop, the
@@ -62,6 +79,19 @@
   the same two fields, `answer_room` and `room_tokens`.
 - Every place that writes a model call's span passes it: the loop's calls, the check, the judge, the understand pass
   and the challenge. Migration 0097 adds the two columns (a code and a number, no text). Older spans have no mark.
+
+## Unreleased — an old attempt no longer writes over a newer one's checkpoint (plan 18, AW-06)
+
+- **Stale attempts are fenced:** a run's checkpoint write now carries its attempt (the task row's `resumes` when it
+  started). Once a newer attempt of the same task has started (a restart, a wait that ended, a person's answer), an
+  older run that is still finishing writes nothing (neither its own step nor a step edit made on it), so it can no
+  longer replace the step the newer attempt resumed from or hide an action it started. The task row is read
+  `FOR SHARE` in the same statement as the write, and the refusal is logged. A caller that names no attempt writes as
+  before. No new setting. Test: `test/checkpoint-stale-attempt.test.js`.
+- **A wait that ends while its run parks:** an event, a "Wake now" or a deadline that ends a wait before its run has saved
+  the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
+  failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
+  holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
 ## Unreleased — computer_batch: a few computer steps in one turn, off by default (plan 255)
 
