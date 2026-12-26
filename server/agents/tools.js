@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const looks = require('./looks');
 const { createNotifier } = require('../notify/client');
 const { stepFor } = require('./actions');
+const details = require('../runtime/tool-details');
 
 /**
  * What the OpenVibe runtime can do, as model tools — every one of them an OpenVibe service's public API, called the
@@ -48,6 +49,9 @@ const { stepFor } = require('./actions');
  *   computer_browser(machine, action, …)
  *                               the agent's own browser on the machine (a profile of its own): open, click, fill, press,
  *                               back, read, close; pages answer as text and links, so no vision is needed
+ *   tool_details(tool)          with ACTOR_DESK_TOOLS_COMPACT=1 (plan 255, off by default) each computer_* tool is one
+ *                               short line, and this loads one tool's input, permission rules and what is kept
+ *                               (runtime/tool-details.js, the same as the agent loop's)
  *   computer_desk(machine, action)
  *                               the machine's private desk (contracts 0.214.0, Link v0.15.0 on Linux): start, stop or
  *                               status; computer_screen, computer_input and computer_browser take desk: "private" to work
@@ -268,6 +272,20 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
         return results.length ? { results, found_by: steps.join(', ') || null } : { results: [], note: 'Nothing found on the web for that; try other words.' };
     }
 
+    /** The person's computer tools this task is offered; tool_details describes only these. */
+    const computerDefs = (requester) => (pcs.enabled && personOf(requester)
+        ? [...COMPUTER_DEFS, BROWSER_DEF, DESK_DEF, HAND_DEF, ...(vision ? [SCREEN_DEF, INPUT_DEF] : [])] : []);
+    const compact = () => details.compactOn({ config });
+    const isShort = (d) => compact() && details.isDeskTool(d.function.name);
+
+    /** tool_details (plan 255): one computer tool this task is offered, described from the gate that enforces it. */
+    function toolDetails(a, requester) {
+        const want = String((a && a.tool) || '').trim();
+        const def = computerDefs(requester).find((d) => d.function.name === want);
+        if (!def || !details.isDeskTool(want)) return { error: `${want || 'that'} is not one of the computer tools offered to this task` };
+        return details.describe(details.fromDefinition(def), {});
+    }
+
     /** The function definitions the runtime's model sees, and the dispatcher that runs one call. */
     async function definitions({ signal, requester = null, taskId = null } = {}) {
         const list = await tools({ signal });
@@ -285,7 +303,10 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
         }
         if (toolsUrl && makeAuth && personOf(requester)) defs.push({ type: 'function', function: { name: 'make_tool', description: 'Make a new tool for the person when find_tools has nothing that fits and they will want it again (for example "turn my meeting notes into decisions and action items", "add sales tax to a price"). OpenVibe.Tools drafts it from the description, as instructions for a model (kind prompt, the default) or as JavaScript that computes the answer without a network (kind code), and saves it as their own private tool; then run it with run_tool. Drafting is paid from their allowance.', parameters: { type: 'object', properties: { description: { type: 'string', description: 'What the tool should do, in a sentence or two' }, kind: { type: 'string', enum: ['prompt', 'code'] } }, required: ['description'] } } });
         if (bot.enabled && personOf(requester)) defs.push(...ROBOT_DEFS);
-        if (pcs.enabled && personOf(requester)) defs.push(...COMPUTER_DEFS, BROWSER_DEF, DESK_DEF, HAND_DEF, ...(vision ? [SCREEN_DEF, INPUT_DEF] : []));
+        // Compact desk tools (plan 255): a short line each, and tool_details beside them to load one before it is used.
+        const pc = computerDefs(requester);
+        defs.push(...pc.map((d) => (isShort(d) ? details.shortEntry({ name: d.function.name, description: d.function.description }) : d)));
+        if (pc.some(isShort)) defs.push(details.DEFINITION);
         if (personOf(requester) && runTokens.get(taskId)?.token) defs.push({ type: 'function', function: { name: 'read_my_history', description: 'Read the recent OpenVibe pages this person visited. Available only if they enabled “My agents may read my history”; returns titles, kinds, sites, links and times, never page contents.', parameters: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 50 } } } } });
         return defs;
     }
@@ -411,6 +432,8 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
 
     async function call(name, args, { signal, requester = null, taskId = null, meter = null, budgetLeft = null, desks = null, emit = null, waitForPerson = null, requestApproval = null } = {}) {
         let a = args && typeof args === 'object' ? args : {};
+        // Off, it is an unknown tool, as before. It only reads Actor's own descriptions, so the gate is not asked.
+        if (name === details.NAME && compact()) return json(toolDetails(a, requester));
         // The approval gate (plan §12 A-2): the act and its always-ask category go through levels.decide
         // before the step runs. A read, or Actor's own working state, says null and goes on.
         if (typeof requestApproval === 'function') {
