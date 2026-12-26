@@ -5,6 +5,8 @@
  * them) and what is kept. Off by default: nothing changes until the switch is on.
  */
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { createRegistry } = require('../server/runtime/tools');
 const configLib = require('../server/config');
@@ -202,6 +204,33 @@ const details = async (tool, o = {}) => {
         const found = toolAnswer(m.chats, 'ts').tools.filter((t) => t.name === 'computer_read');
         assert.strictEqual(found.length, 1, 'computer_read is behind tools_code once');
         assert.doesNotMatch(found[0].description, /Call tool_details first/, 'with its full schema, not a short line it cannot load');
+    });
+
+    await ok('with the switch on, a tool\'s inputFor(ctx) still decides its input: in its full entry and in tool_details', async () => {
+        // hand_to_person is not a computer tool, so it keeps its full entry, and the guided field shows only where it is on.
+        const guided = configLib.load({ ...env, ACTOR_DESK_TOOLS_COMPACT: '1', ACTOR_GUIDED_HANDOFF: '1' });
+        const hand = (config) => defs(config).find((d) => d.function.name === 'hand_to_person').function.parameters;
+        assert.ok(hand(guided).properties.field, 'the guided field is offered where the guided hand-off is on');
+        assert.ok(!hand(on).properties.field, 'and not where it is off');
+        assert.ok(defs(guided).some((d) => d.function.name === 'tool_details'));
+        // A computer tool that widens its input for this task is described with the input it is offered, never the plain one.
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-desk-input-for-'));
+        try {
+            fs.writeFileSync(path.join(dir, 'computer_stub.js'), `'use strict';
+const input = { type: 'object', properties: { machine: { type: 'string' } }, required: ['machine'] };
+module.exports = { name: 'computer_stub', description: 'A stub computer tool.', scope: 'person', input,
+    inputFor: (ctx) => (ctx.config && ctx.config.guidedHandoff ? { ...input, properties: { ...input.properties, extra: { type: 'string' } } } : input),
+    run: async () => ({ text: 'ok' }) };
+`);
+            const stub = createRegistry({ dir, strict: true, log: { warn() {} } });
+            const said = async (config) => JSON.parse((await stub.run('tool_details', { tool: 'computer_stub' }, { config, requester: person })).text);
+            assert.ok((await said(guided)).input.properties.extra, 'tool_details shows the widened input');
+            assert.ok(!(await said(on)).input.properties.extra, 'and the plain one where the switch is off');
+            const short = stub.definitions({ config: guided, requester: person }).find((d) => d.function.name === 'computer_stub');
+            assert.deepStrictEqual(short.function.parameters, { type: 'object', properties: {}, additionalProperties: true }, 'still a short line');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     if (results.length) { console.log(`\n${results.length} failed`); process.exit(1); }

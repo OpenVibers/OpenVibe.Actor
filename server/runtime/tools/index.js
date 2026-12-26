@@ -38,7 +38,8 @@
  * }
  * `definitions(ctx)` answers the OpenAI function tools the model may call, filtered by scope: private mode sees only
  * private-ok tools; a task with no signed-in requester never sees `person` tools. A module may also export
- * `available(ctx)` to narrow itself further (a service that is not connected this boot).
+ * `available(ctx)` to narrow itself further (a service that is not connected this boot), and `inputFor(ctx)` to offer a
+ * wider input for this task than its plain `input` (a field behind a switch that is off).
  *
  * A module says what it `needs` of the person's files and of the open web (plan 11c, runtime/run-policy.js):
  * `needs: { files: 'none' | 'read' | 'write', network: true | false }`; without it, files none and network on. A run
@@ -157,6 +158,9 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         return Boolean(d && d.decision === 'deny');
     };
 
+    /** The input this task is offered for a tool: its optional inputFor(ctx), else its input. */
+    const inputOf = (t, ctx) => (typeof t.inputFor === 'function' ? t.inputFor(ctx) : t.input);
+
     /** Is this tool offered to this task: its scope, the chat's policy, its optional `available(ctx)`, its connector and the run's rules. */
     const offeredTo = (t, ctx) => allowedBy(t.scope, { requester: ctx.requester || null, mode: ctx.mode || null })
         && require('../../chat-apps/policy').allowed(t, ctx.chatPolicy)
@@ -173,7 +177,8 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         const compact = details.compactOn(ctx) && offered.some((t) => details.isDeskTool(t.name));
         const defs = offered.map((t) => (compact && details.isDeskTool(t.name) ? details.shortEntry(t) : {
             type: 'function',
-            function: { name: t.name, description: t.description, parameters: t.input },
+            // A module may widen its input for this task (inputFor(ctx)), so a field behind a switch stays out of sight.
+            function: { name: t.name, description: t.description, parameters: inputOf(t, ctx) },
         }));
         return compact ? defs.concat(details.DEFINITION) : defs;
     }
@@ -185,7 +190,7 @@ function createRegistry({ dir = __dirname, log = console, strict = false, fetchI
         if (!tool || !details.isDeskTool(want) || !offeredTo(tool, ctx)) {
             return notRun({ text: JSON.stringify({ error: `${want || 'that'} is not one of the computer tools offered to this task` }), isError: true });
         }
-        const data = details.describe(tool, ctx);
+        const data = details.describe({ ...tool, input: inputOf(tool, ctx) }, ctx);
         return normalize({ text: JSON.stringify(data), data });
     }
 
