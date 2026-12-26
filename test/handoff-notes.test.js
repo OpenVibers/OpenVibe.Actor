@@ -25,7 +25,9 @@
  *   shared-reader-before-private  a turn shared after the private one shows without it and without a later turn that
  *                        repeats its answer, also when the private one is further back than the chat shows; an earlier
  *                        conversation that cannot be read shows the shared turn alone; its details name a parent only
- *                        the reader may open
+ *                        the reader may open; once the private one is pruned, a turn after it still shows the
+ *                        shared turn alone
+ *   follows-note-backfill  the turns already made after an approved coding task are marked as after it (0109)
  *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
  *   late-codes-state     a stopped task keeps the note's receipt; a repeat Stop that hears the Codes task ended moves
@@ -867,6 +869,14 @@ function fakeCodes(start) {
                 assert.strictEqual(page.status, 200, page.text);
                 assert.ok(page.text.includes(`data-task="${turnD}"`) && !page.text.includes(PAD), 'a failed look back shows D alone');
             } finally { t.ctx.s.db.many = many; }
+            // A turn that went between the two reads (the walk up finds nothing where D's first turn says one stands) is
+            // not "nothing before": D alone.
+            t.ctx.s.db.many = async (sql, params) => (/WITH RECURSIVE up AS/.test(sql) && /noted/.test(sql) ? [] : many.call(t.ctx.s.db, sql, params));
+            try {
+                const page = await t.get(`/chat/${turnD}`, { as: reader });
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(`data-task="${turnD}"`) && !page.text.includes(PAD), 'a look back that finds nothing shows D alone');
+            } finally { t.ctx.s.db.many = many; }
             // The look back working, the turns shown are back: nothing private before them.
             const page = await t.get(`/chat/${turnD}`, { as: reader });
             assert.ok(page.text.includes(`data-task="${turnX}"`) && page.text.includes(`${PAD} 58`) && !page.text.includes(ANSWER), 'with no private turn before them, the turns show');
@@ -875,6 +885,36 @@ function fakeCodes(start) {
             await shareOf(turnC, 'link');
             const named = await t.get(`/tasks/${turnD}`, { as: reader });
             assert.ok(named.text.includes('Say that list again') && named.text.includes('follows-on') && !named.text.includes('cmp-link'), 'a parent the reader may open is named, without its owner\'s compare link');
+            // B ages out before C (A before it): pruned after its 30 days, C's parent is NULL, and C still holds its copy
+            // of B's answer. C says itself it came after B, so D's reader still sees D alone: a short conversation that
+            // now begins at C, and 61 turns whose look back ends at C.
+            await shareOf(turnC, 'private');
+            const store = require('../server/tasks/store');
+            const aged = new Date(Date.now() - (store.RETENTION_DAYS + 1) * 86_400_000).toISOString();
+            await t.ctx.s.db.query('UPDATE tasks SET created_at = $2 WHERE id = ANY($1::text[])', [[a.task_id, turnB], aged]);
+            await store.prune(t.ctx.s);
+            const left = await t.ctx.s.db.many('SELECT id, parent_id, follows_note FROM tasks WHERE id = ANY($1::text[]) ORDER BY id', [[a.task_id, turnB, turnC, turnD]]);
+            assert.deepStrictEqual(left.map((r) => [r.id, r.parent_id, r.follows_note]), [[turnC, null, true], [turnD, turnC, true]], 'A and B pruned, C with no parent, both after B');
+            const ownAged = await t.get(`/chat/${turnD}`, { as: mo });
+            assert.ok(ownAged.text.includes(`data-task="${turnC}"`) && ownAged.text.includes(ANSWER), 'the owner still sees C and its answer');
+            for (const as of [undefined, reader]) {
+                const page = await t.get(`/chat/${turnD}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(`data-task="${turnD}"`) && page.text.includes(BENIGN), 'the shared turn is there');
+                assert.ok(!page.text.includes(ANSWER), 'never C\'s copy of the pruned private answer');
+                assert.ok(!page.text.includes(`data-task="${turnC}"`) && !page.text.includes('Say that list again'), 'nor C');
+            }
+            // C, X, the 59 between, D: the 61 shown begin at X, and the look back from X ends at C, with no parent.
+            await t.ctx.s.db.query('UPDATE tasks SET parent_id = $2 WHERE id = $1', [turnX, turnC]);
+            await t.ctx.s.db.query('UPDATE tasks SET parent_id = $2 WHERE id = $1', [turnD, pad.at(-1)]);
+            const ownLong = await t.get(`/chat/${turnD}`, { as: mo });
+            assert.ok(ownLong.text.includes(`data-task="${turnX}"`) && !ownLong.text.includes(`data-task="${turnC}"`), 'the first of the 61 turns shown follows C');
+            for (const as of [undefined, reader]) {
+                const page = await t.get(`/chat/${turnD}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(page.text.includes(`data-task="${turnD}"`), 'the shared turn is there');
+                assert.ok(!page.text.includes(ANSWER) && !page.text.includes(PAD), 'nor a turn after the pruned private one');
+            }
         });
 
         await check('timed-out-later-turn-refresh', async () => {
@@ -1408,5 +1448,40 @@ function fakeCodes(start) {
         t.config.handoffNotes = false;
         await t.close();
     }
+    await check('follows-note-backfill', async () => {
+        // A database as the previous release has it: every migration numbered below 0109 (only those, so a migration
+        // added later does not change what this starts from), with a conversation A, B (approved on the page, its note
+        // kept), C, D and a fork F of C, and a conversation of its own E. 0109 marks C, D and F as after B, nothing else.
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const { createDb } = require('openvibe-sdk/db');
+        const { MIGRATIONS } = require('../server/db');
+        const below = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-migrations-0108-'));
+        const data = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-pglite-0108-'));
+        for (const f of fs.readdirSync(MIGRATIONS).filter((x) => x.endsWith('.sql') && x < '0109').sort()) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(below, f));
+        const db = createDb({ pglite: data, service: 'actor-test', log: { log() {}, warn() {} } });
+        try {
+            const first = await db.migrate({ dir: below });
+            assert.ok(!first.applied.some((m) => m.id === '0109'));
+            const who = 'user:usr_01JZ0000000000000000000OLD';
+            const at = new Date().toISOString();
+            const row = (id, parent, extra = {}) => db.query(`INSERT INTO tasks (id, requester, task, mode, budget_task, budget_day, state, created_at, parent_id, fork_of_step, handoff_note)
+                VALUES ($1, $2, $3, 'balanced', 1, 1, 'succeeded', $4, $5, $6, $7::jsonb)`, [id, who, `turn ${id}`, at, parent, extra.fork == null ? null : extra.fork, extra.note ? JSON.stringify(extra.note) : null]);
+            await row('tsk_A', null);
+            await row('tsk_B', 'tsk_A', { note: { text: 'n', receipt: {} } });
+            await row('tsk_C', 'tsk_B');
+            await row('tsk_D', 'tsk_C');
+            await row('tsk_F', 'tsk_C', { fork: 1 });
+            await row('tsk_E', null);
+            await db.migrate({ dir: MIGRATIONS });
+            const marks = await db.many('SELECT id, follows_note FROM tasks ORDER BY id');
+            assert.deepStrictEqual(marks.map((r) => [r.id, r.follows_note]), [['tsk_A', false], ['tsk_B', false], ['tsk_C', true], ['tsk_D', true], ['tsk_E', false], ['tsk_F', true]]);
+        } finally {
+            await db.close();
+            fs.rmSync(below, { recursive: true, force: true });
+            fs.rmSync(data, { recursive: true, force: true });
+        }
+    });
     done();
 })().catch((err) => { console.error(err); process.exit(1); });
