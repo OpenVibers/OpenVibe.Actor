@@ -106,7 +106,7 @@ const TABLES = [
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
             'title',
-            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0103).
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0104).
             'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
