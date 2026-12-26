@@ -49,6 +49,8 @@ const spend = require('../agents/spend');
 const { repoIn: codesRepoIn } = require('../agents/codes');
 const openApprovals = require('../agents/open-approvals');
 const handoffs = require('./handoff');
+// Why each agent's attempt ended (plan 249).
+const attemptEnd = require('../agents/attempt-end');
 // A Codes task Actor handed on but did not see end (tasks/handoff.js): the result says it is not finished.
 const withHandoff = (result, out) => { const h = handoffs.unfinishedOf(out); return h ? { ...result, unfinished: true, handoff: h } : result; };
 const memory = require('../memory');
@@ -1305,6 +1307,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // own paired machine, unless the task already names its agent.
             const pinnedAgent = row.agent || (runsOn === 'computer' && cls === 'code' ? 'codes' : null);
             let noneLeft = null;   // the router's answer when nothing else could take the task after a failure
+            // Each attempt that ended without delivering (plan 249): why it ended, named on its own placement in the
+            // explanation. Only the reason: nothing of the attempt is passed to the next agent.
+            const endings = [];
+            const endAttempt = async (placement, end) => {
+                endings.push(end);
+                placement.reasons = [...(placement.reasons || []), `this attempt ended: ${end.label}`];
+                await store.updateTask(s, id, { explanation });
+            };
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 const placement = route({ cls, mode: row.mode, agent: pinnedAgent, budgetUsd: Math.max(0, budgetLeft()), config, tried, now: now(), floor: row.mode === 'private' ? null : floor });
                 explanation.push(placement);
@@ -1329,7 +1339,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // could not be read it does not start (the catch below says why).
                 const waiting = agentId === 'codes' ? behind : { note: '', total: 0 };
                 const unread = agentId === 'codes' ? behindUnread : null;
-                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${unread ? '' : openApprovals.wordsOf(waiting.total)}` });
+                const lastEnd = endings.length ? endings[endings.length - 1] : null;
+                const endWords = lastEnd ? ` The last attempt ended with ${lastEnd.reason === 'error' ? 'an error' : `a ${lastEnd.label}`}.` : '';
+                await emit(id, { kind: 'output', step: attempt > 1 ? 'handoff' : 'plan', agent: agentId, text: `${agent.name} takes it${placement.reasons && placement.reasons[0] ? `: ${placement.reasons[0]}` : ''}.${endWords}${unread ? '' : openApprovals.wordsOf(waiting.total)}` });
                 let out;
                 try {
                     if (unread) throw unread;
@@ -1347,10 +1359,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                     const stoppedThere = agentId === 'codes' ? handoffs.cancelledOf(err) : null;
                     if (stoppedThere) return await endCancelled(stoppedThere, { agent: agentId });
                     const why = (err && err.message) || String(err);
-                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped: ${why}`.slice(0, 2000), is_error: true });
+                    const end = attemptEnd.ofError(err);
+                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: `${agent.name} stopped${end.reason === 'error' ? '' : ` (${end.label})`}: ${why}`.slice(0, 2000), is_error: true });
                     if (err && err.code === 'actor.budget.exceeded') {
                         return await setState(id, 'failed', { error_code: 'actor.budget.exceeded', error_detail: `The task used its whole $${budget.toFixed(3)} budget before an agent finished.`, finished_at: iso() });
                     }
+                    await endAttempt(placement, end);
                     tried.set(agentId, why);
                     raise(agent);
                     continue;
@@ -1385,6 +1399,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 }
                 // The refused answer, right after its failed check: the task page shows it folded away, never as the answer.
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: out.text.slice(0, 8000), is_error: true });
+                await endAttempt(placement, attemptEnd.ofAnswer(out));
                 tried.set(agentId, `its answer failed the check: ${verdict.reason}`);
                 raise(agent);
                 await setState(id, 'running');
@@ -1396,9 +1411,11 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             const checkFailed = !!last && /^its answer failed the check/.test(String(last[1]));
             const overBudget = !!noneLeft && (noneLeft.candidates || []).some((c) => /over \$/.test(c.excluded_because || ''));
             const lastName = last ? ((catalog.byId(last[0]) || {}).name || last[0]) : '';
+            const lastStop = endings.length ? endings[endings.length - 1] : null;
+            const stopTag = lastStop && lastStop.reason !== 'error' ? ` (${lastStop.label})` : '';
             const detail = !last || checkFailed
                 ? `No agent finished this task with an answer that passed its check${last ? ` (last: ${last[0]}, ${last[1]})` : ''}.`
-                : `${lastName} stopped before it answered: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
+                : `${lastName} stopped before it answered${stopTag}: ${String(last[1]).replace(/\s+/g, ' ').trim()}${overBudget ? ` No other agent could take it within this task's $${budget.toFixed(2)} budget.` : ''}`;
             return await setState(id, 'failed', { error_code: 'actor.agents.exhausted', error_detail: detail.slice(0, 2000), finished_at: iso() });
         } catch (err) {
             if (signal.aborted) {
