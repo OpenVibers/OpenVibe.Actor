@@ -203,6 +203,26 @@ test('003 Stored work: delivery retries stop at the cap and drop honestly', () =
     }
     assert.equal(e.claim({ kinds: ['reply'] }), null, 'the exhausted reply never claims again');
 });
+test('003 Stored work: a reply outlives a two-hour outage before the cap drops it', () => {
+    // A Chat or Mail outage (a deploy, a restart) must not cost the replies queued in it: the eight tries
+    // span hours, as vibe-deliver's do, not the ten minutes of a 5-second doubling capped at five.
+    const e = engine(), k = accept(e), start = e.now;
+    e.reply({ ticket_id: k.id, conversation: 'room', source: 'chat', key: 'ack', text: 'Acknowledged' });
+    const outage = 2 * 3600_000;
+    let row;
+    for (let i = 1; i < MAX_DELIVERY_ATTEMPTS; i++) {
+        const w = e.claim({ kinds: ['reply'] });
+        e.settle({ id: w.id, claim: w.claim, ok: false });
+        row = e.s.work.find(x => x.id === w.id);
+        assert.ok(row.due - e.now <= 3600_000, 'no wait is longer than an hour');
+        e.now = row.due;
+    }
+    assert.equal(row.state, 'pending');
+    assert.ok(e.now - start >= outage, `the last try comes after the outage (${Math.round((e.now - start) / 60000)} min)`);
+    const last = e.claim({ kinds: ['reply'] });
+    e.settle({ id: last.id, claim: last.claim, ok: true });
+    assert.equal(row.state, 'done', 'Chat is back: the reply is delivered');
+});
 test('003 Stored work: the attempt cap retains launch work for recovery instead of dropping its Ticket', () => {
     const e = engine(); accept(e);
     for (let i = 1; i <= MAX_DELIVERY_ATTEMPTS + 2; i++) {

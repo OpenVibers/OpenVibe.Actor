@@ -39,7 +39,13 @@ function load(env = process.env) {
         unifiedCodeRuns: env.ACTOR_UNIFIED_CODE_RUNS == null ? !selfHosted : bool(env.ACTOR_UNIFIED_CODE_RUNS),
         // What an agent turn on the free AI takes, about (11-17: 11,134 and 10,986 tokens): less left and it never starts there.
         freeTurnTokens: Math.max(1000, Number(env.ACTOR_FREE_TURN_TOKENS) || 12000),
+        // A guided hand-off (plan item 24): hand_to_person may name the one field the person should use, outlined on the
+        // agent's browser by Link's guide. Off until the Link release with guide is on the person's machines.
+        guidedHandoff: bool(env.ACTOR_GUIDED_HANDOFF),
         a4ModelSwitch: env.ACTOR_A4_MODEL_SWITCH == null ? !selfHosted : bool(env.ACTOR_A4_MODEL_SWITCH),
+        // Hand-off notes (plan 249): when the person's own computer takes a task whose run stopped on the spent free AI, it
+        // is told which of the task's approvals still wait for the person (ids and links only). Off unless ACTOR_HANDOFF_NOTES=1.
+        handoffNotes: bool(env.ACTOR_HANDOFF_NOTES),
         // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
         // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
         fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: fabricReplyMaxWords },
@@ -112,6 +118,12 @@ function load(env = process.env) {
             baseUrl: trim(env.EXPERT_BASE_URL || 'https://openvibe.expert'),
             clientId: env.EXPERT_OAUTH_CLIENT_ID || 'expert',
             clientSecret: env.EXPERT_OAUTH_CLIENT_SECRET || '',
+            // Plan 254: each gallery card (the /experts page and GET /api/v1/gallery) carries the measured grade of the
+            // version it names. Off unless ACTOR_EXPERT_GRADES=1: then no card has a grade and no grade is read.
+            grades: env.ACTOR_EXPERT_GRADES === '1',
+            // An Expert's page shows `openvibe-agent run bp_…@N` for the version on it (plan 254). Off until the SDK
+            // that runs a version by its address is released and pinned here: until then the command would fail.
+            runCommand: env.ACTOR_EXPERT_RUN_COMMAND === '1',
         },
 
         // OpenVibe.AI (plan L55 C3): the model gateway a person's own keys live in, and — with the router on — the
@@ -157,6 +169,9 @@ function load(env = process.env) {
             // its aliases and exact ids where a person picks the model their tasks run on. Off, the model field is
             // the plain one it was before.
             catalog: env.ACTOR_AI_CATALOG === '1' || env.ACTOR_AI_CATALOG === 'true',
+            // An Expert's price a run (plan 254, server/agents/expert-price.js), off by default: Exchange's catalog read at
+            // exchangeUrl with this service's token, priced by openvibe-sdk/agents/blueprint's estimate(). Off: no price shown.
+            expertPrices: bool(env.ACTOR_EXPERT_PRICES),
         },
         // The model providers behind the agent systems (server/agents/catalog.js). A provider without its key is
         // listed as unavailable, with the reason; nothing is invented. Keys are the operator's.
