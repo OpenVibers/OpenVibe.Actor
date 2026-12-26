@@ -244,48 +244,51 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     if (note && !parentId && row.task_id) parentId = await newestTurnOf(s, owner, row.task_id);
     // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
     // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
-    // the person's machine, and the task the approval links is the only one that runs. The yes is also taken once: the
-    // request is claimed, its standing permission made and the task inserted in one transaction (tasks/create.js
-    // beforeInsert/afterInsert), so a decline that came first finds the request no longer pending and starts nothing;
-    // a task that cannot start leaves it pending. The task is linked to this request in that same insert, before the
-    // engine can start it: with hand-off notes on, the engine reads the asking task's approvals still waiting through
-    // that link and tells Codes about them (agents/open-approvals.js).
+    // the person's machine, and the task the approval links is the only one that runs.
+    // The yes is written in the transaction that inserts the task, and only over a request still pending: a decline (or
+    // an expiry) that landed while the task was being made wins, the insert rolls back and nothing starts. Before, the
+    // yes overwrote a decline given in the meantime and the coding task ran anyway.
     // A task a Feed request started (fabric/feed-review.js) asked first: its words are a stranger's, so the approved
     // task stays a Feed task (no model reads them to choose the repository), and it takes the old one's place in the
-    // request, so the owner keeps seeing its progress there.
+    // request, so the owner keeps seeing its progress there. The move is made with the claim, so only the yes that won
+    // moves the request, and a yes that lost leaves it on the task it had.
     const origin = row.task_id ? await s.db.maybe('SELECT via FROM tasks WHERE id = $1 AND requester = $2', [row.task_id, owner]) : null;
     const fromFeed = !!origin && origin.via === feedReview.VIA;
-    let allowRow = null;
-    let done = null;
-    const out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}),
-        beforeInsert: async () => {
-            const open = await s.db.maybe("SELECT id FROM actor_approvals WHERE id = $1 AND owner = $2 AND state = 'pending' AND expires_at >= $3 FOR UPDATE", [id, owner, s.iso()]);
-            if (!open) return { status: 409, code: 'actor.approval.decided', detail: 'This request was already answered.' };
-            if (!always) return null;
-            const allow = await allows.grant(s, owner, row.agent_id, row.kind, row.target);
-            if (!allow.row) return { status: 422, detail: allow.error || 'This step could not be allowed.' };
-            allowRow = allow.row;
-            return null;
-        },
-        afterInsert: async (task) => {
-            done = await s.db.one("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND state = 'pending' RETURNING *",
-                [id, s.iso(), owner, always ? 'always' : 'once', allowRow ? allowRow.id : null, task.id]);
-        } });
-    if (!out.task) {
-        if (out.code === 'actor.approval.decided') {
-            const now = await get(s, owner, id);
-            if (idempotent && now) return { row: now };
-            return { error: now && now.state !== 'pending' ? `This request is already ${now.state}.` : out.detail, status: 409 };
-        }
-        return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    // The claim is also the link plan 249's hand-off notes read (engine.js waitingBehindApproval): it is written in the
+    // task's own insert, before the engine can start it, so the engine finds the asking task's approvals still waiting
+    // and tells Codes about them. Only the owner's request, still pending and linked to no other task, is claimed: one
+    // answered another way meanwhile (declined, expired, or linked to another task) starts nothing.
+    let claimed = null;
+    const claim = async (task) => {
+        const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
+        if (always && !allow.row) throw new Refused(allow.error || 'This step could not be allowed.', 422);
+        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND owner = $3 AND state = 'pending' AND expires_at >= $2 AND result_task_id IS NULL RETURNING *",
+            [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, task.id]);
+        if (!claimed) throw new Refused('This request was already answered.', 409);
+        if (fromFeed) await feedReview.follow(s, owner, row.task_id, task.id);
+    };
+    let out;
+    try {
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}), afterInsert: claim });
+    } catch (err) {
+        if (!(err instanceof Refused)) throw err;
+        if (err.status === 409 && idempotent) return { row: await get(s, owner, id) };
+        return { error: err.message, status: err.status };
     }
-    if (fromFeed) await feedReview.follow(s, owner, row.task_id, out.task.id);
-    // The same key answered the task the other yes started (its transaction claimed the request): the approval links it.
-    if (!done) {
-        const now = await get(s, owner, id);
-        return { row: now, task: out.task, allow: now && now.allow_id ? now.allow_id : null };
+    if (!out.task) return { error: out.detail || 'The task could not start.', status: out.status || 422 };
+    if (claimed) return { row: claimed, task: out.task, allow: claimed.allow_id || null };
+    // The key found the task another yes started: follow it only when that yes is the one written on this request.
+    const now = await s.db.maybe('SELECT * FROM actor_approvals WHERE id = $1 AND owner = $2', [id, owner]);
+    if (!now || now.state !== 'approved' || now.result_task_id !== out.task.id) {
+        if (idempotent && now && now.state !== 'pending') return { row: now };
+        return { error: `This request is already ${now ? now.state : 'gone'}.`, status: 409 };
     }
-    return { row: done, task: out.task, allow: allowRow ? allowRow.id : null };
+    return { row: now, task: out.task, allow: now.allow_id || null };
+}
+
+/** A yes refused inside the task's own transaction, so the task it was making rolls back with it. */
+class Refused extends Error {
+    constructor(message, status) { super(message); this.status = status; }
 }
 
 /** Keep the exact draft pending until Mail acknowledges it. One row lock serializes clicks and decline;
