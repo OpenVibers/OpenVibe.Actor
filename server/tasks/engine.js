@@ -87,14 +87,28 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
  * counts in none of them. A long run's oldest calls arrive folded into one entry per model (runtime/receipt-calls.js);
- * its numbers add up the same way. `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model,
- * rung and why it ended (runtime/models.js endOfCall), so every switch of model or rung says why the call before it
- * stopped; `calls_more` counts the earlier ones, folded ones too. Notes from before a call said why it ended list nothing.
+ * its numbers add up the same way.
+ *
+ * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
+ * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
+ * person's own key, their computer, a new choice) shows the earlier ones too; `model` alone named only the last.
+ * A folded entry counts its `calls`; folding keeps first-used order, because the oldest calls fold first. Calls folded
+ * into a total that names no model (past receipt-calls' MAX_FOLDED) count in the totals but for no model.
+ * At most MAX_RECEIPT_MODELS, and the model that wrote the answer (`model`) is always one of them: past the bound the
+ * list keeps the first ones and that model, `models_more` is how many models were left off, and the totals still
+ * count every call. (Usage by model, store.js sumUsage, reads this list: an answer model left off it counted nowhere.)
+ * A call that threw is on no model's line either: it took nothing, and before calls said why they ended it was not noted.
+ *
+ * `calls` (plan 249): the last RECEIPT_CALLS calls in order, each with its tier, model, rung and why it ended
+ * (runtime/models.js endOfCall), so every switch of model or rung says why the call before it stopped; `calls_more`
+ * counts the earlier ones, folded ones too. Notes from before a call said why it ended list nothing.
  */
+const MAX_RECEIPT_MODELS = 20;
 const RECEIPT_CALLS = 40;
 function receiptOf(calls) {
     const by = {};
-    let tokens = 0, usd = 0, ms = 0, model = null;
+    const used = new Map();
+    let tokens = 0, usd = 0, ms = 0, model = null, last = null;
     const ends = [];
     let foldedCalls = 0;
     for (const c of calls || []) {
@@ -105,11 +119,28 @@ function receiptOf(calls) {
         const r = by[c.rung] || (by[c.rung] = { tokens: 0, usd: 0, seconds: 0 });
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
-        if (c.model) model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        if (!c.model) continue;
+        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        last = `${c.provider || ''}\n${c.model}`;
+        let m = used.get(last);
+        if (!m) {
+            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(last, m);
+        }
+        if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
+        m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
     const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
+    let kept = [...used.keys()];
+    if (kept.length > MAX_RECEIPT_MODELS) {
+        kept = kept.slice(0, MAX_RECEIPT_MODELS);
+        // First used first still holds: a model that is not among the first ones was first called after all of them.
+        if (!kept.includes(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
+    }
+    if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
+    if (used.size > kept.length) out.models_more = used.size - kept.length;
     if (ends.length) {
         out.calls = ends.slice(-RECEIPT_CALLS);
         const more = Math.max(0, ends.length - RECEIPT_CALLS) + foldedCalls;

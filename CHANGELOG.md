@@ -32,6 +32,17 @@
   below it, whether the site bar is showing or tucked away. Wider screens keep the task head and the outcome card's
   Cancel. Test: `test/task-run-bar.test.js` (server markup, and headless Chrome at 390 and 1280, dark and light).
 
+## Unreleased — every model a run used stays on its receipt (plan 249)
+
+- **Model switches keep their evidence:** a turn's receipt (`tasks.receipt`) now lists every model the run used, in
+  the order each was first called, with its rungs, calls, tokens, dollars and seconds (`models`, at most 20, always with
+  the model that wrote the answer; how many models were left off is `models_more`). Before, it named only the last model, so a run that switched mid-way (a fallback, the
+  person's key, their computer) hid the earlier ones. `model` is still the one that wrote the answer, and the answer
+  step (agents.step@1) is unchanged. `GET /api/v1/me/usage` now gives each model its own share of a task instead of
+  putting the whole task on the last model; older receipts count as before.
+  With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
+  calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
+
 ## Unreleased — the trace marks a call whose token limit was raised (plan 258)
 
 - A model call whose thinking used its whole token limit with no answer is asked again with more room (#905). The
@@ -125,6 +136,19 @@
   offer's 10 s end while Actor is asked. A Stop that fails (an error or no answer) stopped nothing, so the view stays
   and says so, and a view closed meanwhile is offered back. After moving to another chat in place, Reopen brings back
   the desk Actor still lists instead of saying the task ended.
+
+## Unreleased — computer tools in one line, their details on demand (plan 255)
+
+- **Compact desk tools (off by default, `ACTOR_DESK_TOOLS_COMPACT=1`):** the `computer_*` tools reach the agent loop's
+  model as one short line each, without their input schemas, plus `tool_details`, which loads one of them just before
+  it is used: its full input, the approval gate's answer for each of its actions (read from `agents/actions.js`, with
+  whether the person may allow that step for good), the always-ask floor, the level the person sets on the machine,
+  this run's own settings and rules for that tool, and what is kept (the task's steps for 30 days, and what that tool
+  keeps beyond them: a screen picture held in memory for an hour, the browser profile's sign-ins). Only tools offered
+  to the task are described. A task that never touches a computer no longer carries those schemas on every turn. A
+  code-mode task resumed from a checkpoint saved before the switch gets tool_details back beside its hidden computer
+  reads (or, on a turn whose allow-list leaves it out, those reads in full), so it never names a tool it cannot call.
+  Test: `test/desk-tool-details.test.js`.
 
 ## Unreleased — a retried work log line is written once (recheck of #861)
 

@@ -109,6 +109,9 @@ const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch
         assert.strictEqual(out.cost.tokens, 8);
         assert.deepStrictEqual(out.model, { id: 'anthropic/claude', provider: 'anthropic' });
         assert.deepStrictEqual(out.calls.map((c) => [c.rung, c.ended]), [['allowance', 'unavailable'], ['key', 'answered']]);
+        // Main's per-model list (#938, read by usage by model): the call that threw took nothing, so it is on no line.
+        assert.deepStrictEqual(out.models.map((m) => [m.id, m.rungs, m.calls, m.tokens]), [['anthropic/claude', ['key'], 1, 8]]);
+        assert.strictEqual('models_more' in out, false);
     });
 
     await ok('a call that failed with nothing to fall back on is still on the receipt, with why', async () => {
@@ -119,6 +122,7 @@ const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch
         assert.deepStrictEqual(receipt.map((c) => [c.rung, c.tier, c.ended]), [['allowance', 'smart', 'unavailable']]);
         assert.ok(!JSON.stringify(receipt).includes('upstream broke'), 'never the provider\'s words');
         assert.deepStrictEqual(receiptOf(receipt).cost, { usd: 0, tokens: 0, seconds: 0, by: {} });
+        assert.strictEqual('models' in receiptOf(receipt), false, 'a model that only failed used nothing');
     });
 
     await ok('two calls at once: each answer carries its own note, so a mark never lands on the other call', async () => {
@@ -200,6 +204,8 @@ const ok = async (name, fn) => { try { await fn(); say(`  ✓ ${name}`); } catch
         assert.ok(folded.some((c) => c.folded && c.failed) && folded.some((c) => c.folded && !c.failed), JSON.stringify(folded));
         assert.deepStrictEqual(b.cost, { usd: 5, tokens: 30, seconds: 10, by: { allowance: { tokens: 30, usd: 5, seconds: 10 } } });
         assert.deepStrictEqual(b.model, a.model);
+        assert.deepStrictEqual(b.models, a.models, 'the model list reads the same folded or not');
+        assert.deepStrictEqual(a.models.map((m) => [m.id, m.calls, m.tokens]), [['m', 10, 30]], 'only the calls that answered count for the model');
         // With the many-models bucket too (past MAX_FOLDED names), a failed call stays apart.
         const wide = [];
         for (let i = 0; i < 20; i++) noteCall(wide, { ...make(i), model: `m-${i}` }, { max: 6, maxFolded: 2 });
