@@ -334,6 +334,12 @@ function create({ db, note = 'A task row holds the task the person asked for, in
 const EXEMPT = {
     share_members: 'the sharing system own member rows: the subject is a jsonb subject, so they are erased in extraErase',
     share_access_requests: 'the sharing system own access requests: the subject is a jsonb subject, so they are erased in extraErase',
+    // Columns the guard's person names match (openvibe-sdk 0.249.0 checks every person column, not the table name)
+    // that are not a person's subject. Their rows are owned by the table map entry above, or are the operator's.
+    'actor_mail_runs.subject': 'the letter\'s subject line, not a person: the row goes by owner and is exported with it',
+    'actor_channel_bindings.account_id': 'the channel account\'s id (Mail\'s inbox, a Telegram, Discord or Slack account), not an OpenVibe subject: the row goes by owner and is exported with it',
+    'actor_run_policies.updated_by': 'who saved the row: on a person\'s row the person (the row goes by subject), on the site row the owner who changed the site\'s rules, not a person\'s account data',
+    'actor_connector_settings.updated_by': 'the owner who changed the site\'s connector switch, not a person\'s account data (the person\'s own switches are actor_person_connector_settings)',
 };
 
 module.exports = { create, TABLES, TOPICS, EXEMPT, exportFiles, exportSpans, exportCheckpoints, exportConnectionTools, exportExtra };
