@@ -16,7 +16,8 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
 (async () => {
     const t = await boot();
     try {
-        const alice = t.network.addUser('voice-alice');
+        const alice = t.network.addUser('voice_alice');
+        alice.display_name = 'Voice_Alice';
         const bob = t.network.addUser('voice-bob');
         let agentId = null;
         let doc = null;
@@ -34,6 +35,9 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.strictEqual(doc.instructions, 'Research carefully.');
             assert.strictEqual(doc.level, 'ask');
             assert.strictEqual(doc.author.subject, alice.subject);
+            const download = await t.get(`/me/agents/${agentId}/voice`, { as: alice });
+            assert.strictEqual(download.status, 200, download.text);
+            assert.strictEqual(download.json().author.name, 'Voice_Alice', 'downloaded voice keeps display spelling');
             assert.ok(doc.integrity && doc.integrity.alg === 'sha256', 'the integrity block');
             assert.match(doc.integrity.hash, /^[0-9a-f]{64}$/);
             assert.ok(!doc.signature, 'there is no signature block');
@@ -121,11 +125,12 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.strictEqual(page.status, 200, page.text);
             assert.ok(page.text.includes('Borrow this agent'), 'the borrow button');
             assert.ok(page.text.includes('Its instructions') && page.text.includes('Research carefully.'), 'the borrower reads the instructions first');
-            assert.ok(page.text.includes('openvibe.network/@'), 'the author is a link');
+            assert.ok(page.text.includes('href="https://openvibe.network/@voice_alice">Voice_Alice</a>'), 'display spelling keeps a lowercase author address');
             assert.ok(!/signature|was signed|signed by/i.test(page.text), 'the page never calls it signed');
             const json = await t.get(`/voices/${shareId}.json`);
             assert.strictEqual(json.status, 200, json.text);
             assert.strictEqual(json.json().author.subject, alice.subject, 'the record names the owner');
+            assert.strictEqual(json.json().author.name, 'Voice_Alice', 'shared voice keeps display spelling');
             assert.strictEqual(voice.read(json.json()).error, undefined, 'the shared document matches its own hash');
             // Borrowing it: the agent knows who wrote it, and starts at Ask.
             const borrowed = await t.get(`/voices/${shareId}/borrow`, { as: bob, method: 'POST', headers: SAME });
