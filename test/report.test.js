@@ -7,6 +7,17 @@ const { createReportClient, buildActorReport, REPORT_SKIPPED } = require('../ser
 const OWNER = 'usr_' + '0'.repeat(25) + '1';
 const REPORT = 'rps_' + '0'.repeat(25) + '1';
 
+/** A Report stand-in whose POSTs wait until open(): `reached` settles once a delivery is under way. */
+function heldReport() {
+    const sent = [];
+    let open;
+    const opened = new Promise((resolve) => { open = resolve; });
+    let reach;
+    const reached = new Promise((resolve) => { reach = resolve; });
+    const client = { async send(payload) { sent.push(payload); reach(); await opened; return { id: REPORT }; }, withdraw: async () => true };
+    return { client, sent, reached, open };
+}
+
 (async () => {
     {
         await check('buildActorReport: a succeeded standalone task becomes one actor report', async () => {
@@ -530,8 +541,7 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
             const { boot } = require('./helpers/boot');
             const store = require('../server/tasks/store');
             const { RECOVERY } = require('../server/runtime/checkpoint-state');
-            const sent = [];
-            const client = { async send(payload) { sent.push(payload); return { id: REPORT }; }, withdraw: async () => true };
+            const { client, sent, reached, open } = heldReport();
             const t = await boot({ reportClient: client, env: key ? { ACTOR_CHECKPOINT_KEY: key } : {} });
             const { s, engine } = t.ctx;
             const owner = 'user:' + t.network.addUser(key ? 'aw06on' : 'aw06off').subject;
@@ -542,10 +552,16 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
                 await store.updateTask(s, id, { state: 'running' });
                 const recovered = await engine.resumeInterrupted();
                 assert.ok(recovered.failed.includes(id), 'boot recovery fails the started task with no saved step');
+                // The delivery boot recovery started runs on its own: read the row while it is mid-POST (on PostgreSQL it
+                // could otherwise be acknowledged before this read; on PGlite it was not, so only test-pg went red).
+                const drained = engine.flushReports();
+                await Promise.race([reached, drained]);
                 const row = await store.getTask(s, id);
                 assert.equal(row.state, 'failed');
                 assert.equal(row.error_detail, RECOVERY.absent, 'main\'s reason, not the old generic restart words');
                 assert.ok(row.report_due_at, 'its report is marked due with the failure');
+                open();
+                await drained;
                 await engine.flushReports();
                 const report = sent.find((p) => p.task && p.task.ref === id);
                 assert.ok(report, 'the recovered task is reported');
@@ -565,8 +581,7 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
         await check(`boot recovery (${key ? 'checkpoints on' : 'checkpoints off'}): a run handed to the machine keeps its link and is reported not finished`, async () => {
             const { boot } = require('./helpers/boot');
             const store = require('../server/tasks/store');
-            const sent = [];
-            const client = { async send(payload) { sent.push(payload); return { id: REPORT }; }, withdraw: async () => true };
+            const { client, sent, reached, open } = heldReport();
             const t = await boot({ reportClient: client, env: key ? { ACTOR_CHECKPOINT_KEY: key } : {} });
             const { s, engine } = t.ctx;
             const owner = 'user:' + t.network.addUser(key ? 'aw05on' : 'aw05off').subject;
@@ -580,10 +595,16 @@ const REPORT = 'rps_' + '0'.repeat(25) + '1';
                 await store.appendEvent(s, id, { kind: 'output', step: 'tool_result', tool: 'codes.task.start', text: `Sent to your machine: ${page}` });
                 const recovered = await engine.resumeInterrupted();
                 assert.ok(recovered.linked.includes(id) && !recovered.failed.includes(id), 'main\'s rule: the linked run is kept, not failed');
+                // The delivery boot recovery started runs on its own: read the row while it is mid-POST (on PostgreSQL it
+                // could otherwise be acknowledged before this read; on PGlite it was not, so only test-pg went red).
+                const drained = engine.flushReports();
+                await Promise.race([reached, drained]);
                 const row = await store.getTask(s, id);
                 assert.equal(row.state, 'succeeded');
                 assert.equal(row.result.unfinished, true);
                 assert.ok(row.report_due_at, 'its report is marked due with the state');
+                open();
+                await drained;
                 await engine.flushReports();
                 const report = sent.find((p) => p.task && p.task.ref === id);
                 assert.ok(report, 'the kept run is reported');
