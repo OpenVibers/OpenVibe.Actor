@@ -160,6 +160,40 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             assert.strictEqual(res.status, 404, res.text);
         });
 
+        await check('a session without a username vouches no name: the page\'s "you" is never the author or a profile link', async () => {
+            const unnamed = t.network.addUser('voice-unnamed');
+            unnamed.username = null;
+            unnamed.display_name = null;
+            const created = await t.get('/api/v1/agents', { as: unnamed, json: { name: 'Quiet', instructions: 'Say little.', model: { engine: 'runtime', model: 'smart' } }, headers: SAME });
+            assert.strictEqual(created.status, 201, created.text);
+            const id = created.json().id;
+            const download = await t.get(`/me/agents/${id}/voice`, { as: unnamed });
+            assert.strictEqual(download.status, 200, download.text);
+            assert.strictEqual(download.json().author.subject, unnamed.subject, 'the canonical subject stays');
+            assert.strictEqual(download.json().author.name, undefined, 'the downloaded voice names nobody');
+            const shared = await t.get(`/me/agents/${id}/share`, { as: unnamed, method: 'POST', headers: SAME });
+            assert.strictEqual(shared.status, 303, shared.text);
+            const sid = String(shared.headers.get('location') || '').split('/').pop();
+            const page = await t.get(`/voices/${sid}`);
+            assert.strictEqual(page.status, 200, page.text);
+            assert.ok(!page.text.includes('openvibe.network/@'), 'no profile link for an unnamed owner');
+            assert.ok(!page.text.includes('Shared by'), 'no "Shared by" line');
+            const json = await t.get(`/voices/${sid}.json`);
+            assert.strictEqual(json.json().author.subject, unnamed.subject, 'the record names the owner by subject');
+            assert.strictEqual(json.json().author.name, undefined, 'the shared voice names nobody');
+            const again = await t.get(`/me/agents/${id}/share`, { as: unnamed, method: 'POST', headers: SAME });
+            assert.strictEqual(String(again.headers.get('location') || '').split('/').pop(), sid, 'a repeat share returns the same row');
+            const borrowed = await t.get(`/voices/${sid}/borrow`, { as: bob, method: 'POST', headers: SAME });
+            assert.strictEqual(borrowed.status, 303, borrowed.text);
+            const newId = String(borrowed.headers.get('location') || '').split('/').pop();
+            const agent = await t.get(`/api/v1/me/agents/${newId}`, { as: bob });
+            assert.strictEqual(agent.json().voice_author, unnamed.subject);
+            assert.ok(!agent.json().voice_author_name, 'the borrower gets no author name');
+            const agentPage = await t.get(`/me/agents/${newId}`, { as: bob });
+            assert.ok(agentPage.text.includes('Borrowed from a shared voice'), 'the source');
+            assert.ok(!agentPage.text.includes('openvibe.network/@'), 'and no profile link');
+        });
+
         await check('borrowing is rate-limited per person', async () => {
             assert.ok(BUDGETS['actor.voice.borrow'], 'the borrow has its own budget');
             assert.ok(BUDGETS['actor.voice.borrow'].hour <= 120, 'and it is not generous');
