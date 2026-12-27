@@ -85,7 +85,9 @@ const ANCESTRY_MAX = 1000;    // turns a shared reader's view looks back past th
 // it (tasks.handoff_note) and whether it continues further up; and the first turn the walk reaches when one such turn
 // stood before it and is no longer there to be read (`gone`, tasks.follows_note: pruned). The walk goes on past a fork
 // to the run it was forked from: a fork starts from that run's saved steps, the conversation it carried included.
-// The first (depth 1) always: no row at all is a turn that went between the two reads, not "nothing before".
+// The first (depth 1) always: no row at all is a turn that went between the two reads, not "nothing before". The turn
+// the walk stops at (depth $3) says whether one such turn stands further up (`after_note`): only then is what lies past
+// it not known; a long ordinary conversation, a fork's included, has nothing there to hide.
 const ANCESTRY = `WITH RECURSIVE up AS (
         SELECT id, parent_id, handoff_note IS NOT NULL AS noted, follows_note IS TRUE AS after_note, 1 AS depth FROM tasks WHERE id = $1 AND requester = $2
         UNION ALL
@@ -93,7 +95,7 @@ const ANCESTRY = `WITH RECURSIVE up AS (
         WHERE p.requester = $2 AND up.depth < $3
     ), ends AS (
         SELECT up.*, (up.after_note AND NOT EXISTS (SELECT 1 FROM up n WHERE n.depth = up.depth + 1)) AS gone FROM up
-    ) SELECT id, noted, depth, (parent_id IS NOT NULL) AS more, gone FROM ends WHERE depth = 1 OR noted OR gone OR depth >= $3`;
+    ) SELECT id, noted, depth, (parent_id IS NOT NULL) AS more, after_note, gone FROM ends WHERE depth = 1 OR noted OR gone OR depth >= $3`;
 const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -1066,12 +1068,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      * were given stands: before it or after it. The turn they were given is always theirs, the one its owner shared.
      * A share that cannot be read counts as not shared. Such a turn further back than the conversation shows (CHAIN_MAX)
      * still hides every turn shown, all of them after it; so does an earlier conversation that cannot be read to its
-     * first turn (a failed query, a turn gone between the two reads, or longer than ANCESTRY_MAX): what a reader may see
-     * before the turn they were given is then not known, and they see that turn alone. Such a turn pruned after its 30
-     * days (or deleted) leaves the turns after it with no parent; each says itself that it came after one
-     * (tasks.follows_note), so a conversation that now begins with one shows the turn they were given alone too: whether
-     * the reader might have opened the turn that is gone can no longer be asked. A fork carries the run it was forked
-     * from: its reader's view looks back through that run as through the turns before a follow-up.
+     * first turn (a failed query, a turn gone between the two reads, or longer than ANCESTRY_MAX where the turn the walk
+     * stops at came after an approved one): what a reader may see before the turn they were given is then not known,
+     * and they see that turn alone. Such a turn pruned after its 30 days (or deleted) leaves the turns after it with no
+     * parent; each says itself that it came after one (tasks.follows_note), so a conversation that now begins with one
+     * shows the turn they were given alone too: whether the reader might have opened the turn that is gone can no longer
+     * be asked. A fork carries the run it was forked from: its reader's view looks back through that run as through the
+     * turns before a follow-up.
      */
     async function sharedTurns(req, row, turns) {
         const viewable = async (id) => (sharing ? sharing.canView(req.viewer, id).catch(() => false) : false);
@@ -1083,7 +1086,7 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
         if (turns[0].parent_id) {
             const before = await s.db.many(ANCESTRY, [turns[0].parent_id, row.requester, ANCESTRY_MAX]).catch(() => null);
             if (!before || !before.some((t) => Number(t.depth) === 1)) return alone;
-            if (before.some((t) => t.gone || (Number(t.depth) >= ANCESTRY_MAX && t.more))) return alone;
+            if (before.some((t) => t.gone || (Number(t.depth) >= ANCESTRY_MAX && t.more && t.after_note !== false))) return alone;
             const seen = await Promise.all(before.filter((t) => t.noted).map((t) => viewable(t.id)));
             if (seen.includes(false)) return alone;
         }

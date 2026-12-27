@@ -29,6 +29,8 @@
  *                        shared turn alone
  *   shared-reader-fork   a fork's reader looks back through the run it was forked from: with every turn before it
  *                        open to them they see the fork, with the approved one Only me or gone the shared turn alone
+ *   shared-reader-long-ordinary-fork  a fork of 1,001 ordinary turns shows with its follow-up: a look back past its
+ *                        limit hides the turns only where the turn it stops at is after an approved one
  *   follows-note-backfill  the turns already made after an approved coding task are marked as after it (0109)
  *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
@@ -991,6 +993,47 @@ function fakeCodes(start) {
                 assert.deepStrictEqual(await shows(after, as), [after], 'a fork whose run is gone: the shared follow-up alone');
                 assert.deepStrictEqual(await shows(after2, as), [after2], 'and two forks down');
             }
+        });
+
+        await check('shared-reader-long-ordinary-fork', async () => {
+            // 1,001 ordinary turns (no approval anywhere), a fork of the last and a follow-up of the fork, shared. The look
+            // back from the fork walks past ANCESTRY_MAX, but nothing it stops at is after an approved turn
+            // (tasks.follows_note): there is nothing there to hide, and the reader sees the fork and its follow-up. Only a
+            // walk cut off where its turn says an approved one stands further up shows the shared turn alone.
+            const oli = t.network.addUser('oli');
+            const oliOwner = `user:${oli.subject}`;
+            const store = require('../server/tasks/store');
+            const turn = async (parent, fork, text) => {
+                const id = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id, requester: oliOwner, task: text, mode: 'balanced', budget_task: 1, budget_day: 1, created_at: new Date().toISOString(), parent_id: parent, fork_of_step: fork });
+                await t.ctx.s.db.query("UPDATE tasks SET state = 'succeeded', result = $2::jsonb WHERE id = $1", [id, JSON.stringify({ answer: `Answer to ${text}` })]);
+                await t.ctx.sharing.register(oliOwner, id, 'private');
+                return id;
+            };
+            const root = await turn(null, null, 'An ordinary first turn');
+            const ids = Array.from({ length: 1000 }, () => t.ctx.s.newId('tsk'));
+            const parents = [root, ...ids.slice(0, -1)];
+            await t.ctx.s.db.query(`INSERT INTO tasks SELECT (jsonb_populate_record(NULL::tasks, to_jsonb(d)
+                || jsonb_build_object('id', n.id, 'parent_id', n.parent, 'task', 'An ordinary turn ' || n.i, 'idem_key', NULL))).*
+                FROM tasks d, unnest($2::text[], $3::text[]) WITH ORDINALITY AS n(id, parent, i) WHERE d.id = $1`, [root, ids, parents]);
+            const fork = await turn(ids.at(-1), 1, 'The forked ordinary turn');
+            const after = await turn(fork, null, 'And the follow-up of the fork');
+            const marks = await t.ctx.s.db.many('SELECT follows_note FROM tasks WHERE requester = $1', [oliOwner]);
+            assert.ok(marks.length === 1003 && marks.every((r) => r.follows_note === false), '1,003 ordinary turns, none after an approved one');
+            const share = await t.get(`/api/v1/run/${encodeURIComponent(after)}/share`, { as: oli, headers: { 'x-requested-with': 'ov-share' } });
+            assert.strictEqual(share.status, 200, share.text);
+            const put = await t.get(`/api/v1/run/${encodeURIComponent(after)}/share`, { as: oli, method: 'PUT', json: { audience: 'link' }, headers: { 'x-requested-with': 'ov-share', 'if-match': share.headers.get('etag') } });
+            assert.strictEqual(put.status, 200, put.text);
+            const reader = t.network.addUser('oli-reader');
+            const shows = async (as) => {
+                const page = await t.get(`/chat/${after}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                return [fork, after].filter((x) => page.text.includes(`data-task="${x}"`));
+            };
+            for (const as of [undefined, reader]) assert.deepStrictEqual(await shows(as), [fork, after], 'the fork and its follow-up');
+            // The same walk cut off at a turn that says an approved one stands before it: what is there is not known.
+            await t.ctx.s.db.query('UPDATE tasks SET follows_note = true WHERE requester = $1 AND id <> $2', [oliOwner, root]);
+            for (const as of [undefined, reader]) assert.deepStrictEqual(await shows(as), [after], 'past the limit after an approved turn: the follow-up alone');
         });
 
         await check('timed-out-later-turn-refresh', async () => {
