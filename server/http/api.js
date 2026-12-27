@@ -205,6 +205,7 @@ function createApi(ctx) {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
             held: held.get(a.id) || null,
+            noteHeld: Boolean(approvals.noteOf(a, config)),
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.
@@ -1055,8 +1056,10 @@ function createApi(ctx) {
     });
 
     r.get('/tasks/:id', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
-        const row = await load(req, res);
-        if (!row) return;
+        const loaded = await load(req, res);
+        if (!loaded) return;
+        // A hand-off Actor stopped following while Codes still had it: its owner's read asks Codes where it stands now.
+        const row = typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(loaded, req.principal.requester).catch(() => loaded) : loaded;
         const out = await wireTask(row);
         // Waiting for its person on its desk (Desks plan D4): what, and the link to the desk.
         const needs = await store.needsYou(s, row);

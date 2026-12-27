@@ -197,7 +197,7 @@ function stoppedAtApproval(row) {
     return id && r.checked && r.checked.by === 'none' ? id : null;
 }
 
-function approvalItem(row, { agentName = null, thread = null, held = null } = {}) {
+function approvalItem(row, { agentName = null, thread = null, held = null, noteHeld = false } = {}) {
     const bucket = bucketFor(row.state);
     const payload = parse(row.payload) || {};
     // A payment (plan HO7): once approved, the item says what was paid and who received it, not what it would do.
@@ -231,7 +231,9 @@ function approvalItem(row, { agentName = null, thread = null, held = null } = {}
         created_at: row.created_at,
         updated_at: row.decided_at || row.created_at,
         href: `${PUBLIC_ORIGIN}/me/approvals/${row.id}`,
-        actions: deviceAnswer && bucket === 'waiting' ? ['open', 'decline'] : actionsFor(bucket, { approval: true }),
+        // A device answer is given on its page; so is a coding request that also sends an earlier run's note (noteHeld,
+        // agents/approvals.js noteOf): only its page shows what goes, so only there can it be approved.
+        actions: (deviceAnswer || noteHeld) && bucket === 'waiting' ? ['open', 'decline'] : actionsFor(bucket, { approval: true }),
     };
 }
 

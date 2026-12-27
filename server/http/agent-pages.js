@@ -11,6 +11,8 @@ const ui = require('./agent-contacts-ui');
 const mailStore = require('../mail/store');
 const channelSection = require('./agent-channel-section');
 const approvals = require('../agents/approvals');
+// An earlier run's note in a coding request, in the same plain words the task's own steps use (plan 249).
+const handoffWords = require('../runtime/handoff');
 const feedReview = require('../fabric/feed-review');
 const voice = require('../agents/voice');
 const shares = require('../agents/voice-shares');
@@ -223,6 +225,9 @@ ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-c
         // say, and a raw command that deletes by its argv (rm, shred …), the same checks approvals.decide uses.
         const floor = approvals.floorOf(a).filter((c) => CAUTION[c]);
         const coding = a.kind === 'codes.task';
+        // An earlier run's note the yes would send with the coding task (plan 249, agents/approvals.js noteOf): shown
+        // whole, exactly as it goes, and the yes carries its fingerprint back, so what is sent is what was read here.
+        const carried = coding && a.state === 'pending' ? approvals.noteOf(a, config) : null;
         // A tip (plan HO7) is the only money step with a card of its own: what it pays, who receives it and why.
         const money = a.kind === 'money' && p && p.spend === 'tip' ? p : null;
         const device = a.kind === 'device.camera' || a.kind === 'device.location';
@@ -262,7 +267,7 @@ ${a.kind === 'device.camera' ? html`<div data-photo-picker></div><p class="pa-hi
     : html`<button type="button" class="pa-btn pa-primary" data-location="coarse">Share where I am once</button>${p && p.precise === true ? html`<button type="button" class="pa-btn" data-location="precise">Share precise location once</button>` : ''}`}
 <button type="button" class="pa-btn" data-decline>Decline</button><span role="status" data-status></span></div>
 <p class="pa-hint">${a.kind === 'device.camera' ? 'The photo is taken only when you tap and choose it. It is stripped of metadata.' : 'Your location is read once when you tap. Approximate sharing rounds it to two decimal places.'} This request can never be always allowed.</p><script src="/js/device-approval.js" defer></script>`
-                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions${a.fabric_reply_key ? ' pa-mail-approval' : ''}"><button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : a.fabric_reply_key ? 'Approve and send' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
+                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions${a.fabric_reply_key ? ' pa-mail-approval' : ''}">${carried ? html`<input type="hidden" name="note_seal" value="${approvals.noteSeal(carried)}">` : ''}<button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : a.fabric_reply_key ? 'Approve and send' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
             : html`<p class="pa-hint">${decided}${a.decided_at ? html` Decided ${whenAt(a.decided_at, nowMs)}.` : ''}</p>${a.result_task_id ? html`<p>Started as <a href="/tasks/${a.result_task_id}">this task</a>.</p>` : ''}`;
         const moneyCard = money ? html`<section class="pa-panel"><h2>What it would do</h2>
 <p>It would send <strong>${Number(money.amount) || 0} Vibes</strong> to ${money.to_label || money.to}.</p>
@@ -275,7 +280,9 @@ ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
 ${floor.length ? html`<p class="pa-caution" role="note">${floor.map((c) => CAUTION[c]).join(' ')}</p>` : ''}
 ${money ? moneyCard : (coding
             ? html`<section class="pa-panel"><h2>What it would do</h2><p>Start a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with this request. You get the summary, the changed files and the patch; it pushes nowhere unless the request asks for a branch and your machine holds a GitHub token.</p>
-<pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre></section>`
+<pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre>
+${carried ? html`<h3 class="pa-sub">What goes with it from the earlier run</h3><p class="pa-hint">Approving also sends this note to the coding agent on your machine, exactly as shown. ${handoffWords.summary(carried.receipt)}</p>
+<pre class="pa-pre" data-ov-scroll="overlay" data-handoff-note>${carried.text}</pre>` : ''}</section>`
             : html`<section class="pa-panel"><h2>${device ? 'Why your agent asks' : 'What it would do'}</h2><p>${device ? (p && p.why || a.summary) : a.summary}</p>
 ${cmd ? html`<p class="pa-cmd-where">${where ? html`On <b>${where}</b>, it runs:` : 'It runs:'}</p><pre class="pa-pre pa-cmd" data-ov-scroll="overlay">${cmd}</pre>${p && p.cwd ? html`<p class="pa-hint">In ${String(p.cwd).slice(0, 300)}</p>` : ''}` : ''}
 <h3 class="pa-sub">The exact request</h3><pre class="pa-pre" data-ov-scroll="overlay">${JSON.stringify(p, null, 2).slice(0, a.fabric_reply_key ? undefined : 8000)}</pre></section>`)}
@@ -302,7 +309,9 @@ ${buttons}${revoke}`, status, a.state === 'pending' && a.kind === 'device.camera
         // A payment is paid with the person's own token: the session they are sitting in (plan HO7). A service
         // deciding for them never pays, and the request stays pending until they do it themselves.
         const personToken = req.viewer && req.viewer.token ? req.viewer.token : null;
-        const out = await approvals.decide(ctx, owner(req), req.params.id, String((req.body || {}).decision || ''), { personToken });
+        // The fingerprint of the earlier run's note the card showed, if it showed one: only then does a yes send it.
+        const noteShown = typeof (req.body || {}).note_seal === 'string' ? req.body.note_seal.slice(0, 128) : null;
+        const out = await approvals.decide(ctx, owner(req), req.params.id, String((req.body || {}).decision || ''), { personToken, noteShown });
         if (out.error) {
             // A refusal that leaves the request pending: the reason is shown on the card and the person may try again.
             const row = await approvals.get(s, owner(req), req.params.id);

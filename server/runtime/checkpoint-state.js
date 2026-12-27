@@ -20,6 +20,8 @@
 const { createLedger } = require('./evidence');
 const { createProgress } = require('./brain/ledger');
 const { createEscalations } = require('./brain/escalate');
+// What the person's messages carried, kept even when the messages themselves are dropped (the hand-off note, plan 249).
+const { heardOf } = require('./handoff');
 
 const VERSION = 1;
 const MAX_MESSAGES = 2000;
@@ -97,7 +99,9 @@ function noteSeen(state, rec = {}) {
     state.seen.push(entry);
     if (state.seen.length > MAX_SEEN) {
         state.seen.splice(0, state.seen.length - MAX_SEEN);
-        state.seenPartial = true; // the oldest records fell off: what is left is a floor, never the whole
+        // The oldest records fell off: what is left is a floor, never the whole, and what they said of a read or an
+        // action is no longer known (the task page's run account, and runtime/handoff.js).
+        state.seenPartial = true;
     }
     return entry;
 }
@@ -225,6 +229,11 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
             const kept = all.length > MAX_MESSAGES ? [all[0], ...all.slice(-(MAX_MESSAGES - 1))] : all;
             return kept.map(safeMessage);
         })(),
+        // Which private inputs the person's messages ever carried (an attached file, a wait's event, their steering, ...),
+        // read from every message before old ones are dropped, and whether any were dropped: a resume or the hand-off
+        // note must not take a long run's dropped messages for messages that never were (runtime/handoff.js).
+        heard: heardOf(state.heard, state.messages),
+        messagesTrimmed: state.messagesTrimmed === true || (Array.isArray(state.messages) && state.messages.length > MAX_MESSAGES),
         ledger: clone(state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items : []),
         counts: state.counts instanceof Map ? [...state.counts.entries()].map(([k, n]) => [String(k), Number(n) || 0]) : [],
         allow: state.allow instanceof Set ? [...state.allow] : (Array.isArray(state.allow) ? state.allow.slice() : null),
@@ -291,6 +300,8 @@ function restore(snap) {
         ...(typeof snap.planNote === 'string' && snap.planNote ? { planNote: snap.planNote } : {}),
         planEdits: Number(snap.planEdits) || 0,
         planHeard: Number(snap.planHeard) || 0,
+        heard: heardOf(snap.heard, []),
+        messagesTrimmed: snap.messagesTrimmed === true,
         counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
