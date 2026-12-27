@@ -27,6 +27,8 @@
  *                        conversation that cannot be read shows the shared turn alone; its details name a parent only
  *                        the reader may open; once the private one is pruned, a turn after it still shows the
  *                        shared turn alone
+ *   shared-reader-fork   a fork's reader looks back through the run it was forked from: with every turn before it
+ *                        open to them they see the fork, with the approved one Only me or gone the shared turn alone
  *   follows-note-backfill  the turns already made after an approved coding task are marked as after it (0109)
  *   timed-out-later-turn-refresh  opening a conversation reads again every turn's open hand-off, not only the first
  *   codes-ended-after-taking-note  Codes took the note, then the task failed: delivered and ended failed, never "not known"
@@ -914,6 +916,80 @@ function fakeCodes(start) {
                 assert.strictEqual(page.status, 200, page.text);
                 assert.ok(page.text.includes(`data-task="${turnD}"`), 'the shared turn is there');
                 assert.ok(!page.text.includes(ANSWER) && !page.text.includes(PAD), 'nor a turn after the pruned private one');
+            }
+        });
+
+        await check('shared-reader-fork', async () => {
+            // Root A shared, its coding task B approved on the page (B joins A), C follows B. The owner forks C (F) and
+            // asks on (G), then forks F (F2) and asks on (G2). A fork is a conversation of its own, but it starts from the
+            // saved steps of the run it was forked from, so it is after B too (tasks.follows_note). A reader of G who may
+            // open B sees F and G; of G2, F2 and G2: the look back goes through the run each fork came from. With B
+            // Only me, the shared turn alone; with the run a fork came from gone, the shared turn alone too.
+            const nia = t.network.addUser('nia');
+            const niaOwner = `user:${nia.subject}`;
+            const { result } = await story(await start('Compare the GPU rentals listed at https://rentals.example/nia/shown', nia));
+            const a = await approvals.get(t.ctx.s, niaOwner, result.approval.id);
+            const shareOf = async (id, audience) => {
+                const url = `/api/v1/run/${encodeURIComponent(id)}/share`;
+                const hdr = { 'x-requested-with': 'ov-share' };
+                const first = await t.get(url, { as: nia, headers: hdr });
+                assert.strictEqual(first.status, 200, first.text);
+                const put = await t.get(url, { as: nia, method: 'PUT', json: { audience }, headers: { ...hdr, 'if-match': first.headers.get('etag') } });
+                assert.strictEqual(put.status, 200, put.text);
+            };
+            await shareOf(a.task_id, 'link');
+            const yes = await onPage(a.id, 'approve', nia);
+            assert.strictEqual(yes.status, 303, yes.text);
+            const turnB = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes.headers.get('location'))[1];
+            await story(turnB);
+            const ANSWER = 'Three GPU rentals: A, B, C.';
+            const bearer = { authorization: `Bearer ${t.network.userToken(nia)}` };
+            const canvases = require('../server/canvases');
+            const next = await t.get(`/api/v1/runs/${a.task_id}/messages`, { method: 'POST', headers: bearer, json: { text: 'Say that list again' } });
+            assert.strictEqual(next.status, 202, next.text);
+            const turnC = (await canvases.latestForThread(t.ctx.s, await canvases.threadForTask(t.ctx.s, a.task_id))).id;
+            await story(turnC);
+            // The forks and the turns after them, made where a fork and a follow-up are made (store.insertTask).
+            const store = require('../server/tasks/store');
+            const turn = async (parent, fork, text) => {
+                const id = t.ctx.s.newId('tsk');
+                await store.insertTask(t.ctx.s, { id, requester: niaOwner, task: text, mode: 'balanced', budget_task: 1, budget_day: 1, created_at: new Date().toISOString(), parent_id: parent, fork_of_step: fork });
+                await t.ctx.s.db.query("UPDATE tasks SET state = 'succeeded', result = $2::jsonb WHERE id = $1", [id, JSON.stringify({ answer: `Answer to ${text}` })]);
+                await t.ctx.sharing.register(niaOwner, id, 'private');
+                return id;
+            };
+            const fork = await turn(turnC, 1, 'The forked rentals');
+            const after = await turn(fork, null, 'And their hourly prices');
+            const fork2 = await turn(fork, 1, 'The fork of the fork');
+            const after2 = await turn(fork2, null, 'And their daily prices');
+            const marks = await t.ctx.s.db.many('SELECT id, follows_note FROM tasks WHERE id = ANY($1::text[])', [[fork, after, fork2, after2]]);
+            assert.ok(marks.length === 4 && marks.every((r) => r.follows_note === true), 'each fork and its follow-up is after B');
+            for (const id of [after, after2]) await shareOf(id, 'link');
+            const reader = t.network.addUser('nia-reader');
+            const shows = async (id, as) => {
+                const page = await t.get(`/chat/${id}`, as ? { as } : {});
+                assert.strictEqual(page.status, 200, page.text);
+                assert.ok(!page.text.includes(ANSWER), 'never C\'s copy of B\'s answer: C is before the fork, never shown with it');
+                return [fork, after, fork2, after2].filter((x) => page.text.includes(`data-task="${x}"`));
+            };
+            await shareOf(turnB, 'link');
+            for (const as of [undefined, reader]) {
+                assert.deepStrictEqual(await shows(after, as), [fork, after], 'B open to the reader: the fork and its follow-up');
+                assert.deepStrictEqual(await shows(after2, as), [fork2, after2], 'and the fork of the fork with its follow-up');
+            }
+            await shareOf(turnB, 'private');
+            for (const as of [undefined, reader]) {
+                assert.deepStrictEqual(await shows(after, as), [after], 'B Only me: the shared follow-up alone');
+                assert.deepStrictEqual(await shows(after2, as), [after2], 'also two forks down');
+            }
+            // The run the fork came from gone (pruned or deleted): its parent is NULL, and whether the reader might have
+            // opened what came before it can no longer be asked.
+            await shareOf(turnB, 'link');
+            await t.ctx.s.db.query('DELETE FROM tasks WHERE id = $1', [turnC]);
+            assert.strictEqual((await t.ctx.s.db.one('SELECT parent_id FROM tasks WHERE id = $1', [fork])).parent_id, null);
+            for (const as of [undefined, reader]) {
+                assert.deepStrictEqual(await shows(after, as), [after], 'a fork whose run is gone: the shared follow-up alone');
+                assert.deepStrictEqual(await shows(after2, as), [after2], 'and two forks down');
             }
         });
 

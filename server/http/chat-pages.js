@@ -81,18 +81,19 @@ const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'B
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
 const CHAIN_MAX = 60;         // turns one conversation shows
 const ANCESTRY_MAX = 1000;    // turns a shared reader's view looks back past those for one it may not see
-// The turns before the first one shown (from $1 up, the same person's, follow-ups only), each saying whether the
-// approvals page started it (tasks.handoff_note) and whether it continues further up; and the first turn the walk
-// reaches when one such turn stood before it and is no longer there to be read (`gone`, tasks.follows_note: pruned).
+// The turns before the first one shown (from $1 up, the same person's), each saying whether the approvals page started
+// it (tasks.handoff_note) and whether it continues further up; and the first turn the walk reaches when one such turn
+// stood before it and is no longer there to be read (`gone`, tasks.follows_note: pruned). The walk goes on past a fork
+// to the run it was forked from: a fork starts from that run's saved steps, the conversation it carried included.
 // The first (depth 1) always: no row at all is a turn that went between the two reads, not "nothing before".
 const ANCESTRY = `WITH RECURSIVE up AS (
-        SELECT id, parent_id, fork_of_step, handoff_note IS NOT NULL AS noted, follows_note IS TRUE AS after_note, 1 AS depth FROM tasks WHERE id = $1 AND requester = $2
+        SELECT id, parent_id, handoff_note IS NOT NULL AS noted, follows_note IS TRUE AS after_note, 1 AS depth FROM tasks WHERE id = $1 AND requester = $2
         UNION ALL
-        SELECT p.id, p.parent_id, p.fork_of_step, p.handoff_note IS NOT NULL, p.follows_note IS TRUE, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
-        WHERE up.fork_of_step IS NULL AND p.requester = $2 AND up.depth < $3
+        SELECT p.id, p.parent_id, p.handoff_note IS NOT NULL, p.follows_note IS TRUE, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+        WHERE p.requester = $2 AND up.depth < $3
     ), ends AS (
         SELECT up.*, (up.after_note AND NOT EXISTS (SELECT 1 FROM up n WHERE n.depth = up.depth + 1)) AS gone FROM up
-    ) SELECT id, noted, depth, (parent_id IS NOT NULL AND fork_of_step IS NULL) AS more, gone FROM ends WHERE depth = 1 OR noted OR gone OR depth >= $3`;
+    ) SELECT id, noted, depth, (parent_id IS NOT NULL) AS more, gone FROM ends WHERE depth = 1 OR noted OR gone OR depth >= $3`;
 const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -1069,13 +1070,17 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      * before the turn they were given is then not known, and they see that turn alone. Such a turn pruned after its 30
      * days (or deleted) leaves the turns after it with no parent; each says itself that it came after one
      * (tasks.follows_note), so a conversation that now begins with one shows the turn they were given alone too: whether
-     * the reader might have opened the turn that is gone can no longer be asked.
+     * the reader might have opened the turn that is gone can no longer be asked. A fork carries the run it was forked
+     * from: its reader's view looks back through that run as through the turns before a follow-up.
      */
     async function sharedTurns(req, row, turns) {
         const viewable = async (id) => (sharing ? sharing.canView(req.viewer, id).catch(() => false) : false);
         const alone = turns.filter((t) => t.id === row.id);
-        if (!turns.length || (!isFollow(turns[0]) && turns[0].follows_note === true)) return alone;
-        if (isFollow(turns[0])) {
+        // The first turn shown has a parent (a follow-up the conversation's length cut, or a fork: a conversation of its
+        // own, from that run's saved steps): what stands before it is read. With none, only its own mark can say one
+        // came before it that is gone.
+        if (!turns.length || (!turns[0].parent_id && turns[0].follows_note === true)) return alone;
+        if (turns[0].parent_id) {
             const before = await s.db.many(ANCESTRY, [turns[0].parent_id, row.requester, ANCESTRY_MAX]).catch(() => null);
             if (!before || !before.some((t) => Number(t.depth) === 1)) return alone;
             if (before.some((t) => t.gone || (Number(t.depth) >= ANCESTRY_MAX && t.more))) return alone;
