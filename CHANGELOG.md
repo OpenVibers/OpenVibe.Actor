@@ -129,6 +129,16 @@
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
 
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
 ## Unreleased — run an installed Expert by its version (plan 254)
 
 - **`POST /api/v1/me/agents/:id/run` takes `blueprint: "bp_…@N"`**, the version `GET /api/v1/agents/:id/install`
@@ -175,6 +185,25 @@
   as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
+
+## Unreleased — a run's own reads and actions on its page (plan 18, AW-06)
+
+- **Per-session account:** a finished or waiting task's details page (`/tasks/<id>?view=details`) now shows its owner
+  "What this run read and did": the finished tool reads and actions its newest checkpoint credits to this task (a fork
+  is its own task), split by attempt when it was picked up again. A replayed step is counted once; a fork's inherited
+  work and work whose run is not known are named apart, never counted here; a checkpoint that does not open says so.
+  Owner only, nothing in the API or the Vibe delivery changes (`platform.task@1` and `chat.vibe-deliver-request@1`
+  allow no new field). Test: `test/session-account.test.js`.
+- **Never a full count it does not have:** an action the newest checkpoint holds as started but not returned (a stop or a
+  cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
+  1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
+  the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
+- **Settled by the task's own record, as boot recovery settles it (#886):** before naming a started action as unrecorded,
+  the page reads the task's event log the way boot recovery and the resume do (`store.actionOutcomes`). One that
+  finished is counted as done by the attempt that started it, one Actor refused before the tool ran is not counted,
+  one that ended in an error, a timeout or a wait for the person is named as "ended without a clear result", and an
+  older result of a reused call id settles nothing. A log that cannot be read settles nothing. Test:
+  `test/session-account.test.js`.
 
 ## Unreleased — a task waiting for your yes is not done (plan 61)
 
@@ -311,6 +340,28 @@
   merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
   words of notes the previous release deleted while it ran beside this one, or after a rollback.
 
+## Unreleased — Retry on a skill run checks the skill again (plan 127)
+
+- **Skill runs retry only as offered:** a skill run's words hold the skill's instructions as they were, so Retry
+  (`POST /api/v1/tasks/:id/retry`, the one the Dock calls through Network) now starts it again only while the catalogue
+  still offers that skill to its owner, as a prompt skill, at the version the run was pinned to. A skill withdrawn,
+  archived, gone stale, failed or flagged by a rescan, or changed since answers `409 actor.skill.not_runnable` with
+  plain words, and no task is made. The Dock's item (`GET /api/v1/actions`), the conversation's Try again and the task
+  page's Try again in Best mode make the same decision; a catalogue that cannot be read offers no Retry. Test:
+  `test/skill-retry.test.js` (also owner-only retry, and Network's retry recorded as `via service:network`).
+- **Checked where the task starts, too:** the same rule now runs where every task is made (`createTask`), right before
+  it is written. A Try again form drawn while the skill was offered and sent after it was withdrawn, a fork from a
+  saved step of a skill run, and the run's words sent again to `POST /api/v1/tasks`, `/chat` or `/tasks` now answer
+  `409 actor.skill.not_runnable` (`503 actor.skill.unavailable` when the catalogue cannot be read) and start nothing.
+  A copy made by Try again, which carries no skill mark, is known by the line its words start with, so its Retry and
+  its Dock item are checked as well.
+- **With the check-first retry (plan AW-06):** a stop after an action that may have happened still asks the person to
+  say they checked it, and when the skill is no longer offered as it was there is no retry at all, checked or not: the
+  task page shows why instead of the "I checked" form, the Dock keeps the check-first words and offers no Retry.
+- **With desk pick-up (plan 129):** a stopped desk skill run whose skill is no longer offered as it was shows no "Pick
+  up this desk run" card, since its Resume and Fork would start the old instructions; a pick-up form sent anyway is
+  refused by `createTask` and starts nothing.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
@@ -323,6 +374,23 @@
   only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a yes in the conversation links the task it started (plan 17, AW-05)
+
+- **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
+  now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end, and for a stop OpenVibe.Codes
+  did not confirm, never `stopped`) and its chat (`url`). The
+  answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
+  linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
+- **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
+  same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
+  start one coding task: it takes the approval's own idempotency key. A no that lands while the yes is making the task
+  wins: the yes is written in the task's own transaction and only over a pending request, so nothing starts and the
+  yes answers `409` (before, it overwrote the no and the task ran). Test: `test/approval-started-link.test.js`.
+- **A Feed task's yes:** main's Feed requests (#924) keep the approved task a Feed task and move the request onto it.
+  That move is now made with the claim, so a no that lands meanwhile leaves the request on the task that asked and
+  nothing starts. Test: `test/feed-requests.test.js`.
 
 ## Unreleased — a long run's first model stays on its receipt (plan 249)
 
