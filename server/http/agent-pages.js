@@ -28,6 +28,7 @@ const routinesUi = require('./routines-ui');
 const routines = require('../teach/routines');
 const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
+const { accountLabel } = require('../identity');
 const { agentsNav } = require('../render/agents-nav');
 // An agent's page, in parts (12-12): what each holds is in its panel below.
 const AGENT_TABS = [
@@ -82,6 +83,9 @@ function createAgentPages(ctx) {
     r.use(express.urlencoded({ extended: false, limit: '64kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const owner = (req) => `user:${req.viewer.subject}`;
+    // The name a voice's author record carries: the account's own spelling of its username, or none. A session without a
+    // username shows 'you' in the page, and that word is never stored as an author or linked as a profile.
+    const authorName = (req) => accountLabel(req.viewer.username, req.viewer.displayName);
     const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra,
         // The kit's behaviour (12-16, UI note #1465: the mail address's Copy had no handler): its copy buttons, menus, sheets.
         sharedScripts: ['kit-web.js', 'ov-scroll.js', ...(extra.sharedScripts || [])] });
@@ -400,7 +404,7 @@ ${provenance(a)}${suggestedApps(a)}</section>`;
     //   a file           the file may name anyone and nothing checks it: the author is a claim, said plainly.
     const provenance = (a) => {
         if (a.voice_source && String(a.voice_source).startsWith('shared:')) {
-            return html`<p class="pa-hint">Borrowed from a shared voice${a.voice_author_name ? html` by <a href="https://openvibe.network/@${a.voice_author_name}">${a.voice_author_name}</a>` : ''}.</p>`;
+            return html`<p class="pa-hint">Borrowed from a shared voice${a.voice_author_name ? html` by <a href="https://openvibe.network/@${encodeURIComponent(a.voice_author_name.toLowerCase())}">${a.voice_author_name}</a>` : ''}.</p>`;
         }
         if (a.voice_source === 'file') {
             return html`<p class="pa-hint">Imported from a file.${a.voice_author_name ? html` It says it was made by ${a.voice_author_name}; that is not checked.` : ''}</p>`;
@@ -454,7 +458,7 @@ ${answered.length ? html`<h3 class="pa-sub">The last letters it answered</h3><ul
     r.get('/me/agents/:id/voice', async (req, res) => {
         if (!signed(req)) return login(req, res);
         const a = await find(req, res); if (!a) return;
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
         res.set('Content-Type', 'application/json; charset=utf-8');
         res.set('Content-Disposition', 'attachment; filename="voice.json"');
         res.send(JSON.stringify(doc, null, 2));
@@ -477,8 +481,8 @@ ${answered.length ? html`<h3 class="pa-sub">The last letters it answered</h3><ul
     r.post('/me/agents/:id/share', async (req, res) => {
         if (!write(req, res)) return;
         const a = await find(req, res); if (!a) return;
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
-        const shared = await shares.share(s, owner(req), a, doc, req.viewer.username || null);
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
+        const shared = await shares.share(s, owner(req), a, doc, authorName(req));
         res.redirect(303, `/voices/${shared.id}`);
     });
     // Stop sharing: the link answers 410 from then on.
@@ -511,7 +515,7 @@ ${doc.bio ? html`<p class="pa-lede">${doc.bio}</p>` : ''}</header>
 ${doc.apps && doc.apps.length ? html`<section class="pa-panel"><h2>The apps it uses</h2><p>${doc.apps.join(', ')}</p><p class="pa-hint">A borrowed agent gets none of them: you connect each one yourself, with your own account, on its page.</p></section>` : ''}
 <section class="pa-panel"><h2>Borrow this agent</h2>
 <p class="pa-hint">It asks for level ${doc.level}. Borrowing it makes an agent of your own — at level ask, whatever the file asks for — and you raise it yourself. It keeps no memory and no token of the person who shared it, runs on OpenVibe's own models (never your own keys or your machine until you choose them), and gets none of your apps until you add them.</p>
-${row.owner_name ? html`<p class="pa-hint">Shared by <a href="https://openvibe.network/@${row.owner_name}">${row.owner_name}</a>.</p>` : ''}
+${row.owner_name ? html`<p class="pa-hint">Shared by <a href="https://openvibe.network/@${encodeURIComponent(row.owner_name.toLowerCase())}">${row.owner_name}</a>.</p>` : ''}
 ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><button type="submit" class="pa-btn pa-primary">Borrow this agent</button></form>`
     : html`<p><a class="pa-btn pa-primary" href="/auth/login?next=${encodeURIComponent(req.originalUrl)}">Sign in to borrow it</a></p>`}</section>`);
     });
@@ -588,7 +592,7 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         const pill = (state) => state === 'succeeded' ? 'pill-succeeded' : state === 'failed' || state === 'cancelled' ? 'pill-failed' : 'pill-running';
         const contact = contacts.wire(a);
         // The agent's voice as a file (actor.voice@1): what it is, in a form somebody else can speak in.
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
         // The voice's public link, when the person shares it.
         const shared = await shares.current(s, a.owner, a.id);
         // The skills this agent has installed (plan HO2): the name and the line, never the instructions (the agent
