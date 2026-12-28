@@ -1206,6 +1206,9 @@ function createApi(ctx) {
     r.post('/tasks/:id/desks/:desk/input', principal.requireCapability('actor.task.create'), async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
+        // The person's own input, so the person themselves, as Take over asks (handoff below): never a service or app
+        // acting for them, even one that started this task, which would type on their desk as them while they drive.
+        if (!req.principal || req.principal.kind !== 'user' || req.principal.requester !== row.requester) return problem(req, res, 403, 'actor.task.person_only', 'Only the person whose task this is can use its desk.');
         if (!store.OPEN.includes(row.state)) return problem(req, res, 409, 'actor.task.ended', 'This task has ended: its desk is gone.');
         if (!driving.is(row.id, s.now())) return problem(req, res, 409, 'actor.task.not_driving', 'Take over the desk before using it.');
         const target = await deskTarget(row);
