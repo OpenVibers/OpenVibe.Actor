@@ -43,10 +43,10 @@ function createPageData(ctx, day) {
         for (const id of ids) if (await day.liveScreen(owner, id, a.active_task)) return id;
         return null;
     }
-    async function computerCall(owner, action, body) {
+    async function computerCall(owner, action, body, { token = null } = {}) {
         const id = await session(owner);
         if (!id) fail('No computer is open right now.', 409);
-        return computers.personSession(owner.slice(5), id, action, body);
+        return computers.personSession(owner.slice(5), id, action, body, { token });
     }
     async function computerLog(owner) {
         const a = await day.ensure(owner);

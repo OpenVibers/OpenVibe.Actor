@@ -50,6 +50,8 @@ function load(env = process.env) {
         // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
         // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
         fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: fabricReplyMaxWords },
+        // Take this page (plan 129): the person moves the page on the agent's desk into their own browser. Off by default.
+        desks: { handTab: bool(env.ACTOR_DESK_HAND_TAB) },
         port,
         host: env.HOST || '127.0.0.1',
         nodeEnv,
@@ -85,6 +87,10 @@ function load(env = process.env) {
                 ...(selfHosted && env.ACTOR_OWNER_SUBJECT ? [String(env.ACTOR_OWNER_SUBJECT).trim()] : []),
             ])],
         },
+
+        // computer_copy_file (plan 129): an agent copies one file from one of the person's computers to another. Off
+        // unless ACTOR_COMPUTER_FILE_COPY=1.
+        computerFileCopy: env.ACTOR_COMPUTER_FILE_COPY === '1',
 
         // A drill (ACTOR_DRILL=1) keeps every background loop off, the network's convention: the wait deadlines
         // and the sweep do not run in a drill.
@@ -173,6 +179,9 @@ function load(env = process.env) {
             // An Expert's price a run (plan 254, server/agents/expert-price.js), off by default: Exchange's catalog read at
             // exchangeUrl with this service's token, priced by openvibe-sdk/agents/blueprint's estimate(). Off: no price shown.
             expertPrices: bool(env.ACTOR_EXPERT_PRICES),
+            // With it, signed in, also on the person's own keys and computers: OpenVibe.AI's GET /api/v1/choices read at
+            // url with the person's own session token. Off by default: Exchange's price alone.
+            expertOwnPrices: bool(env.ACTOR_EXPERT_OWN_PRICES),
         },
         // The model providers behind the agent systems (server/agents/catalog.js). A provider without its key is
         // listed as unavailable, with the reason; nothing is invented. Keys are the operator's.
@@ -343,6 +352,9 @@ function load(env = process.env) {
             subAgents: env.ACTOR_LOOP_SUB_AGENTS !== '0',
             subAgentShare: Math.min(0.5, Math.max(0.05, Number(env.ACTOR_LOOP_SUB_AGENT_SHARE) || 0.25)),
             subAgentCalls: Math.max(1, int(env.ACTOR_LOOP_SUB_AGENT_CALLS, 8)),
+            // computer_batch (plan 255): a few computer steps in one turn, each through the gate and its checkpoint.
+            // Off unless ACTOR_COMPUTER_BATCH=1.
+            computerBatch: env.ACTOR_COMPUTER_BATCH === '1',
             // Plan 255 (off by default): the computer_* tools go to the model as one short line each, and tool_details
             // loads one tool's input, permission rules and what is kept when it is about to be used.
             compactDeskTools: env.ACTOR_DESK_TOOLS_COMPACT === '1',

@@ -28,6 +28,7 @@ const spend = require('../agents/spend');
 const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
+const retries = require('../tasks/again');
 const { MODES } = require('../agents/router');
 const catalog = require('../agents/catalog');
 const taskEvents = require('../../public/js/task-events');
@@ -692,7 +693,7 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
     function waysBlock(row, readOnly) {
         const back = encodeURIComponent(`${config.baseUrl || 'https://openvibe.actor'}/chat/${row.id}`);
         const way = (href, glyph, name, line) => html`<li><a class="ct-way" href="${href}"><span class="ct-way-g" aria-hidden="true">${raw(glyphs.svg(glyph, { size: 20 }))}</span><span class="ct-way-t"><b>${name}</b><small>${line}</small></span><span class="ct-way-go" aria-hidden="true">${raw(glyphs.svg('chevron', { size: 16 }))}</span></a></li>`;
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
         return html`<div class="ovt-card is-info ct-ways"><p><b>OpenVibe's free AI is used up for today.</b> It comes back at midnight UTC. Actor can keep going on something of yours:</p>
 <ul class="ct-ways-list">${way('/chat/model', 'key', 'Your own AI key', 'Anthropic, OpenAI, OpenRouter, Gemini and more: billed by the provider to you')}${way(`https://openvibe.link/add-computer?return_to=${back}`, 'computer','Your computer', 'Add it with OpenVibe Link: Actor hands the task to it')}${way('https://openvibe.codes/setup', 'code', 'Coding agents', 'Claude Code, Codex, OpenCode: signed in on your computer')}</ul>${retry}</div>`;
     }
@@ -714,7 +715,7 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
         }[err.code] || err.detail || 'It stopped without saying why.';
         // An action that may or may not have happened: the retry waits for the person to say they checked it.
         const unsure = recoveryUnsure(err);
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
         return html`<div class="ovt-card is-bad"><p><b>Actor couldn't finish this.</b> ${why}</p>${retry}${readOnly ? html`<a class="ct-act" href="/tasks/${row.id}?view=details">Details</a>` : ''}</div>`;
     }
 
@@ -1607,11 +1608,23 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
         if (parent && (OPEN.includes(parent.state) || parent.state === 'needs_you')) return fail(409, 'Actor is still working on the last message. Wait for it, or stop it.', parent, text);
         const checked = inputs.check(req.body && req.body.files);
         if (checked.problem) return fail(422, checked.problem, parent, text);
-        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode }, parentId: parent ? parent.id : null,
+        // The conversation's Try again names the stopped turn: it is tried again once (tasks/again.js), so a second press,
+        // or the form sent again after a timeout, opens the first new task instead of starting and charging another.
+        const again = await retries.namedAgain(s, requesterOf(req), req.body && req.body.again, text);
+        const opened = async (first) => (wantsJson
+            ? res.status(200).json({ id: first.id, url: `/chat/${first.id}`, turn: require('../render/html').render(await turnHtml(first, { events: [], viewer: viewerOf(req) })) })
+            : res.redirect(303, `/chat/${first.id}#t-${first.id}`));
+        const tried = again ? await retries.firstRetry(s, requesterOf(req), again.id) : null;
+        if (tried) return opened(tried);
+        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode, ...(again ? { idempotency_key: again.key } : {}) }, parentId: parent ? parent.id : null,
             // The person's own token and clock for a trigger made in this turn: their Watch, their timezone.
             personToken: req.token || (req.viewer && req.viewer.token) || null,
             timezone: req.cookies && req.cookies.ov_tz ? String(req.cookies.ov_tz).slice(0, 64) : null,
             afterInsert: checked.files.length ? (made) => inputs.save(s, made.id, requesterOf(req), checked.files) : null });
+        if (again && (out.status === 200 || out.code === 'actor.idempotency.conflict')) {
+            const first = await retries.firstRetry(s, requesterOf(req), again.id);
+            if (first) return opened(first);
+        }
         if (out.code) return fail(out.status === 503 || out.status === 429 ? out.status : 422, PROBLEM[out.code] || out.detail || 'That could not start. Try again in a moment.', parent, text);
         const row = await store.getTask(s, out.task.id);
         if (ctx.triggers && ctx.triggers.onMessage && row.agent_id) {
