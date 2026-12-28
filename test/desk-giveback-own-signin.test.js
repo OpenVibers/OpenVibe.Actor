@@ -85,7 +85,8 @@ const grants = (run) => run.calls.filter((c) => c.path.endsWith('/control/grant'
             const run = ownerOnlyRun(kim.subject);
             const pcs = createComputers({ config, tokens, fetchImpl: run.fetchImpl });
             // The screen is the one main's checked lookup confirms (an open sign-in Ask's, Run says it runs for this task).
-            const ctx = { s: { db: { many: async () => [{ session_id: SESSION, open: true }], maybe: async () => null } }, computers: pcs };
+            // The day's session lookup reads the clock (s.iso) to keep only Asks whose wait is armed and still in time.
+            const ctx = { s: { iso: () => new Date().toISOString(), db: { many: async () => [{ session_id: SESSION, open: true }], maybe: async () => null } }, computers: pcs };
             const day = createPageData(ctx, { ensure: async () => ({ enabled: true, active_task: 'tsk_01JZ0000000000000000000000' }), liveScreen: async (owner, id) => id === SESSION });
             await assert.rejects(day.computerCall(`user:${kim.subject}`, 'back', {}), (err) => err.status === 401);
             assert.strictEqual(grants(run).length, 0);
