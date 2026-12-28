@@ -29,8 +29,10 @@ const crypto = require('crypto');
 const express = require('express');
 const contracts = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
+const { ownNetworkToken } = require('./principal');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const again = require('../tasks/again');
 const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
@@ -54,6 +56,8 @@ const assignments = require('../agents/assignments');
 const modelPrefs = require('../runtime/model-prefs');
 const { recoveryUnsure } = require('../runtime/checkpoint-state');
 const driving = require('../agents/driving');
+const handTab = require('../agents/hand-tab');
+const operator = require('openvibe-sdk/operator');
 const stills = require('../tasks/stills');
 const replay = require('../tasks/replay');
 const { actionTrajectory } = require('../tasks/trajectory');
@@ -181,9 +185,20 @@ function createApi(ctx) {
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
         const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
+        // Retry is offered only where it would start (the route above): a skill run whose skill is no longer offered,
+        // or has changed, keeps Open only. A catalogue that cannot be read offers no Retry rather than a false one.
+        const skillRuns = new Map();
+        for (const row of rows) {
+            if (!(row.skill_slug || skills.pinOf(row.task)) || !['failed', 'cancelled'].includes(row.state)) continue;
+            let may = { ok: false };
+            try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
+            skillRuns.set(row.id, may.ok);
+        }
+        // A task already tried again is not offered Retry: the route answers the first new task, which is listed itself.
+        const retried = await again.retriedIds(s, requester, rows.filter((row) => ['failed', 'cancelled'].includes(row.state)).map((row) => row.id));
         const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
             lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now,
+            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false && !retried.has(row.id),
         }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
@@ -196,6 +211,7 @@ function createApi(ctx) {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
             held: held.get(a.id) || null,
+            noteHeld: Boolean(approvals.noteOf(a, config)),
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.
@@ -1046,8 +1062,10 @@ function createApi(ctx) {
     });
 
     r.get('/tasks/:id', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
-        const row = await load(req, res);
-        if (!row) return;
+        const loaded = await load(req, res);
+        if (!loaded) return;
+        // A hand-off Actor stopped following while Codes still had it: its owner's read asks Codes where it stands now.
+        const row = typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(loaded, req.principal.requester).catch(() => loaded) : loaded;
         const out = await wireTask(row);
         // Waiting for its person on its desk (Desks plan D4): what, and the link to the desk.
         const needs = await store.needsYou(s, row);
@@ -1094,6 +1112,10 @@ function createApi(ctx) {
     // ── See it work (W1): the task's desk, its private Live stream, the person's control, and the replay ─────────
     // One description of where a task's desk is, from its own steps: a Link desk on the person's machine, or a Run
     // session on a desk host. Nothing here trusts the model; the desk and the Computer are read from tool events.
+    // Take this page (plan 129): the switch is on and the caller is the task's own person, signed in themself (never an
+    // app, a Dock or a service acting for them). The desks list and the take-page route both ask this.
+    const pageTaker = (req, row) => Boolean(handTab.enabled(config) && row && req.principal && req.principal.kind === 'user'
+        && !req.principal.via && String(row.requester).startsWith('user:') && req.principal.requester === row.requester);
     async function deskTarget(row) {
         const computer = await store.taskComputer(s, row);
         const desk = await store.taskDesk(s, row);
@@ -1142,6 +1164,8 @@ function createApi(ctx) {
             live,
             still: target.where === 'run' ? `${config.baseUrl}/api/v1/tasks/${row.id}/still` : `${config.baseUrl}/api/v1/tasks/${row.id}/desk-still?desk=${encodeURIComponent(target.desk || 'private')}`,
             driving: driving.is(row.id, s.now()),
+            // Take this page (plan 129): offered exactly when the take-page route below would take it.
+            take_page: pageTaker(req, row) && target.where === 'link',
             // A teach session (plan §AD.33): the viewer says "Show it" and "Done", and offers private typing.
             teaching: await teach.session(s, row.id).then((t) => Boolean(t && ['started', 'watching'].includes(t.state))).catch(() => false),
         };
@@ -1266,9 +1290,13 @@ function createApi(ctx) {
         if (deskId && (!target || target.id !== deskId)) return problem(req, res, 404, 'actor.task.no_computer', 'This task has no such desk.');
         const subject = row.requester.slice(5);
         if (target && target.where === 'run' && ctx.computers.personSession) {
+            // Giving it back is the person's own act: it goes to Run with their own sign-in, never as Actor's service.
+            const token = take ? null : ownNetworkToken(req);
+            if (!take && !token) return problem(req, res, 401, 'actor.task.sign_in', 'Sign in again: your own sign-in is needed to give the desk back.');
             const lease = take
                 ? await ctx.computers.personSession(subject, target.session_id, 'take').catch((err) => ({ error: err.message }))
-                : await ctx.computers.personSession(subject, target.session_id, 'back').catch((err) => ({ error: err.message }));
+                : await ctx.computers.personSession(subject, target.session_id, 'back', {}, { token }).catch((err) => ({ error: err.message, status: err.status }));
+            if (lease && lease.error && lease.status === 401) return problem(req, res, 401, 'actor.task.sign_in', 'Sign in again: your own sign-in is needed to give the desk back.');
             if (lease && lease.error) return problem(req, res, 502, 'actor.session.control_failed', lease.error);
         }
         const at = s.iso();
@@ -1315,6 +1343,49 @@ function createApi(ctx) {
     r.post('/tasks/:id/giveback', principal.requireCapability('actor.task.create'), async (req, res) => handoff(req, res, { take: false, note: req.body && typeof req.body.note === 'string' ? req.body.note : null }));
     r.post('/tasks/:id/desks/:desk/take-over', principal.requireCapability('actor.task.create'), async (req, res) => handoff(req, res, { take: true, deskId: String(req.params.desk || '') }));
     r.post('/tasks/:id/desks/:desk/hand-back', principal.requireCapability('actor.task.create'), async (req, res) => handoff(req, res, { take: false, deskId: String(req.params.desk || ''), note: req.body && typeof req.body.note === 'string' ? req.body.note : null }));
+
+    // Take this page (plan 129, server/agents/hand-tab.js; off unless ACTOR_DESK_HAND_TAB=1): the page open on the
+    // task's Link desk goes to its own person's browser, and the run is told to leave it to them.
+    const tabOnce = handTab.createOnce();
+    r.post('/tasks/:id/desks/:desk/take-page', principal.requireCapability('actor.task.create'), async (req, res) => {
+        if (!handTab.enabled(config)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        const row = await load(req, res);
+        if (!row) return;
+        if (!pageTaker(req, row)) return problem(req, res, 404, 'actor.task.not_found', 'No such task.');
+        const deskId = String(req.params.desk || '');
+        // The task and its desk, asked again before each step that acts: the press may wait seconds on the machine.
+        const deskNow = async () => {
+            const fresh = await store.getTask(s, row.id);
+            if (!fresh || !store.OPEN.includes(fresh.state)) return { status: 409, code: 'actor.task.ended', detail: 'This task has ended: its desk is gone.' };
+            const target = await deskTarget(fresh);
+            if (!target || target.id !== deskId) return { status: 404, code: 'actor.task.no_computer', detail: 'This task has no such desk.' };
+            if (target.where !== 'link') return { status: 409, code: 'actor.task.no_page', detail: 'Only a desk on your own computer can hand you its page for now.' };
+            return { target, fresh };
+        };
+        const send = (out) => out.status === 200 ? res.json(out.body) : problem(req, res, out.status, out.code, out.detail);
+        const first = await deskNow();
+        if (!first.target) return send(first);
+        const page = await ctx.computers.browser(row.requester.slice(5), first.target.machine, { action: 'read', desk: first.target.desk }).catch(() => null);
+        if (!page || page.error) return send({ status: 502, code: 'actor.task.page_unread', detail: 'Actor could not read the page on its desk, so nothing was handed to you.' });
+        const address = handTab.pageAddress(page.url, row.id);
+        if (address.why === 'none') return send({ status: 409, code: 'actor.task.no_page', detail: 'Its desk has no web page open.' });
+        if (address.why) return send({ status: 409, code: 'actor.task.page_private', detail: 'This page\'s address holds a key or a code, so it stays on the desk. Take over the desk to use it.' });
+        const title = typeof page.title === 'string' ? operator.maskDeep({ t: page.title }).t.slice(0, 200) : '';
+        const out = await tabOnce(`${row.id}\n${address.url}`, async () => {
+            const now = await deskNow();
+            if (!now.target) return now;
+            // The task's newest step before the run is told: a desk step after it means the agent was on the page again.
+            const seq = Number(now.fresh.last_seq || 0);
+            const told = await engine.steer(row.id, handTab.steerText(address.url)).catch(() => null);
+            if (!told || !told.ok) return { status: 409, code: 'actor.task.not_told', detail: 'Actor could not be told right now, so the page stays with it. Try again in a moment.' };
+            return { status: 200, seq, body: { handed: true, url: address.url, title } };
+        }, {
+            // A press again later gets the first answer only while the agent left the page alone since it was told (the
+            // person may have let it go on there): otherwise the run is told again.
+            stands: async (prev) => !handTab.actedSince(await store.eventsAfter(s, row.id, prev.seq)),
+        });
+        return send(out.status === 200 ? { ...out, body: { ...out.body, again: Boolean(out.again) } } : out);
+    });
 
     // The Computer's newest frame, fetched from the session's own service (Run) as Actor, acting for the task's
     // person: the person's own token would have to cross an origin, and the picture is theirs. Owner/project only
@@ -1425,6 +1496,17 @@ function createApi(ctx) {
         const row = await load(req, res, { delegated });
         if (!row) return;
         if (!['failed', 'cancelled', 'succeeded'].includes(row.state)) return problem(req, res, 409, 'actor.task.not_retryable', 'This task has not stopped.');
+        // A task is tried again once: the new task carries `retry:<this id>` as its idempotency key, so a second press, or
+        // a repeat Network sends after a timeout, answers the first new task (200) and never starts or charges another.
+        // It is shown only to a caller that may read it; one that may not hears it was already tried again.
+        const retryKey = again.retryKey(row.id);
+        const sendFirst = async (first) => {
+            if (!(delegated ? first.requester === p.requester : owns(p, first))) return problem(req, res, 409, 'actor.task.retried', 'This task was already tried again.');
+            res.set('Location', `/api/v1/tasks/${first.id}`);
+            return res.status(200).json({ run: await wireTask(first) });
+        };
+        const tried = await store.byIdempotency(s, p.requester, retryKey);
+        if (tried) return sendFirst(tried);
         // A task that stopped after an action that may or may not have happened (plan AW-06) is asked again only once the
         // person says they checked it, as the task page and Chat ask: a second payment or message is never one POST away.
         if (row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail }) && !(req.body && req.body.checked === true)) {
@@ -1432,7 +1514,16 @@ function createApi(ctx) {
         }
         const mode = req.body && req.body.mode || row.mode || 'balanced';
         if (!['cheapest', 'balanced', 'best', 'fastest', 'private'].includes(mode)) return problem(req, res, 422, 'actor.task.mode', 'Choose a task mode.');
-        const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode }, personToken: watchToken(req) });
+        // A skill run's words are the skill's instructions as they were: they run again only while the catalogue
+        // still offers that skill, at that version, to this person (the rule POST /runs keeps).
+        const may = await skills.rerunnable(s, row, row.requester);
+        if (!may.ok) return problem(req, res, 409, 'actor.skill.not_runnable', may.why);
+        const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode, idempotency_key: retryKey }, personToken: watchToken(req) });
+        // Two presses at once: the one that lost the race answers the task the other one started.
+        if (out.status === 200 || out.code === 'actor.idempotency.conflict') {
+            const first = await store.byIdempotency(s, p.requester, retryKey);
+            if (first) return sendFirst(first);
+        }
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         if (row.skill_slug) await s.db.query('UPDATE tasks SET skill_slug = $1, skill_name = $2, skill_subject_title = $3 WHERE id = $4', [row.skill_slug, row.skill_name, row.skill_subject_title, out.task.id]);
         res.set('Location', `/api/v1/tasks/${out.task.id}`);

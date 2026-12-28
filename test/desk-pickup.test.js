@@ -55,6 +55,9 @@ async function interruptedDeskRun(t, as, { state = 'failed' } = {}) {
         // muse_run runs code on the person's computer as the person: neither "no computer" nor a terminal keeps it.
         assert.ok(placements.drops('api').includes('muse_run'), '"no computer" drops muse_run');
         assert.ok(placements.drops('terminal').includes('muse_run'), 'a terminal drops muse_run');
+        // computer_copy_file writes on another of the person's computers: neither "no computer" nor a terminal keeps it.
+        assert.ok(placements.drops('api').includes('computer_copy_file'), '"no computer" drops computer_copy_file');
+        assert.ok(placements.drops('terminal').includes('computer_copy_file'), 'a terminal drops computer_copy_file');
         assert.strictEqual(placements.lastDeskKind([{ step: 'tool_result', tool: 'computer_desk', text: '{"watch":"https://x","running":true,"kind":"browser"}' }]), 'browser');
         assert.strictEqual(placements.lastDeskKind([{ step: 'tool_result', tool: 'calculate', text: '{"running":true}' }]), null);
     });

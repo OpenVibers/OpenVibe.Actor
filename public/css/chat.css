@@ -342,6 +342,8 @@ body:has(.page-app) > footer, body:has(.page-app) #ov-footer, body:has(.page-app
 .ct-viewer-bar button, .ct-viewer-note button { min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line); background: #0f1729; color: #e6edf7; font: inherit; font-weight: 700; cursor: pointer; }
 .ct-viewer-bar button.is-primary, .ct-viewer-note button { border: 0; background: var(--accent, #f97316); color: var(--on-accent, #fff); }
 .ct-viewer-bar button:disabled { opacity: .5; cursor: default; }
+.ct-viewer-bar .ct-viewer-took { display: inline-flex; align-items: center; justify-content: center; min-width: 0; max-width: 100%; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--accent); color: inherit; font-weight: 700; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ct-viewer-bar .ct-viewer-took[hidden] { display: none; }
 .ct-viewer-hint { flex: 1 1 200px; margin: 0; color: #a8b3c7; font-size: 12.5px; line-height: 1.35; }
 .ct-viewer-note { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .ct-viewer-note input { flex: 1 1 180px; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: #0b1220; color: inherit; font: inherit; }

@@ -36,11 +36,19 @@ function deferred() {
     const promise = new Promise(r => { resolve = r; });
     return { promise, resolve };
 }
+// The person a Bearer sign-in names (the Network mock's JWT), or null for anything else (Actor's service token).
+const signedInAs = (req) => {
+    try { return JSON.parse(Buffer.from(String(req.headers.authorization || '').replace(/^Bearer /, '').split('.')[1] || '', 'base64url').toString()).subject_id || null; } catch { return null; }
+};
 const mockRun = http.createServer(async (req, res) => {
-    const subject = req.headers['x-ov-subject'];
     const send = (data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
-    if (!subject || !req.headers.authorization) return send({}, 403);
     const url = new URL(req.url, 'http://127.0.0.1');
+    // Actor's own calls name their subject (its service token; the opening grant of a new desk too). Giving the screen
+    // back is the person's own act at Run (DESK-01): it names no subject and carries the person's own sign-in.
+    const own = !req.headers['x-ov-subject'] && req.method === 'POST' && /\/control\/grant$/.test(url.pathname);
+    const subject = own ? signedInAs(req) : req.headers['x-ov-subject'];
+    if (own && !subject) return send({}, 401);
+    if (!subject || !req.headers.authorization) return send({}, 403);
     if (url.pathname === '/api/v1/sessions' && req.method === 'GET') return send({ sessions: [sessions.get(subject)].filter(Boolean) });
     if (url.pathname === '/api/v1/sessions' && req.method === 'POST') {
         let json = ''; for await (const chunk of req) json += chunk;
@@ -60,7 +68,7 @@ const mockRun = http.createServer(async (req, res) => {
             ...(mode === 'wrong-task' ? { task_id: 'unrelated-fixture-task' } : {}) });
     }
     if (!action || req.method !== 'POST') return send({},404);
-    runActions.push({ subject, id: session.id, action });
+    runActions.push({ subject, id: session.id, action, own });
     if (action === 'end') session.state = 'ended';
     // Run's own replies (AW-02): a save says it saved, a hand-back names the Actor as the screen's holder.
     if (action === 'save') return send({ saved: true });
@@ -370,6 +378,8 @@ async function until(fn) {
                 assert.equal((await choose(r,q,{text:typedFixture},decline)).status,200);
                 await terminal(r);
                 assert.deepStrictEqual(ownerOps().slice(prior),decline ? [] : ['save','back']);
+                // The hand-back reached Run with the person's own sign-in, never Actor's service token (DESK-01).
+                if (!decline) assert.ok(runActions.filter(a => a.id === selected.id && a.action === 'back').pop().own, 'the screen is given back with the person\'s own sign-in');
                 const wake = await t.ctx.day.wakePayload(r.id);
                 assert.ok(!JSON.stringify(wake).includes(typedFixture));
                 assert.ok(!JSON.stringify(t.providers.requests).includes(promptFixture), 'the resumed model never reads the handoff prompt back');
