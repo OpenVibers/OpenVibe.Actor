@@ -78,6 +78,31 @@ function provider() {
         assert.deepStrictEqual([r.cost.tokens, r.cost.usd, r.model.id], [2000, 2, 'm-1999']);
     });
 
+    await ok('the answer\'s model is the last call that named one, also when that call was folded', async () => {
+        const call = (rung, provider, model) => ({ rung, provider, model, tokens: 1, usd: 0, ms: 0 });
+        const list = [];
+        const every = [];
+        const note = (c) => { noteCall(list, c); every.push({ ...c }); };
+        // A, B, then A again, then 500 calls on the person's computer that name no model.
+        for (const m of ['A', 'B', 'A']) note(call('allowance', 'deepseek', m));
+        for (let i = 0; i < 500; i++) note(call('machine', 'machine', ''));
+        assert.deepStrictEqual(list.slice(0, 2).map((c) => [c.model, c.calls]), [['A', 2], ['B', 1]], 'the first model stays first');
+        const r = receiptOf(list);
+        assert.deepStrictEqual(r.model, { id: 'A', provider: 'deepseek' }, 'as for a run that kept every call');
+        assert.deepStrictEqual(r.model, receiptOf(every).model);
+        assert.deepStrictEqual(r.models.map((m) => [m.id, m.calls]), [['A', 2], ['B', 1]]);
+        // A failed call names a model but wrote nothing: once folded it never becomes the answer's model.
+        const failed = [];
+        noteCall(failed, call('allowance', 'deepseek', 'A'));
+        noteCall(failed, { ...call('allowance', 'deepseek', 'B'), failed: true });
+        for (let i = 0; i < 500; i++) noteCall(failed, call('machine', 'machine', ''));
+        assert.deepStrictEqual(receiptOf(failed).model, { id: 'A', provider: 'deepseek' });
+        // A kept call that names one is newer than every folded call.
+        note(call('key', 'openai', 'C'));
+        assert.deepStrictEqual(receiptOf(list).model, { id: 'C', provider: 'openai' });
+        assert.deepStrictEqual(receiptOf(list).model, receiptOf(every).model);
+    });
+
     await ok('the engine writes a call that came after the state, past the cap (setState and the turn\'s end)', async () => {
         // A run of 600 model calls, then one more while the end state is being written (the "done" notice here, a late
         // check in production). The receipt stored on the task must count that call too. The mark was the list's

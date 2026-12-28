@@ -88,7 +88,8 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
  * counts in none of them. A long run's oldest calls arrive folded into one entry per model (runtime/receipt-calls.js);
- * its numbers add up the same way.
+ * its numbers add up the same way, and `model` is the same as with every call kept: a kept call that names one is newer
+ * than every folded one, and among folded totals the one marked `last` highest took the newest named call.
  *
  * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
  * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
@@ -110,6 +111,8 @@ function receiptOf(calls) {
     const by = {};
     const used = new Map();
     let tokens = 0, usd = 0, ms = 0, model = null, last = null;
+    // Every folded total is older than every kept call; among the folded, the one marked `last` highest took the newest.
+    let foldedModel = null, foldedKey = null, foldedMark = -1;
     const ends = [];
     let foldedCalls = 0;
     for (const c of calls || []) {
@@ -121,16 +124,20 @@ function receiptOf(calls) {
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
         if (!c.model) continue;
-        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
-        last = `${c.provider || ''}\n${c.model}`;
-        let m = used.get(last);
+        const named = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        const key = `${c.provider || ''}\n${c.model}`;
+        if (!c.folded) { model = named; last = key; }
+        else if ((Number(c.last) || 0) >= foldedMark) { foldedMark = Number(c.last) || 0; foldedModel = named; foldedKey = key; }
+        let m = used.get(key);
         if (!m) {
-            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
-            used.set(last, m);
+            m = { ...named, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(key, m);
         }
         if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
         m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
     }
+    // No kept call names a model: the answer's model is the newest named call that was folded, as with every call kept.
+    if (!model && foldedModel) { model = foldedModel; last = foldedKey; }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
     const out = { cost: { usd: r6(usd), tokens, seconds: r1(ms / 1000), by }, model };
