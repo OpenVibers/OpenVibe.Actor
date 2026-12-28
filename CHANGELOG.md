@@ -191,7 +191,12 @@
 - **With compact desk tools** (`ACTOR_DESK_TOOLS_COMPACT=1`, also off by default): a computer tool's input comes only
   from `tool_details`, so where `tool_details` is offered the batch tells the model to load each step's tool with it
   first, on a fresh run and on a resume.
-  Test: `test/computer-batch.test.js`.
+- **A batch that only reads** (for example two `computer_list` steps) gets no started mark, the same as a direct read.
+  A restart inside it asks the person nothing, and the run goes on from the checkpoint it had. A batch with any step
+  that acts is still marked before its first step.
+- **See it work's replay** keeps one still for each step of a batch, and none for the batch's own result. That extra
+  still never showed in the replay, and it counted against the task's 120 stills.
+  Tests: `test/computer-batch.test.js`, `test/computer-batch-stills.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 

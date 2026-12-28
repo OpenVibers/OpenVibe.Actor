@@ -58,6 +58,16 @@ function definition(compact) {
     return { type: 'function', function: { ...DEF.function, description: `${DEF.function.description} Your computer tools are listed without their input: call tool_details for each tool a step uses before you put it in a batch.` } };
 }
 
+/**
+ * Will this batch act? Only when one of its steps calls a tool that acts (`acts(name)`). A batch that only reads gets no
+ * started mark before it runs, as a direct read gets none: a restart inside it asks nobody, and the run goes on from
+ * the checkpoint it had.
+ */
+function acts(args, actsFn) {
+    const steps = args && Array.isArray(args.steps) ? args.steps : [];
+    return steps.some((s) => s && typeof s === 'object' && typeof s.tool === 'string' && actsFn(s.tool));
+}
+
 /** The first problem with the steps the model gave, or null. A bad step anywhere means no step runs. */
 function stepsProblem(args, offered) {
     const steps = args && Array.isArray(args.steps) ? args.steps : null;
@@ -73,4 +83,4 @@ function stepsProblem(args, offered) {
     return null;
 }
 
-module.exports = { NAME, MAX_STEPS, DEF, definition, batchable, offerable, stepsProblem };
+module.exports = { NAME, MAX_STEPS, DEF, definition, batchable, offerable, acts, stepsProblem };

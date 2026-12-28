@@ -17,7 +17,8 @@
  *   • a step that failed, or was refused before a restart, backs no claim: its evidence line is an error (plan 258);
  *   • boot recovery (plan AW-06) reads a step's own recorded result: a step whose result the task's log holds is
  *     settled without asking, below the cap and at it; a step with no result is still asked about and named;
- *   • a step the connector's daily count refuses carries main's refusal mark (refused_connector, plan 380).
+ *   • a step the connector's daily count refuses carries main's refusal mark (refused_connector, plan 380);
+ *   • a batch that only reads gets no started mark, so a restart inside it asks nobody; one with an acting step does.
  *   node test/computer-batch.test.js
  */
 const assert = require('assert');
@@ -57,8 +58,8 @@ const onlyWeather = { ...registry, definitions: (ctx) => registry.definitions(ct
 const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const reply = (x) => ({ message: { role: 'assistant', content: x.text || null, ...(x.tools ? { tool_calls: x.tools } : {}) }, text: x.text || '', toolCalls: x.tools || [], cost_usd: 0.0001, model: 'fake-1', provider: 'fake', usage: { input: 10, output: 10 } });
 
-/** A model that plans, makes the given calls on its first work turn, then answers. Every work request is kept. */
-function fakeModels(firstTurn) {
+/** A model that plans, makes the given calls on its first work turns (`later` after the first), then answers. Every work request is kept. */
+function fakeModels(firstTurn, later = []) {
     const work = [];
     return {
         work,
@@ -67,6 +68,7 @@ function fakeModels(firstTurn) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ assumptions: [], steps: [{ goal: 'Do it' }, { goal: 'Answer' }] }) });
             work.push({ tools: (req.tools || []).map((t) => t.function.name), defs: req.tools || [], messages: req.messages.map((m) => ({ ...m })) });
             if (work.length === 1 && firstTurn) return reply({ tools: firstTurn });
+            if (work.length > 1 && later[work.length - 2]) return reply({ tools: later[work.length - 2] });
             return reply({ text: 'Done [E1].' });
         },
     };
@@ -93,7 +95,7 @@ function eventLog() {
     return { rows, db, add, upTo };
 }
 
-function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = null, gate = () => ({}), reg = registry, onRun = null, log = null } = {}) {
+function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = null, later = [], gate = () => ({}), reg = registry, onRun = null, log = null } = {}) {
     const ran = [];
     const asked = [];
     const saves = [];
@@ -105,7 +107,7 @@ function harness({ env = { ACTOR_COMPUTER_BATCH: '1' }, steps = null, tools = nu
             return { text: `${name} ${input.action || input.path || ''} ok` };
         },
     };
-    const models = fakeModels(tools || (steps ? [call('c1', 'computer_batch', { steps })] : null));
+    const models = fakeModels(tools || (steps ? [call('c1', 'computer_batch', { steps })] : null), later);
     const checkpoints = { enabled: true, save: async ({ state }) => { saves.push(JSON.parse(JSON.stringify(state))); return { ok: true }; } };
     const loop = createLoop({ config: configLib.load({ NODE_ENV: 'test', ACTOR_LOOP_SELF_REFLECTIONS: '0', ...env }), models, registry: reg, checkpoints, log: { warn() {}, log() {} }, ...(log ? { store: { db: log.db } } : {}) });
     const requestApproval = async (step) => { asked.push(step); return gate(step); };
@@ -260,6 +262,35 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         assert.deepStrictEqual(said.steps.map((s) => [s.step, s.ok, Boolean(s.evidence)]), [1, 2, 3, 4, 5, 6].map((n) => [n, n < 6, true]));
         assert.strictEqual(said.steps[5].result, 'disk is gone');
         assert.ok(said.steps[0].result.length > 40, 'each step keeps some of its output');
+    });
+
+    await ok('a batch that only reads is not a started action: a restart inside it asks nobody, and the run goes on from the checkpoint it had', async () => {
+        // computer_list only reads (no acts flag), as computer_read and computer_screen do. Turn 1 reads directly, turn 2
+        // is a batch of two reads: a direct read gets no started mark, and neither does a batch of reads.
+        const tmp = { tool: 'computer_list', input: { machine: MACHINE, path: '/tmp' } };
+        const docs = { tool: 'computer_list', input: { machine: MACHINE, path: '/home/docs' } };
+        const first = harness({ tools: [call('c0', tmp.tool, tmp.input)], later: [[call('c1', 'computer_batch', { steps: [list, docs] })]] });
+        await first.loop.run({ ...first.base, task: 'List my folders on my computer.' });
+        assert.deepStrictEqual(first.ran.map((r) => r.input.path), ['/tmp', '/home', '/home/docs']);
+        assert.deepStrictEqual(first.saves.filter((x) => x.acting && x.acting.length).map((x) => x.acting.map((a) => a.tool)), [], 'no checkpoint marks a read as an action that may have happened');
+        // A restart while step 2 of the batch read: the newest checkpoint is the one after turn 1, so the resume asks
+        // nobody about an action and goes on from there, as after a direct read.
+        const saved = first.ran[2].lastSave;
+        assert.ok(saved, 'the checkpoint after turn 1');
+        const h = harness();
+        const cards = [];
+        await h.loop.run({ ...h.base, task: 'List my folders on my computer.', resume: { state: saved }, askPerson: async (card) => { cards.push(card); return 'It happened, go on'; } });
+        assert.deepStrictEqual(cards.map((c) => c.text), [], 'no "may or may not have happened" card for a batch that only read');
+        assert.ok(!h.events.some((e) => e.step === 'tool_result' && /said it happened|did not run it again/.test(e.text || '')), 'no read is recorded as an action the person confirmed');
+        // A batch with an acting step is still marked before it starts, and that step gets its own mark.
+        const mixed = harness({ steps: [list, open] });
+        await mixed.loop.run({ ...mixed.base, task: 'Open the page on my computer.' });
+        const before = mixed.ran[0].lastSave.acting;
+        assert.deepStrictEqual(before.map((x) => [x.tool, x.batch_step]), [['computer_batch', undefined]], 'the batch is marked before its first step (a read), since a later step acts');
+        assert.deepStrictEqual(mixed.ran[1].lastSave.acting.map((x) => [x.tool, x.batch_step]), [['computer_browser', 2]]);
+        // A step that names an acting tool marks the batch even where the batch is refused as a whole later (safe side).
+        assert.strictEqual(require('../server/runtime/computer-batch').acts({ steps: [list, { tool: 'computer_browser', input: null }] }, (n) => n === 'computer_browser'), true);
+        assert.strictEqual(require('../server/runtime/computer-batch').acts({ steps: 'x' }, () => true), false);
     });
 
     await ok('a fork that takes computer_batch off does not get it back; a resume keeps it only while the switch is on', async () => {

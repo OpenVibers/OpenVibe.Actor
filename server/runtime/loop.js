@@ -915,8 +915,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const runnable = planned.filter((p) => !p.skipped);
         // An acting call changes something in the world. Write its intent and checkpoint it BEFORE it starts, so a
         // restart can ask the person rather than run it a second time (stage V2-9 follow-up). A read-only call runs
-        // as before: it is safe to repeat, and nothing is marked for it.
-        const acting = runnable.filter((p) => isActing(p.name, ctx));
+        // as before: it is safe to repeat, and nothing is marked for it. A batch is marked only when a step of it acts.
+        const acting = runnable.filter((p) => (p.name === BATCH.NAME ? BATCH.acts(p.args, (name) => isActing(name, ctx)) : isActing(p.name, ctx)));
         if (acting.length) {
             // The owner is written as known (null where it is not), so a resume never fills it in with its own.
             const by = state.seenBy || ownerOf(state.taskId, null);
