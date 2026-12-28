@@ -269,9 +269,10 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             assert.equal(first.status, 200, first.text);
             assert.deepEqual(first.json().do_now, { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' });
             const id = first.json().active_task;
+            // Pressed again while it works on this very goal, it says so; the run it is on is not "1 of 1 used".
             const again = await api(eve, '/do-now', { goal: goal.id });
-            assert.equal(again.status, 409, 'the one assignment of the day is in use');
-            assert.match(again.json().detail, /1 of 1/);
+            assert.equal(again.status, 200, again.text);
+            assert.deepEqual([again.json().active_task, again.json().do_now.started], [id, true], 'the same run, nothing more');
             await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
             await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
             await blocked({ runs: 1 }, /assignments are used \(1 of 1\)/, 'reached count');
@@ -580,6 +581,72 @@ const statusOf = (html) => (html.match(/<div id="ay-limits-status">([\s\S]*?)<\/
             await tasks.updateTask(t.ctx.s, next, { state: 'succeeded', cost_usd: 0 });
             await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, next));
             await api(max, '/pause', {});
+        });
+        // "Do it now" sent again while that goal works (a retry after a lost answer, a second tab), or a run of it started
+        // by the scheduler between a press's checks and its write: it says it is working on it, and the goal is not queued
+        // to run a second time behind itself.
+        await check('do-now-twice', async () => {
+            const end = async (owner) => {
+                const id = (await t.ctx.day.get(owner)).active_task;
+                await tasks.updateTask(t.ctx.s, id, { state: 'succeeded', cost_usd: 0 });
+                await t.ctx.day.taskState(await tasks.getTask(t.ctx.s, id));
+            };
+            const queuedFlag = async (id) => (await t.ctx.s.db.maybe('SELECT do_now FROM actor_day_goals WHERE id=$1', [id])).do_now;
+            const runsOf = async (id) => (await t.ctx.s.db.maybe('SELECT count(*)::int AS n FROM actor_day_runs WHERE goal_id=$1', [id])).n;
+            const STARTED = (goal) => ({ goal, started: true, notice: 'Started: it is working on this goal now.' });
+
+            // A retry, and a bare press whose Next is the goal it is on: the same answer, the same run.
+            const gil = t.network.addUser('gil');
+            const gilOwner = 'user:' + gil.subject;
+            assert.equal((await api(gil, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+            const bikes = (await api(gil, '/goals', { text: 'Brief me on bikes', lane: 'brief_me', every_minutes: 1440 })).json();
+            assert.equal((await api(gil, '/resume', {})).status, 200);
+            const first = await api(gil, '/do-now', { goal: bikes.id });
+            assert.deepEqual(first.json().do_now, STARTED(bikes.id), first.text);
+            for (const body of [{ goal: bikes.id }, {}]) {
+                const retry = await api(gil, '/do-now', body);
+                assert.equal(retry.status, 200, JSON.stringify(body) + ': ' + retry.text);
+                assert.deepEqual(retry.json().do_now, STARTED(bikes.id));
+                assert.equal(retry.json().active_task, first.json().active_task);
+            }
+            assert.equal(await queuedFlag(bikes.id), false, 'the retry queues nothing');
+            await end(gilOwner);
+            clock += 2 * 60000;
+            assert.deepEqual(await t.ctx.day.tick(), [], 'and no second assignment follows');
+            assert.equal(await runsOf(bikes.id), 1);
+            await api(gil, '/pause', {});
+
+            // The scheduler starts the goal while a press is between its checks and its write (held at the goal's usage).
+            const hal = t.network.addUser('hal');
+            const halOwner = 'user:' + hal.subject;
+            assert.equal((await api(hal, '', { caps: { usd: 1, minutes: 60, runs: null } }, 'PATCH')).status, 200);
+            const lamps = (await api(hal, '/goals', { text: 'Brief me on lamps', lane: 'brief_me', every_minutes: 1440 })).json();
+            assert.equal((await api(hal, '/resume', {})).status, 200);
+            const db = t.ctx.s.db, many = db.many;
+            let held, release;
+            const reached = new Promise((ok) => { held = ok; });
+            const gate = new Promise((ok) => { release = ok; });
+            db.many = async function (sql, params) {
+                const rows = await many.apply(this, arguments);
+                if (held && /finished_at IS NULL/.test(sql) && params && params[1] === lamps.id) { const signal = held; held = null; signal(); await gate; }
+                return rows;
+            };
+            let press, ticked;
+            try {
+                press = api(hal, '/do-now', { goal: lamps.id });
+                assert.equal(await Promise.race([reached.then(() => 'held'), press.then(() => 'answered')]), 'held', 'the press reaches its hold');
+                ticked = await t.ctx.day.tick();
+            } finally { release(); db.many = many; }
+            const pressed = await press;
+            assert.equal(ticked.length, 1, 'the scheduler started the goal');
+            assert.equal(pressed.status, 200, pressed.text);
+            assert.deepEqual([pressed.json().do_now, pressed.json().active_task], [STARTED(lamps.id), ticked[0]], 'the press reports the run that started');
+            assert.equal(await queuedFlag(lamps.id), false, 'the press leaves the goal unqueued');
+            await end(halOwner);
+            clock += 2 * 60000;
+            assert.deepEqual(await t.ctx.day.tick(), [], 'one run of the goal, not a second one behind it');
+            assert.equal(await runsOf(lamps.id), 1);
+            await api(hal, '/pause', {});
         });
     } finally { t.ctx.engine.submit = submit; await t.close(); }
     done();

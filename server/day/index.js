@@ -500,6 +500,24 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     // "Do it now" for one person, without waiting for (or running) everyone's tick: first finish the bookkeeping of a
     // run that already ended, then start this Actor's next goal. Says { task }, { busy } or why nothing started.
+    // The goal the Actor's unfinished run works on, or null (none, or its task has ended and awaits its bookkeeping).
+    async function workingOn(a) {
+        const task = a && a.active_task ? await tasks.getTask(s, a.active_task) : null;
+        if (!task || ['succeeded', 'failed', 'cancelled'].includes(task.state)) return null;
+        const r = await run(task.id);
+        return r ? r.goal_id : null;
+    }
+    // "Do it now" queues a goal under the Actor's lock, the one a run takes as it starts (startOne), so a run of this
+    // very goal that started after the press's checks never leaves it queued again behind itself. False: the Actor is
+    // on this goal now, and nothing is queued.
+    function markDoNow(actorId, goalId, at) {
+        return s.tx(async () => {
+            const locked = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [actorId]);
+            if (await workingOn(locked) === goalId) return false;
+            await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goalId, at]);
+            return true;
+        });
+    }
     async function startNow(owner) {
         if (config.drill || !checkpoints || !checkpoints.enabled) return { detail: 'Your Actor cannot save its place yet. Ask the site owner to enable saved runs.' };
         let a = await get(owner);
@@ -806,7 +824,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         return [require('../utils/jobs').every('actor-day', 15000, tick, { initialDelayMs: 1000, log: ctx.log })];
     }
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
-    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review });
+    const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review, workingOn, markDoNow });
     return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
