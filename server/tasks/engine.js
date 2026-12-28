@@ -24,6 +24,7 @@ const TEACH_WAIT_MAX_MS = 20 * 60_000;
 const store = require('./store');
 const stills = require('./stills');
 const looks = require('../agents/looks');
+const { NAME: COMPUTER_BATCH } = require('../runtime/computer-batch');
 const modelPrefs = require('../runtime/model-prefs');
 const { allowanceSpent, autoModel, autoRoute } = require('../runtime/allowance');
 // The one order a turn is routed by (plan §AD.17): Actor walks it; the Frame answers it for the composer's chip.
@@ -311,7 +312,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         stream.publish(id, saved);
         // See it work (W1): every computer step keeps the picture it saw, for the finished run's replay. The desk's
         // own curtain has already blanked a secret screen before the shot reached Actor; typed text is not a picture.
-        if (event.kind === 'output' && event.step === 'tool_result' && /^computer_/.test(String(event.tool || '')) && saved.seq) {
+        // A computer_batch's own result is not a step: its steps each had theirs (plan 255).
+        if (event.kind === 'output' && event.step === 'tool_result' && /^computer_/.test(String(event.tool || '')) && event.tool !== COMPUTER_BATCH && saved.seq) {
             const shot = looks.get(id);
             if (shot) await stills.save(s, id, saved.seq, { ...shot, tool: event.tool }).catch(() => null);
         }
