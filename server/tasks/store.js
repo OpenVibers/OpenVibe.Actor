@@ -360,7 +360,8 @@ async function eventsDetailed(s, taskId, after = 0, { childSteps = false, observ
  * than the intent's own started_at: a call's tool_call event is written only after the call ran, so a process stopped
  * inside a reused id's second call has only the first call's tool_call and result in the log, and that result is not
  * the second's. An intent with neither a position nor a start time settles nothing. A bare id counts every result.
- * → Map call_id → { outcome, text }; a computer_batch step is keyed by its own step_call_id (checkpoint-state recordId).
+ * → Map call_id → { outcome, text }.
+ * A computer_batch step is keyed by its own step_call_id (checkpoint-state recordId, plan 255).
  */
 async function actionOutcomes(s, taskId, calls) {
     // A computer_batch step's result is under the step's own id, not the batch's (checkpoint-state recordId, plan 255).
