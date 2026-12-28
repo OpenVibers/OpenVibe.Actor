@@ -88,7 +88,9 @@ function parseTurnTools(value) {
  * A turn's model calls → its receipt (agents.step@1 1.3.0's cost and model): the totals, the spend by rung of the ladder
  * (allowance, key, machine), and the model that wrote the answer (the last call that named one). A call that threw
  * counts in none of them. A long run's oldest calls arrive folded into one entry per model (runtime/receipt-calls.js);
- * its numbers add up the same way.
+ * its numbers add up the same way, and `model` is the same as with every call kept: a kept call that names one is newer
+ * than every folded one, and when none does it is the list's `latestFolded`, the newest folded call that named one
+ * (also one folded into a total that names no model, past the named totals' bound).
  *
  * Plan 249 (a model switch keeps its evidence): `models` is every model the turn used, in the order each was first
  * called, with what each took (calls, tokens, dollars, seconds). A run that switched model mid-way (a fallback, the
@@ -106,6 +108,7 @@ function parseTurnTools(value) {
  */
 const MAX_RECEIPT_MODELS = 20;
 const RECEIPT_CALLS = 40;
+const RECEIPT_RUNGS = ['machine', 'plan', 'key', 'allowance', 'credits'];
 function receiptOf(calls) {
     const by = {};
     const used = new Map();
@@ -113,7 +116,7 @@ function receiptOf(calls) {
     const ends = [];
     let foldedCalls = 0;
     for (const c of calls || []) {
-        if (!c || !['machine', 'plan', 'key', 'allowance', 'credits'].includes(c.rung)) continue;
+        if (!c || !RECEIPT_RUNGS.includes(c.rung)) continue;
         if (c.folded) foldedCalls += Math.max(0, Number(c.calls) || 0);
         else if (typeof c.ended === 'string' && c.ended) ends.push({ ...(c.tier ? { tier: c.tier } : {}), model: c.model || null, rung: c.rung, ended: c.ended });
         if (c.failed) continue;
@@ -121,15 +124,23 @@ function receiptOf(calls) {
         r.tokens += c.tokens || 0; r.usd += c.usd || 0; r.seconds += (c.ms || 0) / 1000;
         tokens += c.tokens || 0; usd += c.usd || 0; ms += c.ms || 0;
         if (!c.model) continue;
-        model = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
-        last = `${c.provider || ''}\n${c.model}`;
-        let m = used.get(last);
+        const named = { id: c.model, ...(c.provider ? { provider: c.provider } : {}) };
+        const key = `${c.provider || ''}\n${c.model}`;
+        if (!c.folded) { model = named; last = key; }
+        let m = used.get(key);
         if (!m) {
-            m = { ...model, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
-            used.set(last, m);
+            m = { ...named, rungs: [], calls: 0, tokens: 0, usd: 0, seconds: 0 };
+            used.set(key, m);
         }
         if (!m.rungs.includes(c.rung)) m.rungs.push(c.rung);
         m.calls += c.folded ? Math.max(0, Number(c.calls) || 0) : 1; m.tokens += c.tokens || 0; m.usd += c.usd || 0; m.seconds += (c.ms || 0) / 1000;
+    }
+    // No kept call names a model: the answer's model is the newest named call that was folded, as with every call kept.
+    // Every folded call is older than every kept one; it is kept apart from the totals (receipt-calls.js latestFolded).
+    const lf = calls && calls.latestFolded;
+    if (!model && lf && lf.model && RECEIPT_RUNGS.includes(lf.rung)) {
+        model = { id: String(lf.model), ...(lf.provider ? { provider: lf.provider } : {}) };
+        last = `${lf.provider || ''}\n${lf.model}`;
     }
     const r6 = (n) => Math.round(n * 1e6) / 1e6, r1 = (n) => Math.round(n * 10) / 10;
     for (const k of Object.keys(by)) by[k] = { tokens: by[k].tokens, usd: r6(by[k].usd), seconds: r1(by[k].seconds) };
@@ -138,7 +149,8 @@ function receiptOf(calls) {
     if (kept.length > MAX_RECEIPT_MODELS) {
         kept = kept.slice(0, MAX_RECEIPT_MODELS);
         // First used first still holds: a model that is not among the first ones was first called after all of them.
-        if (!kept.includes(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
+        // A model folded into a total that names none has no line of its own (its calls count there): nothing to pin.
+        if (!kept.includes(last) && used.has(last)) kept[MAX_RECEIPT_MODELS - 1] = last;
     }
     if (kept.length) out.models = kept.map((k) => used.get(k)).map((m) => ({ ...m, usd: r6(m.usd), seconds: r1(m.seconds) }));
     if (used.size > kept.length) out.models_more = used.size - kept.length;
