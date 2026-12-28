@@ -71,6 +71,25 @@ function exchange(catalog = CATALOG) {
         assert.deepStrictEqual(priceOf(stock, choicesOf(reversed)), p, 'the order Exchange lists them in does not matter');
     });
 
+    await check('weighted-offer: $3 in/$0 out sums lower than $0/$4 out, but four turns cost $0.024 against $0.0128', async () => {
+        // The review's case on #933: offer A is $3 a million in and nothing out, B nothing in and $4 out. By in+out A (3)
+        // beats B (4); for four turns of 2000 in and 800 out A costs $0.024 and B $0.0128, so the price is B's.
+        const a = offer(3, 0);
+        const b = offer(0, 4);
+        for (const offers of [[a, b], [b, a]]) {
+            const one = { models: [{ ...CATALOG.models[0], offers }] };
+            assert.deepStrictEqual(choicesOf(one).map((c) => [c.rung, c.price.in, c.price.out]), [['credits', 0, 4]]);
+            const p = priceOf(stock, choicesOf(one));
+            assert.deepStrictEqual(p, { usd: 0.0128, model: 'Cheap One', turns: 4, free: false });
+            assert.strictEqual(dollars(p.usd), '$0.013');
+        }
+        // The same two prices on two models: estimate() (dispatch.ladder) weighs them by the turn's tokens too.
+        const two = { models: [
+            { ...CATALOG.models[0], slug: 'acme/in-heavy', name: 'In Heavy', offers: [a] },
+            { ...CATALOG.models[0], slug: 'acme/out-heavy', name: 'Out Heavy', offers: [b] }] };
+        assert.deepStrictEqual(priceOf(stock, choicesOf(two)), { usd: 0.0128, model: 'Out Heavy', turns: 4, free: false });
+    });
+
     await check('an exact pick is priced on its own model, or not at all, never on a cheaper one', async () => {
         const pinned = (model) => ({ ...stock, brain: { ...stock.brain, pick: 'exact', model } });
         // The run is on the pinned model (blueprints.contactOf), so the page prices that one: Eyes, $0.0432.

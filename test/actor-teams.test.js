@@ -15,24 +15,31 @@ const { MIGRATIONS } = require('../server/db');
 const accountData = require('../server/identity/account-data');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 (async () => {
-    await check('the teams migration upgrades the schema main has and is numbered after every other migration', async () => {
+    await check('the teams migration (0110) upgrades a database at every migration numbered below it', async () => {
+        const MINE = '0110';
         const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort();
         const numbers = files.map((f) => f.slice(0, 4));
         assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
         const teams = files.filter((f) => /_actor_day_teams\.sql$/.test(f));
-        assert.strictEqual(teams.length, 1, 'one teams migration');
-        assert.strictEqual(files[files.length - 1], teams[0], 'the teams migration comes after every migration already on main');
-        // An installed database at everything else (main's schema), then the full directory on top.
+        assert.deepStrictEqual(teams, [`${MINE}_actor_day_teams.sql`], 'one teams migration, numbered 0110');
+        // A database as the release before it has it: the migrations numbered below 0110, and only those (a migration
+        // added after this one is not part of that schema), then this one on top.
         const before = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-migrations-teams-'));
         const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-pglite-teams-'));
-        for (const f of files.filter((x) => x !== teams[0])) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+        for (const f of files.filter((x) => x < MINE)) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
         const db = createDb({ pglite: dataDir, service: 'actor-test', log: { log() {}, warn() {} } });
         try {
             await db.migrate({ dir: before });
-            const upgrade = await db.migrate({ dir: MIGRATIONS });
-            assert.deepStrictEqual(upgrade.applied.map((m) => m.id), [teams[0].slice(0, 4)], 'the upgrade applies the teams migration alone');
+            assert.ok(!(await db.value("SELECT to_regclass('actor_day_team_members') IS NOT NULL")), 'no members table before it');
+            fs.copyFileSync(path.join(MIGRATIONS, teams[0]), path.join(before, teams[0]));
+            const upgrade = await db.migrate({ dir: before });
+            assert.deepStrictEqual(upgrade.applied.map((m) => m.id), [MINE], 'the upgrade applies the teams migration alone');
             assert.ok(await db.value("SELECT to_regclass('actor_day_team_members') IS NOT NULL"), 'the members table exists after the upgrade');
-        } finally { await db.close(); }
+        } finally {
+            await db.close();
+            fs.rmSync(before, { recursive: true, force: true });
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        }
     });
 
     const t = await boot({ env: { ACTOR_CHECKPOINT_KEY: crypto.randomBytes(32).toString('hex') },

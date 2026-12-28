@@ -32,26 +32,36 @@ const store = require('../tasks/store');
 const catalog = require('../agents/catalog');
 const canvases = require('../canvases');
 const { createTask } = require('../tasks/create');
+const handoffs = require('../tasks/handoff');
+const { runModel, MODEL_KINDS } = require('../engines');
 const { autoModel } = require('../runtime/allowance');
 
+// Actor's own agent loop (tasks/engine.js LOOP_AGENT): the only one that runs the turn's model.
+const LOOP_AGENT = 'openvibe-runtime';
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT_ID = /^agt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const IDEMPOTENCY = /^[A-Za-z0-9._:-]{8,128}$/;
 const MODEL_SOURCES = new Set(['openvibe', 'keys', 'machines', 'plans']);
 const RUN_MODEL_ID = /^[A-Za-z0-9._:/@+| -]{1,200}$/;
 /**
- * The model a run was asked for: the context chip's { id, source, name } (the Frame forwards it) or a bare exact id.
- * It rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js). 'openvibe/auto'
- * and an empty choice leave it to the person's own model preference (11-15: the chip's model was dropped on the floor).
- * The chip's source (who pays) and display name ride beside the id, so the run says both.
+ * What a body says about the model (PR #891 review: "distinguish no change, Auto, explicit swap"):
+ *   { given: false }            no `model` at all: no change, the conversation keeps the model it runs on
+ *   { given: true, id: null }   Auto: null, '', 'auto', 'openvibe' or 'openvibe/auto' (bare or as the chip's { id })
+ *   { given: true, id, source?, name? }  an exact id: the chip's { id, source, name } (the Frame forwards it) or a bare id
+ *   { error }                   anything else, refused in words rather than read as "no change"
+ * The id rides as the task's model, resolved by OpenVibe.AI like one the person picked (tasks/engine.js). The chip's
+ * source (who pays) and display name ride beside the id (migration 0092), so the run says both.
  */
-function modelOf(b) {
-    const m = b && b.model;
-    const id = typeof m === 'string' ? m : m && typeof m === 'object' && typeof m.id === 'string' ? m.id : '';
-    const clean = id.trim();
-    if (!clean || clean === 'openvibe/auto' || clean.length > 256) return null;
-    const out = { id: clean };
-    if (m && typeof m === 'object' && !Array.isArray(m)) {
+function modelAsked(b) {
+    if (!b || typeof b !== 'object' || b.model === undefined) return { given: false };
+    const m = b.model;
+    const raw = m === null ? null : typeof m === 'string' ? m : m && typeof m === 'object' && !Array.isArray(m) && (m.id === null || typeof m.id === 'string') ? m.id : undefined;
+    if (raw === undefined) return { error: 'model: an exact model id, the chip\'s { id }, or null for Auto' };
+    const clean = raw === null ? '' : raw.trim();
+    if (!clean || autoModel(clean)) return { given: true, id: null };
+    if (clean.length > 256) return { error: 'model: an exact model id, at most 256 characters' };
+    const out = { given: true, id: clean };
+    if (m && typeof m === 'object') {
         if (MODEL_SOURCES.has(m.source)) out.source = m.source;
         if (typeof m.name === 'string') {
             const name = m.name.replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -60,26 +70,11 @@ function modelOf(b) {
     }
     return out;
 }
-/** The task-create body field for a model choice: the exact id. */
-function modelFields(m) {
-    return m ? { model: m.id } : {};
-}
-/** The model a conversation's newest turn kept, with its source and name. */
-function latestModel(row) {
-    const id = typeof (row && row.model) === 'string' ? row.model.trim() : '';
-    if (!id || autoModel(id)) return null;
-    const out = { id };
-    if (MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
-    if (typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
-    return out;
-}
-/** agents.run@1 model: the id and, when the task kept them, who pays for it and its display name. */
-function runModelOf(row) {
-    const id = typeof (row && row.model) === 'string' ? row.model.trim() : '';
-    if (!id || autoModel(id) || !RUN_MODEL_ID.test(id)) return null;
-    const out = { id };
-    if (MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
-    if (typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
+/** A row's kept source and name for its model (migration 0092), beside the id. */
+function keptMeta(row) {
+    const out = {};
+    if (row && MODEL_SOURCES.has(row.model_source)) out.source = row.model_source;
+    if (row && typeof row.model_name === 'string' && row.model_name.trim()) out.name = row.model_name.trim().slice(0, 200);
     return out;
 }
 /**
@@ -89,6 +84,23 @@ function runModelOf(row) {
  */
 const engineIn = (b) => (b && typeof b === 'object' && b.engine !== undefined ? b.engine : undefined);
 const engineStored = (row) => { const e = row && row.engine; if (!e) return undefined; try { return typeof e === 'string' ? JSON.parse(e) : e; } catch { return undefined; } };
+const takesModel = (way) => Boolean(way && typeof way === 'object' && MODEL_KINDS.includes(way.kind));
+/**
+ * One selection for a turn (PR #891 review, "launcher A / device B: one consistent choice"; "explicit Auto clears the
+ * full pin"). A `model` the body names (an id, or Auto) is the choice: the session's launcher or its chip put it there,
+ * while an engine's own model is the chip's way carrying whatever the device last kept. So an engine that takes a model
+ * runs the named one, and Auto takes the engine's model away too. With no `model`, the engine is left as it came.
+ */
+function selected(asked, way) {
+    if (!asked.given) return { model: null, way };
+    let w = typeof way === 'string' && MODEL_KINDS.includes(way) ? { kind: way } : way;
+    if (takesModel(w)) {
+        w = { ...w };
+        delete w.model;
+        if (asked.id) w.model = asked.id;
+    }
+    return { model: asked.id, way: w };
+}
 // A conversation's step numbers, so one cursor reads them all: a turn's place × TURN, + 1 for the person's message,
 // + 1 + its own event number for each of its steps, and TURN − 1 for an answer kept only in its result.
 const TURN = 1000000;
@@ -105,6 +117,7 @@ const BY_STATUS = {
 const STEP_KIND = {
     plan: 'think',
     check: 'think',
+    answer_room: 'think',
     text: 'message',
     tool_call: 'tool',
     tool_result: 'tool',
@@ -184,9 +197,32 @@ function runOf(row, names, now) {
         cost: Object.keys(cost).length ? cost : null,
         where: { kind: kind === 'harness' || row.agent === 'codes' ? 'machine' : 'openvibe' },
     };
-    const model = runModelOf(row);
+    const model = chosenModel(row, way);
     if (model) out.model = model;
     return out;
+}
+
+/**
+ * The model the run was asked to use (agents.run@1 `model`, "as the picker chose it"), by the one rule the run executes
+ * (engines.runModel): Actor's agent runs the engine's model, else the turn's (the chip's, kept by the next message); one
+ * model and Decisions run their engine's; the other engines run none of the person's choosing. Auto names none, so a
+ * reopened session on another device says which model it runs on and never claims one it does not run; the model that
+ * actually answered stays on the turn's receipt step. Who pays for it and its name (migration 0092) ride beside the id
+ * when it is the model the task kept them for; an engine's own model has neither. RUN_MODEL_ID is what the contract
+ * takes, so a stored id it would refuse is left out rather than cut.
+ */
+function chosenModel(row, way) {
+    // The turn's model is only ever read by Actor's loop (tasks/engine.js useLoop). Private mode keeps the task on the
+    // open model on OpenVibe's own server, and a run pinned to another agent system (open-model, openai-agent, codes …)
+    // runs that agent's own model: neither runs the model on the row, so the run names none rather than a model that
+    // never saw the words. One model and Decisions run their engine's model whatever the mode (tasks/engine.js
+    // standaloneRun), so they still name it.
+    const standalone = way && typeof way === 'object' && (way.kind === 'model' || way.kind === 'decisions');
+    if (!standalone && (row.mode === 'private' || (row.agent && row.agent !== LOOP_AGENT))) return null;
+    const clean = runModel(way, row.model) || '';
+    if (!clean || autoModel(clean) || !RUN_MODEL_ID.test(clean)) return null;
+    const own = typeof row.model === 'string' ? row.model.trim() : '';
+    return clean === own ? { id: clean, ...keptMeta(row) } : { id: clean };
 }
 
 const oneLine = (v, n) => clip(String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), n);
@@ -253,7 +289,7 @@ function conversationOf(turns, names, now, baseUrl) {
  * A conversation's steps after a cursor: each turn opens with the person's message, then its own steps; a finished
  * turn whose answer is only in its result (no text step) still answers in the thread.
  */
-async function conversationSteps(s, turns, after, limit) {
+async function conversationSteps(s, turns, after, limit, config = null) {
     const out = [];
     const root = turns[0];
     for (let i = 0; i < turns.length && out.length <= limit; i++) {
@@ -292,9 +328,9 @@ async function conversationSteps(s, turns, after, limit) {
         // What the turn asked before acting (actor_approvals): a card with the choices, right after its answer, at the
         // turn's last seq; once answered it says how. Approving a coding task makes it the conversation's next turn.
         if (!store.OPEN.includes(turn.state) && base + TURN > after) {
-            const asked = await s.db.maybe(`SELECT id, kind, summary, payload, target, state, decision_scope, agent_id, created_at, decided_at, expires_at
+            const asked = await s.db.maybe(`SELECT id, kind, summary, payload, target, state, decision_scope, agent_id, created_at, decided_at, expires_at, result_task_id
                 FROM actor_approvals WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1`, [turn.id]);
-            if (asked) out.push(approvalStep(root.id, base + TURN, asked));
+            if (asked) out.push(approvalStep(root.id, base + TURN, asked, await startedOf(s, asked, root.requester, config ? config.baseUrl : ''), config));
         }
         // The turn's receipt (agents.step@1 1.3.0, plan §AD.17): its answer, the last word of the turn, says how it ran:
         // what it took, what paid by rung (OpenVibe's allowance, the person's key, their computer) and the model.
@@ -324,22 +360,51 @@ function approvalWords(a) {
     return String(a.summary || '');
 }
 
-function approvalStep(runId, seq, a) {
+/**
+ * The task a yes started (actor_approvals.result_task_id, written when approving a coding task starts it), so the menu
+ * and openvibe.chat follow that same task after a reopen, not only from the answer's own reply: its id, the conversation
+ * it is a turn of (`run`, the id GET /runs/:id?conversation=1 reads), where it stands and its chat. A hand-off Actor did
+ * not see end (tasks/handoff.js) is not_finished, never done; a stop Codes did not confirm is not_finished, never
+ * stopped. Only the person's own task; one they hid, or one pruned, is named as gone and never linked. null: the yes
+ * started nothing (any other kind, or a row from before the column).
+ */
+const STARTED_WORDS = { planning: 'is starting', running: 'is under way', waiting: 'waits for you', done: 'is done', failed: 'did not finish', stopped: 'was stopped', not_finished: 'is not finished on your machine', gone: 'is no longer here' };
+async function startedOf(s, a, requester, baseUrl) {
+    if (!a || a.state !== 'approved' || !TASK_ID.test(String(a.result_task_id || ''))) return null;
+    const t = await s.db.maybe('SELECT id, state, result, hidden_at FROM tasks WHERE id = $1 AND requester = $2', [a.result_task_id, requester]);
+    if (!t || t.hidden_at) return { id: a.result_task_id, status: 'gone' };
+    const result = parse(t.result);
+    // A stop is said only when OpenVibe.Codes confirmed it (#885): a task stopped while its Codes task is not known to
+    // have ended keeps its link open (tasks/engine.js stopLink), so it is not_finished, never stopped.
+    const unconfirmedStop = t.state === 'cancelled' && Boolean(result && handoffs.isOpen(result.handoff));
+    const status = (t.state === 'succeeded' && handoffs.isUnfinished(result)) || unconfirmedStop ? 'not_finished' : STATUS[t.state] || 'running';
+    return { id: t.id, run: (await canvases.threadForTask(s, t.id)) || t.id, status, url: `${String(baseUrl || '').replace(/\/$/, '')}/chat/${t.id}` };
+}
+
+function approvalStep(runId, seq, a, started = null, config = null) {
     const kinds = require('../agents/kinds');
     const at = iso(a.decided_at || a.created_at);
     const pending = a.state === 'pending' && !(a.expires_at && Date.parse(a.expires_at) < Date.now());
-    const options = [{ id: 'approve', label: a.kind === 'codes.task' ? 'Approve and start' : 'Approve' }];
-    if (a.agent_id && a.target && kinds.allowable(a.kind)) options.push({ id: 'approve_always', label: 'Always for this' });
+    // A coding request that also sends an earlier run's note (agents/approvals.js noteOf) is approved only on its page,
+    // which shows the note: this card shows the task alone, so it offers Decline and says where to read and approve it.
+    const held = pending && Boolean(config) && Boolean(require('../agents/approvals').noteOf(a, config));
+    const options = held ? [] : [{ id: 'approve', label: a.kind === 'codes.task' ? 'Approve and start' : 'Approve' }];
+    if (!held && a.agent_id && a.target && kinds.allowable(a.kind)) options.push({ id: 'approve_always', label: 'Always for this' });
     options.push({ id: 'decline', label: 'Decline' });
+    const where = held ? `\n\nAn earlier run's note goes with it. Read it and approve on its page: ${String(config.baseUrl || '').replace(/\/$/, '')}/me/approvals/${a.id}` : '';
     const result = { approval: a.id, kind: a.kind, options };
     if (!pending) {
         result.answer = a.state === 'approved' ? 'approve' : a.state === 'declined' ? 'decline' : a.state;
         result.answer_label = `${APPROVAL_DONE[a.state] || a.state}${a.decision_scope === 'always' ? ' · always for this' : ''}`;
+        if (started) {
+            result.started = started;
+            result.answer_label += ` · the coding task ${STARTED_WORDS[started.status] || 'started'}`;
+        }
     }
     return {
         run_id: runId, seq, kind: 'approval', from: 'agent',
         title: a.kind === 'codes.task' ? 'Start this coding task on your machine?' : 'It asks before it goes on',
-        text: clip(String(approvalWords(a)), 2000), started_at: at, ended_at: at, cost: null, child_run: null, result,
+        text: `${clip(String(approvalWords(a)), 2000 - where.length)}${where}`, started_at: at, ended_at: at, cost: null, child_run: null, result,
     };
 }
 
@@ -353,7 +418,9 @@ async function levelOf(s, config, turns) {
     const last = turns[turns.length - 1];
     try {
         const agent = await contacts.agentForTask(s, config, last);
-        const now = await contacts.effectiveLevelFor(s, last, agent);
+        // The next turn's, as the messages route makes it (a turn of its own level that follows the newest): a newest turn
+        // an approval started runs at the access that yes gave it, which the conversation does not take on (contacts.js).
+        const now = await contacts.effectiveLevelFor(s, { requester: last.requester, level: null, parent_id: last.id }, agent);
         return { now, agent: levels.LEVELS.includes(agent && agent.level) ? agent.level : 'ask', always_asks: levels.ALWAYS_ASK.slice(), can_set: true };
     } catch { return null; }
 }
@@ -400,10 +467,11 @@ function stepOf(runId, seq, body) {
     const b = body && typeof body === 'object' ? body : {};
     // 2026-11-16: the plan a person reads is the plan. Actor's own bookkeeping (the task's class, how the agent starts,
     // the run settings: BOOKKEEPING) and the task and progress ledgers inside a plan are the model's and Actor's own task
-    // page's, never a session's Thought ("Task ledger: given … Progress: not done; not looping …"). A plan that was only
+    // page's, never a session's Thought ("Task ledger: given … Progress: not done; not looping …", and plan 247's
+    // "Step 2 found: E3", which only the plan card draws). A plan that was only
     // bookkeeping is no step at all (null). The events stay as they are: agents.task-event@1 has no field for this.
     if (b.step === 'plan' && typeof b.text === 'string') {
-        const text = b.text.split('\n').filter((l) => !/^(Task ledger|Progress):/.test(l.trim())).join('\n').trim();
+        const text = b.text.split('\n').filter((l) => !/^(Task ledger|Progress|Step \d+ found):/.test(l.trim())).join('\n').trim();
         if (!text || BOOKKEEPING.some((re) => re.test(text))) return null;
         b.text = text;
     }
@@ -490,15 +558,17 @@ function createRunsRoutes(ctx) {
             const text = textOf(b);
             if (!text) return problem(req, res, 422, 'agents.run.start_needs_words', 'Say what the run is for ({ text }).');
             const key = String(b.idempotency_key || req.get('idempotency-key') || '');
-            const model = modelOf(b);
-            const chosen = engineIn(b);
+            // The launcher's or the chip's model is the run's, its engine's too (a bad id here is still ignored, as before).
+            const asked = modelAsked(b);
+            const { model, way: chosen } = selected(asked.error ? { given: false } : asked, engineIn(b));
             const body = { task: text, mode: 'balanced',
-                ...modelFields(model),
+                ...(model ? { model } : {}),
                 ...(chosen !== undefined ? { engine: chosen } : {}),
                 ...(typeof b.agent === 'string' && AGENT_ID.test(b.agent) ? { agent_id: b.agent } : {}),
                 ...(IDEMPOTENCY.test(key) ? { idempotency_key: key } : {}) };
-            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body,
-                modelSource: model && model.source, modelName: model && model.name, personToken: bearerOf(req), timezone: tzOf(req) });
+            // The engine as the request named it, for the idempotency key's hash: the same start retried is the same request.
+            const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body, namedEngine: engineIn(b),
+                modelSource: model ? asked.source : null, modelName: model ? asked.name : null, personToken: bearerOf(req), timezone: tzOf(req) });
             if (out.code) return failed(req, res, out);
             // A group conversation's turn (Network's groups, 11-21): the group shows the answer, so the done and failed
             // alerts are claimed now and never sent ("Your task is done — You are Design in a group conversation…").
@@ -567,7 +637,7 @@ function createRunsRoutes(ctx) {
             const rootId = await canvases.threadForTask(s, row.id);
             const turns = rootId ? await turnsOf(s, rootId, req.principal.requester) : [];
             if (!turns.length) return notFound(req, res);
-            const page = await conversationSteps(s, turns, after, limit);
+            const page = await conversationSteps(s, turns, after, limit, config);
             return res.json({ run_id: turns[0].id, ...page });
         }
         const rows = await s.db.many(`SELECT e.seq, e.body FROM task_events e
@@ -590,14 +660,25 @@ function createRunsRoutes(ctx) {
         if (store.OPEN.includes(latest.state) || latest.state === 'needs_you') {
             return problem(req, res, 409, 'agents.run.busy', 'Your Actor is still working on the last message. Wait for it, or stop it.');
         }
-        // The next turn keeps the model the conversation runs on, with who pays for it and its name, unless this message
-        // names another (a swap mid-session).
-        const model = modelOf(req.body) || latestModel(latest);
-        // And the way it is worked: kept from the newest turn, unless this message names another (the session's chip).
+        // The model (PR #891 review): a `model` is the choice (an id swaps to it, Auto unpins it, the engine's model with
+        // it); no `model` keeps the one the conversation runs on, through a change of the way it is worked too (an engine
+        // named without a model runs the kept model, never its own Auto behind the person's back). And the way: kept from
+        // the newest turn, unless this message names another (the session's chip).
+        const asked = modelAsked(req.body);
+        if (asked.error) return problem(req, res, 422, 'agents.run.model', asked.error);
         const named = engineIn(req.body);
-        const way = named !== undefined ? named : engineStored(latest);
-        const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...modelFields(model), ...(way !== undefined ? { engine: way } : {}) },
-            modelSource: model && model.source, modelName: model && model.name,
+        const stored = engineStored(latest);
+        const storedWay = typeof stored === 'string' && MODEL_KINDS.includes(stored) ? { kind: stored } : stored;
+        const kept = typeof latest.model === 'string' && latest.model.trim() && !autoModel(latest.model.trim()) ? latest.model.trim() : null;
+        // What the conversation runs on now: a kept engine that takes a model runs its own (none: its Auto); any other way
+        // runs the turn's (Actor's loop), or keeps it for when the way comes back to one that takes it.
+        const pin = takesModel(storedWay) ? runModel(storedWay, kept) : kept;
+        const { model: picked, way } = selected(asked, named !== undefined ? named : stored);
+        const model = asked.given ? picked : takesModel(way) && way.model ? way.model : pin;
+        // Who pays for it and its name: the swap's, or what the newest turn kept when the turn runs on its model still.
+        const meta = asked.given ? asked : model && model === kept ? keptMeta(latest) : {};
+        const out = await createTask({ s, config, engine, webhooks, principal: req.principal, body: { task: text, mode: latest.mode || 'balanced', ...(model ? { model } : {}), ...(way !== undefined ? { engine: way } : {}) },
+            modelSource: model ? meta.source : null, modelName: model ? meta.name : null,
             parentId: latest.id, personToken: bearerOf(req), timezone: tzOf(req) });
         if (out.code) return failed(req, res, out);
         await started(req, out.task, text, rootId);
@@ -628,7 +709,8 @@ function createRunsRoutes(ctx) {
             // (contacts.effectiveLevelFor) finds this one and not an older, higher one. The agent's own stays the floor.
             const turns = await turnsOf(s, rootId, req.principal.requester);
             if (!turns.length) return notFound(req, res);
-            await s.db.query('UPDATE tasks SET level = $1 WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
+            // Marked as the person's (level_chosen): on a turn an approval started too, it is their choice, not the yes's.
+            await s.db.query('UPDATE tasks SET level = $1, level_chosen = true WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
         }
         return res.json(await conversationView(s, rootId, req.principal.requester, s.now(), config.baseUrl, config));
     });
@@ -646,11 +728,20 @@ function createRunsRoutes(ctx) {
         const asked = await s.db.maybe('SELECT id, task_id FROM actor_approvals WHERE id = $1 AND owner = $2', [req.params.approval, req.principal.requester]);
         if (!asked || !turns.some((t) => t.id === asked.task_id)) return problem(req, res, 404, 'agents.approval.not_found', 'No such approval in this conversation.');
         const approvals = require('../agents/approvals');
-        const out = await approvals.decide(ctx, req.principal.requester, asked.id, answer, { personToken: bearerOf(req), parentId: turns[turns.length - 1].id });
+        let out = await approvals.decide(ctx, req.principal.requester, asked.id, answer, { personToken: bearerOf(req), parentId: turns[turns.length - 1].id });
+        // The same answer again (its reply lost on the way, a second tab): the approval as it stands now and the task its
+        // yes started, so the caller follows that one. A different answer, or one that expired, is still a conflict.
+        if (out.error && out.status === 409) {
+            const now = await s.db.maybe('SELECT * FROM actor_approvals WHERE id = $1 AND owner = $2', [asked.id, req.principal.requester]);
+            const same = now && (answer === 'decline' ? now.state === 'declined'
+                : now.state === 'approved' && (answer === 'approve' || now.decision_scope === 'always'));
+            if (same) out = { row: now, repeat: true };
+        }
         if (out.error) return problem(req, res, out.status || 422, 'agents.approval.refused', out.error);
+        const started = await startedOf(s, out.row, req.principal.requester, config.baseUrl);
         return res.json({
             approval: { id: out.row.id, state: out.row.state, scope: out.row.decision_scope || null },
-            ...(out.task ? { started: { id: out.task.id } } : {}), ...(out.note ? { note: out.note } : {}),
+            ...(started ? { started } : out.task ? { started: { id: out.task.id } } : {}), ...(out.repeat ? { repeat: true } : {}), ...(out.note ? { note: out.note } : {}),
             run: await conversationView(s, req.params.id, req.principal.requester, s.now(), config.baseUrl),
         });
     });

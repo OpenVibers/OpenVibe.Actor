@@ -482,8 +482,12 @@ const PAGE = `https://openvibe.codes/run/tasks/${CODES_TASK}`;
             await rs.ctx.engine.stop();
             await ended;
             assert.deepStrictEqual(cancels, [], 'a restart sends no cancel: the work goes on on the machine');
+            // Under the resume cap the boot follows the same Codes task again (codes-approval-follow.test.js); past it, the
+            // run is not followed, and it keeps its link instead.
+            await rs.ctx.s.db.query('UPDATE tasks SET resumes = 2 WHERE id = $1', [id]);
             const out = await rs.ctx.engine.resumeInterrupted();
             assert.ok(!out.failed.includes(id), 'not failed as interrupted');
+            assert.ok(!out.resumed.includes(id) && out.linked.includes(id), JSON.stringify(out));
             const row = await rs.waitFor(id);
             assert.strictEqual(row.state, 'succeeded', row.error_detail || row.error_code);
             assert.notStrictEqual(row.error_code, 'actor.task.interrupted');

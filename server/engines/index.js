@@ -96,6 +96,23 @@ function engineOf(row) {
     try { return typeof e === 'string' ? JSON.parse(e) : e; } catch { return null; }
 }
 
+// The engines that take a model (parseEngine refuses one on any other).
+const MODEL_KINDS = ['agent', 'model', 'decisions'];
+/**
+ * The one model a run is asked to use, from its engine and its turn's model, as the run executes it: Actor's agent runs
+ * the engine's model, else the turn's (the loop reads tasks.model); one model and Decisions run the engine's model, else
+ * their own Auto (never the turn's); a harness, OpenAI's agent, the open model and an outside agent run none of the
+ * person's choosing; with no engine Actor's loop runs the turn's model. null: no model chosen (Auto). The run's view
+ * names this, so what a session says it runs on is what it runs (PR #891 review).
+ */
+function runModel(engine, model) {
+    const turn = typeof model === 'string' && model.trim() ? model.trim() : null;
+    if (!engine || typeof engine !== 'object') return turn;
+    const own = typeof engine.model === 'string' && engine.model.trim() ? engine.model.trim() : null;
+    if (engine.kind === 'agent') return own || turn;
+    return MODEL_KINDS.includes(engine.kind) ? own : null;
+}
+
 /** A short name for an engine, as a person reads it on a comparison: "One model · openai/gpt-5.2". */
 function label(e) {
     if (!e) return 'Actor chooses';
@@ -119,6 +136,9 @@ const SHAPE_SYSTEM = `Turn a task into ONE closed question for a decisions model
 - score: rate something on a scale; options: the levels from worst to best, 3 to 6 of them ("poor", "fair", "good", "excellent").
 - none: anything that needs writing, research, steps or open-ended answers.
 Never invent options the task does not name, except the levels of a score.`;
+
+// The stored call id of the one Decisions call a task makes, so its result pairs with it in the journal (ATIF export).
+const DECISIONS_CALL_ID = 'decisions';
 
 // How long one outside agent's turn may take (its card, message/send, and tasks/get while it works).
 const A2A_ENGINE_TIMEOUT_MS = 180_000;
@@ -164,7 +184,7 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
         const spec = q.type === 'noul' ? { type: 'noul', instructions: question }
             : q.type === 'choice' ? { type: 'choice', instructions: question, criteria: Object.fromEntries(options.map((o) => [o, o])) }
                 : { type: 'score', instructions: question, criteria: options };
-        await emit({ step: 'tool_call', tool: 'decisions', input: question.slice(0, 300) });
+        await emit({ step: 'tool_call', tool: 'decisions', call_id: DECISIONS_CALL_ID, args: { question: question.slice(0, 300) }, input: question.slice(0, 300) });
         const d = await models.decide({ input: String(q.input || '').trim() || task, questions: { q: spec }, model: id || 'auto', kind: 'other' }, { signal, subject });
         await meter(Number(d.receipt && d.receipt.cost_usd) || 0);
         const a = d.answers && d.answers.q;
@@ -182,7 +202,7 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
             text = `**${legend[String(level)] || level}** (${Number(a.score).toFixed(2)} on 0 to ${options.length - 1}): ${question}\n\n${Object.entries(a.probabilities || {}).map(([k, p]) => `- ${legend[k] || k}: ${pct(p)}`).join('\n')}`;
         }
         const r = d.receipt || {};
-        await emit({ step: 'tool_result', tool: 'decisions', text: `${r.provider || 'decisions'} ${r.model || ''}${d.calibrated ? ', calibrated' : ', estimated'}`.trim() });
+        await emit({ step: 'tool_result', tool: 'decisions', call_id: DECISIONS_CALL_ID, text: `${r.provider || 'decisions'} ${r.model || ''}${d.calibrated ? ', calibrated' : ', estimated'}`.trim() });
         return { text, sources: [], model: r.model ? `${r.provider ? `${r.provider}/` : ''}${r.model}` : 'decisions', decision: { type: a.type, answer: a, calibrated: Boolean(d.calibrated), question } };
     }
 
@@ -225,4 +245,4 @@ function createEngines({ models, log = console, connectors = null, a2aClient = n
     return { model, decisions, a2a };
 }
 
-module.exports = { createEngines, parseEngine, engineOf, label, keyOf, ENGINES, HARNESSES, KINDS };
+module.exports = { createEngines, parseEngine, engineOf, runModel, label, keyOf, ENGINES, HARNESSES, KINDS, MODEL_KINDS };

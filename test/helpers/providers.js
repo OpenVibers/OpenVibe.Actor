@@ -14,8 +14,8 @@
  *   checkOk      the checker's verdict (default true); a function (requestBody) → boolean also works
  *   runtime      'tool' (default: one run_tool mx call, then the answer), 'answer' (answer at once), 'fail' (HTTP 500),
  *                'hang' (never answers)
- *   openai       'ok' (default) | 'fail'
- *   local        'ok' (default) | 'fail'
+ *   openai       'ok' (default) | 'fail' (HTTP 429) | 'refuse' (a completed response that is an explicit refusal)
+ *   local        'ok' (default) | 'fail' | 'refuse' (an explicit refusal: no content, only `refusal`)
  * `p.requests` lists { path, body } for every call, so a test can prove where a task's text went.
  */
 const http = require('http');
@@ -118,6 +118,10 @@ async function startProviders() {
             if (url.pathname === '/openai/responses') {
                 if (state.openai === 'fail') { res.writeHead(429, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'stand-in rate limit' } })); }
                 res.writeHead(200, { 'content-type': 'application/json' });
+                // A completed response whose message is an explicit refusal, as OpenAI sends one: no output_text at all.
+                if (state.openai === 'refuse') {
+                    return res.end(JSON.stringify({ status: 'completed', model: 'gpt-5-mini-stand-in', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'I can\u2019t help with that request.' }] }], usage: { input_tokens: 900, output_tokens: 12, input_tokens_details: { cached_tokens: 0 } } }));
+                }
                 return res.end(JSON.stringify({
                     status: 'completed', model: 'gpt-5-mini-stand-in',
                     output: [
@@ -131,6 +135,7 @@ async function startProviders() {
                 const j = judge(body, res, 'local');
                 if (j !== null) return j;
                 if (state.local === 'fail') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{}'); }
+                if (state.local === 'refuse') return chatReply(res, { content: null, refusal: 'I can\u2019t help with that request.' }, usage(100, 8));
                 return chatReply(res, { content: `Local answer to: ${userText(body)}` }, usage(100, 50));
             }
             if (url.pathname === '/tools/api/v1/tools') {

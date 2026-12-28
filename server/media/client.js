@@ -115,7 +115,13 @@ function createMedia({ config, fetchImpl = globalThis.fetch, tokens: tokensOverr
         } catch { return null; }
     }
 
-    return { enabled, tenant, put, putBytes, putPhoto, photoUrl };
+    /** Delete a person's one photo when they take it back. true when it is gone (or was already), false on failure. */
+    async function deletePhoto(id) {
+        if (!enabled || !MEDIA_ID.test(String(id || ''))) return false;
+        try { await objects.delete(id); return true; } catch { return false; }
+    }
+
+    return { enabled, tenant, put, putBytes, putPhoto, photoUrl, deletePhoto };
 }
 
 module.exports = { createMedia, sanitizePhoto, MEDIA_ID };

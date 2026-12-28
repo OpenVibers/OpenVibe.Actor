@@ -87,6 +87,11 @@
 
   // The plan card: drawn again from each plan the agent states (task-events.js reads it back), DOM nodes only.
   var PLAN_STATE = { done: 'done', active: 'working on it', todo: 'next' };
+  // The steps box follows the newest plan only while it holds what the page last put there (the person has not changed it).
+  function syncSteps(box) {
+    if (box.dataset.latest == null || box.value !== box.dataset.synced) return;
+    box.value = box.dataset.synced = box.dataset.latest;
+  }
   function paintPlan(text) {
     var card = document.getElementById('plan-card');
     var p = card && window.OpenVibeTaskEvents ? window.OpenVibeTaskEvents.plan(text) : null;
@@ -99,6 +104,18 @@
       li.appendChild(mark);
       li.appendChild(el('span', 'ps-goal', st.goal));
       li.appendChild(el('span', 'sr-only', ' (' + (PLAN_STATE[st.state] || 'next') + ')'));
+      // What the step found so far (plan 247): numbered chips, the numbers the answer will cite. While it runs there is
+      // no Evidence fold yet, so they are marks, not links; the finished page makes them open the evidence.
+      if (st.evidence && st.evidence.length) {
+        var found = el('span', 'ps-ev');
+        found.appendChild(el('span', 'ps-ev-k', 'Found'));
+        st.evidence.forEach(function (id) {
+          var chip = el('span', 'ev', id.slice(1));
+          chip.setAttribute('title', 'Evidence ' + id.slice(1));
+          found.appendChild(chip);
+        });
+        li.appendChild(found);
+      }
       list.appendChild(li);
     });
     var assume = document.getElementById('plan-assume');
@@ -106,6 +123,19 @@
     // A live plan's assumptions are an editable form; do not overwrite what the person is typing.
     var box = document.getElementById('assume-text');
     if (box && document.activeElement !== box) box.value = p.assumptions.join('\n');
+    // The same for the steps still to do (plan 247): done steps are not the person's to change. A box the person changed
+    // stays theirs after it loses focus too: it follows the plan only while it still holds what the page last put there.
+    // A clean box that had focus when the plan changed takes the newest plan when it loses focus.
+    var stepsBox = document.getElementById('steps-text');
+    if (stepsBox) {
+      if (stepsBox.dataset.synced == null) stepsBox.dataset.synced = stepsBox.defaultValue;
+      stepsBox.dataset.latest = p.steps.filter(function (st) { return st.state !== 'done'; }).map(function (st) { return st.goal; }).join('\n');
+      if (!stepsBox.dataset.follows) {
+        stepsBox.dataset.follows = '1';
+        stepsBox.addEventListener('blur', function () { syncSteps(stepsBox); });
+      }
+      if (document.activeElement !== stepsBox) syncSteps(stepsBox);
+    }
     // The brain's ledgers ride in the plan event too (stage V2-8), so the live card keeps them current.
     var ledger = document.getElementById('plan-ledger');
     if (ledger) {
@@ -273,7 +303,8 @@
       if (e.step === 'plan') return undefined;
       if (e.step === 'check') {
         lastCheckFailed = !!e.is_error;
-        return item('Check', e.is_error ? 'tl-err' : 'tl-ok', String(e.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, ''));
+        var how = window.OpenVibeTaskEvents && window.OpenVibeTaskEvents.checkOutcome ? window.OpenVibeTaskEvents.checkOutcome(e) : (e.is_error ? 'failed' : /^Not checked\b/.test(String(e.text || '')) ? 'unchecked' : 'passed');
+        return item('Check', how === 'failed' ? 'tl-err' : how === 'unchecked' ? 'tl-unchecked' : 'tl-ok', String(e.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, ''));
       }
       if (e.step === 'text' && e.is_error && lastCheckFailed) return item('Refused', 'tl-err', 'The answer did not pass its check; trying a stronger agent.');
       if (e.step === 'text' && e.is_error) return item('Stopped', 'tl-err', e.text);
