@@ -131,6 +131,11 @@ function createPageData(ctx, day) {
         // No goal named: the one the page shows as Next (the order pick takes them in).
         const goal = id ? (await day.goals(owner)).find(g => g.id === id) : day.queue(await day.goals(owner)).find(g => g.enabled);
         if (!goal || !goal.enabled) fail('Choose an enabled goal.');
+        // Already working on this goal (a second press, or a retry whose answer was lost): the same answer as the press
+        // that started it, and nothing queued, so the goal never runs a second time behind itself, and the run's own
+        // assignment or budget is never read as this press using up a limit.
+        const onIt = async () => ({ ...(await day.now(owner)), do_now: { goal: goal.id, started: true, notice: 'Started: it is working on this goal now.' } });
+        if (await day.workingOn(a) === goal.id) return onIt();
         // A limit that is used up, or set to zero, is said plainly and nothing is queued: "Do it now" never waits silently
         // for midnight UTC to spend again.
         // The run it is on now counts by what it used: its unused reservation comes back when it ends.
@@ -149,7 +154,7 @@ function createPageData(ctx, day) {
         // the enabled queue counts, so a goal switched off never lends a later ask its own due time.
         if (!goal.do_now) {
             const last = (await day.goals(owner)).filter((g) => g.enabled && g.do_now && g.id !== goal.id).reduce((n, g) => Math.max(n, Date.parse(g.next_due_at) + 1), 0);
-            await s.db.query('UPDATE actor_day_goals SET next_due_at=$2,do_now=true WHERE id=$1', [goal.id, new Date(Math.max(s.now(), last)).toISOString()]);
+            if (!await day.markDoNow(a.id, goal.id, new Date(Math.max(s.now(), last)).toISOString())) return onIt();
         }
         // This person's Actor starts here and now; the answer is what happened, never a guess about the next check.
         const out = await day.startNow(owner);

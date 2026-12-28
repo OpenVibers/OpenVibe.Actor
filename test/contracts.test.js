@@ -35,6 +35,7 @@ const ROUTE_EXTENSIONS = new Map([
     // Rename a conversation (plan §AD.8): the person's own conversation, the same grant as sending it a message.
     ['PATCH /api/v1/runs/:id', 'actor.task.create'],
     ['GET /api/v1/tasks/:id/trace', 'actor.task.read'],
+    ['GET /api/v1/tasks/:id/atif', 'actor.task.read'],
     ['GET /api/v1/stats/tools', null],
     ['GET /api/v1/stats/models', null],
     // The Dock's answers on the agent (design 2026-11-07): the approvals proxy and the kill switch. They are the
@@ -95,6 +96,13 @@ const ROUTE_EXTENSIONS = new Map([
     ['GET /api/v1/me/agents/faces', 'actor.agent.manage'],
     ['POST /api/v1/agents/:id/soul/import', 'actor.agent.manage'],
     ['POST /api/v1/agents/:id/soul/suggest', 'actor.agent.manage'],
+    // Approved routines (plan item 310): the versions one of the person's agents replays on their Link, a run's
+    // receipt and the person's repair. The person's own agent, so the agent capability they already hold guards them.
+    ['POST /api/v1/me/agents/:id/routines', 'actor.agent.manage'],
+    ['GET /api/v1/me/agents/:id/routines/:name', 'actor.agent.manage'],
+    ['POST /api/v1/me/agents/:id/routines/:name/:version/approve', 'actor.agent.manage'],
+    ['POST /api/v1/me/agents/:id/routines/:name/:version/receipt', 'actor.agent.manage'],
+    ['POST /api/v1/me/agents/:id/routines/:name/:version/repair', 'actor.agent.manage'],
 ]);
 const API_SRC = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'api.js'), 'utf8');
 // The A2A surface (stage V2-11): POST /a2a/v1/tasks and GET /a2a/v1/tasks/:id, guarded by actor.a2a.task.

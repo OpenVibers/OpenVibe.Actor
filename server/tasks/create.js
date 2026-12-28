@@ -18,6 +18,7 @@ const contacts = require('../agents/contacts');
 const assignments = require('../agents/assignments');
 const triggerStore = require('../triggers/store');
 const runTokens = require('../triggers/tokens');
+const skills = require('../skills');
 const { autoModel } = require('../runtime/allowance');
 
 /**
@@ -99,7 +100,7 @@ async function replayTask(s, requester, key, hash) {
     return { status: 200, task: prior };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, namedEngine = undefined }) {
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, namedEngine = undefined, handoffNote = null }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
@@ -203,6 +204,16 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
         const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
         if (prior) return prior;
     }
+    // A skill run's words (the first line POST /runs writes) start a task only while the registry still offers that
+    // skill to this person, at that version: Try again from a page drawn before it was withdrawn, a fork, the retry
+    // route and the words sent again all come through here. A registry that cannot be read starts nothing.
+    if (skills.pinOf(body.task)) {
+        let may;
+        try { may = await skills.rerunnable(s, { task: body.task }, principal.requester); } catch (err) {
+            return { status: 503, code: 'actor.skill.unavailable', detail: 'The skills catalogue could not be read, so this skill run cannot start right now. Try again in a moment.' };
+        }
+        if (!may.ok) return { status: 409, code: 'actor.skill.not_runnable', detail: may.why };
+    }
     const retryAfter = untilMidnight(s.now());
     // A follow-up that says the answer was wrong teaches the router a failure and leaves the person a suggested
     // memory (stage V2-8); it never changes what they asked for.
@@ -273,6 +284,8 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
             conversation: turn.conversation, tools: turn.tools, model: storedModel,
             model_source: modelFields.model_source, model_name: modelFields.model_name, tier: turn.tier,
             run_settings: runSettings,
+            // An approved coding task's frozen hand-off note (agents/approvals.js): only on work for the person's own machine.
+            handoff_note: own && handoffNote ? handoffNote : null,
         });
         // What belongs with the task from its first moment (the chat's attached files), in the same transaction: the
         // engine starts it only after this commits, so the run never begins without them.

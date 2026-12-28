@@ -11,6 +11,8 @@ const ui = require('./agent-contacts-ui');
 const mailStore = require('../mail/store');
 const channelSection = require('./agent-channel-section');
 const approvals = require('../agents/approvals');
+// An earlier run's note in a coding request, in the same plain words the task's own steps use (plan 249).
+const handoffWords = require('../runtime/handoff');
 const feedReview = require('../fabric/feed-review');
 const voice = require('../agents/voice');
 const shares = require('../agents/voice-shares');
@@ -22,8 +24,11 @@ const skills = require('../skills');
 const skillDraftCard = require('./skill-draft-card');
 const expertReceipt = require('./expert-receipt');
 const teachUi = require('./teach-ui');
+const routinesUi = require('./routines-ui');
+const routines = require('../teach/routines');
 const teach = require('../teach');
 const kit = require('openvibe-shared/kit');
+const { accountLabel } = require('../identity');
 const { agentsNav } = require('../render/agents-nav');
 // An agent's page, in parts (12-12): what each holds is in its panel below.
 const AGENT_TABS = [
@@ -78,6 +83,9 @@ function createAgentPages(ctx) {
     r.use(express.urlencoded({ extended: false, limit: '64kb' }));
     const signed = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const owner = (req) => `user:${req.viewer.subject}`;
+    // The name a voice's author record carries: the account's own spelling of its username, or none. A session without a
+    // username shows 'you' in the page, and that word is never stored as an author or linked as a profile.
+    const authorName = (req) => accountLabel(req.viewer.username, req.viewer.displayName);
     const page = (req, res, title, body, status = 200, extra = {}) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title, body, styles: ['kit.css'], css: ['css/agents.css', 'css/skill-draft.css'], scripts: ['js/agent-tabs.js'], ...extra,
         // The kit's behaviour (12-16, UI note #1465: the mail address's Copy had no handler): its copy buttons, menus, sheets.
         sharedScripts: ['kit-web.js', 'ov-scroll.js', ...(extra.sharedScripts || [])] });
@@ -221,6 +229,9 @@ ${rows.length ? html`<ul class="pa-cards">${rows.map((a) => html`<li class="pa-c
         // say, and a raw command that deletes by its argv (rm, shred …), the same checks approvals.decide uses.
         const floor = approvals.floorOf(a).filter((c) => CAUTION[c]);
         const coding = a.kind === 'codes.task';
+        // An earlier run's note the yes would send with the coding task (plan 249, agents/approvals.js noteOf): shown
+        // whole, exactly as it goes, and the yes carries its fingerprint back, so what is sent is what was read here.
+        const carried = coding && a.state === 'pending' ? approvals.noteOf(a, config) : null;
         // A tip (plan HO7) is the only money step with a card of its own: what it pays, who receives it and why.
         const money = a.kind === 'money' && p && p.spend === 'tip' ? p : null;
         const device = a.kind === 'device.camera' || a.kind === 'device.location';
@@ -260,7 +271,7 @@ ${a.kind === 'device.camera' ? html`<div data-photo-picker></div><p class="pa-hi
     : html`<button type="button" class="pa-btn pa-primary" data-location="coarse">Share where I am once</button>${p && p.precise === true ? html`<button type="button" class="pa-btn" data-location="precise">Share precise location once</button>` : ''}`}
 <button type="button" class="pa-btn" data-decline>Decline</button><span role="status" data-status></span></div>
 <p class="pa-hint">${a.kind === 'device.camera' ? 'The photo is taken only when you tap and choose it. It is stripped of metadata.' : 'Your location is read once when you tap. Approximate sharing rounds it to two decimal places.'} This request can never be always allowed.</p><script src="/js/device-approval.js" defer></script>`
-                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions${a.fabric_reply_key ? ' pa-mail-approval' : ''}"><button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : a.fabric_reply_key ? 'Approve and send' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
+                : html`<form method="post" action="/me/approvals/${a.id}" class="pa-actions${a.fabric_reply_key ? ' pa-mail-approval' : ''}">${carried ? html`<input type="hidden" name="note_seal" value="${approvals.noteSeal(carried)}">` : ''}<button type="submit" name="decision" value="approve" class="pa-btn pa-primary">${coding ? 'Approve and start it' : (money ? 'Approve and pay' : a.kind === 'device.notify' ? 'Notify me' : a.fabric_reply_key ? 'Approve and send' : 'Approve for a retry')}</button> ${allowButton} <button type="submit" name="decision" value="decline" class="pa-btn">Decline</button></form>${allowHint}`
             : html`<p class="pa-hint">${decided}${a.decided_at ? html` Decided ${whenAt(a.decided_at, nowMs)}.` : ''}</p>${a.result_task_id ? html`<p>Started as <a href="/tasks/${a.result_task_id}">this task</a>.</p>` : ''}`;
         const moneyCard = money ? html`<section class="pa-panel"><h2>What it would do</h2>
 <p>It would send <strong>${Number(money.amount) || 0} Vibes</strong> to ${money.to_label || money.to}.</p>
@@ -273,7 +284,9 @@ ${notice ? html`<p class="pa-caution" role="alert">${notice}</p>` : ''}
 ${floor.length ? html`<p class="pa-caution" role="note">${floor.map((c) => CAUTION[c]).join(' ')}</p>` : ''}
 ${money ? moneyCard : (coding
             ? html`<section class="pa-panel"><h2>What it would do</h2><p>Start a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with this request. You get the summary, the changed files and the patch; it pushes nowhere unless the request asks for a branch and your machine holds a GitHub token.</p>
-<pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre></section>`
+<pre class="pa-pre" data-ov-scroll="overlay">${String(p.task || '').slice(0, 8000)}</pre>
+${carried ? html`<h3 class="pa-sub">What goes with it from the earlier run</h3><p class="pa-hint">Approving also sends this note to the coding agent on your machine, exactly as shown. ${handoffWords.summary(carried.receipt)}</p>
+<pre class="pa-pre" data-ov-scroll="overlay" data-handoff-note>${carried.text}</pre>` : ''}</section>`
             : html`<section class="pa-panel"><h2>${device ? 'Why your agent asks' : 'What it would do'}</h2><p>${device ? (p && p.why || a.summary) : a.summary}</p>
 ${cmd ? html`<p class="pa-cmd-where">${where ? html`On <b>${where}</b>, it runs:` : 'It runs:'}</p><pre class="pa-pre pa-cmd" data-ov-scroll="overlay">${cmd}</pre>${p && p.cwd ? html`<p class="pa-hint">In ${String(p.cwd).slice(0, 300)}</p>` : ''}` : ''}
 <h3 class="pa-sub">The exact request</h3><pre class="pa-pre" data-ov-scroll="overlay">${JSON.stringify(p, null, 2).slice(0, a.fabric_reply_key ? undefined : 8000)}</pre></section>`)}
@@ -300,7 +313,9 @@ ${buttons}${revoke}`, status, a.state === 'pending' && a.kind === 'device.camera
         // A payment is paid with the person's own token: the session they are sitting in (plan HO7). A service
         // deciding for them never pays, and the request stays pending until they do it themselves.
         const personToken = req.viewer && req.viewer.token ? req.viewer.token : null;
-        const out = await approvals.decide(ctx, owner(req), req.params.id, String((req.body || {}).decision || ''), { personToken });
+        // The fingerprint of the earlier run's note the card showed, if it showed one: only then does a yes send it.
+        const noteShown = typeof (req.body || {}).note_seal === 'string' ? req.body.note_seal.slice(0, 128) : null;
+        const out = await approvals.decide(ctx, owner(req), req.params.id, String((req.body || {}).decision || ''), { personToken, noteShown });
         if (out.error) {
             // A refusal that leaves the request pending: the reason is shown on the card and the person may try again.
             const row = await approvals.get(s, owner(req), req.params.id);
@@ -389,7 +404,7 @@ ${provenance(a)}${suggestedApps(a)}</section>`;
     //   a file           the file may name anyone and nothing checks it: the author is a claim, said plainly.
     const provenance = (a) => {
         if (a.voice_source && String(a.voice_source).startsWith('shared:')) {
-            return html`<p class="pa-hint">Borrowed from a shared voice${a.voice_author_name ? html` by <a href="https://openvibe.network/@${a.voice_author_name}">${a.voice_author_name}</a>` : ''}.</p>`;
+            return html`<p class="pa-hint">Borrowed from a shared voice${a.voice_author_name ? html` by <a href="https://openvibe.network/@${encodeURIComponent(a.voice_author_name.toLowerCase())}">${a.voice_author_name}</a>` : ''}.</p>`;
         }
         if (a.voice_source === 'file') {
             return html`<p class="pa-hint">Imported from a file.${a.voice_author_name ? html` It says it was made by ${a.voice_author_name}; that is not checked.` : ''}</p>`;
@@ -443,7 +458,7 @@ ${answered.length ? html`<h3 class="pa-sub">The last letters it answered</h3><ul
     r.get('/me/agents/:id/voice', async (req, res) => {
         if (!signed(req)) return login(req, res);
         const a = await find(req, res); if (!a) return;
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
         res.set('Content-Type', 'application/json; charset=utf-8');
         res.set('Content-Disposition', 'attachment; filename="voice.json"');
         res.send(JSON.stringify(doc, null, 2));
@@ -466,8 +481,8 @@ ${answered.length ? html`<h3 class="pa-sub">The last letters it answered</h3><ul
     r.post('/me/agents/:id/share', async (req, res) => {
         if (!write(req, res)) return;
         const a = await find(req, res); if (!a) return;
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
-        const shared = await shares.share(s, owner(req), a, doc, req.viewer.username || null);
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
+        const shared = await shares.share(s, owner(req), a, doc, authorName(req));
         res.redirect(303, `/voices/${shared.id}`);
     });
     // Stop sharing: the link answers 410 from then on.
@@ -500,7 +515,7 @@ ${doc.bio ? html`<p class="pa-lede">${doc.bio}</p>` : ''}</header>
 ${doc.apps && doc.apps.length ? html`<section class="pa-panel"><h2>The apps it uses</h2><p>${doc.apps.join(', ')}</p><p class="pa-hint">A borrowed agent gets none of them: you connect each one yourself, with your own account, on its page.</p></section>` : ''}
 <section class="pa-panel"><h2>Borrow this agent</h2>
 <p class="pa-hint">It asks for level ${doc.level}. Borrowing it makes an agent of your own — at level ask, whatever the file asks for — and you raise it yourself. It keeps no memory and no token of the person who shared it, runs on OpenVibe's own models (never your own keys or your machine until you choose them), and gets none of your apps until you add them.</p>
-${row.owner_name ? html`<p class="pa-hint">Shared by <a href="https://openvibe.network/@${row.owner_name}">${row.owner_name}</a>.</p>` : ''}
+${row.owner_name ? html`<p class="pa-hint">Shared by <a href="https://openvibe.network/@${encodeURIComponent(row.owner_name.toLowerCase())}">${row.owner_name}</a>.</p>` : ''}
 ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><button type="submit" class="pa-btn pa-primary">Borrow this agent</button></form>`
     : html`<p><a class="pa-btn pa-primary" href="/auth/login?next=${encodeURIComponent(req.originalUrl)}">Sign in to borrow it</a></p>`}</section>`);
     });
@@ -577,7 +592,7 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         const pill = (state) => state === 'succeeded' ? 'pill-succeeded' : state === 'failed' || state === 'cancelled' ? 'pill-failed' : 'pill-running';
         const contact = contacts.wire(a);
         // The agent's voice as a file (actor.voice@1): what it is, in a form somebody else can speak in.
-        const doc = voice.build(a, { subject: req.viewer.subject, name: req.viewer.username || null });
+        const doc = voice.build(a, { subject: req.viewer.subject, name: authorName(req) });
         // The voice's public link, when the person shares it.
         const shared = await shares.current(s, a.owner, a.id);
         // The skills this agent has installed (plan HO2): the name and the line, never the instructions (the agent
@@ -586,6 +601,8 @@ ${signed(req) ? html`<form method="post" action="/voices/${row.id}/borrow"><butt
         // Teach (plan §AD.33): the last lessons, and what the agent changed in the person's own skills after its runs.
         const lessons = await teach.sessionsOf(s, a.owner, a.id, 3);
         const skillChanges = suggestions.filter((p) => p.kind === 'skill' && p.updates_listing);
+        // Its routines (plan 310): a failed read is said on the tab, never shown as "no routines".
+        const routineList = await routinesUi.load(s, a, routinesUi.pageOf(req.query.routines)).catch(() => null);
         // Its mail address (track HO6): what Mail gave it, whether it answers there, and the last ten letters it
         // answered with the thread each one stayed in.
         const mail = ctx.agentMail ? await ctx.agentMail.statusFor(a.owner, a).catch(() => ({ address: null, enabled: false, inboxId: null, available: false })) : { address: null, enabled: false, inboxId: null, available: false };
@@ -625,6 +642,7 @@ ${applied.length ? html`<details><summary>Added lately</summary><ul class="pa-no
 </div>
 <div class="pa-tabpanel" id="pa-tab-teach" role="tabpanel" data-pa-tab="teach"${tabHidden('teach')}>${teachUi.panel(a, lessons, { ready: req.query.teach === '1' })}
 ${skillDrafts.map((p) => skillDraftCard.card(a.id, p))}
+${routinesUi.section(a, routineList)}
 <section class="pa-panel" id="skills" aria-labelledby="pa-skills-h"><h2 id="pa-skills-h">Its skills</h2>
 <p class="pa-hint">Small how-to documents it reads for one kind of job: ones you taught it, ones it learned, and ones from the registry. It grants nothing: every step still goes through its level and your approvals.</p>
 ${installed.some((k) => k.own) ? teachUi.improveSwitch(a) : ''}
@@ -662,7 +680,7 @@ ${diaries.length || tidyChanges.length ? html`<section class="pa-panel"><h2>Its 
 ${diaries.length ? html`<ul class="pa-notes">${diaries.map((d) => html`<li><p class="pa-note-text">${d.text}</p><p class="pa-note-meta">${d.edited_at ? 'Edited' : 'Written'} ${time(d.created_at)}</p>
 <details><summary>Edit or delete</summary><form method="post" action="/me/agents/${a.id}/diary/${d.id}/edit"><label>Diary entry <textarea name="text" rows="3" required>${d.text}</textarea></label><button type="submit" class="pa-btn">Save</button></form>
 <form method="post" action="/me/agents/${a.id}/diary/${d.id}/delete"><button type="submit" class="pa-danger-link">Delete</button></form></details></li>`)}</ul>` : ''}
-${tidyChanges.length ? html`<h3 class="pa-sub">What its nights changed</h3><ul class="pa-notes">${tidyChanges.map((c) => html`<li><p class="pa-note-text">${CHANGE_LABEL[c.kind] || 'Changed a note'}</p><p class="pa-note-meta">${time(c.created_at)}${c.undone_at ? ' · undone' : ''}</p>
+${tidyChanges.length ? html`<h3 class="pa-sub">What its nights changed</h3><ul class="pa-notes">${tidyChanges.map((c) => html`<li><p class="pa-note-text">${CHANGE_LABEL[c.kind] || 'Changed a note'}</p><p class="pa-note-meta">${time(c.created_at)}${c.undone_at ? ' · undone' : ''}${c.forgotten ? ' · a note in it was deleted' : ''}</p>
 ${c.undoable ? html`<form method="post" action="/me/agents/${a.id}/changes/${c.id}/undo"><button type="submit" class="pa-danger-link">Undo</button></form>` : ''}</li>`)}</ul>` : ''}
 </section>` : ''}
 </div>
@@ -700,6 +718,32 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         const out = await teach.start(ctx, a, { what: body.what, url: way.how === 'words' ? '' : body.url, kind: way.kind, how: way.how, words: way.how === 'desk' ? '' : body.words, practice: body.practice });
         if (out.code) return page(req, res, 'Not started', html`<h1>The lesson did not start</h1><p role="alert">${out.detail}</p><p><a href="/me/agents/${a.id}#teach">Back to ${a.name}</a></p>`, out.status || 422);
         res.redirect(303, `/tasks/${out.task.id}`);
+    });
+    // A routine's version approved, or a stopped step repaired, from the Teach tab (plan 310): the person's own, with the
+    // same rules as the API (teach/routines.js). Approve pressed twice is the one approval; a repair sent twice is the one
+    // version it made. Back to the tab, or the reason it was not done.
+    const routineBack = (a, req) => routinesUi.pageUrl(a, routinesUi.pageOf((req.body || {}).page));
+    const routineNot = (req, res, a, out) => page(req, res, 'Not done', html`<h1>Not done</h1><p role="alert">${out.error}</p><p><a href="${routineBack(a, req)}">Back to ${a.name}</a></p>`, out.status || 422);
+    const routineNumber = (v) => (/^[1-9][0-9]{0,6}$/.test(v) ? Number(v) : 0);
+    r.post('/me/agents/:id/routines/:name/:version/approve', async (req, res) => {
+        if (!write(req, res)) return;
+        const a = await find(req, res); if (!a) return;
+        const out = await routines.approve(s, { owner: a.owner, agentId: a.id, name: String(req.params.name), version: routineNumber(req.params.version) });
+        if (out.error && out.status !== 409) return routineNot(req, res, a, out);
+        res.redirect(303, routineBack(a, req));
+    });
+    r.post('/me/agents/:id/routines/:name/:version/repair', async (req, res) => {
+        if (!write(req, res)) return;
+        const a = await find(req, res); if (!a) return;
+        const name = String(req.params.name);
+        const version = routineNumber(req.params.version);
+        const list = await routines.list(s, a.owner, a.id, name);
+        const want = routinesUi.repairMatch(list, version, req.body || {});
+        if (want.error) return routineNot(req, res, a, want);
+        const out = await routines.repair(s, { owner: a.owner, agentId: a.id, name, version, step: want.step, match: want.match });
+        if (out.error) return routineNot(req, res, a, out);
+        // The repair is the routine's latest version, so the routine moved up the tab: back to the page its Approve is on now.
+        res.redirect(303, routinesUi.pageUrl(a, await routinesUi.pageWith(s, a, name)));
     });
     r.post('/me/agents/:id/skills-improve', async (req, res) => {
         if (!write(req, res)) return;
@@ -752,7 +796,7 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         if (out.error) return page(req, res, 'Memory refused', html`<h1>Memory refused</h1><p>${out.error}</p>`, 422);
         res.redirect(303, `/me/agents/${a.id}`);
     });
-    r.post('/me/agents/:id/memory/:mem/delete', async (req, res) => { if (!write(req, res)) return; const a = await find(req, res); if (!a) return; await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1 AND agent_id = $2 AND owner = $3', [req.params.mem, a.id, a.owner]); res.redirect(303, `/me/agents/${a.id}`); });
+    r.post('/me/agents/:id/memory/:mem/delete', async (req, res) => { if (!write(req, res)) return; const a = await find(req, res); if (!a) return; await memoryStore.forget(s, a.owner, { id: req.params.mem, agentId: a.id }); res.redirect(303, `/me/agents/${a.id}`); });
     // Pin and unpin a note by hand (HO5): a pinned note is read first, and the night's tidy never touches it.
     r.post('/me/agents/:id/memory/:mem/pin', async (req, res) => {
         if (!write(req, res)) return;
@@ -794,7 +838,7 @@ ${mailPanel(a, mailInbox, mailAnswered)}${channelSection.panel(a, channels.accou
         res.redirect(303, `/me/agents/${a.id}`);
     });
     r.get('/me/agents/:id/forget', async (req, res) => { if (!signed(req)) return login(req, res); const a = await find(req, res); if (!a) return; page(req, res, 'Forget memory', html`<h1>Forget all memory for ${a.name}?</h1><form method="post" action="/me/agents/${a.id}/forget"><button type="submit">Forget everything</button></form><p><a href="/me/agents/${a.id}">Cancel</a></p>`); });
-    r.post('/me/agents/:id/forget', async (req, res) => { if (!write(req, res)) return; const a = await find(req, res); if (!a) return; await s.db.query('DELETE FROM actor_agent_memory WHERE agent_id = $1 AND owner = $2', [a.id, a.owner]); res.redirect(303, `/me/agents/${a.id}`); });
+    r.post('/me/agents/:id/forget', async (req, res) => { if (!write(req, res)) return; const a = await find(req, res); if (!a) return; await memoryStore.forget(s, a.owner, { agentId: a.id }); res.redirect(303, `/me/agents/${a.id}`); });
     // Take back a standing permission (plan HO1): the next identical step asks again.
     r.post('/me/agents/:id/allows/:allowId/revoke', async (req, res) => {
         if (!write(req, res)) return;

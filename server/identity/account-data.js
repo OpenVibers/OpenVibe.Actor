@@ -105,7 +105,14 @@ const TABLES = [
             // The first-party service permitted to read a personal agent run on the person's behalf.
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
-            'title'],
+            'title',
+            // An approved coding task's frozen hand-off note (plan 249, migration 0104): what of the earlier run went
+            // to their own computer, and its receipt. Redacted when made; the person's export shows what was sent.
+            'handoff_note',
+            // That the person set the turn's level for its conversation (migration 0108), so a yes's access is not theirs.
+            'level_chosen',
+            // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
+            'follows_note'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
     // reason that outlives them. The `*` row (everyone's daily ceiling) does not match `user:usr_…` and stays — it is
@@ -133,6 +140,8 @@ const TABLES = [
     { table: 'actor_agent_proposals', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-suggestions.json' },
     // What they taught their agents, lesson by lesson (Teach, plan §AD.33); the steps themselves are task events.
     { table: 'actor_teach_sessions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-lessons.json', erase: 'delete' },
+    // The routines their agents replay on their machines, version by version, and where a run of each stopped (plan 310).
+    { table: 'actor_routine_versions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-routines.json', erase: 'delete' },
     // Which of their agents' runs went to their Vibe chats (agents/vibe-deliver.js).
     { table: 'actor_vibe_deliveries', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-runs-sent-to-vibe.json' },
     { table: 'actor_work_fabric', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
@@ -329,9 +338,16 @@ function create({ db, note = 'A task row holds the task the person asked for, in
 
 // The sharing system's own tables carry a person (a member, an access request). Their subject column is jsonb, so the
 // table map cannot express them: they are erased in extraErase, with the rest of the person's rows.
+// Since openvibe-sdk 0.249.0 the guard checks every person-shaped column of a table, not only the one its entry goes
+// by. These columns have such a name but are no one's account: each exemption is one column, so a person column
+// added to the table later is still reported.
 const EXEMPT = {
     share_members: 'the sharing system own member rows: the subject is a jsonb subject, so they are erased in extraErase',
     share_access_requests: 'the sharing system own access requests: the subject is a jsonb subject, so they are erased in extraErase',
+    'actor_mail_runs.subject': 'the letter\'s subject line, not a person: the row is the owner\'s, exported (subject is in its columns) and deleted with them',
+    'actor_channel_bindings.account_id': 'the channel\'s own account (a Mail inbox, a Telegram, Discord or Slack account), not an OpenVibe account: the row is the owner\'s, exported and deleted with them',
+    'actor_run_policies.updated_by': 'who saved the row: on a person\'s row the person themselves (the row is exported and deleted with them by subject), on the site row the owner who changed the site\'s rules',
+    'actor_connector_settings.updated_by': 'the site\'s own connector switches: updated_by names the owner who changed one, not a person\'s account data (a person\'s switches are actor_person_connector_settings)',
 };
 
 module.exports = { create, TABLES, TOPICS, EXEMPT, exportFiles, exportSpans, exportCheckpoints, exportConnectionTools, exportExtra };

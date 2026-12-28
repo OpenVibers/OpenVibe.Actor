@@ -344,7 +344,9 @@ const json = (o) => ({ text: JSON.stringify(o) });
         await check('a drill starts nothing, and a test starts nothing', async () => {
             assert.deepStrictEqual(tidy.startJobs({ config: { drill: true, nodeEnv: 'production' }, s: ctx.s }), [], 'a drill starts no job');
             assert.deepStrictEqual(tidy.startJobs({ config: { drill: false, nodeEnv: 'test' }, s: ctx.s }), [], 'a test starts no job');
-            assert.strictEqual(tidy.startJobs({ config: { drill: false, nodeEnv: 'production' }, s: ctx.s }).length, 1, 'otherwise the job is there');
+            const stops = tidy.startJobs({ config: { drill: false, nodeEnv: 'production' }, s: ctx.s });
+            for (const stop of stops) stop();
+            assert.strictEqual(stops.length, 2, 'otherwise the night and the sweep of forgotten notes are there');
         });
     } finally {
         await t.close();
