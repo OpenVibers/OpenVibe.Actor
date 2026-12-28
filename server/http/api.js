@@ -32,6 +32,7 @@ const { asyncRouter } = require('./router');
 const { ownNetworkToken } = require('./principal');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const again = require('../tasks/again');
 const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
@@ -191,9 +192,11 @@ function createApi(ctx) {
             try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
             skillRuns.set(row.id, may.ok);
         }
+        // A task already tried again is not offered Retry: the route answers the first new task, which is listed itself.
+        const retried = await again.retriedIds(s, requester, rows.filter((row) => ['failed', 'cancelled'].includes(row.state)).map((row) => row.id));
         const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
             lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false,
+            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false && !retried.has(row.id),
         }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
@@ -1445,7 +1448,7 @@ function createApi(ctx) {
         // A task is tried again once: the new task carries `retry:<this id>` as its idempotency key, so a second press, or
         // a repeat Network sends after a timeout, answers the first new task (200) and never starts or charges another.
         // It is shown only to a caller that may read it; one that may not hears it was already tried again.
-        const retryKey = `retry:${row.id}`;
+        const retryKey = again.retryKey(row.id);
         const sendFirst = async (first) => {
             if (!(delegated ? first.requester === p.requester : owns(p, first))) return problem(req, res, 409, 'actor.task.retried', 'This task was already tried again.');
             res.set('Location', `/api/v1/tasks/${first.id}`);
