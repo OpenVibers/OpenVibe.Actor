@@ -122,6 +122,46 @@ async function fixture(env) {
             assert.deepStrictEqual(steers, []);
         });
 
+        await check('a short sign-in code, a one-time code or a signature in the address stays on the desk too', async () => {
+            // A GitHub sign-in answer carries a 20-character code, a verify link a 6-digit one: too short for a token's
+            // shape, so only the parameter's name says what it is. Handed over, the steer would keep it in the timeline.
+            const id = await make();
+            steers.length = 0;
+            for (const url of [
+                'https://github.com/login/oauth/callback?code=a1b2c3d4e5f6a7b8c9d0&state=xyz',
+                'https://example.com/verify?otp=123456',
+                'https://files.example.com/report.pdf?expires=99&sig=abc123',
+                'https://app.example.com/done#code=a1b2c3d4e5f6a7b8c9d0',
+                'https://app.example.com/cb?Client_Secret=hush',
+            ]) {
+                page.now = async () => ({ url, title: 'Signing in' });
+                const r = await take(id);
+                assert.strictEqual(r.status, 409, `${url}: ${r.text}`);
+                assert.strictEqual(r.json().code, 'actor.task.page_private', url);
+            }
+            assert.deepStrictEqual(steers, [], 'the run heard none of them');
+            page.now = async () => ({ url: 'https://example.com/search?q=code+review&page=2', title: 'Search' });
+            assert.strictEqual((await take(id)).status, 200, 'a word in a plain query is not a code');
+            page.now = async () => ({ url: PAGE, title: 'Trains to Porto' });
+        });
+
+        await check('after Actor used the desk\'s browser again, pressing again tells the run again', async () => {
+            // The person took the page, then let Actor go on there ("unless I ask"); Actor went back to it. A press now
+            // must reach the run: the first press's answer no longer stands for it.
+            const id = await make();
+            steers.length = 0;
+            assert.strictEqual((await take(id)).json().again, false);
+            assert.strictEqual((await take(id)).json().again, true, 'untouched since: one steer');
+            assert.strictEqual(steers.length, 1);
+            await store.appendEvent(s, id, { kind: 'output', at: s.iso(), step: 'tool_result', tool: 'computer_browser', text: JSON.stringify({ url: PAGE, title: 'Trains' }) });
+            const r = await take(id);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json().again, false, 'told again, not the old answer');
+            assert.strictEqual(steers.length, 2, 'the run heard the second press');
+            assert.strictEqual((await take(id)).json().again, true, 'and once more right after: still one steer for it');
+            assert.strictEqual(steers.length, 2);
+        });
+
         await check('stopped while the desk was read: nothing is handed over and the run is not told', async () => {
             const id = await make();
             steers.length = 0;

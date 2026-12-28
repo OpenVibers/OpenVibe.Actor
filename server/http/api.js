@@ -1352,7 +1352,7 @@ function createApi(ctx) {
             const target = await deskTarget(fresh);
             if (!target || target.id !== deskId) return { status: 404, code: 'actor.task.no_computer', detail: 'This task has no such desk.' };
             if (target.where !== 'link') return { status: 409, code: 'actor.task.no_page', detail: 'Only a desk on your own computer can hand you its page for now.' };
-            return { target };
+            return { target, fresh };
         };
         const send = (out) => out.status === 200 ? res.json(out.body) : problem(req, res, out.status, out.code, out.detail);
         const first = await deskNow();
@@ -1366,9 +1366,15 @@ function createApi(ctx) {
         const out = await tabOnce(`${row.id}\n${address.url}`, async () => {
             const now = await deskNow();
             if (!now.target) return now;
+            // The task's newest step before the run is told: a desk step after it means the agent was on the page again.
+            const seq = Number(now.fresh.last_seq || 0);
             const told = await engine.steer(row.id, handTab.steerText(address.url)).catch(() => null);
             if (!told || !told.ok) return { status: 409, code: 'actor.task.not_told', detail: 'Actor could not be told right now, so the page stays with it. Try again in a moment.' };
-            return { status: 200, body: { handed: true, url: address.url, title } };
+            return { status: 200, seq, body: { handed: true, url: address.url, title } };
+        }, {
+            // A press again later gets the first answer only while the agent left the page alone since it was told (the
+            // person may have let it go on there): otherwise the run is told again.
+            stands: async (prev) => !handTab.actedSince(await store.eventsAfter(s, row.id, prev.seq)),
         });
         return send(out.status === 200 ? { ...out, body: { ...out.body, again: Boolean(out.again) } } : out);
     });

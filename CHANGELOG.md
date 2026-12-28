@@ -8,8 +8,10 @@
   `POST /api/v1/tasks/:id/desks/:desk/take-page` under `actor.task.create`, for the task's own person only (never an
   app or a service acting for them).
 - **Nothing is handed over** when the desk cannot be read, it has no web page open, the address holds a key, a code
-  or a sign-in, the task ended while the desk was read, or the run cannot be told. Pressing again then tries again.
-  Two presses at once, or a press again later, tell the run once and give the same page.
+  or a sign-in (also a short one, named so in the address: `code=`, `otp=`, `sig=`, `client_secret=`), the task
+  ended while the desk was read, or the run cannot be told. Pressing again then tries again.
+  Two presses at once, or a press again later, tell the run once and give the same page; once the agent used the
+  desk's page again after it was told, a press tells it again.
 - The button is offered exactly when the route would take the page, also in a view brought back with Reopen. An
   answer that comes after its view was closed does not land on a newer one.
 
