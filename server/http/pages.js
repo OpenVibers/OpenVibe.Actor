@@ -34,6 +34,7 @@ const trace = require('../runtime/trace');
 const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
+const { subSteps, stepStatus } = require('../runtime/subagent');
 const taskEvents = require('../../public/js/task-events');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1109,7 +1110,8 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         }
         const shared = !mine;
         const t = store.toWire(row, { baseUrl: config.baseUrl });
-        const events = await store.eventsAfter(s, row.id, 0);
+        // A sub-agent's own steps (plan 126) are the owner's private detail; a shared reader gets the public events only.
+        const events = shared ? await store.eventsAfter(s, row.id, 0) : await store.eventsDetailed(s, row.id, 0, { childSteps: true });
         const deliveries = !shared && row.webhooks ? await ctx.webhooks.forTask(row.id) : [];
         const live = store.OPEN.includes(row.state);
         const waiting = row.state === 'needs_you';
@@ -1407,12 +1409,26 @@ ${list.map((c) => html`<div class="ct-item"><p class="ct-claim">${c.claim}</p>
         return out;
     }
 
+    /** The steps of one attempt: a tool result that carries a sub-agent's own steps draws them under its row. */
+    function stepRows(e) {
+        const rows = [stepItem(e)];
+        if (e && e.step === 'tool_result' && e.sub_steps) {
+            const sub = subSteps(e.sub_steps);
+            for (const st of (sub ? sub.list : [])) {
+                const cls = st.ok === true ? 'tl-ok' : st.ok === false ? 'tl-err' : 'tl-none';
+                rows.push(html`<li class="tl-item tl-sub ${cls}"><span class="tl-k">Sub-agent</span><span class="tl-v">${st.title}<span class="muted small"> ${stepStatus(st.ok)} ${st.full}</span></span></li>`);
+            }
+            if (sub && sub.more) rows.push(html`<li class="tl-item tl-sub tl-more"><span class="tl-k">Sub-agent</span><span class="tl-v">And ${sub.more} more step${sub.more === 1 ? '' : 's'} by the sub-agent</span></li>`);
+        }
+        return rows;
+    }
+
     function attemptBlock(a, i) {
         const agent = catalog.byId(a.agent);
         const outcomeBadge = a.check ? (a.check.is_error ? badge('answer refused', 'bad') : badge('passed', 'ok')) : a.stopped ? badge('stopped', 'warn') : '';
         return html`<section class="attempt" data-agent="${a.agent}">
 <header class="attempt-head"><span class="attempt-n">${i + 1}</span><b>${agent ? agent.name : a.agent}</b>${outcomeBadge}</header>
-<ol class="tl">${a.steps.map(stepItem)}
+<ol class="tl">${a.steps.flatMap(stepRows)}
 ${a.stopped ? html`<li class="tl-item tl-err"><span class="tl-k">Stopped</span><span class="tl-v">${a.stopped}</span></li>` : ''}
 ${a.check ? html`<li class="tl-item ${a.check.is_error ? 'tl-err' : 'tl-ok'}"><span class="tl-k">Check</span><span class="tl-v">${String(a.check.text || '').replace(/^(Checked|Check failed)( by \w+( \(same family\))?)?: ?/, '')}</span></li>` : ''}
 </ol>

@@ -147,7 +147,8 @@ function createMapper(state, { clean = (x) => x, fallback = async () => null } =
             const added = sources.filter((s) => !state.sources.some((old) => old.url === s.url));
             state.sources.push(...added);
             emit('TOOL_CALL_RESULT', { messageId: `${id}:result`, toolCallId: id, role: 'tool', content: output },
-                { title: step.title, kind: step.kind, summary: step.summary, sources, ...(l.attachments ? { attachments: l.attachments } : {}) });
+                { title: step.title, kind: step.kind, summary: step.summary, sources, ...(l.attachments ? { attachments: l.attachments } : {}),
+                    ...(l.sub_steps && typeof l.sub_steps === 'object' ? { sub_steps: l.sub_steps } : {}) });
             emit('STEP_FINISHED', { stepName: id }, { title: step.title, kind: step.kind, status: step.status, group: state.group });
             if (added.length) emit('CUSTOM', { name: 'ov.sources', value: added }, { sources: added });
             if (l.ok === false) state.group = null;
