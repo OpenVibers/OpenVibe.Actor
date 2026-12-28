@@ -350,6 +350,18 @@ function heldReport() {
             { rung: 'key', model: 'provider-model', provider: 'sample', tokens: 5, usd: 0.01 },
         ]).models;
         assert.deepEqual(listed.map((m) => [m.id, m.provider, m.calls, m.rungs]), [['provider-model', 'sample', 2, ['plan', 'key']]]);
+        // Main's folded rule (plan 249, #1059): a folded call never names the answer by itself, and when no kept call names a
+        // model the newest folded one does (latestFolded). That one is normalised the same way, never '[object Object]'.
+        const { noteCall } = require('../server/runtime/receipt-calls');
+        // A (named as an object), B, then A again, then 500 calls that name no model: the newest named call was A.
+        const nested = { id: 'provider-model' };
+        const long = [];
+        for (const model of [nested, 'other-model', nested]) noteCall(long, { rung: 'plan', model, provider: 'sample', tokens: 1, usd: 0, ms: 0 });
+        for (let i = 0; i < 500; i++) noteCall(long, { rung: 'machine', provider: 'machine', model: '', tokens: 1, usd: 0, ms: 0 });
+        assert.ok(long[0].folded && long[1].folded, 'the named calls were folded');
+        const folded = receiptOf(long);
+        assert.deepEqual(folded.model, { id: 'provider-model', provider: 'sample' }, 'the newest named call, its id a string');
+        assert.deepEqual(folded.models.map((m) => [m.id, m.provider, m.calls]), [['provider-model', 'sample', 2], ['other-model', 'sample', 1]]);
     });
 
     await check('client: expiry, bounded 401 refresh, and current sharing before every attempt', async () => {
