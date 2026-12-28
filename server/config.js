@@ -50,6 +50,8 @@ function load(env = process.env) {
         // Message discipline (plan W10): the hard word cap on outgoing fabric replies. Loaded from the
         // environment like every other knob here; the adapters read config.fabric.replyMaxWords.
         fabric: { enabled: bool(env.ACTOR_WORK_FABRIC), replyMaxWords: fabricReplyMaxWords },
+        // Take this page (plan 129): the person moves the page on the agent's desk into their own browser. Off by default.
+        desks: { handTab: bool(env.ACTOR_DESK_HAND_TAB) },
         port,
         host: env.HOST || '127.0.0.1',
         nodeEnv,

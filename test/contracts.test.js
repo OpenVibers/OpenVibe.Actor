@@ -50,6 +50,8 @@ const ROUTE_EXTENSIONS = new Map([
     ['POST /api/v1/tasks/:id/desks/:desk/input', 'actor.task.create'],
     ['POST /api/v1/tasks/:id/desks/:desk/take-over', 'actor.task.create'],
     ['POST /api/v1/tasks/:id/desks/:desk/hand-back', 'actor.task.create'],
+    // Take this page (plan 129): the person moves the desk's page into their own browser; their own task, the same grant.
+    ['POST /api/v1/tasks/:id/desks/:desk/take-page', 'actor.task.create'],
     ['GET /api/v1/tasks/:id/replay', 'actor.task.read'],
     ['GET /api/v1/tasks/:id/replay/trajectory.json', 'actor.task.read'],
     ['GET /api/v1/tasks/:id/replay/:seq/still', 'actor.task.read'],
