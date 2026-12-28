@@ -54,6 +54,26 @@ async function request(s, { owner, agentId = null, taskId = null, kind, summary,
         [owner, agentId, fabricReplyKey]);
 }
 
+// A coding request may hold an earlier run's hand-off note, frozen when it asked (engine.js askBeforeCodesTask). Only
+// approving uses it; a request declined or expired keeps nothing of it.
+const DROP_NOTE = "CASE WHEN jsonb_typeof(payload) = 'object' THEN payload - 'handoff_note' ELSE payload END";
+
+/**
+ * The earlier run's note a coding request holds ({ text, receipt }, runtime/handoff.js frozen), or null. With `config`,
+ * only the note approving it would send: hand-off notes on (ACTOR_HANDOFF_NOTES=1). Its text is what the approval page
+ * shows, and only a yes given there sends it (decide `noteShown`): every other surface shows the task alone.
+ */
+function noteOf(row, config = null) {
+    if (!row || row.kind !== 'codes.task') return null;
+    if (config && config.handoffNotes !== true) return null;
+    let payload = null;
+    try { payload = typeof row.payload === 'string' ? JSON.parse(row.payload || '{}') : row.payload; } catch { payload = null; }
+    return payload && typeof payload === 'object' ? require('../runtime/handoff').frozen(payload.handoff_note) : null;
+}
+/** The note's fingerprint: the approval page sends it back with the yes, so the note sent is the note it showed. */
+const noteSeal = (note) => (note && typeof note.text === 'string' ? require('crypto').createHash('sha256').update(note.text).digest('hex') : null);
+const NOTE_UNSEEN = 'An earlier run\'s note goes with this coding task. Open the request on Actor\'s approvals page to read what goes, and approve it there.';
+
 /**
  * The same request of the same task, still pending: a step the run asks for again (the model retries it, or a resumed
  * turn after a restart calls it once more). One step is one card: the person never gets two for one unsent action.
@@ -70,7 +90,7 @@ async function pendingSame(s, { owner, agentId = null, taskId = null, kind, summ
 
 /** Pending requests past their expiry become expired as they are read. */
 async function expire(s, owner) {
-    await s.db.query("UPDATE actor_approvals SET state = 'expired', decided_at = $2 WHERE owner = $1 AND state = 'pending' AND expires_at < $2", [owner, s.iso()]);
+    await s.db.query(`UPDATE actor_approvals SET state = 'expired', decided_at = $2, payload = ${DROP_NOTE} WHERE owner = $1 AND state = 'pending' AND expires_at < $2`, [owner, s.iso()]);
 }
 
 async function list(s, owner) {
@@ -97,11 +117,24 @@ function floorOf(row) {
     } catch { stored = []; }
     let payload = null;
     try { payload = typeof row.payload === 'string' ? JSON.parse(row.payload || '{}') : row.payload; } catch { payload = null; }
+    // A frozen hand-off note rides beside the work (engine.js askBeforeCodesTask) but is never part of what was decided:
+    // its words (a public query about deleting a branch) must not add a floor the ask itself never had.
+    if (payload && typeof payload === 'object' && !Array.isArray(payload) && 'handoff_note' in payload) {
+        payload = { ...payload };
+        delete payload.handoff_note;
+    }
     // What the request stored, what its words say, and a command that deletes by its argv (rm, shred …).
     const argvDeletes = payload && Array.isArray(payload.argv) && require('./actions').deletes(payload.argv);
     const floor = new Set([...stored, ...levels.classify({ summary: row.summary, payload }), ...(argvDeletes ? ['delete'] : [])]);
     if (row.kind === 'money') floor.add('money');
     return [...floor];
+}
+
+/** The newest turn of the conversation `taskId` belongs to, when that turn is `owner`'s own: → its id, or null. */
+async function newestTurnOf(s, owner, taskId) {
+    const canvases = require('../canvases');
+    const latest = await canvases.latestForThread(s, await canvases.threadForTask(s, taskId));
+    return latest && latest.requester === owner ? latest.id : null;
 }
 
 /**
@@ -115,7 +148,7 @@ function floorOf(row) {
  * and only from the person's own session. A service that decides for them (the Action Center) never pays: there is
  * no person behind the service token, and the approval stays pending until the person approves it themselves.
  */
-async function decide(ctx, owner, id, decision, { idempotent = false, personToken = null, parentId = null } = {}) {
+async function decide(ctx, owner, id, decision, { idempotent = false, personToken = null, parentId = null, noteShown = null } = {}) {
     const { s, config, engine, webhooks } = ctx;
     const row = await get(s, owner, id);
     if (!row) return { error: 'No such request of yours.', status: 404 };
@@ -124,7 +157,7 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
         return { error: `This request is already ${row.state}.`, status: 409 };
     }
     if (decision === 'decline') {
-        const done = await s.db.maybe("UPDATE actor_approvals SET state = 'declined', decided_at = $2, decided_by = $3 WHERE id = $1 AND state = 'pending' RETURNING *", [id, s.iso(), owner]);
+        const done = await s.db.maybe(`UPDATE actor_approvals SET state = 'declined', decided_at = $2, decided_by = $3, payload = ${DROP_NOTE} WHERE id = $1 AND state = 'pending' RETURNING *`, [id, s.iso(), owner]);
         if (!done) return { error: 'This request was already answered.', status: 409 };
         if (done.device_wait_id && ctx.waits) await ctx.waits.wakeDevice(done, { declined: true });
         return { row: done };
@@ -197,6 +230,18 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
+    // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
+    // checks its shape again), and only while hand-off notes are on; nothing is read again from the stopped run.
+    const note = noteOf(row, config);
+    // Approving sends the note too, so only a yes given where its text was shown sends it: the approval page sends back
+    // the fingerprint of the note it showed (`noteShown`, noteSeal). The Action Center, the Dock and a conversation's
+    // card show the task alone: their yes is refused, the request stays pending and the person is told where to read
+    // it. Nothing starts without the note either: that would not be the work the run asked for.
+    if (note && (typeof noteShown !== 'string' || noteShown !== noteSeal(note))) return { error: NOTE_UNSEEN, status: 409, pending: true };
+    // The conversation's card sends such a request to its page, which names no conversation: the approved task is still
+    // the next turn of the conversation that asked (its newest turn, the owner's own), as a yes on the card would make it,
+    // so its answer shows where the person asked rather than in a task of its own.
+    if (note && !parentId && row.task_id) parentId = await newestTurnOf(s, owner, row.task_id);
     // One yes is one coding task: the key is the request's own, so two approvals at once (a double click, the page and
     // the Action Center, a retry after a timeout) get the same task back from createTask instead of a second one on
     // the person's machine, and the task the approval links is the only one that runs.
@@ -217,14 +262,14 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     const claim = async (task) => {
         const allow = always ? await allows.grant(s, owner, row.agent_id, row.kind, row.target) : { row: null };
         if (always && !allow.row) throw new Refused(allow.error || 'This step could not be allowed.', 422);
-        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND owner = $3 AND state = 'pending' AND result_task_id IS NULL RETURNING *",
+        claimed = await s.db.maybe("UPDATE actor_approvals SET state = 'approved', decided_at = $2, decided_by = $3, decision_scope = $4, allow_id = $5, result_task_id = $6 WHERE id = $1 AND owner = $3 AND state = 'pending' AND expires_at >= $2 AND result_task_id IS NULL RETURNING *",
             [id, s.iso(), owner, always ? 'always' : 'once', allow.row ? allow.row.id : null, task.id]);
         if (!claimed) throw new Refused('This request was already answered.', 409);
         if (fromFeed) await feedReview.follow(s, owner, row.task_id, task.id);
     };
     let out;
     try {
-        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, afterInsert: claim });
+        out = await createTask({ s, config, engine, webhooks, ...(parentId ? { parentId } : {}), principal: { requester: owner, via: fromFeed ? feedReview.VIA : null, project: null }, body: { task: work, agent: 'codes', mode: 'balanced', level: 'full', idempotency_key: `approval:${row.id}` }, ownMachine: true, ...(note ? { handoffNote: note } : {}), afterInsert: claim });
     } catch (err) {
         if (!(err instanceof Refused)) throw err;
         if (err.status === 409 && idempotent) return { row: await get(s, owner, id) };
@@ -474,4 +519,4 @@ async function approvePaid(s, owner, row) {
         || await get(s, owner, row.id) || row;
 }
 
-module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, revokeAnswer, screenWake, pay, floorOf, codesWork, KINDS, EXPIRES_DAYS };
+module.exports = { request, pendingSame, list, get, pendingCount, decide, answer, revokeAnswer, screenWake, pay, floorOf, codesWork, noteOf, noteSeal, KINDS, EXPIRES_DAYS };

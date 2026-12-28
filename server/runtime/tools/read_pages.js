@@ -40,10 +40,13 @@ module.exports = {
             return { url, title: d.title || null, text };
         });
         const ok = pages.filter((p) => !p.error);
+        // No page read is a failed call, not a result: the run's record says it errored, so nothing downstream (the
+        // hand-off note, runtime/handoff.js) calls it checked. One page read keeps the call a result with its sources.
         return {
             text: json({ read: ok.length, failed: pages.length - ok.length, pages }),
             data: { pages },
             sources: ok.map((p) => ({ url: p.url, title: p.title || p.url })),
+            ...(ok.length ? {} : { isError: true }),
         };
     },
 };

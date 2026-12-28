@@ -289,7 +289,7 @@ function conversationOf(turns, names, now, baseUrl) {
  * A conversation's steps after a cursor: each turn opens with the person's message, then its own steps; a finished
  * turn whose answer is only in its result (no text step) still answers in the thread.
  */
-async function conversationSteps(s, turns, after, limit, baseUrl = '') {
+async function conversationSteps(s, turns, after, limit, config = null) {
     const out = [];
     const root = turns[0];
     for (let i = 0; i < turns.length && out.length <= limit; i++) {
@@ -330,7 +330,7 @@ async function conversationSteps(s, turns, after, limit, baseUrl = '') {
         if (!store.OPEN.includes(turn.state) && base + TURN > after) {
             const asked = await s.db.maybe(`SELECT id, kind, summary, payload, target, state, decision_scope, agent_id, created_at, decided_at, expires_at, result_task_id
                 FROM actor_approvals WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1`, [turn.id]);
-            if (asked) out.push(approvalStep(root.id, base + TURN, asked, await startedOf(s, asked, root.requester, baseUrl)));
+            if (asked) out.push(approvalStep(root.id, base + TURN, asked, await startedOf(s, asked, root.requester, config ? config.baseUrl : ''), config));
         }
         // The turn's receipt (agents.step@1 1.3.0, plan §AD.17): its answer, the last word of the turn, says how it ran:
         // what it took, what paid by rung (OpenVibe's allowance, the person's key, their computer) and the model.
@@ -381,13 +381,17 @@ async function startedOf(s, a, requester, baseUrl) {
     return { id: t.id, run: (await canvases.threadForTask(s, t.id)) || t.id, status, url: `${String(baseUrl || '').replace(/\/$/, '')}/chat/${t.id}` };
 }
 
-function approvalStep(runId, seq, a, started = null) {
+function approvalStep(runId, seq, a, started = null, config = null) {
     const kinds = require('../agents/kinds');
     const at = iso(a.decided_at || a.created_at);
     const pending = a.state === 'pending' && !(a.expires_at && Date.parse(a.expires_at) < Date.now());
-    const options = [{ id: 'approve', label: a.kind === 'codes.task' ? 'Approve and start' : 'Approve' }];
-    if (a.agent_id && a.target && kinds.allowable(a.kind)) options.push({ id: 'approve_always', label: 'Always for this' });
+    // A coding request that also sends an earlier run's note (agents/approvals.js noteOf) is approved only on its page,
+    // which shows the note: this card shows the task alone, so it offers Decline and says where to read and approve it.
+    const held = pending && Boolean(config) && Boolean(require('../agents/approvals').noteOf(a, config));
+    const options = held ? [] : [{ id: 'approve', label: a.kind === 'codes.task' ? 'Approve and start' : 'Approve' }];
+    if (!held && a.agent_id && a.target && kinds.allowable(a.kind)) options.push({ id: 'approve_always', label: 'Always for this' });
     options.push({ id: 'decline', label: 'Decline' });
+    const where = held ? `\n\nAn earlier run's note goes with it. Read it and approve on its page: ${String(config.baseUrl || '').replace(/\/$/, '')}/me/approvals/${a.id}` : '';
     const result = { approval: a.id, kind: a.kind, options };
     if (!pending) {
         result.answer = a.state === 'approved' ? 'approve' : a.state === 'declined' ? 'decline' : a.state;
@@ -400,7 +404,7 @@ function approvalStep(runId, seq, a, started = null) {
     return {
         run_id: runId, seq, kind: 'approval', from: 'agent',
         title: a.kind === 'codes.task' ? 'Start this coding task on your machine?' : 'It asks before it goes on',
-        text: clip(String(approvalWords(a)), 2000), started_at: at, ended_at: at, cost: null, child_run: null, result,
+        text: `${clip(String(approvalWords(a)), 2000 - where.length)}${where}`, started_at: at, ended_at: at, cost: null, child_run: null, result,
     };
 }
 
@@ -414,7 +418,9 @@ async function levelOf(s, config, turns) {
     const last = turns[turns.length - 1];
     try {
         const agent = await contacts.agentForTask(s, config, last);
-        const now = await contacts.effectiveLevelFor(s, last, agent);
+        // The next turn's, as the messages route makes it (a turn of its own level that follows the newest): a newest turn
+        // an approval started runs at the access that yes gave it, which the conversation does not take on (contacts.js).
+        const now = await contacts.effectiveLevelFor(s, { requester: last.requester, level: null, parent_id: last.id }, agent);
         return { now, agent: levels.LEVELS.includes(agent && agent.level) ? agent.level : 'ask', always_asks: levels.ALWAYS_ASK.slice(), can_set: true };
     } catch { return null; }
 }
@@ -631,7 +637,7 @@ function createRunsRoutes(ctx) {
             const rootId = await canvases.threadForTask(s, row.id);
             const turns = rootId ? await turnsOf(s, rootId, req.principal.requester) : [];
             if (!turns.length) return notFound(req, res);
-            const page = await conversationSteps(s, turns, after, limit, config.baseUrl);
+            const page = await conversationSteps(s, turns, after, limit, config);
             return res.json({ run_id: turns[0].id, ...page });
         }
         const rows = await s.db.many(`SELECT e.seq, e.body FROM task_events e
@@ -703,7 +709,8 @@ function createRunsRoutes(ctx) {
             // (contacts.effectiveLevelFor) finds this one and not an older, higher one. The agent's own stays the floor.
             const turns = await turnsOf(s, rootId, req.principal.requester);
             if (!turns.length) return notFound(req, res);
-            await s.db.query('UPDATE tasks SET level = $1 WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
+            // Marked as the person's (level_chosen): on a turn an approval started too, it is their choice, not the yes's.
+            await s.db.query('UPDATE tasks SET level = $1, level_chosen = true WHERE id = ANY($2::text[]) AND requester = $3', [body.level, turns.map((t) => t.id), req.principal.requester]);
         }
         return res.json(await conversationView(s, rootId, req.principal.requester, s.now(), config.baseUrl, config));
     });

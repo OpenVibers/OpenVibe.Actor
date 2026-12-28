@@ -220,8 +220,16 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
 
         await check('budget-sibling-reservations: an omitted budget is one concrete cap, and open siblings never hold more than the root has left', async () => {
             state.hang = true;
+            // The run meters its classification before its loop and writes its own total over tasks.cost_usd: the
+            // spend below is set once the run is in the loop, or a late meter replaces it (CI, 12-26: 0.049928 !== 0.02).
+            const inLoop = new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('the run never reached its loop')), 15_000);
+                timer.unref();
+                state.probe = async () => { clearTimeout(timer); resolve(); };
+            });
             const r = await create({ task: 'Money work', level: 'ask' });
             const row = await t.waitFor(r.json().id, ['running']);
+            await inLoop;
             const root = await rootOf(row.id);
             await s.db.query('UPDATE actor_assignments SET budget_usd = 0.05 WHERE id = $1', [root.id]);
             await s.db.query('UPDATE tasks SET cost_usd = 0.03 WHERE id = $1', [row.id]);

@@ -181,9 +181,18 @@ function createApi(ctx) {
         // The waits (plan A2): a task that waits shows the quiet line the person reads.
         const openWaits = ctx.waits ? await ctx.waits.listOpen() : [];
         const waitFor = new Map(openWaits.map((w) => [w.task_id, w]));
+        // Retry is offered only where it would start (the route above): a skill run whose skill is no longer offered,
+        // or has changed, keeps Open only. A catalogue that cannot be read offers no Retry rather than a false one.
+        const skillRuns = new Map();
+        for (const row of rows) {
+            if (!(row.skill_slug || skills.pinOf(row.task)) || !['failed', 'cancelled'].includes(row.state)) continue;
+            let may = { ok: false };
+            try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
+            skillRuns.set(row.id, may.ok);
+        }
         const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
             lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now,
+            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false,
         }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
@@ -196,6 +205,7 @@ function createApi(ctx) {
             agentName: a.agent_id ? agentName.get(a.agent_id) || null : null,
             thread: a.task_id ? threadTitle.get(a.task_id) || null : null,
             held: held.get(a.id) || null,
+            noteHeld: Boolean(approvals.noteOf(a, config)),
         }));
         // A payment that was made (plan HO7): the person sees it in their Action Center, with what it paid and who
         // received it. Only a recorded payment becomes a done item; a refused one stays on its pending approval card.
@@ -1046,8 +1056,10 @@ function createApi(ctx) {
     });
 
     r.get('/tasks/:id', principal.requireCapability('actor.task.read'), limits.reads('actor.task.read'), async (req, res) => {
-        const row = await load(req, res);
-        if (!row) return;
+        const loaded = await load(req, res);
+        if (!loaded) return;
+        // A hand-off Actor stopped following while Codes still had it: its owner's read asks Codes where it stands now.
+        const row = typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(loaded, req.principal.requester).catch(() => loaded) : loaded;
         const out = await wireTask(row);
         // Waiting for its person on its desk (Desks plan D4): what, and the link to the desk.
         const needs = await store.needsYou(s, row);
@@ -1432,6 +1444,10 @@ function createApi(ctx) {
         }
         const mode = req.body && req.body.mode || row.mode || 'balanced';
         if (!['cheapest', 'balanced', 'best', 'fastest', 'private'].includes(mode)) return problem(req, res, 422, 'actor.task.mode', 'Choose a task mode.');
+        // A skill run's words are the skill's instructions as they were: they run again only while the catalogue
+        // still offers that skill, at that version, to this person (the rule POST /runs keeps).
+        const may = await skills.rerunnable(s, row, row.requester);
+        if (!may.ok) return problem(req, res, 409, 'actor.skill.not_runnable', may.why);
         const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode }, personToken: watchToken(req) });
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         if (row.skill_slug) await s.db.query('UPDATE tasks SET skill_slug = $1, skill_name = $2, skill_subject_title = $3 WHERE id = $4', [row.skill_slug, row.skill_name, row.skill_subject_title, out.task.id]);

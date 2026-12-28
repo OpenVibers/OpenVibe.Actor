@@ -105,7 +105,14 @@ const TABLES = [
             // The first-party service permitted to read a personal agent run on the person's behalf.
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
-            'title'],
+            'title',
+            // An approved coding task's frozen hand-off note (plan 249, migration 0104): what of the earlier run went
+            // to their own computer, and its receipt. Redacted when made; the person's export shows what was sent.
+            'handoff_note',
+            // That the person set the turn's level for its conversation (migration 0108), so a yes's access is not theirs.
+            'level_chosen',
+            // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
+            'follows_note'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
     // reason that outlives them. The `*` row (everyone's daily ceiling) does not match `user:usr_…` and stays — it is

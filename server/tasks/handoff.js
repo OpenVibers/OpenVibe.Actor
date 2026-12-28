@@ -29,6 +29,11 @@ const WORDS = {
     placed: 'It was sent to your machine and is not done yet.',
     running: 'Your machine is still working on it.',
     unknown: 'It is not known right now whether your machine finished it.',
+    // An end Codes said after Actor stopped following it (engine.js lateEnd): how it ended, never "not known".
+    succeeded: 'Your machine finished it.',
+    failed: 'It failed on your machine.',
+    cancelled: 'It was stopped on your machine.',
+    expired: 'No machine of yours took it in time.',
 };
 
 function cleanUrl(url) {
