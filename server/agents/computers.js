@@ -24,7 +24,10 @@
  *
  * Off (enabled false) without ACTOR_BOT_URL or without Actor's client secret.
  */
-const { serviceAuth } = require('openvibe-contracts');
+const contracts = require('openvibe-contracts');
+const driving = require('./driving');
+
+const { serviceAuth } = contracts;
 
 const MACHINE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_ID = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -55,6 +58,32 @@ const DESK_ACTIONS = new Set(['start', 'stop', 'status']);
 const DESK_KINDS = new Set(['desktop', 'browser']);
 const DESK_NAME = /^desk-[a-z0-9][a-z0-9-]{0,23}$/;
 const onDesk = (a) => (a && (a.desk === 'private' || DESK_NAME.test(String(a.desk || ''))) ? { desk: a.desk } : {});
+// desk.v1 (link.desk-receipt@1, contracts 0.490.0): what one input did, in the receipt every desk caller shares. Actor
+// says only what it knows. Link's input ack is dispatch only, so it is unverifiable until a look checks it. A refusal
+// that never reached the machine did nothing. A late, lost or failed answer gets no receipt: the input may have happened.
+const RECEIPT = 'link.desk-receipt@1';
+const REFUSALS = {
+    'bot.person_driving': ['user_control', 'The person is using this screen: wait until they give it back, then look again.'],
+    'actor.desk.person_driving': ['user_control', 'The person took your desk over: wait until they give it back, then look again.'],
+    'bot.desk_leased': ['session_owned_by_other', 'That desk belongs to another session: use your own desk.'],
+    'run.session.host_lost': ['session_ended', 'Your desk has ended: start a new one with computer_desk start and machine "any".'],
+    'actor.desk.session_ended': ['session_ended', 'Your desk has ended: start a new one with computer_desk start and machine "any".'],
+    'bot.device_offline': ['no_route', 'The machine is offline: tell the person, or use another machine.'],
+    'bot.device_not_found': ['no_route', 'No such machine of the person\'s: pick one from list_my_computers.'],
+    'bot.computer_off': ['control_denied', 'The person has not let their agent use this computer for that.'],
+    'bot.agent_not_allowed': ['control_denied', 'The person has not let their agent use this computer for that.'],
+    'bot.forbidden': ['control_denied', 'This computer does not take that from the agent.'],
+    'capability.denied': ['control_denied', 'This computer does not take that from the agent.'],
+};
+/** A receipt only when it is a valid link.desk-receipt@1; otherwise none (never a claim off the contract). */
+const deskReceipt = (r) => (contracts.validate(RECEIPT, r).valid ? r : undefined);
+/** The person took the task's desk over (Take over): nothing is sent, so nothing happened. The one answer of every path. */
+const personDriving = (ms = 0) => ({ error: 'The person is using the desk right now (they took it over): wait until they give it back, then look again before you act.', code: 'actor.desk.person_driving',
+    receipt: deskReceipt({ outcome: 'refused', verified: false, refusal: { code: REFUSALS['actor.desk.person_driving'][0], hint: REFUSALS['actor.desk.person_driving'][1] }, duration_ms: ms }) });
+/** Whether a command reached the machine: Bot's and Run's own word, else what the answer proves (never a guess of none). */
+const deliveryOf = (status, data) => (data && ['delivered', 'not_delivered', 'uncertain'].includes(data.delivery) ? data.delivery
+    : status >= 500 || (data && data.code === 'bot.command_pending') ? 'uncertain'
+        : status >= 400 ? 'not_delivered' : data && data.result === 'nack' ? 'delivered' : 'uncertain');
 // A guided takeover (plan item 24, Link's guide.py): one field outlined for the person, with why, and how far they got.
 const GUIDE_ACTIONS = new Set(['guide', 'guide_check', 'guide_end']);
 const GUIDE_STATES = new Set(['waiting', 'checking', 'ready', 'wrong_crop', 'not_image', 'unreadable', 'other_slot', 'gone']);
@@ -288,13 +317,21 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
                 const asked = await runCall('POST', `/sessions/${ses[1]}/control/request`, subject, { body: {}, signal }).catch(() => null);
                 const holder = asked && asked.ok && asked.data && asked.data.lease && asked.data.lease.holder;
                 if (holder && holder.kind === 'ai') r = await send();
-                else if (holder && holder.kind === 'person') return { error: 'the person is using your desk right now (they took it over): wait until they give it back' };
+                else if (holder && holder.kind === 'person') return { error: 'the person is using your desk right now (they took it over): wait until they give it back', code: 'actor.desk.person_driving', delivery: 'not_delivered' };
             }
-            if (!r.ok) return runProblem(r, `the ${kind} command`);
+            if (!r.ok && r.status === 409 && r.data && r.data.code === 'run.session.not_running') {
+                // Run refuses a desk that is not running before it sends anything, and says only "not running": ask Run
+                // which. An ended desk is session_ended with its restart hint; one still starting, or a check that
+                // failed, stays Run's own refusal (never a guess that the desk is gone).
+                const now = await sessionOf(subject, ses[1]).catch(() => null);
+                if (now && now.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"', code: 'actor.desk.session_ended', delivery: 'not_delivered' };
+            }
+            if (!r.ok) return { ...runProblem(r, `the ${kind} command`), delivery: deliveryOf(r.status, r.data) };
             if (r.data.result === 'ack') return { data: r.data.data || {} };
-            if (r.data.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"' };
-            if (r.data.result === 'expired') return { error: 'the desk host did not answer in time' };
-            return { error: r.data.reason || `the desk host refused it (${r.data.result})` };
+            const delivery = deliveryOf(r.status, r.data);
+            if (r.data.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"', code: delivery === 'not_delivered' ? 'actor.desk.session_ended' : r.data.code || null, delivery };
+            if (r.data.result === 'expired') return { error: 'the desk host did not answer in time: it may still have run it, so look before you send it again', delivery };
+            return { error: r.data.reason || `the desk host refused it (${r.data.result})`, code: r.data.code || null, delivery };
         }
         const r = await call('POST', `/machines/${machine}/commands`, subject, { body: { kind, value, ms: windowMs }, signal, timeoutMs: windowMs + 10_000 });
         if (settled) {
@@ -313,10 +350,11 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
             if (d.result === 'refused' && delivery !== 'uncertain' && d.code !== 'bot.command_pending') return { error: d.reason || 'Bot refused it' };
             return { error: d.result === 'expired' ? 'the machine did not answer in time' : (d.reason || `the machine's answer was ${d.result}`), uncertain: true };
         }
-        if (!r.ok) return problem(r, `the ${kind} command`);
+        if (!r.ok) return { ...problem(r, `the ${kind} command`), delivery: deliveryOf(r.status, r.data) };
         if (r.data.result === 'ack') return { data: r.data.data || {} };
-        if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there)' };
-        return { error: r.data.reason || `the machine refused it (${r.data.result})` };
+        const delivery = deliveryOf(r.status, r.data);
+        if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there yet): it may still run it, so look before you send it again', delivery };
+        return { error: r.data.reason || `the machine refused it (${r.data.result})`, delivery };
     }
 
     async function mine(subject, { signal } = {}) {
@@ -499,14 +537,36 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         }
         return { value };
     }
-    async function input(subject, machine, args, { signal } = {}) {
+    async function input(subject, machine, args, { signal, taskId = null } = {}) {
         const bad = guard(subject, machine);
         if (bad) return bad;
         const made = inputValue(args);
         if (made.error) return made;
-        const r = await command(subject, machine, 'input', made.value, { signal, windowMs: ACT_WINDOW_MS });
-        if (r.error) return r;
-        return { done: !!r.data.done, action: r.data.action || made.value.action, ...(r.data.x != null ? { x: r.data.x, y: r.data.y } : {}) };
+        // The person's take-over beats everything, on every path (the agents' tool and the runtime's): asked right
+        // before the send, so a take-over while the desk was being readied still holds the click back.
+        if (taskId && driving.is(taskId)) return personDriving();
+        const started = Date.now();
+        let r;
+        try {
+            r = await command(subject, machine, 'input', made.value, { signal, windowMs: ACT_WINDOW_MS });
+        } catch (err) {
+            // The task was stopped (Stop, its end, a shutdown: a reason of the engine's own): its caller is gone. A tool's
+            // own time limit (the runtime's registry folds a TimeoutError into this signal, 40 s for computer_input) is
+            // only a lost answer: the input may still run on the machine.
+            if (signal && signal.aborted && !(signal.reason && signal.reason.name === 'TimeoutError')) throw err;
+            r = { error: 'no answer came back from the machine', delivery: 'uncertain' };
+        }
+        const ms = Math.max(0, Date.now() - started);
+        if (r.error) {
+            const { delivery, ...out } = r;
+            const known = delivery === 'not_delivered' && Object.hasOwn(REFUSALS, out.code) ? REFUSALS[out.code] : null;
+            if (known) return { ...out, receipt: deskReceipt({ outcome: 'refused', verified: false, refusal: { code: known[0], hint: known[1] }, duration_ms: ms }) };
+            if (delivery === 'uncertain') return { ...out, error: /look before you send it again$/.test(out.error) ? out.error : `${out.error}: it may still have happened, so look before you send it again`, uncertain: true };
+            return out;
+        }
+        // Sent, not checked: Link's ack says the input went out, never that the screen changed (desk.v1: unverifiable).
+        return { done: !!r.data.done, action: r.data.action || made.value.action, ...(r.data.x != null ? { x: r.data.x, y: r.data.y } : {}),
+            receipt: deskReceipt({ outcome: 'unverifiable', verified: false, duration_ms: ms }) };
     }
 
     /**
@@ -735,4 +795,4 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
     return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
-module.exports = { guideField, createComputers };
+module.exports = { guideField, createComputers, personDriving };
