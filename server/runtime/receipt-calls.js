@@ -6,9 +6,11 @@
  * rung, provider and model (an entry with `folded: true` and `calls`, at the front of the list in the order each was
  * first folded), instead of being dropped. So the model a long run started on stays on its receipt, and the totals and
  * the spend by rung still count every call. At most MAX_FOLDED totals name a model; any more models are folded into one
- * total per rung that names none, so the list stays bounded whatever the models are called. A folded total that names a
- * model is marked `last` each time it takes an answered call (the higher, the newer), so when no kept call names a model
- * (a long tail of calls on the person's computer) the receipt still names the model of the newest call that named one.
+ * total per rung that names none, so the list stays bounded whatever the models are called. The newest answered call that
+ * was folded and named a model is kept apart from the totals, on the list as `latestFolded` (its rung, provider and
+ * model, one entry whatever the run's length): calls fold oldest first, so each fold of such a call replaces it. So when
+ * no kept call names a model (a long tail of calls on the person's computer) the receipt still names the model of the
+ * newest call that named one, also when that model was folded into a total that names none.
  */
 const MAX_RECEIPT_CALLS = 500;
 const MAX_FOLDED = 50;
@@ -46,7 +48,7 @@ function noteCall(list, entry, { max = MAX_RECEIPT_CALLS, maxFolded = MAX_FOLDED
         into.usd += Number(c.usd) || 0;
         into.ms += Number(c.ms) || 0;
         into.calls += 1;
-        if (c.model && into.model && !c.failed) { list.foldedNamed = (Number(list.foldedNamed) || 0) + 1; into.last = list.foldedNamed; }
+        if (c.model && !c.failed) list.latestFolded = { rung: c.rung, provider: c.provider || null, model: c.model };
     }
     return list;
 }

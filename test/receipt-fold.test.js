@@ -103,6 +103,34 @@ function provider() {
         assert.deepStrictEqual(receiptOf(list).model, receiptOf(every).model);
     });
 
+    await ok('latest-model-after-folded-name-cap: past 50 folded names the newest named call still names the answer', async () => {
+        // 51 distinct models, then 500 calls on the person's computer that name no model. The 51st model folds into the
+        // rung's total that names none (past MAX_FOLDED), yet it wrote the newest answer that named a model.
+        const call = (model) => ({ rung: 'allowance', provider: 'openai', model, tokens: 1, usd: 0, ms: 0 });
+        const list = [];
+        const every = [];
+        const note = (c) => { noteCall(list, c); every.push({ ...c }); };
+        for (let i = 1; i <= 51; i++) note(call(`M${i}`));
+        for (let i = 0; i < 500; i++) note({ ...call(''), rung: 'machine', provider: 'machine' });
+        assert.strictEqual(list.length, 500, 'the list stays bounded');
+        assert.strictEqual(callCount(list), 551, 'it stands for every call');
+        assert.strictEqual(list.filter((c) => c.folded && c.model).length, 50, 'at most 50 folded totals name a model');
+        const r = receiptOf(list);
+        assert.deepStrictEqual(r.model, { id: 'M51', provider: 'openai' }, 'the newest named call wrote the answer');
+        assert.deepStrictEqual(r.model, receiptOf(every).model, 'as for a run that kept every call');
+        assert.strictEqual(r.cost.tokens, 551, 'the totals still count every call');
+        assert.strictEqual(r.models.length, 20, 'the models list stays bounded');
+        // With 50 names only, the 50th is the newest; a failed 51st that names a model never becomes the answer's.
+        const fifty = [];
+        for (let i = 1; i <= 50; i++) noteCall(fifty, call(`M${i}`));
+        noteCall(fifty, { ...call('M51'), failed: true });
+        for (let i = 0; i < 500; i++) noteCall(fifty, { ...call(''), rung: 'machine', provider: 'machine' });
+        assert.deepStrictEqual(receiptOf(fifty).model, { id: 'M50', provider: 'openai' });
+        // A kept call that names a model is newer than every folded one.
+        note(call('K'));
+        assert.deepStrictEqual(receiptOf(list).model, { id: 'K', provider: 'openai' });
+    });
+
     await ok('the engine writes a call that came after the state, past the cap (setState and the turn\'s end)', async () => {
         // A run of 600 model calls, then one more while the end state is being written (the "done" notice here, a late
         // check in production). The receipt stored on the task must count that call too. The mark was the list's
