@@ -20,17 +20,22 @@ function subjectRef(requester) {
     return { type: requester.slice(0, i), id: requester.slice(i + 1) };
 }
 
+// follows_note (migration 0109): a turn made after one the approvals page started (its parent's handoff_note, or its
+// parent's own follows_note: a follow-up or a fork of such a turn) says so itself, so a shared reader's view
+// (http/chat-pages.js sharedTurns) still knows it once that turn is pruned and parent_id is NULL.
 async function insertTask(s, t) {
     await s.db.query(
-        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, model_source, model_name, tier, run_settings, engine, comparison_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26, $27, $28::jsonb, $29::jsonb, $30)`,
+        `INSERT INTO tasks (id, requester, project_id, task, mode, agent, budget_task, budget_day, state, idem_key, idem_hash, created_at, via, webhooks, webhook_secret, timeout_ms, parent_id, fork_of_step, fork_change, agent_id, level, assignment_id, conversation, tools, model, model_source, model_name, tier, run_settings, engine, comparison_id, handoff_note, follows_note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, $24, $25, $26, $27, $28::jsonb, $29::jsonb, $30, $31::jsonb,
+                 COALESCE((SELECT p.handoff_note IS NOT NULL OR p.follows_note IS TRUE FROM tasks p WHERE p.id = $16), false))`,
         [t.id, t.requester, t.project_id || null, t.task, t.mode, t.agent || null, t.budget_task, t.budget_day, t.idem_key || null, t.idem_hash || null, t.created_at, t.via || null,
             t.webhooks && t.webhooks.length ? JSON.stringify(t.webhooks) : null, t.webhook_secret || null, t.timeout_ms || null, t.parent_id || null,
             t.fork_of_step == null ? null : Number(t.fork_of_step), t.fork_change ? JSON.stringify(t.fork_change) : null,
             t.agent_id || null, t.level || 'ask', t.assignment_id || null,
             t.conversation ? JSON.stringify(t.conversation) : null, t.tools != null ? JSON.stringify(t.tools) : null, t.model || null,
             t.model_source || null, t.model_name || null, t.tier || null,
-            t.run_settings ? JSON.stringify(t.run_settings) : null, t.engine ? JSON.stringify(t.engine) : null, t.comparison_id || null]);
+            t.run_settings ? JSON.stringify(t.run_settings) : null, t.engine ? JSON.stringify(t.engine) : null, t.comparison_id || null,
+            t.handoff_note ? JSON.stringify(t.handoff_note) : null]);
     await addSpend(s, t.requester, 0, { tasks: 1 });
     // Carrying on a chat you removed puts it back on your lists.
     if (t.parent_id && t.fork_of_step == null && await s.db.value('SELECT hidden_at FROM tasks WHERE id = $1 AND requester = $2', [t.parent_id, t.requester])) await hideConversation(s, t.requester, t.parent_id, false);
@@ -357,13 +362,16 @@ async function eventsDetailed(s, taskId, after = 0, { childSteps = false, observ
  * inside a reused id's second call has only the first call's tool_call and result in the log, and that result is not
  * the second's. An intent with neither a position nor a start time settles nothing. A bare id counts every result.
  * → Map call_id → { outcome, text }.
+ * A computer_batch step is keyed by its own step_call_id (checkpoint-state recordId, plan 255).
  */
 async function actionOutcomes(s, taskId, calls) {
+    // A computer_batch step's result is under the step's own id, not the batch's (checkpoint-state recordId, plan 255).
+    const { recordId } = require('../runtime/checkpoint-state');
     const after = new Map();
     for (const c of calls || []) {
         const intent = c != null && typeof c === 'object' ? c : { call_id: c };
         if (intent.call_id == null) continue;
-        const id = String(intent.call_id);
+        const id = recordId(intent);
         const seq = intent.after_seq != null && Number.isInteger(Number(intent.after_seq)) ? Number(intent.after_seq) : null;
         const legacy = c != null && typeof c === 'object' && seq == null;
         const started = legacy ? Date.parse(String(intent.started_at || '')) : NaN;

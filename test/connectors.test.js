@@ -472,6 +472,90 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         assert.strictEqual([...counts.values()][0], 1);
     });
 
+    await check('plan 380: a call refused for its daily limit tells the model the calls left today, read at the refusal', async () => {
+        const ana = t.network.addUser('ana');
+        const anaReq = `user:${ana.subject}`;
+        const ben = t.network.addUser('ben');
+        const benReq = `user:${ben.subject}`;
+        const put = async (list) => {
+            const r = await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', json: { connectors: list }, headers: SAME_SITE });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        };
+        // OpenVibe search: 1 a day. Files: 5 a day. Tools: capped but off for everyone, so not a call anyone has left.
+        await put([{ id: 'openvibe', enabled: true, daily_cap: 1 }, { id: 'files', enabled: true, daily_cap: 5 }, { id: 'tools', enabled: false, daily_cap: 3 }]);
+        const tool = (name, connector) => ({ name, description: 'x', input: { type: 'object' }, scope: 'public', connector, run: async () => ({ text: 'ok' }) });
+        const dyn = new Map([['look', tool('look', 'openvibe')], ['read_file', tool('read_file', 'files')]]);
+        const st = await connectors.load(s, { requester: anaReq });
+        const call = (name, who = anaReq, sw = st) => registry.run(name, {}, { config: t.config, requester: who, connectorSwitches: sw, dynamicTools: dyn });
+        // Another person's calls are theirs: ben's two files calls never count against ana.
+        const benSt = await connectors.load(s, { requester: benReq });
+        for (let i = 0; i < 2; i += 1) assert.ok(!(await call('read_file', benReq, benSt)).isError);
+        assert.ok(!(await call('read_file')).isError);
+        assert.ok(!(await call('look')).isError, 'the first search of the day runs');
+        // The owner lowers the files limit while the run goes on: the line says what is in force now, not at the start.
+        await put([{ id: 'files', enabled: true, daily_cap: 4 }]);
+        const refused = await call('look');
+        assert.strictEqual(refused.isError, true);
+        // Main's rule (#886): a refusal before the tool ran is marked as not run, so boot recovery never asks about it.
+        assert.strictEqual(refused.notRun, true, 'a call refused for its daily limit never ran');
+        // Main's rule (#946): the registry marks its own refusal, so the person's chat shows the calls-left box as well.
+        assert.strictEqual(refused.refused, 'openvibe', 'a refusal for the limit carries the registry\'s mark beside the calls left');
+        const error = JSON.parse(refused.text).error;
+        assert.match(error, /OpenVibe search has had all 1 calls of today/);
+        assert.match(error, /Calls left today: OpenVibe search none of 1; Files 3 of 4\. Counts start again at midnight UTC\.$/);
+        assert.ok(!/OpenVibe\.Tools/.test(error), 'a connector off for everyone is not offered as calls left');
+        // A refusal for being off says nothing about counts.
+        await put([{ id: 'files', enabled: false }]);
+        const off = await call('read_file');
+        assert.match(note(off), /off for everyone/);
+        assert.ok(!/Calls left/.test(note(off)));
+        await put([{ id: 'openvibe', enabled: true, daily_cap: null }, { id: 'files', enabled: true, daily_cap: null }, { id: 'tools', enabled: true, daily_cap: null }]);
+
+        // Counts that cannot be read after the refusal are said to be unknown, never "none left"; the call is still refused.
+        let down = false;
+        const broken = {
+            now: () => Date.UTC(2026, 11, 24, 12),
+            tx: async (fn) => await fn(),
+            db: {
+                many: async (sql) => {
+                    if (down) throw new Error('the database went away');
+                    return /FROM actor_connector_settings/.test(sql) ? [{ connector_id: 'openvibe', enabled: true, daily_cap: 2 }] : [];
+                },
+                maybe: async (sql) => (/FROM actor_connector_settings/.test(sql) ? { enabled: true, daily_cap: 2 } : (/INSERT/.test(sql) ? null : { calls: 2 })),
+            },
+        };
+        const sw = await connectors.load(broken, { requester: anaReq });
+        down = true;
+        const unread = await registry.run('look', {}, { config: t.config, requester: anaReq, connectorSwitches: sw, dynamicTools: dyn });
+        assert.strictEqual(unread.isError, true);
+        assert.strictEqual(JSON.parse(unread.text).error, 'OpenVibe search has had all 2 calls of today. Ask the owner to raise the limit, or wait for tomorrow. The calls left today could not be read just now.');
+    });
+
+    await check('plan 380: the calls left today leave out a connector this run cannot call (the person\'s own switch, or off until they turn it on)', async () => {
+        const cid = t.network.addUser('cid');
+        const cidReq = `user:${cid.subject}`;
+        const put = async (list) => {
+            const r = await t.get('/api/v1/admin/connectors', { as: owner, method: 'PUT', json: { connectors: list }, headers: SAME_SITE });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        };
+        // The owner caps search, Files, Email (off until the person turns it on) and robots (cid turned them off).
+        await put([{ id: 'openvibe', enabled: true, daily_cap: 1 }, { id: 'files', enabled: true, daily_cap: 5 }, { id: 'email', enabled: true, daily_cap: 5 }, { id: 'robots', enabled: true, daily_cap: 3 }]);
+        await connectors.setPersonSwitch(s, cidReq, 'robots', false);
+        const tool = (name, connector) => ({ name, description: 'x', input: { type: 'object' }, scope: 'public', connector, run: async () => ({ text: 'ok' }) });
+        const dyn = new Map([['look', tool('look', 'openvibe')], ['send_mail', tool('send_mail', 'email')], ['move_robot', tool('move_robot', 'robots')]]);
+        const st = await connectors.load(s, { requester: cidReq });
+        const call = (name) => registry.run(name, {}, { config: t.config, requester: cidReq, connectorSwitches: st, dynamicTools: dyn });
+        assert.ok(!(await call('look')).isError, 'the first search of the day runs');
+        const error = JSON.parse((await call('look')).text).error;
+        // Only what this run can still call: Email and the robots are refused whatever their counts, so they are not offered.
+        assert.match(error, /Calls left today: OpenVibe search none of 1; Files 5 of 5\. Counts start again at midnight UTC\.$/);
+        assert.ok(!/Email|Your robots/.test(error), error);
+        assert.match(note(await call('send_mail')), /Email is off for your agent/);
+        assert.match(note(await call('move_robot')), /Your robots is off for your agent/);
+        await put([{ id: 'openvibe', enabled: true, daily_cap: null }, { id: 'files', enabled: true, daily_cap: null }, { id: 'email', enabled: true, daily_cap: null }, { id: 'robots', enabled: true, daily_cap: null }]);
+        await connectors.setPersonSwitch(s, cidReq, 'robots', null);
+    });
+
     await check('plan 380: a refused connector call shows the person the calls left today of every capped connector', async () => {
         // Every refusal the registry writes is marked with its connector, off or out of calls; a tool's own error is not.
         for (const c of connectors.manifest()) {

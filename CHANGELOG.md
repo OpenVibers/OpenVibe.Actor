@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — take this page into your own browser (plan 129, off by default)
+
+- **Take this page:** with `ACTOR_DESK_HAND_TAB=1`, the desk viewer on a task whose desk is on the person's own
+  computer has a Take this page button. Actor reads the page open on that desk right then, gives the person an
+  "Open <site>" link for their own browser, and tells the run to leave that page to them. It is
+  `POST /api/v1/tasks/:id/desks/:desk/take-page` under `actor.task.create`, for the task's own person only (never an
+  app or a service acting for them).
+- **Nothing is handed over** when the desk cannot be read, it has no web page open, the address holds a key, a code
+  or a sign-in (also a short one, named so in the address: `code=`, `otp=`, `sig=`, `client_secret=`), the task
+  ended while the desk was read, or the run cannot be told. Pressing again then tries again.
+  Two presses at once, or a press again later, tell the run once and give the same page; once the agent used the
+  desk's page again after it was told, a press tells it again.
+- The button is offered exactly when the route would take the page, also in a view brought back with Reopen. An
+  answer that comes after its view was closed does not land on a newer one.
+
 ## Unreleased — take back a shared photo or location (plan 166)
 
 - **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
@@ -108,6 +123,19 @@
   itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
+## Unreleased — giving a desk back is the person's own act (plan 21, DESK-01)
+
+- **Give it back as yourself:** Give it back on a task's desk (`…/giveback`, `…/desks/:desk/hand-back`), Give back on
+  /you (`POST /api/v1/me/actor/computer/back`) and answering a sign-in Ask now reach OpenVibe.Run with the person's
+  own Network sign-in, not Actor's `svc:actor` token, and without `X-OV-Subject`. Without that sign-in (a Dock token,
+  an expired session) nothing is sent: 401 `actor.task.sign_in` and the person keeps the desk; a service acting for
+  them is refused earlier on a task's desk by main's `403 actor.task.person_only` (#930). This is what lets Run turn on
+  `RUN_SESSION_GRANT_OWNER_ONLY`. Opening a new desk still grants it to the agent
+  through the service token. A self-hosted Actor's owner token (`ACTOR_OWNER_TOKEN`) is not a Network sign-in: a give
+  back made with it is refused the same way and the token never leaves the Actor. A sign-in Ask's answer (main's checked
+  screen, AW-02) is refused before the Ask is taken, so nothing is saved; a sign-in Run refuses at the hand-back keeps the
+  saved sign-in and says to sign in again. Tests: `test/desk-giveback-own-signin.test.js`, `test/actor-day-screen.test.js`.
+
 ## Unreleased — calls left today, in the chat (plan 380)
 
 - **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
@@ -128,6 +156,35 @@
   putting the whole task on the last model; older receipts count as before.
   With a long run's folded calls (`server/runtime/receipt-calls.js`), a folded total counts as the calls it stands for;
   calls folded into a total that names no model count in the totals only. Test: `test/model-switch-receipt.test.js`.
+
+## Unreleased — the agent is told the calls left today when a limit refuses it (plan 380)
+
+- **Calls left today, for the model:** when a connector call is refused because the person used up its daily limit,
+  the error the model gets back now ends with the calls left today of every connector the owner left on with a limit
+  ("Calls left today: OpenVibe search none of 1; Files 3 of 4. Counts start again at midnight UTC."), so the agent's
+  reply can tell the person. The counts are read just after the refusal, on the same UTC day, for that person only;
+  a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
+  it on), is left out. When the counts cannot be read, it says so and never says "none left".
+  A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
+## Unreleased — copy a file from one of your computers to another (plan 129, off by default)
+
+- **`computer_copy_file`:** an agent can copy one file of up to 256 KB, text or not, from one of the person's computers
+  to another. It reads the file through Bot in 64 KB pieces with the `fs` read, then writes it once on the other
+  computer with the `fs` write in create mode, so it never replaces a file. The model never sees the file's bytes: the
+  answer gives only where the file went and its size. Approval works as for `computer_write` (kind `computer.write`,
+  and one exact copy may be always allowed); at level "ask" the person approves the write on that computer.
+- **Nothing is written** when a read fails, comes back short or says no size, when the file changes size between
+  pieces, when it is larger than 256 KB, or when the task was stopped during the read; a size that is not a number
+  counts as no size. A short write says the copy is not whole.
+- **A write whose outcome Bot cannot vouch for** (it expired, Bot answered 5xx or something that is not its answer, the
+  reply was lost, or the machine took it without saying how much it wrote) is reported as perhaps already there, with
+  `uncertain: true`, never as not written: the agent looks before it copies again. Only Bot's refusal before sending
+  and the machine's own no say nothing was written.
+- **Off by default:** `ACTOR_COMPUTER_FILE_COPY=1` offers it. With the switch off, the tool is not in the list, and a
+  call that names it anyway sends nothing. It is in no Day lane and not in the old runtime.
+- **Compact desk tools (plan 255):** with `ACTOR_DESK_TOOLS_COMPACT=1` it is one short line like the other computer tools,
+  and `tool_details` gives its input, that one exact copy may be always allowed, and that its content is never kept.
 
 ## Unreleased — run an installed Expert by its version (plan 254)
 
@@ -162,6 +219,32 @@
   failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
   holding the caller. Test: `test/wait-wake-while-parking.test.js`.
 
+## Unreleased — computer_batch: a few computer steps in one turn, off by default (plan 255)
+
+- **One turn, one answer:** with `ACTOR_COMPUTER_BATCH=1` (off by default; nothing is on in production) the agent loop
+  offers `computer_batch` beside the computer tools. It runs up to 6 steps with the task's own `computer_*` tools in
+  order and answers once with every step's result and evidence id, so a short known run (open, read, click, read) costs
+  one model turn instead of four. Each step is the same registry call a direct call makes: the run's rules, the chat
+  card, the approval gate and the connector's daily count. Each acting step gets its own started mark and checkpoint
+  before it starts. The first step that fails, is refused or waits for the person ends the batch, and the steps after
+  it do not run. A Stop between steps ends it there. The loop detector and a tool marked down hold inside a batch.
+  Typed text is redacted from a step's event as it is for a direct call.
+- **Restarts:** a restart inside a batch asks the person about the one step that had started, unless the task's own log
+  already holds that step's result (plan AW-06): each step's result carries its outcome under the step's own call id,
+  and both the resume and boot recovery at the cap read it there, so a finished step is settled and never asked about
+  again. "Run it again" runs only
+  that step, through the gate again; the batch itself is never run again. It is not offered to sub-agents, in a day
+  lane, on a turn that named its tools, after a fork that took it off, or on a resume once the switch is off.
+- **With compact desk tools** (`ACTOR_DESK_TOOLS_COMPACT=1`, also off by default): a computer tool's input comes only
+  from `tool_details`, so where `tool_details` is offered the batch tells the model to load each step's tool with it
+  first, on a fresh run and on a resume.
+- **A batch that only reads** (for example two `computer_list` steps) gets no started mark, the same as a direct read.
+  A restart inside it asks the person nothing, and the run goes on from the checkpoint it had. A batch with any step
+  that acts is still marked before its first step.
+- **See it work's replay** keeps one still for each step of a batch, and none for the batch's own result. That extra
+  still never showed in the replay, and it counted against the task's 120 stills.
+  Tests: `test/computer-batch.test.js`, `test/computer-batch-stills.test.js`.
+
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 
 - **Steer queue on /you:** while your Actor works, the Now card lists what you told it that it has not read yet,
@@ -175,6 +258,25 @@
   as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
+
+## Unreleased — a run's own reads and actions on its page (plan 18, AW-06)
+
+- **Per-session account:** a finished or waiting task's details page (`/tasks/<id>?view=details`) now shows its owner
+  "What this run read and did": the finished tool reads and actions its newest checkpoint credits to this task (a fork
+  is its own task), split by attempt when it was picked up again. A replayed step is counted once; a fork's inherited
+  work and work whose run is not known are named apart, never counted here; a checkpoint that does not open says so.
+  Owner only, nothing in the API or the Vibe delivery changes (`platform.task@1` and `chat.vibe-deliver-request@1`
+  allow no new field). Test: `test/session-account.test.js`.
+- **Never a full count it does not have:** an action the newest checkpoint holds as started but not returned (a stop or a
+  cancel inside it) is named as one whose outcome is not recorded, never read as "0 actions"; a record cut at its
+  1,000-entry cap or begun after the run started (`seen_partial`, kept in the checkpoint) is shown as "At least …", and
+  the resume line says "at least" too. Tests: `test/session-account.test.js`, `test/checkpoint-attribution.test.js`.
+- **Settled by the task's own record, as boot recovery settles it (#886):** before naming a started action as unrecorded,
+  the page reads the task's event log the way boot recovery and the resume do (`store.actionOutcomes`). One that
+  finished is counted as done by the attempt that started it, one Actor refused before the tool ran is not counted,
+  one that ended in an error, a timeout or a wait for the person is named as "ended without a clear result", and an
+  older result of a reused call id settles nothing. A log that cannot be read settles nothing. Test:
+  `test/session-account.test.js`.
 
 ## Unreleased — a task waiting for your yes is not done (plan 61)
 
@@ -311,6 +413,28 @@
   merge made while Forget everything waits is deleted with the rest. A daily sweep (`memory.scrubForgotten`) clears the
   words of notes the previous release deleted while it ran beside this one, or after a rollback.
 
+## Unreleased — Retry on a skill run checks the skill again (plan 127)
+
+- **Skill runs retry only as offered:** a skill run's words hold the skill's instructions as they were, so Retry
+  (`POST /api/v1/tasks/:id/retry`, the one the Dock calls through Network) now starts it again only while the catalogue
+  still offers that skill to its owner, as a prompt skill, at the version the run was pinned to. A skill withdrawn,
+  archived, gone stale, failed or flagged by a rescan, or changed since answers `409 actor.skill.not_runnable` with
+  plain words, and no task is made. The Dock's item (`GET /api/v1/actions`), the conversation's Try again and the task
+  page's Try again in Best mode make the same decision; a catalogue that cannot be read offers no Retry. Test:
+  `test/skill-retry.test.js` (also owner-only retry, and Network's retry recorded as `via service:network`).
+- **Checked where the task starts, too:** the same rule now runs where every task is made (`createTask`), right before
+  it is written. A Try again form drawn while the skill was offered and sent after it was withdrawn, a fork from a
+  saved step of a skill run, and the run's words sent again to `POST /api/v1/tasks`, `/chat` or `/tasks` now answer
+  `409 actor.skill.not_runnable` (`503 actor.skill.unavailable` when the catalogue cannot be read) and start nothing.
+  A copy made by Try again, which carries no skill mark, is known by the line its words start with, so its Retry and
+  its Dock item are checked as well.
+- **With the check-first retry (plan AW-06):** a stop after an action that may have happened still asks the person to
+  say they checked it, and when the skill is no longer offered as it was there is no retry at all, checked or not: the
+  task page shows why instead of the "I checked" form, the Dock keeps the check-first words and offers no Retry.
+- **With desk pick-up (plan 129):** a stopped desk skill run whose skill is no longer offered as it was shows no "Pick
+  up this desk run" card, since its Resume and Fork would start the old instructions; a pick-up form sent anyway is
+  refused by `createTask` and starts nothing.
+
 ## Unreleased — raise a stopped daily limit for today (plan 250)
 
 - **Limit Ask on /you:** when the personal Actor's own money or minutes limit for today keeps a due goal from starting,
@@ -323,6 +447,23 @@
   only together with the run it starts. With the daily limits on /you (#899): no Ask while the day's assignments
   (`caps.runs`) are used; the Daily limits line and a refused "Do it now" read today's raised limit, the form the saved
   one. Test: `test/actor-day-limit-ask.test.js`.
+
+## Unreleased — a yes in the conversation links the task it started (plan 17, AW-05)
+
+- **Follow the task after a reopen:** the conversation's approval step (`GET /api/v1/runs/:id/steps?conversation=1`)
+  now carries `result.started` once a yes started a coding task: its `id`, the conversation it is a turn of (`run`),
+  where it stands (`status`, with `not_finished` for a hand-off Actor did not see end, and for a stop OpenVibe.Codes
+  did not confirm, never `stopped`) and its chat (`url`). The
+  answer reads, for example, "Approved · the coding task is under way". A task the person hid is named `gone` and not
+  linked. The answer to `POST /api/v1/runs/:id/approvals/:approval` carries the same `started`.
+- **One yes, one task:** the same answer again (a lost reply, a second tab) answers `200` with `repeat: true` and the
+  same task, not `409`. A different answer is still `409`. Two yeses at once (the conversation and the approvals page)
+  start one coding task: it takes the approval's own idempotency key. A no that lands while the yes is making the task
+  wins: the yes is written in the task's own transaction and only over a pending request, so nothing starts and the
+  yes answers `409` (before, it overwrote the no and the task ran). Test: `test/approval-started-link.test.js`.
+- **A Feed task's yes:** main's Feed requests (#924) keep the approved task a Feed task and move the request onto it.
+  That move is now made with the claim, so a no that lands meanwhile leaves the request on the task that asked and
+  nothing starts. Test: `test/feed-requests.test.js`.
 
 ## Unreleased — a long run's first model stays on its receipt (plan 249)
 
