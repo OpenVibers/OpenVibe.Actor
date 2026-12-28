@@ -86,9 +86,11 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         // Run's own replies: a save says it saved, a hand-back or take-over names the new holder. `act` may answer otherwise.
         const replies = { save: { saved: true }, back: { lease: { holder: { kind: 'ai', subject: 'svc:actor' } } },
             take: { lease: { holder: { kind: 'person', subject: user.subject } } } };
-        t.ctx.computers.personSession = async (subject, sid, action) => {
+        const signIns = [];
+        t.ctx.computers.personSession = async (subject, sid, action, body, opts) => {
             calls.push(action); used.push(sid);
-            const out = act ? await act(action) : undefined;
+            if (action === 'back') signIns.push(opts && opts.token);
+            const out = act ? await act(action, opts) : undefined;
             return out !== undefined ? out : replies[action] || {};
         };
         t.ctx.computers.sessionOf = async (...args) => seen(...args);
@@ -244,6 +246,35 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         assert.equal(r.status, 200, r.text);
         assert.equal(r.json().answered.screen, 'returned');
         assert.deepEqual(calls, ['save', 'back', 'back'], 'saved once, handed back once it worked');
+        await t.waitFor(id);
+        await settled();
+
+        // DESK-01: the hand-back is the person's own act at Run. An answer without their own Network sign-in (a Dock token)
+        // is refused before the Ask is taken: nothing is saved or handed back, and the Ask stays open for them.
+        ({ id, ask } = await park());
+        seen = own(id);
+        signIns.length = 0;
+        const dock = t.network.dockToken(user, 'actor.me.write');
+        r = await t.get('/api/v1/me/actor/asks/' + ask.id + '/answer', { bearer: dock, json: { text: 'Done' }, headers: SAME });
+        assert.equal(r.status, 401, r.text);
+        assert.match(r.json().detail, /own sign-in is needed/);
+        assert.deepEqual(calls, [], 'nothing saved or handed back without the person\'s sign-in');
+        assert.deepEqual(await row(ask.id), { answered: null, answering: null }, 'the Ask is not taken');
+        // Run refuses the person's sign-in (expired) at the hand-back: the save is kept, the person is told to sign in again,
+        // and once signed in the retry only hands back, with their own token.
+        act = async (action) => { if (action === 'back') throw Object.assign(new Error('expired'), { status: 401 }); };
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 401, r.text);
+        assert.match(r.json().detail, /sign-in was saved.*Sign in again/);
+        assert.ok((await row(ask.id)).answering.saved_at, 'the save is kept');
+        assert.equal((await row(ask.id)).answered, null);
+        act = null;
+        r = await api('/asks/' + ask.id + '/answer', { text: 'Done' });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.json().answered.screen, 'returned');
+        assert.deepEqual(calls, ['save', 'back', 'back']);
+        assert.equal(signIns.length, 2);
+        for (const token of signIns) assert.equal(JSON.parse(Buffer.from(String(token).split('.')[1] || '', 'base64url').toString() || '{}').subject_id, user.subject, 'each hand-back carries the person\'s own sign-in');
         await t.waitFor(id);
         await settled();
 
