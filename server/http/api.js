@@ -32,6 +32,7 @@ const { asyncRouter } = require('./router');
 const { ownNetworkToken } = require('./principal');
 const runsApi = require('./runs-api');
 const store = require('../tasks/store');
+const again = require('../tasks/again');
 const atif = require('../agents/atif');
 const tickets = require('../task-view/tickets');
 const catalog = require('../agents/catalog');
@@ -191,9 +192,11 @@ function createApi(ctx) {
             try { may = await skills.rerunnable(s, row, requester); } catch (err) { may = { ok: false }; }
             skillRuns.set(row.id, may.ok);
         }
+        // A task already tried again is not offered Retry: the route answers the first new task, which is listed itself.
+        const retried = await again.retriedIds(s, requester, rows.filter((row) => ['failed', 'cancelled'].includes(row.state)).map((row) => row.id));
         const tasks = rows.filter((row) => !heldTasks.has(row.id)).map((row) => items.taskItem(row, {
             lastEvent: store.parseJson(row.last_event), steps: Number(row.tool_steps),
-            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false,
+            wait: waitFor.get(row.id) || null, now: s.now, retryable: skillRuns.get(row.id) !== false && !retried.has(row.id),
         }));
         const agents = await s.db.many('SELECT id, name FROM actor_agents WHERE owner = $1', [requester]);
         const agentName = new Map(agents.map((a) => [a.id, a.name]));
@@ -1442,6 +1445,17 @@ function createApi(ctx) {
         const row = await load(req, res, { delegated });
         if (!row) return;
         if (!['failed', 'cancelled', 'succeeded'].includes(row.state)) return problem(req, res, 409, 'actor.task.not_retryable', 'This task has not stopped.');
+        // A task is tried again once: the new task carries `retry:<this id>` as its idempotency key, so a second press, or
+        // a repeat Network sends after a timeout, answers the first new task (200) and never starts or charges another.
+        // It is shown only to a caller that may read it; one that may not hears it was already tried again.
+        const retryKey = again.retryKey(row.id);
+        const sendFirst = async (first) => {
+            if (!(delegated ? first.requester === p.requester : owns(p, first))) return problem(req, res, 409, 'actor.task.retried', 'This task was already tried again.');
+            res.set('Location', `/api/v1/tasks/${first.id}`);
+            return res.status(200).json({ run: await wireTask(first) });
+        };
+        const tried = await store.byIdempotency(s, p.requester, retryKey);
+        if (tried) return sendFirst(tried);
         // A task that stopped after an action that may or may not have happened (plan AW-06) is asked again only once the
         // person says they checked it, as the task page and Chat ask: a second payment or message is never one POST away.
         if (row.state === 'failed' && recoveryUnsure({ code: row.error_code, detail: row.error_detail }) && !(req.body && req.body.checked === true)) {
@@ -1453,7 +1467,12 @@ function createApi(ctx) {
         // still offers that skill, at that version, to this person (the rule POST /runs keeps).
         const may = await skills.rerunnable(s, row, row.requester);
         if (!may.ok) return problem(req, res, 409, 'actor.skill.not_runnable', may.why);
-        const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode }, personToken: watchToken(req) });
+        const out = await createTask({ s, config, engine, webhooks, principal: p, body: { task: row.task, mode, idempotency_key: retryKey }, personToken: watchToken(req) });
+        // Two presses at once: the one that lost the race answers the task the other one started.
+        if (out.status === 200 || out.code === 'actor.idempotency.conflict') {
+            const first = await store.byIdempotency(s, p.requester, retryKey);
+            if (first) return sendFirst(first);
+        }
         if (out.code) return problem(req, res, out.status, out.code, out.detail);
         if (row.skill_slug) await s.db.query('UPDATE tasks SET skill_slug = $1, skill_name = $2, skill_subject_title = $3 WHERE id = $4', [row.skill_slug, row.skill_name, row.skill_subject_title, out.task.id]);
         res.set('Location', `/api/v1/tasks/${out.task.id}`);
