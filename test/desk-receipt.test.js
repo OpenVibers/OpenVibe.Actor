@@ -13,6 +13,7 @@ const { createOpenVibeTools } = require('../server/agents/tools');
 const { createComputers } = require('../server/agents/computers');
 const { createRobots } = require('../server/agents/robots');
 const computerInput = require('../server/runtime/tools/computer_input');
+const driving = require('../server/agents/driving');
 const { check, done } = require('./helpers/boot');
 
 const ME = 'usr_01M4W5JBFEG3QG9ER8W1A2K0RX';
@@ -25,8 +26,11 @@ const config = {
 const tokens = { authHeaders: async () => ({ Authorization: 'Bearer svc-token' }) };
 const CLICK = { action: 'click', x: 10, y: 20, width: 1280, height: 800 };
 
-/** Bot and Run stand-ins: each input command gets the next planned answer ([status, body] or a thrown error). */
-function upstream(plan) {
+/**
+ * Bot and Run stand-ins: each input command gets the next planned answer ([status, body] or a thrown error). Run's
+ * GET /sessions/:id answers `session` ([status, body]); without it, Run has no such session (404).
+ */
+function upstream(plan, { session = null } = {}) {
     const sent = [];
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
     const fetchImpl = async (url, init = {}) => {
@@ -35,6 +39,7 @@ function upstream(plan) {
         if (u.host === 'tools.test') return reply(200, { tools: [] });
         const body = init.body ? JSON.parse(init.body) : null;
         if (u.pathname.endsWith('/control/request')) return reply(200, { lease: { holder: { kind: 'person', subject: ME } } });
+        if (u.pathname === `/api/v1/sessions/${SESSION}` && (init.method || 'GET') === 'GET') { sent.push({ path: u.pathname, look: true }); return session ? reply(session[0], session[1]) : reply(404, { code: 'run.session.not_found' }); }
         if (body && body.kind === 'input') {
             sent.push({ path: u.pathname, value: body.value });
             const next = plan.shift();
@@ -163,6 +168,64 @@ const valid = (receipt) => { const v = contracts.validate('link.desk-receipt@1',
         assert.deepStrictEqual([late.receipt, late.uncertain], [undefined, true]);
         const starting = await pcsOf(upstream([[409, { code: 'run.session.not_running', detail: 'the session\'s desk is not running yet' }]])).input(ME, run, CLICK);
         assert.deepStrictEqual([starting.receipt, starting.uncertain, starting.code], [undefined, undefined, 'run.session.not_running'], 'not a code desk.v1 names: no receipt is made up');
+    });
+
+    await check('an already-ended desk on a desk host is session_ended with its restart hint; one still starting, or a check that fails, is not', async () => {
+        const run = `run:${SESSION}`;
+        const notRunning = (detail) => [409, { code: 'run.session.not_running', detail }];
+        // Run refuses before it sends anything, and its answer only says "not running": Run's own state says it ended.
+        const up = upstream([notRunning('the session has ended')], { session: [200, { id: SESSION, state: 'ended', end_reason: 'idle' }] });
+        const ended = await pcsOf(up).input(ME, run, CLICK);
+        assert.deepStrictEqual([valid(ended.receipt).outcome, ended.receipt.refusal.code], ['refused', 'session_ended'], JSON.stringify(ended));
+        assert.match(ended.receipt.refusal.hint, /computer_desk start/);
+        assert.match(ended.error, /has ended/);
+        assert.ok(!ended.uncertain);
+        assert.strictEqual(up.sent.filter((x) => !x.look).length, 1, 'the input was sent once, never again');
+        for (const [session, why] of [[[200, { id: SESSION, state: 'starting' }], 'still starting'], [[502, { code: 'run.upstream' }], 'the check failed'], [[200, { id: 'ses_other', state: 'ended' }], 'another session\'s answer'], [null, 'no such session']]) {
+            const out = await pcsOf(upstream([notRunning('the session\'s desk is not running yet')], { session })).input(ME, run, CLICK);
+            assert.deepStrictEqual([out.receipt, out.uncertain, out.code], [undefined, undefined, 'run.session.not_running'], why);
+        }
+    });
+
+    await check('a take-over (Take over) is a desk.v1 refusal, user_control, on both tools and when it comes while the desk is readied', async () => {
+        const taskId = 'tsk_01M4W5JBFEG3QG9ER8W1A2K0RY';
+        const answer = [200, { result: 'ack', data: { done: true, action: 'click' }, delivery: 'delivered' }];
+        const refused = (out, name) => {
+            assert.deepStrictEqual([valid(out.receipt).outcome, out.receipt.verified, out.receipt.refusal.code], ['refused', false, 'user_control'], name);
+            assert.match(out.receipt.refusal.hint, /give it back/, name);
+            assert.match(out.error, /took it over/, name);
+            assert.strictEqual(out.code, 'actor.desk.person_driving', name);
+            assert.ok(!out.uncertain, name);
+        };
+        driving.take(taskId);
+        try {
+            const up = upstream([answer, answer, answer]);
+            refused(await pcsOf(up).input(ME, PC, CLICK, { taskId }), 'input()');
+            const t = createOpenVibeTools({ config, fetchImpl: up.fetchImpl, robots: createRobots({ config, fetchImpl: up.fetchImpl, tokens }), computers: pcsOf(up), vision: async () => ({ text: 'ok', cost_usd: 0 }) });
+            refused(JSON.parse(await t.call('computer_input', { machine: PC, ...CLICK }, { requester: `user:${ME}`, taskId })), 'the agents\' tool');
+            const runtime = await computerInput.run({ machine: PC, ...CLICK }, { config, fetch: up.fetchImpl, requester: `user:${ME}`, taskId, state: {} });
+            assert.strictEqual(runtime.isError, true);
+            refused(JSON.parse(runtime.text), 'the runtime\'s tool');
+            assert.strictEqual(up.sent.length, 0, 'no input reached the machine');
+            // Another task's desk is not held back by this one's take-over.
+            const other = await pcsOf(up).input(ME, PC, CLICK, { taskId: 'tsk_01M4W5JBFEG3QG9ER8W1A2K0RZ' });
+            assert.strictEqual(valid(other.receipt).outcome, 'unverifiable');
+            assert.strictEqual(up.sent.length, 1);
+        } finally { driving.give(taskId); }
+        // The person takes the desk over after the runtime's own guard passed, while its desk is readied (the machine
+        // list is read for desk "private"): the click is still held back, right before it would be sent.
+        const up = upstream([answer]);
+        const readying = async (url, init) => {
+            if (new URL(url).pathname === '/api/v1/machines') driving.take(taskId);
+            return up.fetchImpl(url, init);
+        };
+        const { deskRun } = require('../server/runtime/tools/_person');
+        try {
+            const late = await computerInput.run({ machine: PC, desk: 'private', ...CLICK }, { config: { ...config }, fetch: readying, requester: `user:${ME}`, taskId, state: { desks: deskRun() } });
+            assert.ok(driving.is(taskId), 'the take-over came while the desk was readied');
+            refused(JSON.parse(late.text), 'a take-over while the desk was readied');
+            assert.strictEqual(up.sent.length, 0, 'no input reached the machine');
+        } finally { driving.give(taskId); }
     });
 
     await check('the agents\' tool and the runtime\'s tool give the model the same receipt', async () => {

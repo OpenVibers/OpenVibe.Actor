@@ -24,6 +24,7 @@
  * Off (enabled false) without ACTOR_BOT_URL or without Actor's client secret.
  */
 const contracts = require('openvibe-contracts');
+const driving = require('./driving');
 
 const { serviceAuth } = contracts;
 
@@ -73,6 +74,9 @@ const REFUSALS = {
 };
 /** A receipt only when it is a valid link.desk-receipt@1; otherwise none (never a claim off the contract). */
 const deskReceipt = (r) => (contracts.validate(RECEIPT, r).valid ? r : undefined);
+/** The person took the task's desk over (Take over): nothing is sent, so nothing happened. The one answer of every path. */
+const personDriving = (ms = 0) => ({ error: 'The person is using the desk right now (they took it over): wait until they give it back, then look again before you act.', code: 'actor.desk.person_driving',
+    receipt: deskReceipt({ outcome: 'refused', verified: false, refusal: { code: REFUSALS['actor.desk.person_driving'][0], hint: REFUSALS['actor.desk.person_driving'][1] }, duration_ms: ms }) });
 /** Whether a command reached the machine: Bot's and Run's own word, else what the answer proves (never a guess of none). */
 const deliveryOf = (status, data) => (data && ['delivered', 'not_delivered', 'uncertain'].includes(data.delivery) ? data.delivery
     : status >= 500 || (data && data.code === 'bot.command_pending') ? 'uncertain'
@@ -284,6 +288,13 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
                 if (holder && holder.kind === 'ai') r = await send();
                 else if (holder && holder.kind === 'person') return { error: 'the person is using your desk right now (they took it over): wait until they give it back', code: 'actor.desk.person_driving', delivery: 'not_delivered' };
             }
+            if (!r.ok && r.status === 409 && r.data && r.data.code === 'run.session.not_running') {
+                // Run refuses a desk that is not running before it sends anything, and says only "not running": ask Run
+                // which. An ended desk is session_ended with its restart hint; one still starting, or a check that
+                // failed, stays Run's own refusal (never a guess that the desk is gone).
+                const now = await sessionOf(subject, ses[1]).catch(() => null);
+                if (now && now.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"', code: 'actor.desk.session_ended', delivery: 'not_delivered' };
+            }
             if (!r.ok) return { ...runProblem(r, `the ${kind} command`), delivery: deliveryOf(r.status, r.data) };
             if (r.data.result === 'ack') return { data: r.data.data || {} };
             const delivery = deliveryOf(r.status, r.data);
@@ -420,11 +431,14 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         }
         return { value };
     }
-    async function input(subject, machine, args, { signal } = {}) {
+    async function input(subject, machine, args, { signal, taskId = null } = {}) {
         const bad = guard(subject, machine);
         if (bad) return bad;
         const made = inputValue(args);
         if (made.error) return made;
+        // The person's take-over beats everything, on every path (the agents' tool and the runtime's): asked right
+        // before the send, so a take-over while the desk was being readied still holds the click back.
+        if (taskId && driving.is(taskId)) return personDriving();
         const started = Date.now();
         let r;
         try {
@@ -675,4 +689,4 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
     return { enabled, mine, list, read, run, write, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
-module.exports = { guideField, createComputers };
+module.exports = { guideField, createComputers, personDriving };

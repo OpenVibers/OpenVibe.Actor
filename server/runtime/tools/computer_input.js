@@ -3,6 +3,7 @@
 const { serviceFor, json, personOf } = require('./_openvibe');
 const { prepareDesk } = require('./_person');
 const driving = require('../../agents/driving');
+const { personDriving } = require('../../agents/computers');
 
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
 
@@ -19,13 +20,14 @@ module.exports = {
     available: (ctx) => Boolean(ctx.config && ctx.config.services && ctx.config.services.botUrl && personOf(ctx.requester)),
     async run(input, ctx) {
         // The person's take-over beats everything: no input reaches the desk while they drive it.
-        if (driving.is(ctx.taskId)) return { text: json({ error: 'The person is using the desk right now (they took it over): wait until they give it back, then look again before you act.' }), isError: true };
+        // Its answer is a desk.v1 refusal (user_control), the same one input() gives when the take-over comes later.
+        if (driving.is(ctx.taskId)) return { text: json(personDriving()), isError: true };
         const core = serviceFor(ctx);
         const person = personOf(ctx.requester);
         if (!core.pcs.enabled || !person) return { text: json({ error: 'computers are only for a signed-in person\'s task' }), isError: true };
         const a = await prepareDesk('computer_input', input, person, core, ctx);
         if (a.error) return { text: json(a), isError: true };
-        const data = await core.pcs.input(person, a.machine, a, { signal: ctx.signal });
+        const data = await core.pcs.input(person, a.machine, a, { signal: ctx.signal, taskId: ctx.taskId });
         return { text: json(data), data };
     },
 };

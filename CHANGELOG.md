@@ -14,6 +14,15 @@
   the runtime tool's own time limit (40 s, while Bot still holds the input for an approval) is a lost answer, not a stop.
 - The same answer reaches the agents' tool, the runtime's tool and a desk on a desk host. The "did not answer in time"
   error of every computer command now says it may still run. Test: `test/desk-receipt.test.js`.
+- **Take over is a receipt too:** while the person drives the task's desk, `computer_input` on either tool answers
+  `refused` with `user_control` and its hint, not prose alone. It is checked again right before the send, so a take-over
+  while the desk was readied still holds the click back. Before, the agents' tool did not check at all.
+- **An already-ended desk host desk:** Run refuses it with "not running" before it sends anything. Actor now asks Run
+  for the session's state: ended gets `session_ended` with the restart hint. A desk still starting, or a check that
+  fails, keeps Run's own refusal.
+- **The person's own input is the person's:** `POST /api/v1/tasks/:id/desks/:desk/input` now refuses a service or app
+  acting for them (403 `actor.task.person_only`), as Take over already did, even one that started the task. Test:
+  `test/computer-handoff.test.js`.
 
 ## Unreleased — take back a shared photo or location (plan 166)
 

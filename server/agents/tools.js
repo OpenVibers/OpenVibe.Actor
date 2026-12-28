@@ -499,7 +499,7 @@ function createOpenVibeTools({ config, fetchImpl = globalThis.fetch, now = () =>
                 if (name === 'computer_read') return json(await pcs.read(person, a.machine, a.path, { offset: a.offset, signal }));
                 if (name === 'computer_run') return json(await pcs.run(person, a.machine, a.argv, { cwd: a.cwd, timeoutS: a.timeout_s, desk: a.desk, detach: a.detach === true, signal }));
                 if (name === 'computer_screen') return json(await lookAtScreen(person, a, { signal, meter, budgetLeft, desks }));
-                if (name === 'computer_input') return json(await pcs.input(person, a.machine, a, { signal }));
+                if (name === 'computer_input') return json(await pcs.input(person, a.machine, a, { signal, taskId }));
                 if (name === 'computer_browser') {
                     // The shared operator rules (openvibe-sdk/operator, 12-06), the same as the runtime's tool: a robot
                     // check is the person's; a page's setup keys, recovery codes and provider keys never reach the model;
