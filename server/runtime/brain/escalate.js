@@ -14,7 +14,7 @@
  * written by `span()`; the event text is the plan's `text`.
  *
  * createEscalations() → { plan(input), count(), steps(), record(...) }
- * plan({ stepKey, mode, currentTier, currentTool, toolNames, triedTiers, triedTools })
+ * plan({ stepKey, mode, currentTier, currentTool, toolNames, triedTiers, triedTools, lockTier })
  *   → { kind, tier?, tool?, text } | null
  */
 
@@ -49,10 +49,11 @@ function createEscalations({ maxPerTask = MAX_PER_TASK, maxPerStep = MAX_PER_STE
     /**
      * The next rung for one step, or null. `stepKey` is the plan step (or the loop step number) the escalation is for.
      */
-    function plan({ stepKey = 'step', mode = 'balanced', currentTier = 'smart', currentTool = null, toolNames = [], triedTiers = [], triedTools = [] } = {}) {
+    function plan({ stepKey = 'step', mode = 'balanced', currentTier = 'smart', currentTool = null, toolNames = [], triedTiers = [], triedTools = [], lockTier = false } = {}) {
         if (total >= maxPerTask) return null;
         if ((byStep.get(stepKey) || 0) >= maxPerStep) return null;
-        const tier = nextTier({ mode, current: currentTier, tried: triedTiers });
+        // lockTier: the run's tier was fixed by the person, so the only rung is another tool.
+        const tier = lockTier ? null : nextTier({ mode, current: currentTier, tried: triedTiers });
         if (tier) {
             total += 1;
             byStep.set(stepKey, (byStep.get(stepKey) || 0) + 1);

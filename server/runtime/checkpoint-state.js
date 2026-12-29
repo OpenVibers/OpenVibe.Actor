@@ -321,7 +321,6 @@ function restore(snap) {
         tools: [],
         allow: new Set(Array.isArray(snap.allow) ? snap.allow : []),
         codeReads: Array.isArray(snap.codeReads) ? snap.codeReads.map(String) : null,
-        fixedTier: false,
         brain: {
             understanding: clone(b.understanding || null),
             kind: b.kind || 'answer',

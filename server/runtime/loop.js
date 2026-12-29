@@ -1223,6 +1223,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const lastTool = actOut.lastTool || state.brain.lastTool || null;
         const esc = state.brain.escalations.plan({
             stepKey, mode: state.mode, currentTier: state.tier, currentTool: lastTool,
+            // A fixed tier stays fixed: a stalled step may only try another tool.
+            lockTier: state.fixedTier === true,
             toolNames: state.tools.map((t) => t.function.name),
             triedTiers: state.brain.triedTiers, triedTools: state.brain.triedTools,
         });
@@ -2128,8 +2130,16 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!state.brain) state.brain = {};
         if (!state.brain.escalations) state.brain.escalations = createEscalations();
         if (!state.plan || !Array.isArray(state.plan.steps)) state.plan = { assumptions: [], steps: [] };
-        if (forced) { state.tier = forced; state.baseTier = forced; state.fixedTier = true; }
-        else if (!models.resolve(state.tier).available) state.tier = baseTier;
+        // A tier the person fixed (a fork's pick, or one restored from a checkpoint) runs at that tier or not at all:
+        // when it is not available here the run stops and says so, never continuing quietly on another tier.
+        if (forced) {
+            const picked = models.resolve(forced);
+            if (!picked.available) throw Object.assign(new Error(`the ${forced} tier picked for this run is not available here (${picked.reason || 'no model'}), so it was not run on another tier`), { code: 'actor.model.unavailable' });
+            state.tier = forced; state.baseTier = forced; state.fixedTier = true;
+        } else if (!models.resolve(state.tier).available) {
+            if (state.fixedTier) throw Object.assign(new Error(`the ${state.tier} tier this run was fixed to is not available here (${models.resolve(state.tier).reason || 'no model'}), so it was not continued on another tier`), { code: 'actor.model.unavailable' });
+            state.tier = baseTier;
+        }
 
         try {
             // A resumed run that was stopped inside an acting tool call asks the person before anything else. This also
@@ -2518,6 +2528,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const ctx = state.ctx;
         if (ctx.signal && ctx.signal.aborted) return null;
         if (ctx.budgetLeft && ctx.budgetLeft() <= 0) return null;
+        // A tier the person fixed (a fork's pick, kept across a restart) is never escalated to another one.
+        if (state.fixedTier) return null;
         const list = (claims || []).map((c) => (typeof c === 'string' ? c : c && c.claim)).filter(Boolean).slice(0, 20);
         if (!list.length) return null;
         const esc = state.brain.escalations.plan({

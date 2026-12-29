@@ -103,11 +103,18 @@ function load(env = process.env) {
             perTaskLifetime: int(env.ACTOR_WAIT_PER_TASK_LIFETIME, 5),
             deadlineMs: int(env.ACTOR_WAIT_DEADLINE_MS, 6 * 60 * 60_000),
             filterClauses: int(env.ACTOR_WAIT_FILTER_CLAUSES, 4),
+            // Plan 377: time waits end through openvibe-sdk/events createPgWaits (server/waits/sdk.js). Off by default.
+            sdk: env.ACTOR_WAITS_SDK === '1',
         },
 
         // OpenVibe.Network: SSO (OAuth2 authorization server with PKCE) and its JWKS.
         networkUrl,
         networkInternalUrl: trim(env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000'),
+        // OpenVibe.Report's internal base (server/report.js): loopback in production, where Report runs beside Actor.
+        reportInternalUrl: trim(env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080'),
+        // Session reports for ended tasks (server/report.js), off by default: turn on only once Report answers
+        // POST /internal/session-reports/withdraw, or a copy left by a lost answer could not be taken back.
+        sessionReports: env.ACTOR_SESSION_REPORTS === '1' || env.ACTOR_SESSION_REPORTS === 'true',
         networkIssuer: trim(env.OV_NETWORK_ISSUER || networkUrl),
         // The audience app, agent and service tokens for Actor's API carry (actor.task.* capabilities).
         audience: env.ACTOR_AUDIENCE || 'openvibe.actor',

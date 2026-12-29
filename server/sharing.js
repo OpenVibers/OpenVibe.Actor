@@ -135,6 +135,16 @@ function createSharing({ db, config, fetchImpl = globalThis.fetch, log = console
             const row = await db.maybe('SELECT audience FROM shares WHERE service = $1 AND kind = $2 AND resource_id = $3', [SERVICE, KIND, String(id)]);
             return row ? row.audience : null;
         },
+        /** Read the report source and its existing share together, never the default for new runs. */
+        reportContextOf: async (id) => {
+            const row = await db.maybe(`SELECT t.*, sh.audience AS report_audience FROM tasks t
+                LEFT JOIN shares sh ON sh.service = $1 AND sh.kind = $2 AND sh.resource_id = t.id
+                    AND sh.owner_subject->>'type' = 'user' AND t.requester = 'user:' || (sh.owner_subject->>'id')
+                WHERE t.id = $3`, [SERVICE, KIND, String(id)]);
+            if (!row) return null;
+            const { report_audience: audience, ...task } = row;
+            return { task, audience };
+        },
         defaultOf: async (requester) => {
             const subject = personOf(requester);
             if (!subject) return DEFAULT_AUDIENCE;
