@@ -122,7 +122,7 @@ const TABLES = [
             'level_chosen',
             // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
             'follows_note',
-            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0110).
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0111).
             'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
