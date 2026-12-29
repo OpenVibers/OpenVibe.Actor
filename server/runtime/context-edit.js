@@ -15,7 +15,9 @@
  */
 const DEFAULTS = Object.freeze({ keepRecent: 8, triggerChars: 60000, excerptChars: 300 });
 
-const sizeOf = (m) => (typeof m.content === 'string' ? m.content.length : m.content ? JSON.stringify(m.content).length : 0);
+// Assistant content is often null while its tool arguments carry most of the turn.
+const sizeOf = (m) => (typeof m.content === 'string' ? m.content.length : m.content ? JSON.stringify(m.content).length : 0)
+    + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
 
 function cut(content, excerptChars) {
     let doc;
