@@ -76,7 +76,11 @@ const costs = (text) => [...strip(text).matchAll(/<span class="ct-now-cost">([^<
                         // been painted, then answers with an older cost. It must not replace the newer one.
                         let calls = 0, release = null;
                         const held = new Promise((r) => { release = r; });
-                        await page.clock.install();
+                        // Paused, not only installed: an installed clock still runs in real time, so a slow first load
+                        // (CI under load) had the page's own 5 s refresh paint the newer cost before the checks below.
+                        const t0 = Date.now();
+                        await page.clock.install({ time: t0 });
+                        await page.clock.pauseAt(t0 + 1000);
                         await page.route('**/chat/now', async (route) => {
                             const n = ++calls;
                             const res = await route.fetch();
