@@ -3,7 +3,7 @@
 /**
  * Time waits on openvibe-sdk/events createPgWaits (plan 377), behind ACTOR_WAITS_SDK=1 (config.waits.sdk; off).
  *
- * The SDK's row (actor_sdk_waits, migration 0107) decides how a time wait ends, once: Wake now, Stop waiting, or its
+ * The SDK's row (actor_sdk_waits, migration 0112) decides how a time wait ends, once: Wake now, Stop waiting, or its
  * deadline. At or past the deadline only the deadline ends it, whoever asks first. Its continuation (onEnd) keeps the
  * Actor row (actor_waits, same id) in step inside the same transaction, so every reader of actor_waits (the task page,
  * the day, the export) sees the same ending. Event waits stay on the Actor store for now.
@@ -39,7 +39,10 @@ function createSdkTimeWaits({ s, limits: L, now }) {
         },
     });
 
-    /** Run one SDK call; → the Actor rows it ended, committed. A failure is thrown after the ended ones are returned to `then`. */
+    /**
+     * Run one SDK call; → the Actor rows it ended. A failure is thrown after the ended ones are handed to `then`, which
+     * runs once they are committed: at once outside a transaction, after the caller's commit inside one.
+     */
     async function through(call, then) {
         const ended = new Map();
         let failure = null;
@@ -53,7 +56,11 @@ function createSdkTimeWaits({ s, limits: L, now }) {
             }
             done.push(row);
         }
-        for (const row of done) await then(row);
+        // Called inside a caller's own transaction (the day's answer), the rows are ended only once that commits: what
+        // follows (a resume, on_timeout's failTask) waits for the commit, and never runs if it rolls back.
+        const follow = async () => { for (const row of done) await then(row); };
+        if (done.length && s.db.inTransaction && s.db.inTransaction()) s.db.afterCommit(follow);
+        else await follow();
         if (failure) throw failure;
         return done;
     }

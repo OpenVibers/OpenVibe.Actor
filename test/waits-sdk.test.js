@@ -10,8 +10,12 @@
 const assert = require('assert');
 const { waitsSchema } = require('openvibe-sdk/events');
 const { createDb } = require('openvibe-sdk/db');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createTestDb } = require('openvibe-sdk/testing');
 const { testDb } = require('./helpers/db');
-const { createStore } = require('../server/db');
+const { createStore, MIGRATIONS } = require('../server/db');
 const { createWaits } = require('../server/waits');
 const { TABLES } = require('../server/identity/account-data');
 const sdkWaits = require('../server/waits/sdk');
@@ -159,6 +163,52 @@ const quiet = { warn() {}, log() {}, error() {} };
         assert.strictEqual((await held(w3.id)).status, 'cancelled');
         assert.strictEqual((await actor(w3.id)).status, 'cancelled');
         assert.deepStrictEqual(callsFor(w3.task_id), [], 'an ended task is not resumed');
+    });
+
+    await ok('a database at every other migration (production, a fresh one) takes the SDK waits table on the next start', async () => {
+        // openvibe-sdk's migrate keys on NNNN: a number another migration has, or one below the last applied, stops openDb.
+        const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql'));
+        const nums = files.map((f) => f.slice(0, 4));
+        assert.deepStrictEqual(nums.filter((x, i) => nums.indexOf(x) !== i), [], 'every migration has its own number');
+        const mine = files.find((f) => /^\d{4}_actor_sdk_waits\.sql$/.test(f));
+        const before = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-migrations-'));
+        for (const f of files) if (f !== mine) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+        const prod = await createTestDb({ migrations: before, store: process.env.ACTOR_TEST_STORE || 'pglite', service: 'actor', max: 1 });
+        const owner = prod.directUrl ? createDb({ url: prod.directUrl, service: 'actor-test-owner', max: 1 }) : prod.db;
+        try {
+            await owner.migrate({ dir: MIGRATIONS, log: quiet });
+            const applied = await prod.db.maybe('SELECT id FROM ov_migrations WHERE name = $1', ['actor_sdk_waits']);
+            assert.strictEqual(applied && applied.id, mine.slice(0, 4));
+            assert.ok(await prod.db.maybe("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'actor_sdk_waits'"));
+        } finally {
+            if (owner !== prod.db) await owner.close();
+            await prod.close();
+            fs.rmSync(before, { recursive: true, force: true });
+        }
+    });
+
+    await ok('the day: an answer that lands late inside the day\'s transaction fails the task only once that commits, never on a rollback', async () => {
+        const w1 = await timeWait(on, 'fail');
+        clock += 601_000;
+        let inside = null;
+        await s.tx(async () => {
+            assert.strictEqual(await on.wakeForAnswer(w1.id), null);
+            inside = callsFor(w1.task_id).map((c) => c.how);
+        });
+        assert.deepStrictEqual(inside, [], 'nothing reaches the engine before the day commits');
+        assert.deepStrictEqual(callsFor(w1.task_id).map((c) => c.how), ['fail'], 'after the commit on_timeout fails it, once');
+        assert.strictEqual((await actor(w1.id)).status, 'timed_out');
+        const w2 = await timeWait(on, 'fail');
+        clock += 601_000;
+        await assert.rejects(s.tx(async () => {
+            assert.strictEqual(await on.wakeForAnswer(w2.id), null);
+            throw new Error('the day rolled back');
+        }), /rolled back/);
+        assert.deepStrictEqual(callsFor(w2.task_id), [], 'a rolled-back day fails nothing');
+        assert.strictEqual((await actor(w2.id)).status, 'waiting', 'and the wait is still there for the deadline loop');
+        assert.strictEqual((await held(w2.id)).status, 'waiting');
+        assert.strictEqual(await on.runDeadlines() >= 1, true);
+        assert.deepStrictEqual(callsFor(w2.task_id).map((c) => c.how), ['fail'], 'the deadline then ends it, once');
     });
 
     await ok('a line with a control character still makes a wait, the same line in both rows (the switch on and off)', async () => {
