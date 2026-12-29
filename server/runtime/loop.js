@@ -52,6 +52,7 @@ const skillTools = require('../skills/tools');
 const CODE_MODE = require('./code-mode');
 const BATCH = require('./computer-batch');
 const { contextView } = require('./context-edit');
+const { toolCallKey } = require('./tool-call-key');
 const { WATCHING } = require('./watching');
 // A tool_result's watching name (item 16) for the owner's Day journal: under its symbol, so the event store, the
 // stream, a script and a shared page never see it (JSON.stringify skips symbol keys); a secret result names nothing.
@@ -569,7 +570,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const shownArgs = eventArgs(name, input);
             await ctx.emit({ step: 'tool_call', tool: name, call_id: callId, args: shownArgs, input: summarize(shownArgs) });
             // The loop detector and a down tool hold inside a batch as they do for a direct call.
-            const key = `${name}|${JSON.stringify(input)}`;
+            const key = toolCallKey(name, input);
             const seenTimes = (state.counts.get(key) || 0) + 1;
             state.counts.set(key, seenTimes);
             const refused = seenTimes >= 3 ? 'the same tool and input were already called twice'
@@ -893,7 +894,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         for (const call of calls) {
             const fn = call.function || {};
             const args = toolArgs(fn.arguments);
-            const key = `${fn.name}|${args ? JSON.stringify(args) : String(fn.arguments)}`;
+            const key = toolCallKey(fn.name, args, fn.arguments);
             const n = (state.counts.get(key) || 0) + 1;
             state.counts.set(key, n);
             if (!args) {
@@ -1778,7 +1779,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const name = (call.function && call.function.name) || 'tool';
             const args = toolArgs(call.function && call.function.arguments);
             // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
-            const key = `${name}|${args ? JSON.stringify(args) : String(call.function && call.function.arguments)}`;
+            const key = toolCallKey(name, args, call.function && call.function.arguments);
             if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
             if (refusedBy.has(id)) {
                 await recordRefused(name, args || {}, id, refusedBy.get(id));

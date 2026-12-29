@@ -130,6 +130,17 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
 (async () => {
     console.log('computer-batch: computer steps in one turn, each through the gate and its checkpoint');
 
+    await ok('reordered inputs inside a computer batch share the repeat limit', async () => {
+        const h = harness({ steps: [
+            { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } },
+            { tool: 'computer_list', input: { path: '/home', machine: MACHINE } },
+            { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } },
+        ] });
+        await h.loop.run({ ...h.base, task: 'List my folders.' });
+        assert.strictEqual(h.ran.length, 2);
+        assert.ok(h.events.some((e) => e.is_error && /already called twice/.test(e.text)));
+    });
+
     await ok('off by default: not offered, and a call to it runs nothing', async () => {
         assert.strictEqual(configLib.load({ NODE_ENV: 'test' }).loop.computerBatch, false);
         const h = harness({ env: {}, steps: [read] });
