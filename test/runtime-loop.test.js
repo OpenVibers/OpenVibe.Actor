@@ -214,6 +214,46 @@ const runArgs = (m, extra = {}) => ({
         await m.loop.close(out.state);
     });
 
+    await ok('reordered nested arguments share the third-call stop', async () => {
+        const inputs = [
+            { q: 'same', filters: { city: 'Oslo', tags: [{ a: 1, b: 2 }] } },
+            { filters: { tags: [{ b: 2, a: 1 }], city: 'Oslo' }, q: 'same' },
+            { q: 'same', filters: { tags: [{ a: 1, b: 2 }], city: 'Oslo' } },
+        ];
+        const m = make({ smart: [...inputs.map((args, i) => ({ tools: [call('lookup', args, `order-${i}`)] })), { text: 'Done [E1].' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        const out = await m.loop.run(runArgs(m));
+        assert.strictEqual(m.registry.calls.length, 2);
+        assert.deepStrictEqual(m.registry.calls.map((c) => c.input), inputs.slice(0, 2), 'identity must not change tool inputs');
+        assert.match(out.stopped, /three times/);
+        await m.loop.close(out.state);
+    });
+
+    await ok('array order and value types remain different tool inputs', async () => {
+        const inputs = [{ q: [1, 2] }, { q: [2, 1] }, { q: ['1', '2'] }];
+        const m = make({ smart: [...inputs.map((args, i) => ({ tools: [call('lookup', args, `distinct-${i}`)] })), { text: 'Done [E1].' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        const out = await m.loop.run(runArgs(m));
+        assert.deepStrictEqual(m.registry.calls.map((c) => c.input), inputs);
+        assert.strictEqual(out.stopped, 'answer');
+        await m.loop.close(out.state);
+    });
+
+    await ok('a resumed legacy checkpoint combines counts for reordered arguments', async () => {
+        const { snapshot } = require('../server/runtime/checkpoint-state');
+        const m = make({ smart: [{ tools: [call('lookup', { filters: { b: 2, a: 1 }, q: 'same' }, 'resumed')] }, { text: 'Done.' }], config: { ACTOR_LOOP_SELF_REFLECTIONS: '0' } });
+        const saved = snapshot({
+            task: 'Continue the task', tier: 'smart', tools: m.registry.definitions(), allow: new Set(['lookup']),
+            messages: [{ role: 'system', content: 'Complete the task.' }, { role: 'user', content: 'Continue the task' }],
+            counts: new Map([
+                ['lookup|{"q":"same","filters":{"a":1,"b":2}}', 1],
+                ['lookup|{"q":"same","filters":{"b":2,"a":1}}', 1],
+            ]),
+        });
+        const out = await m.loop.run(runArgs(m, { resume: { state: saved } }));
+        assert.strictEqual(m.registry.calls.length, 0, 'the two earlier executions already used the allowance');
+        assert.match(out.stopped, /three times/);
+        await m.loop.close(out.state);
+    });
+
     await ok('the loop detector stops the same tool and input on its third call, then answers with what it has', async () => {
         const m = make({
             smart: [

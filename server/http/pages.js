@@ -27,6 +27,7 @@ const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
 const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
+const retries = require('../tasks/again');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
 const placements = require('../agents/placements');
@@ -771,7 +772,17 @@ ${raw(foldBlock({
         if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A task must be sent from openvibe.actor itself.');
         const text = String((req.body && req.body.task) || '').slice(0, 20000);
         const mode = MODES.includes(req.body && req.body.mode) ? req.body.mode : 'balanced';
-        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode } });
+        // The task page's Try again names the stopped task: it is tried again once (tasks/again.js), so a second press, or
+        // the form sent again after a timeout, opens the first new task instead of starting and charging another.
+        const requester = requesterOf(req);
+        const again = await retries.namedAgain(s, requester, req.body && req.body.again, text);
+        const tried = again ? await retries.firstRetry(s, requester, again.id) : null;
+        if (tried) return res.redirect(303, `/chat/${tried.id}`);
+        const out = await createTask({ s, config, engine, principal: { requester, project: null }, body: { task: text, mode, ...(again ? { idempotency_key: again.key } : {}) } });
+        if (again && (out.status === 200 || out.code === 'actor.idempotency.conflict')) {
+            const first = await retries.firstRetry(s, requester, again.id);
+            if (first) return res.redirect(303, `/chat/${first.id}`);
+        }
         if (out.code) return home(req, res, { status: out.status === 503 || out.status === 429 ? out.status : 422, form: { text, mode, problem: out.detail } });
         return res.redirect(303, `/chat/${out.task.id}`);
     });
@@ -1310,8 +1321,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
     });
 
     r.get('/tasks/:id', async (req, res) => {
-        const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
-        const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
+        const read = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
+        const mine = Boolean(read && signedIn(req) && read.requester === requesterOf(req));
+        // Its owner looking again at a hand-off Actor stopped following: where the Codes task stands now (engine.js).
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (!row) {
             return taskGone(req, res);
         }
@@ -1365,7 +1378,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const desk = !shared && open ? store.deskFrom(events) : null;
         const look = shared ? null : looks.get(row.id);
         const parentRow = row.parent_id ? await store.getTask(s, row.parent_id) : null;
-        const parentTask = parentRow && parentRow.requester === row.requester ? parentRow : null;
+        // A reader it was shared with sees the run it follows only when they may open it: a private parent's words never
+        // show on its shared follow-up (nor its compare link, its owner's page).
+        const parentTask = parentRow && parentRow.requester === row.requester
+            && (!shared || (sharing ? await sharing.canView(req.viewer, parentRow.id).catch(() => false) : false)) ? parentRow : null;
         const follows = !shared && t.state === 'succeeded' ? await store.followUps(s, row) : [];
         // The saved steps (stage V2-9) and the runs this one can be compared with. A running task has no fork dialog.
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
@@ -1418,7 +1434,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
 <header class="task-head">
 <p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
-            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
+            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>${shared ? '' : html` · ${compareLink(row, parentTask)}`}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
@@ -1585,12 +1601,12 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
             return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
         }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
-        const again = !rerun.ok ? html`<p>${rerun.why}</p>` : html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
+        const again = !rerun.ok ? html`<p>${rerun.why}</p>` : html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
             // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
             // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
             // A skill run whose skill is no longer offered as it was gets no Try again at all, checked or not.
-            const retry = rerun.ok && recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            const retry = rerun.ok && recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
             return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;

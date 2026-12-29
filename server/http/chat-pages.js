@@ -28,6 +28,7 @@ const spend = require('../agents/spend');
 const personal = require('../agents/personal');
 const { leftLine } = require('../tasks/allowance');
 const { createTask } = require('../tasks/create');
+const retries = require('../tasks/again');
 const { MODES } = require('../agents/router');
 const catalog = require('../agents/catalog');
 const taskEvents = require('../../public/js/task-events');
@@ -80,6 +81,22 @@ const REVIEW_FIRST = {
 const MODE_CHOICES = [['fastest', 'Fast'], ['balanced', 'Balanced'], ['best', 'Best'], ['cheapest', 'Cheapest'], ['private', 'Private']];
 const SIDEBAR_ROWS = 400;     // the person's newest tasks the sidebar groups into chats
 const CHAIN_MAX = 60;         // turns one conversation shows
+const ANCESTRY_MAX = 1000;    // turns a shared reader's view looks back past those for one it may not see
+// The turns before the first one shown (from $1 up, the same person's), each saying whether the approvals page started
+// it (tasks.handoff_note) and whether it continues further up; and the first turn the walk reaches when one such turn
+// stood before it and is no longer there to be read (`gone`, tasks.follows_note: pruned). The walk goes on past a fork
+// to the run it was forked from: a fork starts from that run's saved steps, the conversation it carried included.
+// The first (depth 1) always: no row at all is a turn that went between the two reads, not "nothing before". The turn
+// the walk stops at (depth $3) says whether one such turn stands further up (`after_note`): only then is what lies past
+// it not known; a long ordinary conversation, a fork's included, has nothing there to hide.
+const ANCESTRY = `WITH RECURSIVE up AS (
+        SELECT id, parent_id, handoff_note IS NOT NULL AS noted, follows_note IS TRUE AS after_note, 1 AS depth FROM tasks WHERE id = $1 AND requester = $2
+        UNION ALL
+        SELECT p.id, p.parent_id, p.handoff_note IS NOT NULL, p.follows_note IS TRUE, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+        WHERE p.requester = $2 AND up.depth < $3
+    ), ends AS (
+        SELECT up.*, (up.after_note AND NOT EXISTS (SELECT 1 FROM up n WHERE n.depth = up.depth + 1)) AS gone FROM up
+    ) SELECT id, noted, depth, (parent_id IS NOT NULL) AS more, after_note, gone FROM ends WHERE depth = 1 OR noted OR gone OR depth >= $3`;
 const EVENTS_MAX = 600;       // events per turn the work fold reads
 
 const clip = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -676,7 +693,7 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
     function waysBlock(row, readOnly) {
         const back = encodeURIComponent(`${config.baseUrl || 'https://openvibe.actor'}/chat/${row.id}`);
         const way = (href, glyph, name, line) => html`<li><a class="ct-way" href="${href}"><span class="ct-way-g" aria-hidden="true">${raw(glyphs.svg(glyph, { size: 20 }))}</span><span class="ct-way-t"><b>${name}</b><small>${line}</small></span><span class="ct-way-go" aria-hidden="true">${raw(glyphs.svg('chevron', { size: 16 }))}</span></a></li>`;
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}<button class="ct-opt" type="submit">Try again</button><a class="ct-act" href="/tasks/${row.id}?view=details">Details</a></form>`;
         return html`<div class="ovt-card is-info ct-ways"><p><b>OpenVibe's free AI is used up for today.</b> It comes back at midnight UTC. Actor can keep going on something of yours:</p>
 <ul class="ct-ways-list">${way('/chat/model', 'key', 'Your own AI key', 'Anthropic, OpenAI, OpenRouter, Gemini and more: billed by the provider to you')}${way(`https://openvibe.link/add-computer?return_to=${back}`, 'computer','Your computer', 'Add it with OpenVibe Link: Actor hands the task to it')}${way('https://openvibe.codes/setup', 'code', 'Coding agents', 'Claude Code, Codex, OpenCode: signed in on your computer')}</ul>${retry}</div>`;
     }
@@ -698,7 +715,7 @@ ${acting ? '' : html`<form method="post" action="/tasks/${row.id}/answer" class=
         }[err.code] || err.detail || 'It stopped without saying why.';
         // An action that may or may not have happened: the retry waits for the person to say they checked it.
         const unsure = recoveryUnsure(err);
-        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
+        const retry = readOnly ? '' : html`<form method="post" action="/chat" class="ct-retry${unsure ? ' ct-retry-check' : ''}"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}">${isFollow(row) ? html`<input type="hidden" name="parent" value="${row.parent_id}">` : ''}${unsure ? html`<label class="ct-check"><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label>` : ''}<button class="ct-opt" type="submit">Try again in Best mode</button><a class="ct-act" href="/tasks/${row.id}?view=details">${unsure ? 'Check what happened' : 'Details'}</a></form>`;
         return html`<div class="ovt-card is-bad"><p><b>Actor couldn't finish this.</b> ${why}</p>${retry}${readOnly ? html`<a class="ct-act" href="/tasks/${row.id}?view=details">Details</a>` : ''}</div>`;
     }
 
@@ -1040,6 +1057,45 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
         ['globe', 'Use a website', 'Open openvibe.live, find a channel that is live right now, and tell me what is happening on it.'],
     ];
 
+    /** A turn as its owner sees it now (engine.js refreshHandoff); the row as read when that cannot be asked. */
+    const refreshed = async (turn, requester) => (engine && typeof engine.refreshHandoff === 'function'
+        ? (await engine.refreshHandoff(turn, requester).catch(() => turn)) || turn : turn);
+
+    /**
+     * The turns a reader the chat was shared with sees. A coding task approved on the approvals page carries the earlier
+     * run's note (tasks.handoff_note) and joins the conversation that asked (agents/approvals.js decide), but the yes was
+     * given away from it: it is the owner's own run, shown only as its own Share says. A reader who may not see it sees
+     * neither it nor a turn after it (a later turn answers from it, and can repeat its answer), wherever the turn they
+     * were given stands: before it or after it. The turn they were given is always theirs, the one its owner shared.
+     * A share that cannot be read counts as not shared. Such a turn further back than the conversation shows (CHAIN_MAX)
+     * still hides every turn shown, all of them after it; so does an earlier conversation that cannot be read to its
+     * first turn (a failed query, a turn gone between the two reads, or longer than ANCESTRY_MAX where the turn the walk
+     * stops at came after an approved one): what a reader may see before the turn they were given is then not known,
+     * and they see that turn alone. Such a turn pruned after its 30 days (or deleted) leaves the turns after it with no
+     * parent; each says itself that it came after one (tasks.follows_note), so a conversation that now begins with one
+     * shows the turn they were given alone too: whether the reader might have opened the turn that is gone can no longer
+     * be asked. A fork carries the run it was forked from: its reader's view looks back through that run as through the
+     * turns before a follow-up.
+     */
+    async function sharedTurns(req, row, turns) {
+        const viewable = async (id) => (sharing ? sharing.canView(req.viewer, id).catch(() => false) : false);
+        const alone = turns.filter((t) => t.id === row.id);
+        // The first turn shown has a parent (a follow-up the conversation's length cut, or a fork: a conversation of its
+        // own, from that run's saved steps): what stands before it is read. With none, only its own mark can say one
+        // came before it that is gone.
+        if (!turns.length || (!turns[0].parent_id && turns[0].follows_note === true)) return alone;
+        if (turns[0].parent_id) {
+            const before = await s.db.many(ANCESTRY, [turns[0].parent_id, row.requester, ANCESTRY_MAX]).catch(() => null);
+            if (!before || !before.some((t) => Number(t.depth) === 1)) return alone;
+            if (before.some((t) => t.gone || (Number(t.depth) >= ANCESTRY_MAX && t.more && t.after_note !== false))) return alone;
+            const seen = await Promise.all(before.filter((t) => t.noted).map((t) => viewable(t.id)));
+            if (seen.includes(false)) return alone;
+        }
+        const hidden = await Promise.all(turns.map(async (t) => t.id !== row.id && t.handoff_note != null && !(await viewable(t.id))));
+        const cut = hidden.indexOf(true);
+        return turns.filter((t, i) => t.id === row.id || (cut < 0 || i < cut));
+    }
+
     /** The tasks running for this person, with their newest event (the "Now" strip's last step). */
     async function liveFor(requester) {
         const rows = await s.db.many('SELECT * FROM tasks WHERE requester = $1 AND state = ANY($2) ORDER BY id DESC LIMIT $3', [requester, NOW_STATES, LIVE_CAP]);
@@ -1053,9 +1109,13 @@ ${parent ? html`<input type="hidden" name="parent" value="${parent}">` : ''}<tex
      */
     async function render(req, res, { row = null, problem = null, text = '', status = 200, shared = false } = {}) {
         const requester = requesterOf(req);
-        const [chats, turns, today, live, nLive, waiting] = await Promise.all([
+        // The turns first, each one as it is now: its owner reading the chat again reads every turn's hand-off Actor
+        // stopped following (engine.js refreshHandoff), not only the turn the address names, so a later turn Codes
+        // finished meanwhile is drawn finished, and the sidebar, read after it, no longer says "Not finished".
+        const chain = row ? await chainOf(row) : [];
+        const turns = shared ? await sharedTurns(req, row, chain) : await Promise.all(chain.map((t) => refreshed(t, requester)));
+        const [chats, today, live, nLive, waiting] = await Promise.all([
             shared ? Promise.resolve([]) : chatsFor(requester),
-            row ? chainOf(row) : [],
             shared ? Promise.resolve({ usd: 0 }) : store.spendToday(s, requester),
             shared ? Promise.resolve([]) : liveFor(requester),
             shared ? Promise.resolve(0) : store.liveCount(s, requester, NOW_STATES).catch(() => null),
@@ -1366,9 +1426,11 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
     r.get('/chat/turn/:id', async (req, res) => {
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         if (!TASK_ID.test(req.params.id)) return res.status(404).end();
-        const row = await store.getTask(s, req.params.id);
-        if (!row) return res.status(404).end();
-        const mine = signedIn(req) && row.requester === requesterOf(req);
+        const read = await store.getTask(s, req.params.id);
+        if (!read) return res.status(404).end();
+        const mine = signedIn(req) && read.requester === requesterOf(req);
+        // Its owner looking again at a hand-off Actor stopped following: where the Codes task stands now (engine.js).
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (!mine) {
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (!allowed) return res.status(404).end();
@@ -1405,8 +1467,9 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
      */
     r.get('/chat/:id', async (req, res) => {
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
-        const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
-        const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
+        const read = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
+        const mine = Boolean(read && signedIn(req) && read.requester === requesterOf(req));
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (row && !mine) {
             const allowed = sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false;
             if (allowed) return render(req, res, { row, shared: true });
@@ -1545,11 +1608,23 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
         if (parent && (OPEN.includes(parent.state) || parent.state === 'needs_you')) return fail(409, 'Actor is still working on the last message. Wait for it, or stop it.', parent, text);
         const checked = inputs.check(req.body && req.body.files);
         if (checked.problem) return fail(422, checked.problem, parent, text);
-        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode }, parentId: parent ? parent.id : null,
+        // The conversation's Try again names the stopped turn: it is tried again once (tasks/again.js), so a second press,
+        // or the form sent again after a timeout, opens the first new task instead of starting and charging another.
+        const again = await retries.namedAgain(s, requesterOf(req), req.body && req.body.again, text);
+        const opened = async (first) => (wantsJson
+            ? res.status(200).json({ id: first.id, url: `/chat/${first.id}`, turn: require('../render/html').render(await turnHtml(first, { events: [], viewer: viewerOf(req) })) })
+            : res.redirect(303, `/chat/${first.id}#t-${first.id}`));
+        const tried = again ? await retries.firstRetry(s, requesterOf(req), again.id) : null;
+        if (tried) return opened(tried);
+        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode, ...(again ? { idempotency_key: again.key } : {}) }, parentId: parent ? parent.id : null,
             // The person's own token and clock for a trigger made in this turn: their Watch, their timezone.
             personToken: req.token || (req.viewer && req.viewer.token) || null,
             timezone: req.cookies && req.cookies.ov_tz ? String(req.cookies.ov_tz).slice(0, 64) : null,
             afterInsert: checked.files.length ? (made) => inputs.save(s, made.id, requesterOf(req), checked.files) : null });
+        if (again && (out.status === 200 || out.code === 'actor.idempotency.conflict')) {
+            const first = await retries.firstRetry(s, requesterOf(req), again.id);
+            if (first) return opened(first);
+        }
         if (out.code) return fail(out.status === 503 || out.status === 429 ? out.status : 422, PROBLEM[out.code] || out.detail || 'That could not start. Try again in a moment.', parent, text);
         const row = await store.getTask(s, out.task.id);
         if (ctx.triggers && ctx.triggers.onMessage && row.agent_id) {

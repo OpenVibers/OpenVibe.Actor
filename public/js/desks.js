@@ -15,6 +15,7 @@
         takeOver(run, desk) { return this.json('/api/v1/tasks/' + encodeURIComponent(run) + '/desks/' + encodeURIComponent(desk) + '/take-over', { method: 'POST' }); },
         handBack(run, desk, note) { return this.json('/api/v1/tasks/' + encodeURIComponent(run) + '/desks/' + encodeURIComponent(desk) + '/hand-back', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ note: note || '' }) }); },
         input(run, desk, value) { return this.json('/api/v1/tasks/' + encodeURIComponent(run) + '/desks/' + encodeURIComponent(desk) + '/input', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(value) }); },
+        takePage(run, desk) { return this.json('/api/v1/tasks/' + encodeURIComponent(run) + '/desks/' + encodeURIComponent(desk) + '/take-page', { method: 'POST' }); },
         replay(run) { return this.json('/api/v1/tasks/' + encodeURIComponent(run) + '/replay'); },
     };
     window.OVAgents = api;
@@ -134,6 +135,7 @@
                     tile.setAttribute('data-width', String(st.width)); tile.setAttribute('data-height', String(st.height));
                     if (found.label) tile.setAttribute('data-label', found.label);
                     if (found.teaching) tile.setAttribute('data-teach', '1');
+                    if (found.take_page) tile.setAttribute('data-take-page', '1'); else tile.removeAttribute('data-take-page');
                     if (found.browser_url) {
                         var a = tile.querySelector('[data-ct-desk-url]');
                         if (a) { a.href = found.browser_url; a.textContent = found.browser_url.replace(/^https?:\/\//, ''); a.hidden = false; }
@@ -232,6 +234,10 @@
         v.querySelector('[data-ct-viewer-take]').hidden = false;
         v.querySelector('[data-ct-viewer-hand]').hidden = true;
         v.querySelector('[data-ct-viewer-note]').hidden = true;
+        var takePageBtn = v.querySelector('[data-ct-viewer-take-page]');
+        takePageBtn.hidden = v.dataset.teach === '1' || tile.getAttribute('data-take-page') !== '1';
+        takePageBtn.disabled = false;
+        v.querySelector('[data-ct-viewer-took]').hidden = true;
         v.querySelector('[data-ct-viewer-pause]').textContent = 'Pause';
         v.dataset.paused = '0';
         v.querySelector('[data-ct-viewer-input]').focus();
@@ -249,11 +255,12 @@
         viewer.hidden = true;
         viewer.innerHTML = '<div class="ct-viewer-stage" data-ct-viewer-stage><span class="ct-viewer-badge" data-ct-viewer-badge>Watching</span><div class="ct-viewer-input" data-ct-viewer-input tabindex="0" aria-label="Use the desk"></div><div class="ct-viewer-caption"><span data-ct-viewer-caption-text></span><a data-ct-viewer-page hidden></a></div></div>'
             + '<aside class="ct-viewer-side" data-ov-scroll="overlay" tabindex="0" aria-label="What Actor is doing"><h2>What Actor is doing</h2><div data-ct-viewer-steps></div></aside>'
-            + '<div class="ct-viewer-bar"><p class="ct-viewer-hint" data-ct-viewer-hint></p><button type="button" class="is-primary" data-ct-viewer-take>Take over</button><button type="button" data-ct-viewer-pause>Pause</button><button type="button" data-ct-viewer-hand hidden>Hand back</button><button type="button" class="ct-viewer-private" data-ct-viewer-private aria-pressed="false" hidden title="What you type now is not kept: for a password or a code">Private typing</button><button type="button" data-ct-viewer-stop>Stop</button><button type="button" data-ct-viewer-close>Close</button><div class="ct-viewer-note" data-ct-viewer-note hidden><input type="text" maxlength="1000" placeholder="A note for Actor, optional" data-ct-viewer-note-input aria-label="A note for Actor"><button type="button" data-ct-viewer-note-send>Hand back with note</button></div></div>';
+            + '<div class="ct-viewer-bar"><p class="ct-viewer-hint" data-ct-viewer-hint></p><button type="button" class="is-primary" data-ct-viewer-take>Take over</button><button type="button" data-ct-viewer-pause>Pause</button><button type="button" data-ct-viewer-take-page hidden>Take this page</button><a class="ct-viewer-took" data-ct-viewer-took target="_blank" rel="noopener noreferrer" hidden></a><button type="button" data-ct-viewer-hand hidden>Hand back</button><button type="button" class="ct-viewer-private" data-ct-viewer-private aria-pressed="false" hidden title="What you type now is not kept: for a password or a code">Private typing</button><button type="button" data-ct-viewer-stop>Stop</button><button type="button" data-ct-viewer-close>Close</button><div class="ct-viewer-note" data-ct-viewer-note hidden><input type="text" maxlength="1000" placeholder="A note for Actor, optional" data-ct-viewer-note-input aria-label="A note for Actor"><button type="button" data-ct-viewer-note-send>Hand back with note</button></div></div>';
         document.body.appendChild(viewer);
         viewer.querySelector('[data-ct-viewer-close]').addEventListener('click', function () { closeViewer(true); });
         viewer.querySelector('[data-ct-viewer-take]').addEventListener('click', function () { takeOver(viewer); });
         viewer.querySelector('[data-ct-viewer-pause]').addEventListener('click', function () { pauseViewer(viewer); });
+        viewer.querySelector('[data-ct-viewer-take-page]').addEventListener('click', function () { takePage(viewer); });
         viewer.querySelector('[data-ct-viewer-stop]').addEventListener('click', function () { stopViewer(viewer); });
         viewer.querySelector('[data-ct-viewer-hand]').addEventListener('click', function () { handBack(viewer); });
         viewer.querySelector('[data-ct-viewer-private]').addEventListener('click', function () {
@@ -393,6 +400,7 @@
         t.setAttribute('data-width', String(d.width || 1280));
         t.setAttribute('data-height', String(d.height || 800));
         if (d.teaching) t.setAttribute('data-teach', '1');
+        if (d.take_page) t.setAttribute('data-take-page', '1');
         streams.set(t, { tile: t, live: d.live || null, frame: null, timer: 0, visible: false, paused: false, blob: null });
         return t;
     }
@@ -515,6 +523,38 @@
         v.querySelector('[data-ct-viewer-hint]').textContent = v.dataset.teach === '1'
             ? 'Done. It is writing what you showed it as a skill: keep it on its page in a moment.'
             : (note || '').trim() ? 'Handed back with your note. Actor goes on.' : 'Handed back. Actor goes on.';
+    }
+    /**
+     * Take this page (plan 129): the page on Actor's desk becomes the person's, in their own browser, and Actor is told
+     * to leave it. One press at a time; the answer lands only on the view that asked (closed, reopened or another desk:
+     * nothing changes on screen, and pressing again there gets the same page without telling Actor twice).
+     */
+    async function takePage(v) {
+        var btn = v.querySelector('[data-ct-viewer-take-page]');
+        var hint = v.querySelector('[data-ct-viewer-hint]');
+        if (btn.disabled) return;
+        var view = v._view;
+        var mine = function () { return !v.hidden && v._view === view; };
+        btn.disabled = true;
+        hint.textContent = 'Reading the page on its desk…';
+        try {
+            var got = await api.takePage(v.dataset.task, v.dataset.desk);
+            if (!mine()) return;
+            var host = '';
+            try { host = new URL(got.url).host; } catch (e) { host = ''; }
+            if (!host || !/^https?:\/\//.test(got.url)) throw new Error('That page cannot be opened here.');
+            var took = v.querySelector('[data-ct-viewer-took]');
+            took.href = got.url;
+            took.textContent = 'Open ' + host;
+            took.hidden = false;
+            btn.hidden = true;
+            hint.textContent = 'This page is yours now: Actor leaves it to you. Your browser has your own sign-ins, not the desk\'s.';
+            took.focus();
+        } catch (err) {
+            if (!mine()) return;
+            hint.textContent = err.message || 'That did not work. Nothing was handed to you.';
+            btn.disabled = false;
+        }
     }
     function pauseViewer(v) {
         var paused = v.dataset.paused === '1';

@@ -127,6 +127,18 @@ function stepFor(name, input) {
                 payload: safeInput({ machine: a.machine, path, mode: a.mode, text: a.text }, { removeText: true }),
             };
         }
+        case 'computer_copy_file': {
+            // Plan 129: a write on the other computer, approved like computer_write; one exact copy may be always allowed.
+            const from = raw(a.from) ? word(a.from) : 'your computer';
+            const to = raw(a.to) ? word(a.to) : 'your other computer';
+            return {
+                act: 'edit',
+                kind: 'computer.write',
+                summary: `Copy ${quoted(a.from_path, 100) || 'a file'} to ${quoted(a.to_path, 100) || 'a new file'} on ${raw(a.to) && a.to === a.from ? 'the same computer' : 'another of your computers'}`,
+                target: raw(a.from_path) && raw(a.to_path) ? exactTarget(`copy ${word(a.from_path)} on ${from} to ${word(a.to_path)} on ${to}`) : null,
+                payload: safeInput({ from: a.from, from_path: text(a.from_path, 300), to: a.to, to_path: text(a.to_path, 300) }),
+            };
+        }
         case 'computer_input': {
             const action = text(a.action, 20) || 'act';
             const password = PASSWORD_FIELD.test(text(a.keys, 80));

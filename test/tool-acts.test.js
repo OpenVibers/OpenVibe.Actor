@@ -55,6 +55,7 @@ const EXPECTED = {
     computer_input: true,
     computer_run: true,
     computer_write: true,
+    computer_copy_file: true,   // plan 129: it writes a file on another of the person's computers
     hand_to_person: true,
     learn_from_person: true,   // a lesson: it waits for the person and writes a skill draft (Teach, plan §AD.33)
     learn_from_words: false,

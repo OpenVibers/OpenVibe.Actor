@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — an input says what it did, in desk.v1 (plan 47)
+
+- **Desk receipts on `computer_input`:** every mouse or keyboard step an agent sends now answers a
+  `link.desk-receipt@1` receipt, the desk.v1 contract in `openvibe-contracts` (checked against it before it is
+  returned). Link's ack only says the input went out, so the receipt is `unverifiable` (sent, not checked) and never
+  `confirmed`. A refusal that never reached the machine is `refused` with a desk.v1 code and a hint: `user_control`
+  (the person has the screen or took the desk over), `session_ended`, `no_route`, `session_owned_by_other` or
+  `control_denied`. Bot's or Run's own `delivery` decides; a code desk.v1 does not name gets no receipt.
+- **A lost answer is never a refusal:** no answer in time, an answer still in flight, a failed upstream or a timeout
+  has no receipt and says `uncertain: true` ("it may still have happened, so look before you send it again"). The
+  machine's own no is passed on as before, since part of an input may already have run. A stopped task still ends;
+  the runtime tool's own time limit (40 s, while Bot still holds the input for an approval) is a lost answer, not a stop.
+- The same answer reaches the agents' tool, the runtime's tool and a desk on a desk host. The "did not answer in time"
+  error of every computer command now says it may still run. Test: `test/desk-receipt.test.js`.
+- **Take over is a receipt too:** while the person drives the task's desk, `computer_input` on either tool answers
+  `refused` with `user_control` and its hint, not prose alone. It is checked again right before the send, so a take-over
+  while the desk was readied still holds the click back. Before, the agents' tool did not check at all.
+- **An already-ended desk host desk:** Run refuses it with "not running" before it sends anything. Actor now asks Run
+  for the session's state: ended gets `session_ended` with the restart hint. A desk still starting, or a check that
+  fails, keeps Run's own refusal.
+- **The person's own input is the person's:** `POST /api/v1/tasks/:id/desks/:desk/input` now refuses a service or app
+  acting for them (403 `actor.task.person_only`), as Take over already did, even one that started the task. Test:
+  `test/computer-handoff.test.js`.
+
+## Unreleased — take this page into your own browser (plan 129, off by default)
+
+- **Take this page:** with `ACTOR_DESK_HAND_TAB=1`, the desk viewer on a task whose desk is on the person's own
+  computer has a Take this page button. Actor reads the page open on that desk right then, gives the person an
+  "Open <site>" link for their own browser, and tells the run to leave that page to them. It is
+  `POST /api/v1/tasks/:id/desks/:desk/take-page` under `actor.task.create`, for the task's own person only (never an
+  app or a service acting for them).
+- **Nothing is handed over** when the desk cannot be read, it has no web page open, the address holds a key, a code
+  or a sign-in (also a short one, named so in the address: `code=`, `otp=`, `sig=`, `client_secret=`), the task
+  ended while the desk was read, or the run cannot be told. Pressing again then tries again.
+  Two presses at once, or a press again later, tell the run once and give the same page; once the agent used the
+  desk's page again after it was told, a press tells it again.
+- The button is offered exactly when the route would take the page, also in a view brought back with Reopen. An
+  answer that comes after its view was closed does not land on a newer one.
+
 ## Unreleased — take back a shared photo or location (plan 166)
 
 - **Take it back:** an answered photo or location request on `/me/approvals/:id` says what was shared (one photo, or
@@ -108,6 +147,19 @@
   itself. Migration `0105_actor_routines`; the rows go with the person's export and deletion.
   Test: `test/teach-routines.test.js`.
 
+## Unreleased — giving a desk back is the person's own act (plan 21, DESK-01)
+
+- **Give it back as yourself:** Give it back on a task's desk (`…/giveback`, `…/desks/:desk/hand-back`), Give back on
+  /you (`POST /api/v1/me/actor/computer/back`) and answering a sign-in Ask now reach OpenVibe.Run with the person's
+  own Network sign-in, not Actor's `svc:actor` token, and without `X-OV-Subject`. Without that sign-in (a Dock token,
+  an expired session) nothing is sent: 401 `actor.task.sign_in` and the person keeps the desk; a service acting for
+  them is refused earlier on a task's desk by main's `403 actor.task.person_only` (#930). This is what lets Run turn on
+  `RUN_SESSION_GRANT_OWNER_ONLY`. Opening a new desk still grants it to the agent
+  through the service token. A self-hosted Actor's owner token (`ACTOR_OWNER_TOKEN`) is not a Network sign-in: a give
+  back made with it is refused the same way and the token never leaves the Actor. A sign-in Ask's answer (main's checked
+  screen, AW-02) is refused before the Ask is taken, so nothing is saved; a sign-in Run refuses at the hand-back keeps the
+  saved sign-in and says to sign in again. Tests: `test/desk-giveback-own-signin.test.js`, `test/actor-day-screen.test.js`.
+
 ## Unreleased — calls left today, in the chat (plan 380)
 
 - **Calls left today:** when a run's connector call was refused (the connector is off, or its daily limit is used up),
@@ -138,6 +190,25 @@
   a connector off for everyone, or one this run cannot call (the person turned it off, or it is off until they turn
   it on), is left out. When the counts cannot be read, it says so and never says "none left".
   A refusal because a connector is off is unchanged. Test: `test/connectors.test.js`.
+
+## Unreleased — copy a file from one of your computers to another (plan 129, off by default)
+
+- **`computer_copy_file`:** an agent can copy one file of up to 256 KB, text or not, from one of the person's computers
+  to another. It reads the file through Bot in 64 KB pieces with the `fs` read, then writes it once on the other
+  computer with the `fs` write in create mode, so it never replaces a file. The model never sees the file's bytes: the
+  answer gives only where the file went and its size. Approval works as for `computer_write` (kind `computer.write`,
+  and one exact copy may be always allowed); at level "ask" the person approves the write on that computer.
+- **Nothing is written** when a read fails, comes back short or says no size, when the file changes size between
+  pieces, when it is larger than 256 KB, or when the task was stopped during the read; a size that is not a number
+  counts as no size. A short write says the copy is not whole.
+- **A write whose outcome Bot cannot vouch for** (it expired, Bot answered 5xx or something that is not its answer, the
+  reply was lost, or the machine took it without saying how much it wrote) is reported as perhaps already there, with
+  `uncertain: true`, never as not written: the agent looks before it copies again. Only Bot's refusal before sending
+  and the machine's own no say nothing was written.
+- **Off by default:** `ACTOR_COMPUTER_FILE_COPY=1` offers it. With the switch off, the tool is not in the list, and a
+  call that names it anyway sends nothing. It is in no Day lane and not in the old runtime.
+- **Compact desk tools (plan 255):** with `ACTOR_DESK_TOOLS_COMPACT=1` it is one short line like the other computer tools,
+  and `tool_details` gives its input, that one exact copy may be always allowed, and that its content is never kept.
 
 ## Unreleased — run an installed Expert by its version (plan 254)
 
@@ -171,6 +242,32 @@
   the step it parks on no longer counts the newer attempt at once (the fence then refused that step, and the woken task
   failed with "The saved step of this task could not be read"). The engine counts it once that run has ended, without
   holding the caller. Test: `test/wait-wake-while-parking.test.js`.
+
+## Unreleased — computer_batch: a few computer steps in one turn, off by default (plan 255)
+
+- **One turn, one answer:** with `ACTOR_COMPUTER_BATCH=1` (off by default; nothing is on in production) the agent loop
+  offers `computer_batch` beside the computer tools. It runs up to 6 steps with the task's own `computer_*` tools in
+  order and answers once with every step's result and evidence id, so a short known run (open, read, click, read) costs
+  one model turn instead of four. Each step is the same registry call a direct call makes: the run's rules, the chat
+  card, the approval gate and the connector's daily count. Each acting step gets its own started mark and checkpoint
+  before it starts. The first step that fails, is refused or waits for the person ends the batch, and the steps after
+  it do not run. A Stop between steps ends it there. The loop detector and a tool marked down hold inside a batch.
+  Typed text is redacted from a step's event as it is for a direct call.
+- **Restarts:** a restart inside a batch asks the person about the one step that had started, unless the task's own log
+  already holds that step's result (plan AW-06): each step's result carries its outcome under the step's own call id,
+  and both the resume and boot recovery at the cap read it there, so a finished step is settled and never asked about
+  again. "Run it again" runs only
+  that step, through the gate again; the batch itself is never run again. It is not offered to sub-agents, in a day
+  lane, on a turn that named its tools, after a fork that took it off, or on a resume once the switch is off.
+- **With compact desk tools** (`ACTOR_DESK_TOOLS_COMPACT=1`, also off by default): a computer tool's input comes only
+  from `tool_details`, so where `tool_details` is offered the batch tells the model to load each step's tool with it
+  first, on a fresh run and on a resume.
+- **A batch that only reads** (for example two `computer_list` steps) gets no started mark, the same as a direct read.
+  A restart inside it asks the person nothing, and the run goes on from the checkpoint it had. A batch with any step
+  that acts is still marked before its first step.
+- **See it work's replay** keeps one still for each step of a batch, and none for the batch's own result. That extra
+  still never showed in the replay, and it counted against the task's 120 stills.
+  Tests: `test/computer-batch.test.js`, `test/computer-batch-stills.test.js`.
 
 ## Unreleased — what you told your Actor, in the order it reads it (plan 55)
 

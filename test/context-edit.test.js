@@ -25,6 +25,27 @@ const asked = (i) => ({ role: 'assistant', content: null, tool_calls: [{ id: `c$
         assert.deepStrictEqual([v.cleared, v.savedChars], [0, 0]);
     });
 
+    await ok('large tool arguments trigger result compaction without changing calls or recent results', async () => {
+        const m = [];
+        for (let i = 1; i <= 12; i++) {
+            const a = asked(i);
+            a.tool_calls[0].function.arguments = JSON.stringify({ text: 'a'.repeat(4000) });
+            m.push(a, toolMsg(i, 2000));
+        }
+        assert.ok(m.reduce((n, x) => n + (x.content || '').length, 0) < 60000);
+        const before = JSON.stringify(m);
+        const v = contextView(m);
+        assert.strictEqual(v.cleared, 4, 'arguments count toward the context trigger');
+        assert.ok(v.savedChars > 6000);
+        assert.strictEqual(JSON.stringify(m), before);
+        assert.deepStrictEqual(v.messages.filter((x) => x.role === 'assistant'), m.filter((x) => x.role === 'assistant'));
+        assert.deepStrictEqual(v.messages.slice(-16), m.slice(-16), 'latest eight call/result pairs stay whole');
+        const contentSize = (list) => list.reduce((n, x) => n + (x.content || '').length, 0);
+        assert.strictEqual(contentSize(m) - contentSize(v.messages), v.savedChars);
+        assert.strictEqual(contextView(v.messages).cleared, 0, 'already shortened results are not shortened again');
+        assert.strictEqual(contextView(m, { triggerChars: 0 }).messages, m);
+    });
+
     await ok('long: all but the eight most recent results cut, each with its evidence named; the input untouched', async () => {
         const m = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'go' }];
         for (let i = 1; i <= 12; i++) m.push(asked(i), toolMsg(i, 6000));
