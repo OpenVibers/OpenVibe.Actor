@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — a fixed tier stays fixed across a restart (item 98)
+
+- **Restore keeps the tier the person fixed:** a checkpoint already saved `fixedTier`, but restoring it set it back to
+  false, so a run whose tier was fixed (a fork's tier pick) came back after a restart free to change tier. It now
+  comes back fixed. Test: `test/checkpoint-migration.test.js`.
+- **What a person sees changes when that tier is gone:** a fixed tier that is not available on this server any more
+  (after a restart, or a fork to a tier this server has no model for) now fails the task with
+  `actor.model.unavailable`, saying which tier and why, instead of continuing on another tier. A fixed tier is also
+  never escalated to another tier: a stalled step may only try another tool, and a failed check gets no tier rung.
+  Test: `test/fixed-tier-resume.test.js`.
+
 ## Unreleased — an input says what it did, in desk.v1 (plan 47)
 
 - **Desk receipts on `computer_input`:** every mouse or keyboard step an agent sends now answers a
