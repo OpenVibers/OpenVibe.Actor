@@ -109,6 +109,26 @@ const ownerA = `user:${A}`;
             for (const m of got) assert.strictEqual(m.owner, ownerA);
         });
 
+        for (const [text, query] of [
+            ['Люблю путешествия поездом.', 'ПУТЕШЕСТВИЯ'],
+            ['أفضل القهوة صباحاً', 'القهوة'],
+            ['Μου αρέσει ο καφές.', 'ΚΑΦΈΣ'],
+            ['京都 旅行 が好きです', '京都'],
+            ['I visit Café weekly.', 'Cafe\u0301'],
+            ['I visit Cafe\u0301 weekly.', 'Café'],
+        ]) {
+            await check(`recall ranks the matching Unicode memory first: ${query}`, async () => {
+                await s.db.query('DELETE FROM actor_agent_memory');
+                const added = await memory.add(s, { owner: ownerA, text, source: 'person' });
+                for (let i = 0; i < 9; i++) await memory.add(s, { owner: ownerA, text: `Recent note ${i} about trains.`, source: 'person' });
+                const got = await memory.recall(s, ownerA, query, { limit: 1 });
+                assert.strictEqual(got.length, 1);
+                assert.strictEqual(got[0].id, added.row.id);
+                assert.strictEqual(got[0].matched, true);
+                assert.strictEqual(got[0].text, text, 'normalization is only for matching');
+            });
+        }
+
         await check('accept, decline, archive, restore, edit and delete are owner-scoped and state-checked', async () => {
             const made = await memory.add(s, { owner: ownerA, text: 'Set the thermostat to 19.', kind: 'preference', source: 'agent' });
             const id = made.row.id;

@@ -18,6 +18,7 @@
  */
 
 const { createLedger } = require('./evidence');
+const { restoreCounts } = require('./tool-call-key');
 const { createProgress } = require('./brain/ledger');
 const { createEscalations } = require('./brain/escalate');
 // What the person's messages carried, kept even when the messages themselves are dropped (the hand-off note, plan 249).
@@ -302,7 +303,7 @@ function restore(snap) {
         planHeard: Number(snap.planHeard) || 0,
         heard: heardOf(snap.heard, []),
         messagesTrimmed: snap.messagesTrimmed === true,
-        counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
+        counts: restoreCounts(snap.counts),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
         fixedTier: snap.fixedTier === true,

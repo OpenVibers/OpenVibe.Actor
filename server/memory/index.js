@@ -27,7 +27,8 @@ const MEM_ID = /^mem_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OWNER = /^user:usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-const words = (s) => norm(s).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+// Match the person's words across scripts and equivalent accent encodings; stored text stays intact.
+const words = (s) => norm(s).toLowerCase().normalize('NFC').split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w.length > 1);
 // A crude stem so "units"/"unit", "prefers"/"prefer" and "metrics"/"metric" meet.
 const stem = (w) => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w);
 
