@@ -189,10 +189,13 @@ const as = { requester: `user:${ME}` };
         assert.ok((await t.definitions(as)).map((d) => d.function.name).includes('computer_input'));
         assert.ok(!(await tools(bot).definitions(as)).map((d) => d.function.name).includes('computer_input'), 'no seeing, no acting on the screen');
         const click = JSON.parse(await t.call('computer_input', { machine: PC, action: 'click', x: 640, y: 360, width: 1280, height: 720 }, as));
-        assert.deepStrictEqual(click, { done: true, action: 'click', x: 1280, y: 720 });
+        const { receipt, ...clicked } = click;
+        assert.deepStrictEqual(clicked, { done: true, action: 'click', x: 1280, y: 720 });
+        assert.deepStrictEqual([receipt.outcome, receipt.verified], ['unverifiable', false], 'sent, not checked (desk.v1)');
         const sent = bot.calls.filter((c) => c.body && c.body.kind === 'input');
         assert.deepStrictEqual([sent[0].subject, sent[0].body.value, sent[0].body.ms], [ME, { action: 'click', x: 640, y: 360, width: 1280, height: 720 }, 120000], 'as the person, with time for an approval at "ask"');
-        assert.deepStrictEqual(JSON.parse(await t.call('computer_input', { machine: PC, action: 'type', text: 'hello' }, as)), { done: true, action: 'type' });
+        const { receipt: typed, ...typing } = JSON.parse(await t.call('computer_input', { machine: PC, action: 'type', text: 'hello' }, as));
+        assert.deepStrictEqual([typing, typed.outcome], [{ done: true, action: 'type' }, 'unverifiable']);
         assert.deepStrictEqual(bot.calls.filter((c) => c.body && c.body.kind === 'input')[1].body.value, { action: 'type', text: 'hello' });
         const before = bot.calls.length;
         for (const bad of [{ action: 'drag' }, { action: 'click' }, { action: 'key', keys: 'ctrl+s; rm -rf ~' }, { action: 'scroll', dy: 0 }, { action: 'type', text: '' }]) {

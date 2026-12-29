@@ -138,4 +138,19 @@ function createPrincipal({ config, keys }) {
     return { middleware, resolve, requireCapability: require_ };
 }
 
-module.exports = { createPrincipal, CAPABILITIES, decodePayload, sameOrigin };
+/**
+ * The person's own Network sign-in, for a call another OpenVibe service takes from the person alone (giving a Run desk
+ * back): the Network user token this request was verified with, or the one this site's session holds. Never a Dock
+ * token, an app's or a service's, and never a self-hosted Actor's owner token: ACTOR_OWNER_TOKEN is that Actor's own
+ * secret, not a Network sign-in, and it must not leave it (a person principal from it carries no Network claims).
+ */
+function ownNetworkToken(req) {
+    const p = req && req.principal;
+    if (!p || p.kind !== 'user') return null;
+    if (p.viaSession) return req.token || (req.viewer && req.viewer.token) || null;
+    if (!p.claims) return null;
+    const h = String(req.headers.authorization || '');
+    return (h.startsWith('Bearer ') && h.slice(7).trim()) || null;
+}
+
+module.exports = { createPrincipal, CAPABILITIES, decodePayload, sameOrigin, ownNetworkToken };

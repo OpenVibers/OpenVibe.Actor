@@ -18,6 +18,7 @@
  */
 
 const { createLedger } = require('./evidence');
+const { restoreCounts } = require('./tool-call-key');
 const { createProgress } = require('./brain/ledger');
 const { createEscalations } = require('./brain/escalate');
 // What the person's messages carried, kept even when the messages themselves are dropped (the hand-off note, plan 249).
@@ -302,7 +303,7 @@ function restore(snap) {
         planHeard: Number(snap.planHeard) || 0,
         heard: heardOf(snap.heard, []),
         messagesTrimmed: snap.messagesTrimmed === true,
-        counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
+        counts: restoreCounts(snap.counts),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
         fixedTier: snap.fixedTier === true,
@@ -411,6 +412,16 @@ function namesOf(list, shownMax = NAMES_SHOWN) {
 
 const OUTCOMES = ['confirmed', 'refused', 'unknown'];
 /**
+ * The call id a started action's result is written under. A direct call's is its own call id. A computer_batch step's
+ * mark keeps the batch's call id (the resume finds the model's turn by it) and names the step's own id as
+ * `step_call_id` (plan 255): the step's tool_result carries that one, so that is where its outcome is read.
+ */
+function recordId(a) {
+    if (!a || typeof a !== 'object') return a == null ? a : String(a);
+    const id = a.step_call_id != null ? a.step_call_id : a.call_id;
+    return id == null ? id : String(id);
+}
+/**
  * The checkpoint's started actions, split by what the task's event log says became of them: { cleared, confirmed,
  * refused, unknown, missing }. `outcomes` is a Map (or object) of call id → { outcome } or the outcome itself; a call
  * it does not name, or names with anything else, is missing.
@@ -420,7 +431,8 @@ function reconcileActing(state, outcomes = null) {
     const get = (id) => (outcomes instanceof Map ? outcomes.get(id) : outcomes && typeof outcomes === 'object' ? outcomes[id] : undefined);
     const out = { cleared: open.length === 0, confirmed: [], refused: [], unknown: [], missing: [] };
     for (const a of open) {
-        const v = a.call_id != null ? get(String(a.call_id)) : undefined;
+        const key = recordId(a);
+        const v = key != null ? get(key) : undefined;
         const outcome = v && typeof v === 'object' ? v.outcome : v;
         out[OUTCOMES.includes(outcome) ? outcome : 'missing'].push(a);
     }
@@ -484,4 +496,4 @@ function recoveryUnsure(err) {
     return err.code === 'actor.task.interrupted' && UNSURE.test(String(err.detail || ''));
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, sessionAccount, seenPartial, ownerOf, attemptOf, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };
+module.exports = { snapshot, restore, noteSeen, seenAccount, sessionAccount, seenPartial, ownerOf, attemptOf, recoveryDetail, reconcileActing, recordId, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };

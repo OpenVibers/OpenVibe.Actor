@@ -97,6 +97,10 @@ const COMPUTER = { session_id: SESSION, machine: 'a shared desk host', where: 'n
             const ctx = { requester: `user:${kim.subject}`, taskId: id, config: t.config };
             const click = JSON.parse((await computerInput.run({ machine: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A', action: 'click', x: 10, y: 20 }, ctx)).text);
             assert.match(click.error, /took it over/);
+            // …and in desk.v1: a refusal (user_control, nothing happened) with what to do, never prose alone.
+            assert.ok(contracts.validate('link.desk-receipt@1', click.receipt).valid, JSON.stringify(click));
+            assert.deepStrictEqual([click.receipt.outcome, click.receipt.refusal.code, click.code], ['refused', 'user_control', 'actor.desk.person_driving']);
+            assert.match(click.receipt.refusal.hint, /give it back/);
             const clickBrowser = JSON.parse((await computerBrowser.run({ machine: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A', action: 'click', selector: 'a' }, ctx)).text);
             assert.match(clickBrowser.error, /took it over/);
         });
@@ -178,6 +182,18 @@ const COMPUTER = { session_id: SESSION, machine: 'a shared desk host', where: 'n
             assert.ok(!driving.is(svcTask));
             // The person themselves still can.
             assert.strictEqual((await t.get(`/api/v1/tasks/${svcTask}/takeover`, { as: kim, method: 'POST', headers: SAME })).status, 200);
+            // While the person drives, the service still cannot type on their desk as them; the person can.
+            const sent = [];
+            t.ctx.computers.personSession = async (...a) => { sent.push(a); return { done: true }; };
+            try {
+                const input = `/api/v1/tasks/${svcTask}/desks/${encodeURIComponent(`run:${SESSION}`)}/input`;
+                const svc = await t.get(input, { method: 'POST', bearer, headers, json: { action: 'key', keys: 'Return' } });
+                assert.deepStrictEqual([svc.status, svc.json().code], [403, 'actor.task.person_only'], svc.text);
+                assert.deepStrictEqual(sent, [], 'nothing reached the desk');
+                const own = await t.get(input, { as: kim, method: 'POST', headers: SAME, json: { action: 'key', keys: 'Return' } });
+                assert.strictEqual(own.status, 200, own.text);
+                assert.deepStrictEqual(sent.map((a) => [a[0], a[1], a[2]]), [[kim.subject, SESSION, 'input']], 'the person\'s own key went through');
+            } finally { delete t.ctx.computers.personSession; }
             await t.get(`/api/v1/tasks/${svcTask}/giveback`, { as: kim, method: 'POST', headers: SAME });
         });
 
