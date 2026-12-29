@@ -3,6 +3,8 @@
    only places them. Colours come from the Frame's theme tokens, so it follows the person's theme, light or dark. */
 .page { --hm-accent-text: color-mix(in srgb, var(--accent-light, #60a5fa) 45%, var(--text-primary, #e6edf7)); }
 .sc-eyebrow { color: var(--hm-accent-text); }
+/* The shared static hero glow must fade out inside the centered page, not stop at its edges. */
+.sc-hero::before { mask-image: linear-gradient(to right, transparent 1%, #000 16%, #000 84%, transparent 99%); }
 .sc-table thead th { color: var(--text-secondary, #96a7c2); }
 
 /* The numbers, one strip under the hero. */

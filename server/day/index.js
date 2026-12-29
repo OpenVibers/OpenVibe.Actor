@@ -6,6 +6,7 @@ const { LANES, LOCAL, DESK } = require('./lanes');
 const OPEN_VIBE_SESSION = /^run:ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
+const { createTeams } = require('./teams');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const actions = require('../agents/actions');
@@ -918,7 +919,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review, workingOn, markDoNow });
-    return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
+    const teams = createTeams({ s, ensure });
+    return { ...page, review, ensure, teams, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, guarded, parkedDecision, unarmedAsk, handoff, resumedDesk, waitReady, safeToolEvent: actions.dayToolEvent, safeToolInput: actions.dayToolInput, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };
