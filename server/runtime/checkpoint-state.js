@@ -18,8 +18,11 @@
  */
 
 const { createLedger } = require('./evidence');
+const { restoreCounts } = require('./tool-call-key');
 const { createProgress } = require('./brain/ledger');
 const { createEscalations } = require('./brain/escalate');
+// What the person's messages carried, kept even when the messages themselves are dropped (the hand-off note, plan 249).
+const { heardOf } = require('./handoff');
 
 const VERSION = 1;
 const MAX_MESSAGES = 2000;
@@ -95,7 +98,12 @@ function noteSeen(state, rec = {}) {
     const same = (e) => e.task_id === entry.task_id && e.step === entry.step && e.call_id === entry.call_id;
     if (state.seen.some(same)) return null;
     state.seen.push(entry);
-    if (state.seen.length > MAX_SEEN) state.seen.splice(0, state.seen.length - MAX_SEEN);
+    if (state.seen.length > MAX_SEEN) {
+        state.seen.splice(0, state.seen.length - MAX_SEEN);
+        // The oldest records fell off: what is left is a floor, never the whole, and what they said of a read or an
+        // action is no longer known (the task page's run account, and runtime/handoff.js).
+        state.seenPartial = true;
+    }
     return entry;
 }
 
@@ -118,6 +126,58 @@ function seenAccount(seen, { task_id: taskId, attempt } = {}) {
         else if (e.kind === 'read' && e.outcome === 'done') out.reads += 1;
     }
     return out;
+}
+
+/**
+ * Whether a checkpoint's record of reads and actions may lack some of them: it says so (`seen_partial`), or it was
+ * written before that flag and either holds no record while its messages hold tool results (a run from before AW-06)
+ * or holds as many records as are kept (the oldest may have fallen off).
+ */
+function seenPartial(snap) {
+    if (!snap || typeof snap !== 'object') return false;
+    if (Object.prototype.hasOwnProperty.call(snap, 'seen_partial')) return snap.seen_partial === true;
+    if (Array.isArray(snap.seen)) return snap.seen.length >= MAX_SEEN;
+    const tools = Array.isArray(snap.messages) && snap.messages.some((m) => m && m.role === 'tool');
+    return tools || (Array.isArray(snap.ledger) && snap.ledger.length > 0);
+}
+
+/**
+ * One session's account for its own page (plan 18, AW-06): the finished reads and actions the checkpoint credits to
+ * this task, in total and by attempt (oldest first, an unrecorded attempt last), and apart from them what it holds but
+ * does not credit here: work of the task it was forked from, and work whose task is not known. Nothing is guessed:
+ * an action the checkpoint holds as started but not returned (`acting`) is settled only by the task's own event log,
+ * by the rule boot recovery and the loop's resume use (`outcomes`, store.actionOutcomes; reconcileActing): one that
+ * finished (confirmed) is counted as done by the task and attempt that started it, one Actor refused before the tool
+ * ran did not happen and is not counted, and the rest are `unsettled` (no result recorded: `unclear` of them ended in
+ * an error, a timeout or a wait for the person), never none. Without `outcomes` (a log that cannot be read) nothing is
+ * settled. `partial` says the record may lack older work, so the counts are a floor.
+ *
+ *   sessionAccount(seen, taskId, { acting?, partial?, outcomes? })
+ *     → { total, attempts: [{ attempt | null, reads, actions }], inherited, unknown, unsettled, unclear, partial }
+ */
+function sessionAccount(seen, taskId, { acting = [], partial = false, outcomes = null } = {}) {
+    const list = Array.isArray(seen) ? seen.map(seenRecord).filter(Boolean) : [];
+    const id = given(taskId) ? String(taskId) : null;
+    // An intent of this task, or one whose task is not known (written before AW-06), that never returned.
+    const open = (Array.isArray(acting) ? acting : [])
+        .filter((a) => a && typeof a === 'object' && (!given(a.task_id) || (id !== null && String(a.task_id) === id)))
+        .map((a) => ({ ...a, tool: a.tool || 'tool' }));
+    const split = reconcileActing({ acting: open }, outcomes);
+    for (const a of split.confirmed) {
+        // Finished before the stop and recorded on the task: done by whoever started it, as the loop's resume notes it.
+        const entry = seenRecord({ call_id: String(a.call_id), step: Number(a.step) || 0, tool: String(a.tool), kind: 'action', outcome: 'done', task_id: a.task_id, attempt: a.attempt });
+        if (!list.some((e) => e.task_id === entry.task_id && e.step === entry.step && e.call_id === entry.call_id)) list.push(entry);
+    }
+    const total = id === null ? { reads: 0, actions: 0 } : seenAccount(list, { task_id: id });
+    const mine = [...new Set(list.filter((e) => id !== null && e.task_id === id).map((e) => e.attempt))]
+        .sort((a, b) => (a === null) - (b === null) || a - b);
+    const attempts = mine.map((attempt) => ({ attempt, ...seenAccount(list, { task_id: id, attempt }) }))
+        .filter((a) => a.reads || a.actions);
+    const unknown = seenAccount(list, { task_id: null });
+    const all = seenAccount(list);
+    const inherited = { reads: all.reads - total.reads - unknown.reads, actions: all.actions - total.actions - unknown.actions };
+    const unsettled = split.missing.length + split.unknown.length;
+    return { total, attempts, inherited, unknown, unsettled, unclear: split.unknown.length, partial: partial === true };
 }
 
 /** The loop's state as a checkpoint. `spent` is what the task has spent so far (the loop does not know the budget). */
@@ -146,6 +206,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         actingRefused: clone(Array.isArray(state.actingRefused) ? state.actingRefused : []),
         // Which task and attempt ran each read and action (plan 18, AW-06).
         seen: clone(Array.isArray(state.seen) ? state.seen.slice(-MAX_SEEN) : []),
+        // The record above may lack older reads and actions (cut at MAX_SEEN, or the run began before it was kept).
+        seen_partial: state.seenPartial === true || (Array.isArray(state.seen) && state.seen.length > MAX_SEEN),
         stopped: state.stopped || null,
         selfReflections: Number(state.selfReflections) || 0,
         fixedTier: state.fixedTier === true,
@@ -168,6 +230,11 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
             const kept = all.length > MAX_MESSAGES ? [all[0], ...all.slice(-(MAX_MESSAGES - 1))] : all;
             return kept.map(safeMessage);
         })(),
+        // Which private inputs the person's messages ever carried (an attached file, a wait's event, their steering, ...),
+        // read from every message before old ones are dropped, and whether any were dropped: a resume or the hand-off
+        // note must not take a long run's dropped messages for messages that never were (runtime/handoff.js).
+        heard: heardOf(state.heard, state.messages),
+        messagesTrimmed: state.messagesTrimmed === true || (Array.isArray(state.messages) && state.messages.length > MAX_MESSAGES),
         ledger: clone(state.ledger && Array.isArray(state.ledger.items) ? state.ledger.items : []),
         counts: state.counts instanceof Map ? [...state.counts.entries()].map(([k, n]) => [String(k), Number(n) || 0]) : [],
         allow: state.allow instanceof Set ? [...state.allow] : (Array.isArray(state.allow) ? state.allow.slice() : null),
@@ -219,6 +286,7 @@ function restore(snap) {
         acting: clone(Array.isArray(snap.acting) ? snap.acting : []),
         actingRefused: clone(Array.isArray(snap.actingRefused) ? snap.actingRefused : []),
         seen: (Array.isArray(snap.seen) ? clone(snap.seen) : []).map(seenRecord).filter(Boolean),
+        seenPartial: seenPartial(snap),
         model: snap.model || null,
         family: snap.family || null,
         provider: snap.provider || null,
@@ -233,7 +301,9 @@ function restore(snap) {
         ...(typeof snap.planNote === 'string' && snap.planNote ? { planNote: snap.planNote } : {}),
         planEdits: Number(snap.planEdits) || 0,
         planHeard: Number(snap.planHeard) || 0,
-        counts: new Map(Array.isArray(snap.counts) ? snap.counts.map(([k, n]) => [String(k), Number(n) || 0]) : []),
+        heard: heardOf(snap.heard, []),
+        messagesTrimmed: snap.messagesTrimmed === true,
+        counts: restoreCounts(snap.counts),
         stopped: snap.stopped || null,
         selfReflections: Number(snap.selfReflections) || 0,
         fixedTier: snap.fixedTier === true,
@@ -342,6 +412,16 @@ function namesOf(list, shownMax = NAMES_SHOWN) {
 
 const OUTCOMES = ['confirmed', 'refused', 'unknown'];
 /**
+ * The call id a started action's result is written under. A direct call's is its own call id. A computer_batch step's
+ * mark keeps the batch's call id (the resume finds the model's turn by it) and names the step's own id as
+ * `step_call_id` (plan 255): the step's tool_result carries that one, so that is where its outcome is read.
+ */
+function recordId(a) {
+    if (!a || typeof a !== 'object') return a == null ? a : String(a);
+    const id = a.step_call_id != null ? a.step_call_id : a.call_id;
+    return id == null ? id : String(id);
+}
+/**
  * The checkpoint's started actions, split by what the task's event log says became of them: { cleared, confirmed,
  * refused, unknown, missing }. `outcomes` is a Map (or object) of call id → { outcome } or the outcome itself; a call
  * it does not name, or names with anything else, is missing.
@@ -351,7 +431,8 @@ function reconcileActing(state, outcomes = null) {
     const get = (id) => (outcomes instanceof Map ? outcomes.get(id) : outcomes && typeof outcomes === 'object' ? outcomes[id] : undefined);
     const out = { cleared: open.length === 0, confirmed: [], refused: [], unknown: [], missing: [] };
     for (const a of open) {
-        const v = a.call_id != null ? get(String(a.call_id)) : undefined;
+        const key = recordId(a);
+        const v = key != null ? get(key) : undefined;
         const outcome = v && typeof v === 'object' ? v.outcome : v;
         out[OUTCOMES.includes(outcome) ? outcome : 'missing'].push(a);
     }
@@ -415,4 +496,4 @@ function recoveryUnsure(err) {
     return err.code === 'actor.task.interrupted' && UNSURE.test(String(err.detail || ''));
 }
 
-module.exports = { snapshot, restore, noteSeen, seenAccount, ownerOf, attemptOf, recoveryDetail, reconcileActing, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };
+module.exports = { snapshot, restore, noteSeen, seenAccount, sessionAccount, seenPartial, ownerOf, attemptOf, recoveryDetail, reconcileActing, recordId, recoveryUnsure, RECOVERY, RECOVERY_MAX, VERSION, MAX_MESSAGES, MAX_SEEN };

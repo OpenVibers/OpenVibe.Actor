@@ -65,6 +65,7 @@ const { createA2APages } = require('./http/a2a-pages');
 const { createAgentMail } = require('./mail/service');
 const { createConnectors } = require('./connections/service');
 const { createNotifier } = require('./notify/client');
+const { createReportClient } = require('./report');
 const agentCards = require('./notify/agent-card');
 const { createActorReadiness } = require('./observability');
 const { createCallerLimits } = require('./http/caller-limits');
@@ -154,7 +155,7 @@ async function createApp(opts = {}) {
     // Network notifications ("tell me when it's done"): off without a client secret, never able to fail a task.
     const notifier = opts.notifier || createNotifier({ config, fetchImpl, log });
     // The person's computers (made below) reach the engine through a getter: its route to their own computer (plan §AD.17).
-    const engine = createEngine({ config, s, adapters, stream, webhooks, now: s.now, log, models, loop, notifier, registry, checkpoints, computersOf: () => computers, connectors });
+    const engine = createEngine({ config, s, adapters, stream, webhooks, now: s.now, log, models, loop, notifier, registry, checkpoints, computersOf: () => computers, connectors, reportClient: opts.reportClient || (config.sessionReports ? createReportClient({ config, fetchImpl, log }) : null) });
     // Triggers (plan §12 A-4): a Watch subscription the person owns, its card in the thread, and the run back as an
     // assignment root at the trigger's level. The engine reports every task state so the card's streak stays true.
     const triggers = opts.triggers || createTriggers({ s, config, engine, webhooks, stream, now: s.now, log, fetchImpl: providerFetch });
@@ -176,6 +177,8 @@ async function createApp(opts = {}) {
     // The one sharing system (design 2026-11-06): an agent's run is its owner's until the Share sheet says otherwise.
     const sharing = opts.sharing || createSharing({ db: s.db, config, fetchImpl, log });
     setSharing(sharing);
+    // Session reports resolve each ended task's effective sharing audience here (item 30).
+    engine.setSharing(sharing);
     // The person's computers (agents/computers.js): one adapter for the task's still proxy, made here so a test can
     // stand Bot/Run in (opts.bot.computers) exactly as the Console pages do.
     const computers = (opts.bot && opts.bot.computers) || require('./agents/computers').createComputers({ config, fetchImpl: providerFetch, log });

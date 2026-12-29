@@ -27,6 +27,15 @@ const { expireReviewCopies } = require('../fabric/review-retention');
  * store `user:usr_…` (server/tasks/store.js takes the requester straight from the principal).
  */
 const TABLES = [
+    // The teams a person named on their Actor day and the people they enrolled in them (A10, migration 0110):
+    // enrollment only. A member row names two people: the person enrolled (subject) and the team's owner (team_owner).
+    // The enrolled person's export carries their memberships; the owner's carries the rosters they enrolled. Erasure
+    // deletes both by their own column, before the teams, so the rows a team's cascade would take are counted.
+    { table: 'actor_day_team_members', subject: 'subject', value: (usr) => `user:${usr}`, file: 'day-team-members.json', erase: 'delete',
+        columns: ['team_id', 'subject', 'added_at'], order: 'added_at' },
+    { table: 'actor_day_team_members', subject: 'team_owner', value: (usr) => `user:${usr}`, file: 'day-team-rosters.json', erase: 'delete',
+        columns: ['team_id', 'subject', 'added_at'], order: 'added_at' },
+    { table: 'actor_day_teams', subject: 'owner', value: (usr) => `user:${usr}`, file: 'day-teams.json', erase: 'delete' },
     ...['actor_day_earnings', 'actor_day_asks', 'actor_day_journal', 'actor_day_messages', 'actor_day_usage', 'actor_day_runs', 'actor_day_goals', 'actors'].map((table) => ({
         table, subject: 'owner', value: (usr) => `user:${usr}`, file: table + '.json', erase: 'delete',
     })),
@@ -108,7 +117,16 @@ const TABLES = [
             // The first-party service permitted to read a personal agent run on the person's behalf.
             'delegated_via', 'run_settings',
             // The name the person gave a conversation (Rename, migration 0079).
-            'title'],
+            'title',
+            // An approved coding task's frozen hand-off note (plan 249, migration 0104): what of the earlier run went
+            // to their own computer, and its receipt. Redacted when made; the person's export shows what was sent.
+            'handoff_note',
+            // That the person set the turn's level for its conversation (migration 0108), so a yes's access is not theirs.
+            'level_chosen',
+            // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
+            'follows_note',
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0111).
+            'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
     // reason that outlives them. The `*` row (everyone's daily ceiling) does not match `user:usr_…` and stays — it is

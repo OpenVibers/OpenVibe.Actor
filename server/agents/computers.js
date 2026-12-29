@@ -13,6 +13,7 @@
  *     read  → { path, size, text | bytes, truncated }                   (a file, as text when it is UTF-8)
  *     run   → { exit_code, stdout, stderr, truncated, timed_out }       (a program and its arguments, never a shell line)
  *     write → { path, written }                                          (create, overwrite or append)
+ *     copy  → { from, to, bytes }                                        (one file to another computer, never replacing)
  *     screen → { format, width, height, content_b64 }                    (the screen now, scaled to max_width)
  *     input → { done, action, x?, y? }                                  (mouse, scroll, typing or a key, as the person)
  *     desk  → { running, kind?, display?, width?, height? }             (a desk: start, stop, status; kind browser|desktop)
@@ -23,7 +24,10 @@
  *
  * Off (enabled false) without ACTOR_BOT_URL or without Actor's client secret.
  */
-const { serviceAuth } = require('openvibe-contracts');
+const contracts = require('openvibe-contracts');
+const driving = require('./driving');
+
+const { serviceAuth } = contracts;
 
 const MACHINE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_ID = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -35,6 +39,8 @@ const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ACT_WINDOW_MS = 120_000;
 const READ_WINDOW_MS = 30_000;
 const MAX_READ = 64 * 1024;
+// computer_copy_file: one file, at most one write's worth (bot.command@1 fs write: 256 KB).
+const MAX_COPY = 256 * 1024;
 // Wide enough to read a window's text, small enough that one look stays a few cents.
 const SCREEN_WIDTH = 1280;
 const INPUT_ACTIONS = new Set(['move', 'click', 'double_click', 'right_click', 'scroll', 'type', 'key']);
@@ -52,6 +58,32 @@ const DESK_ACTIONS = new Set(['start', 'stop', 'status']);
 const DESK_KINDS = new Set(['desktop', 'browser']);
 const DESK_NAME = /^desk-[a-z0-9][a-z0-9-]{0,23}$/;
 const onDesk = (a) => (a && (a.desk === 'private' || DESK_NAME.test(String(a.desk || ''))) ? { desk: a.desk } : {});
+// desk.v1 (link.desk-receipt@1, contracts 0.490.0): what one input did, in the receipt every desk caller shares. Actor
+// says only what it knows. Link's input ack is dispatch only, so it is unverifiable until a look checks it. A refusal
+// that never reached the machine did nothing. A late, lost or failed answer gets no receipt: the input may have happened.
+const RECEIPT = 'link.desk-receipt@1';
+const REFUSALS = {
+    'bot.person_driving': ['user_control', 'The person is using this screen: wait until they give it back, then look again.'],
+    'actor.desk.person_driving': ['user_control', 'The person took your desk over: wait until they give it back, then look again.'],
+    'bot.desk_leased': ['session_owned_by_other', 'That desk belongs to another session: use your own desk.'],
+    'run.session.host_lost': ['session_ended', 'Your desk has ended: start a new one with computer_desk start and machine "any".'],
+    'actor.desk.session_ended': ['session_ended', 'Your desk has ended: start a new one with computer_desk start and machine "any".'],
+    'bot.device_offline': ['no_route', 'The machine is offline: tell the person, or use another machine.'],
+    'bot.device_not_found': ['no_route', 'No such machine of the person\'s: pick one from list_my_computers.'],
+    'bot.computer_off': ['control_denied', 'The person has not let their agent use this computer for that.'],
+    'bot.agent_not_allowed': ['control_denied', 'The person has not let their agent use this computer for that.'],
+    'bot.forbidden': ['control_denied', 'This computer does not take that from the agent.'],
+    'capability.denied': ['control_denied', 'This computer does not take that from the agent.'],
+};
+/** A receipt only when it is a valid link.desk-receipt@1; otherwise none (never a claim off the contract). */
+const deskReceipt = (r) => (contracts.validate(RECEIPT, r).valid ? r : undefined);
+/** The person took the task's desk over (Take over): nothing is sent, so nothing happened. The one answer of every path. */
+const personDriving = (ms = 0) => ({ error: 'The person is using the desk right now (they took it over): wait until they give it back, then look again before you act.', code: 'actor.desk.person_driving',
+    receipt: deskReceipt({ outcome: 'refused', verified: false, refusal: { code: REFUSALS['actor.desk.person_driving'][0], hint: REFUSALS['actor.desk.person_driving'][1] }, duration_ms: ms }) });
+/** Whether a command reached the machine: Bot's and Run's own word, else what the answer proves (never a guess of none). */
+const deliveryOf = (status, data) => (data && ['delivered', 'not_delivered', 'uncertain'].includes(data.delivery) ? data.delivery
+    : status >= 500 || (data && data.code === 'bot.command_pending') ? 'uncertain'
+        : status >= 400 ? 'not_delivered' : data && data.result === 'nack' ? 'delivered' : 'uncertain');
 // A guided takeover (plan item 24, Link's guide.py): one field outlined for the person, with why, and how far they got.
 const GUIDE_ACTIONS = new Set(['guide', 'guide_check', 'guide_end']);
 const GUIDE_STATES = new Set(['waiting', 'checking', 'ready', 'wrong_crop', 'not_image', 'unreadable', 'other_slot', 'gone']);
@@ -142,7 +174,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         // Run gives a new session's control to its person for the first minute, then to nobody; the agent that opened it
         // is the one about to drive it, so it takes control now (11-20: every first command was refused as
         // run.session.control_held). The person takes it back with Take over, as before.
-        try { await personSession(subject, s.id, 'back'); }
+        try { await grantToAgent(subject, s.id); }
         catch (err) {
             if (actorId) { await runCall('POST', `/sessions/${s.id}/end`, subject, { signal }).catch(() => null); return { error: err.message }; }
         }
@@ -164,6 +196,14 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (!r.ok) throw Object.assign(new Error('The saved sign-ins are unavailable right now.'), { status: 502 });
         return r.data;
     }
+    const AGENT_HOLDER = Object.freeze({ kind: 'ai', subject: 'svc:actor' });
+    const sessionStepFailed = (r) => Object.assign(new Error('The computer could not complete that step. Please try again.'), { status: r.status || 502 });
+    // The opening step only: Actor's service token hands the new desk to the agent that opened it.
+    async function grantToAgent(subject, id) {
+        const r = await runCall('POST', `/sessions/${id}/control/grant`, subject, { body: { holder: AGENT_HOLDER } });
+        if (!r.ok) throw sessionStepFailed(r);
+        return r.data;
+    }
     // One of the person's Run sessions as Run sees it now ({ id, state, task_id, … }), or null when Run has none of theirs
     // by that id. Anything else Run answers throws, so a caller can say plainly that it may be retried: a reply that is
     // not this session (no state, another id, a proxy's page) is not read as a closed screen.
@@ -174,13 +214,33 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         if (!r.ok || !r.data || r.data.id !== id || typeof r.data.state !== 'string') throw Object.assign(new Error('The session could not be checked.'), { status: 502 });
         return r.data;
     }
-    async function personSession(subject, id, action, body = {}) {
+    /**
+     * The person's own steps on a Run desk. Giving it back ('back') is the person's own act, so it reaches Run with their
+     * own sign-in (opts.token, a Network user token) and never Actor's service token: Run then records the person, not
+     * svc:actor, as the one who handed the desk over, and an AI can never grant itself a desk its person took back
+     * (Run's RUN_SESSION_GRANT_OWNER_ONLY). Without their token the give back is refused, never sent as the service.
+     */
+    async function personSession(subject, id, action, body = {}, { token = null, signal } = {}) {
         const paths = { take: ['POST', '/control/take'], back: ['POST', '/control/grant'], input: ['POST', '/person-commands'], history: ['GET', '/timeline'], save: ['POST', '/profile/save'] };
         const spec = paths[action];
         if (!spec || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) throw Object.assign(new Error('Choose the Actor’s open screen.'), { status: 422 });
-        const payload = action === 'back' ? { holder: { kind: 'ai', subject: 'svc:actor' } } : body;
-        const r = await runCall(spec[0], `/sessions/${id}${spec[1]}`, subject, { body: spec[0] === 'POST' ? payload : undefined });
-        if (!r.ok) throw Object.assign(new Error('The computer could not complete that step. Please try again.'), { status: r.status || 502 });
+        if (action === 'back') {
+            if (!sessionsOn) throw Object.assign(new Error('No desk host is reachable from here.'), { status: 503 });
+            if (typeof token !== 'string' || !token) throw Object.assign(new Error('Sign in again: your own sign-in is needed to give the desk back.'), { status: 401, code: 'actor.session.sign_in' });
+            const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+            let res;
+            try {
+                res = await fetchImpl(`${runBase}/api/v1/sessions/${id}/control/grant`, {
+                    method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                    body: JSON.stringify({ holder: AGENT_HOLDER }), signal: sig,
+                });
+            } catch { throw sessionStepFailed({ status: 502 }); }
+            const data = await res.json().catch(() => null);
+            if (!res.ok) throw sessionStepFailed(res);
+            return data;
+        }
+        const r = await runCall(spec[0], `/sessions/${id}${spec[1]}`, subject, { body: spec[0] === 'POST' ? body : undefined });
+        if (!r.ok) throw sessionStepFailed(r);
         return r.data;
     }
     async function fillLogin(subject, machine, origin, { signal, timeoutMs = 125_000 } = {}) {
@@ -243,7 +303,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return null;
     };
     /** One command through Bot; the machine's answer, or its refusal (a nack's reason), as an error. */
-    async function command(subject, machine, kind, value, { signal, windowMs }) {
+    async function command(subject, machine, kind, value, { signal, windowMs, settled = false }) {
         const ses = SESSION_MACHINE.exec(String(machine || ''));
         if (ses) {
             // A desk on a desk host: only its page (screen, input, browser), through Run, which names the desk itself.
@@ -257,19 +317,44 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
                 const asked = await runCall('POST', `/sessions/${ses[1]}/control/request`, subject, { body: {}, signal }).catch(() => null);
                 const holder = asked && asked.ok && asked.data && asked.data.lease && asked.data.lease.holder;
                 if (holder && holder.kind === 'ai') r = await send();
-                else if (holder && holder.kind === 'person') return { error: 'the person is using your desk right now (they took it over): wait until they give it back' };
+                else if (holder && holder.kind === 'person') return { error: 'the person is using your desk right now (they took it over): wait until they give it back', code: 'actor.desk.person_driving', delivery: 'not_delivered' };
             }
-            if (!r.ok) return runProblem(r, `the ${kind} command`);
+            if (!r.ok && r.status === 409 && r.data && r.data.code === 'run.session.not_running') {
+                // Run refuses a desk that is not running before it sends anything, and says only "not running": ask Run
+                // which. An ended desk is session_ended with its restart hint; one still starting, or a check that
+                // failed, stays Run's own refusal (never a guess that the desk is gone).
+                const now = await sessionOf(subject, ses[1]).catch(() => null);
+                if (now && now.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"', code: 'actor.desk.session_ended', delivery: 'not_delivered' };
+            }
+            if (!r.ok) return { ...runProblem(r, `the ${kind} command`), delivery: deliveryOf(r.status, r.data) };
             if (r.data.result === 'ack') return { data: r.data.data || {} };
-            if (r.data.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"' };
-            if (r.data.result === 'expired') return { error: 'the desk host did not answer in time' };
-            return { error: r.data.reason || `the desk host refused it (${r.data.result})` };
+            const delivery = deliveryOf(r.status, r.data);
+            if (r.data.state === 'ended') return { error: 'your desk on the desk host has ended (its time ran out or its host went away): start a new one with computer_desk start and machine "any"', code: delivery === 'not_delivered' ? 'actor.desk.session_ended' : r.data.code || null, delivery };
+            if (r.data.result === 'expired') return { error: 'the desk host did not answer in time: it may still have run it, so look before you send it again', delivery };
+            return { error: r.data.reason || `the desk host refused it (${r.data.result})`, code: r.data.code || null, delivery };
         }
         const r = await call('POST', `/machines/${machine}/commands`, subject, { body: { kind, value, ms: windowMs }, signal, timeoutMs: windowMs + 10_000 });
-        if (!r.ok) return problem(r, `the ${kind} command`);
+        if (settled) {
+            // `settled`: the caller must know whether the machine may have run it (copy's write). Only Bot's refusal
+            // before sending (delivery not_delivered, or a 4xx that names no delivery: auth, ownership, input) and the
+            // machine's own nack are sure; everything else is marked uncertain.
+            const d = r.data && typeof r.data === 'object' ? r.data : null;
+            const delivery = d && typeof d.delivery === 'string' ? d.delivery : null;
+            if (!r.ok) {
+                const sure = r.status < 500 && d && (delivery === 'not_delivered' || (!delivery && d.code !== 'bot.command_pending'));
+                return sure ? problem(r, `the ${kind} command`) : { ...problem(r, `the ${kind} command`), uncertain: true };
+            }
+            if (!d) return { error: `Bot answered ${r.status} with no result for the ${kind} command`, uncertain: true };
+            if (d.result === 'ack') return { data: d.data || {} };
+            if (d.result === 'nack') return { error: d.reason || 'the machine refused it (nack)' };
+            if (d.result === 'refused' && delivery !== 'uncertain' && d.code !== 'bot.command_pending') return { error: d.reason || 'Bot refused it' };
+            return { error: d.result === 'expired' ? 'the machine did not answer in time' : (d.reason || `the machine's answer was ${d.result}`), uncertain: true };
+        }
+        if (!r.ok) return { ...problem(r, `the ${kind} command`), delivery: deliveryOf(r.status, r.data) };
         if (r.data.result === 'ack') return { data: r.data.data || {} };
-        if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there)' };
-        return { error: r.data.reason || `the machine refused it (${r.data.result})` };
+        const delivery = deliveryOf(r.status, r.data);
+        if (r.data.result === 'expired') return { error: 'the machine did not answer in time (at level "ask", nobody approved it there yet): it may still run it, so look before you send it again', delivery };
+        return { error: r.data.reason || `the machine refused it (${r.data.result})`, delivery };
     }
 
     async function mine(subject, { signal } = {}) {
@@ -350,6 +435,65 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { path: r.data.path, written: r.data.written };
     }
 
+    /**
+     * One file handed from one of the person's computers to another (plan 129: deliberately transfer a selected file
+     * between placements): read in 64 KB pieces with the machine's own `fs` read, then written once on the other machine
+     * in create mode, so an existing file is never replaced. The bytes go Bot → Actor → Bot and nowhere else: they are
+     * never in the answer, so the model never sees them. At most 256 KB (the contract's one write). Nothing is written
+     * when any read fails, comes back short, or the file changes size while it is read; a stop before the write sends
+     * nothing. A write whose outcome is not known (expired, a 5xx, a lost reply) is { error, uncertain: true }: the
+     * file may be there. → { from, to, bytes } or { error, uncertain? }
+     */
+    async function copy(subject, from, fromPath, to, toPath, { signal } = {}) {
+        for (const m of [from, to]) {
+            const bad = guard(subject, m);
+            if (bad) return bad;
+            if (SESSION_MACHINE.test(String(m))) return { error: 'a desk on a desk host has no files: copy between your own computers (dev_…)' };
+        }
+        if (typeof fromPath !== 'string' || !fromPath || typeof toPath !== 'string' || !toPath) return { error: 'from_path and to_path are the file\'s full paths' };
+        if (from === to && fromPath === toPath) return { error: 'the file is there already: pick another computer or path' };
+        const parts = [];
+        let size = null;
+        let got = 0;
+        do {
+            const r = await command(subject, from, 'fs', { op: 'read', path: fromPath, offset: got, length: MAX_READ }, { signal, windowMs: READ_WINDOW_MS });
+            if (r.error) return { error: `nothing was copied: ${r.error}` };
+            // Only a number is a size: Number(null), Number('') and Number(false) are 0, and would copy an empty file.
+            const n = r.data.size;
+            if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return { error: 'nothing was copied: the machine did not say how big the file is' };
+            if (n > MAX_COPY) return { error: `nothing was copied: the file is ${n} bytes, and at most ${MAX_COPY} (256 KB) can be copied` };
+            if (size != null && n !== size) return { error: 'nothing was copied: the file changed while it was read' };
+            size = n;
+            const piece = Buffer.from(String(r.data.content_b64 || ''), 'base64');
+            if (!piece.length && got < size) return { error: 'nothing was copied: the machine sent less of the file than its size' };
+            parts.push(piece);
+            got += piece.length;
+        } while (got < size);
+        if (got !== size) return { error: 'nothing was copied: the machine sent more of the file than its size' };
+        // The person may have pressed Stop while the file was read: nothing is written after that.
+        if (signal && signal.aborted) return { error: 'nothing was copied: the task was stopped' };
+        const content = Buffer.concat(parts);
+        // Bot says whether a command reached the machine (bot.command-result@1 delivery): only a refusal before sending
+        // or the machine's own no means nothing was written. A timeout, a 5xx, an answer that is not Bot's or a lost
+        // reply may come after the machine wrote the file, so the copy is then reported as perhaps there, never as not.
+        let w;
+        try {
+            w = await command(subject, to, 'fs', { op: 'write', path: toPath, content_b64: content.toString('base64'), mode: 'create' }, { signal, windowMs: ACT_WINDOW_MS, settled: true });
+        } catch (err) {
+            if (signal && signal.aborted) throw err;
+            w = { error: (err && err.message) || String(err), uncertain: true };
+        }
+        if (w.error && w.uncertain) {
+            return { error: `the copy may be on the other computer already: ${w.error}. Look for ${toPath} there with computer_list before you copy it again, and do not copy it to another path instead`, uncertain: true };
+        }
+        if (w.error) return { error: `the copy was not written: ${w.error}` };
+        if (typeof w.data.written !== 'number') {
+            return { error: `the copy may be on the other computer: it took the write but did not say how much it wrote. Look at ${toPath} there with computer_list before you copy it again`, uncertain: true };
+        }
+        if (Number(w.data.written) !== content.length) return { error: `the copy is not whole: the other computer wrote ${Number(w.data.written) || 0} of ${content.length} bytes` };
+        return { from: { machine: from, path: fromPath }, to: { machine: to, path: w.data.path || toPath }, bytes: content.length };
+    }
+
     /** The machine's screen now, as an image (JPEG when the machine has Pillow, else PNG), at most `maxWidth` wide. */
     async function screen(subject, machine, { maxWidth = SCREEN_WIDTH, signal, desk = 'main' } = {}) {
         const bad = guard(subject, machine);
@@ -393,14 +537,36 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         }
         return { value };
     }
-    async function input(subject, machine, args, { signal } = {}) {
+    async function input(subject, machine, args, { signal, taskId = null } = {}) {
         const bad = guard(subject, machine);
         if (bad) return bad;
         const made = inputValue(args);
         if (made.error) return made;
-        const r = await command(subject, machine, 'input', made.value, { signal, windowMs: ACT_WINDOW_MS });
-        if (r.error) return r;
-        return { done: !!r.data.done, action: r.data.action || made.value.action, ...(r.data.x != null ? { x: r.data.x, y: r.data.y } : {}) };
+        // The person's take-over beats everything, on every path (the agents' tool and the runtime's): asked right
+        // before the send, so a take-over while the desk was being readied still holds the click back.
+        if (taskId && driving.is(taskId)) return personDriving();
+        const started = Date.now();
+        let r;
+        try {
+            r = await command(subject, machine, 'input', made.value, { signal, windowMs: ACT_WINDOW_MS });
+        } catch (err) {
+            // The task was stopped (Stop, its end, a shutdown: a reason of the engine's own): its caller is gone. A tool's
+            // own time limit (the runtime's registry folds a TimeoutError into this signal, 40 s for computer_input) is
+            // only a lost answer: the input may still run on the machine.
+            if (signal && signal.aborted && !(signal.reason && signal.reason.name === 'TimeoutError')) throw err;
+            r = { error: 'no answer came back from the machine', delivery: 'uncertain' };
+        }
+        const ms = Math.max(0, Date.now() - started);
+        if (r.error) {
+            const { delivery, ...out } = r;
+            const known = delivery === 'not_delivered' && Object.hasOwn(REFUSALS, out.code) ? REFUSALS[out.code] : null;
+            if (known) return { ...out, receipt: deskReceipt({ outcome: 'refused', verified: false, refusal: { code: known[0], hint: known[1] }, duration_ms: ms }) };
+            if (delivery === 'uncertain') return { ...out, error: /look before you send it again$/.test(out.error) ? out.error : `${out.error}: it may still have happened, so look before you send it again`, uncertain: true };
+            return out;
+        }
+        // Sent, not checked: Link's ack says the input went out, never that the screen changed (desk.v1: unverifiable).
+        return { done: !!r.data.done, action: r.data.action || made.value.action, ...(r.data.x != null ? { x: r.data.x, y: r.data.y } : {}),
+            receipt: deskReceipt({ outcome: 'unverifiable', verified: false, duration_ms: ms }) };
     }
 
     /**
@@ -626,7 +792,7 @@ function createComputers({ config, fetchImpl = globalThis.fetch, tokens: tokensO
         return { url: data.url, expires_at: data.expires_at || null, control: !!data.control, desk: data.desk || desk };
     }
 
-    return { enabled, mine, list, read, run, write, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
+    return { enabled, mine, list, read, run, write, copy, screen, input, personInput, browser, guide, desk, deskStream, deskTurn, watchUrl, watchLink, sessionList, sessionOf, profileSites, personSession, openSession, endSession, fillLogin, still, sessionsOn, isSession: (m) => SESSION_MACHINE.test(String(m || '')) };
 }
 
-module.exports = { guideField, createComputers };
+module.exports = { guideField, createComputers, personDriving };

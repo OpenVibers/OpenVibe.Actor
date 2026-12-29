@@ -27,6 +27,7 @@ const store = require('../tasks/store');
 const handoffs = require('../tasks/handoff');
 const approvalFollow = require('../tasks/approval-follow');
 const { createTask } = require('../tasks/create');
+const retries = require('../tasks/again');
 const catalog = require('../agents/catalog');
 const looks = require('../agents/looks');
 const placements = require('../agents/placements');
@@ -47,8 +48,9 @@ const benchOffers = require('../tasks/bench-offers');
 const compareRuns = require('../tasks/compare');
 const confidence = require('../runtime/brain/confidence');
 const { reliabilityOf } = require('../tasks/reliability');
-const { recoveryUnsure, RECOVERY_MAX } = require('../runtime/checkpoint-state');
+const { recoveryUnsure, RECOVERY_MAX, sessionAccount, seenPartial } = require('../runtime/checkpoint-state');
 const taskEvents = require('../../public/js/task-events');
+const skills = require('../skills');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOOP_AGENT = 'openvibe-runtime';
@@ -320,6 +322,42 @@ function savedStepsBlock(row, saved, spans) {
         return html`<li class="saved-step"><span class="saved-n">Step ${cp.step}</span><span class="saved-what">${last ? spanLabel(last) : 'saved'}</span><span class="muted small saved-at">${time(cp.created_at)}</span><a class="sc-btn saved-fork" href="/tasks/${row.id}/fork?step=${cp.step}">Fork from here</a></li>`;
     })}</ol>
 </details>`;
+}
+
+/**
+ * What this run read and did (plan 18, AW-06), for its owner: the finished tool reads and actions its newest checkpoint
+ * credits to this task, by attempt when it was picked up again. A fork's inherited work and work whose run is not known
+ * are named apart and never counted here. A checkpoint that does not open says so instead of guessing.
+ */
+function sessionAccountBlock(account) {
+    if (!account) return '';
+    const head = html`<h2 id="h-account">What this run read and did</h2>`;
+    if (account.unreadable) {
+        return html`<section class="saved session-account" id="session-account" aria-labelledby="h-account">${head}
+<p class="muted small">Its saved steps could not be read, so its reads and actions are not shown.</p></section>`;
+    }
+    const part = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+    const both = ({ reads, actions }) => [part(reads, 'read'), part(actions, 'action')].join(' and ');
+    const any = (c) => c.reads > 0 || c.actions > 0;
+    const { total, attempts, inherited, unknown, unsettled = 0, unclear = 0, partial = false } = account;
+    if (!any(total) && !any(inherited) && !any(unknown) && !unsettled && !partial) return '';
+    const label = (a) => (a === null ? 'A run not written down' : a === 0 ? 'First run' : `Picked up again (${a})`);
+    const apart = [
+        any(inherited) ? `${both(inherited)} from the run it was forked from` : '',
+        any(unknown) ? `${both(unknown)} whose run is not known` : '',
+        // Started and never returned (a stop, a cancel or a restart inside it): it may have happened. One whose recorded
+        // result is an error, a timeout or a wait for the person is not clear either (store.actionOutcomes 'unknown').
+        unsettled - unclear > 0 ? `${part(unsettled - unclear, 'action')} whose outcome is not recorded` : '',
+        unclear ? `${part(unclear, 'action')} that ended without a clear result` : '',
+    ].filter(Boolean);
+    const counted = any(total) ? `${partial ? 'At least ' : ''}${both(total)}.`
+        : (partial ? 'Its own reads and actions could not all be counted.' : 'No reads or actions of its own yet.');
+    return html`<section class="saved session-account" id="session-account" aria-labelledby="h-account">${head}
+<p class="account-total">${counted}</p>
+${partial ? html`<p class="muted small">Older reads and actions were not all recorded, so it may have done more than this.</p>` : ''}
+${attempts.length > 1 || (attempts.length === 1 && attempts[0].attempt !== 0) ? html`<ul class="account-attempts muted small">${attempts.map((a) => html`<li>${label(a.attempt)}: ${both(a)}</li>`)}</ul>` : ''}
+${apart.length ? html`<p class="muted small">Not counted here: ${apart.join('; ')}.</p>` : ''}
+</section>`;
 }
 
 /** A one-time key for a form that starts a run: the same form sent twice (a double click, a retry) starts one. */
@@ -734,7 +772,17 @@ ${raw(foldBlock({
         if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('A task must be sent from openvibe.actor itself.');
         const text = String((req.body && req.body.task) || '').slice(0, 20000);
         const mode = MODES.includes(req.body && req.body.mode) ? req.body.mode : 'balanced';
-        const out = await createTask({ s, config, engine, principal: { requester: requesterOf(req), project: null }, body: { task: text, mode } });
+        // The task page's Try again names the stopped task: it is tried again once (tasks/again.js), so a second press, or
+        // the form sent again after a timeout, opens the first new task instead of starting and charging another.
+        const requester = requesterOf(req);
+        const again = await retries.namedAgain(s, requester, req.body && req.body.again, text);
+        const tried = again ? await retries.firstRetry(s, requester, again.id) : null;
+        if (tried) return res.redirect(303, `/chat/${tried.id}`);
+        const out = await createTask({ s, config, engine, principal: { requester, project: null }, body: { task: text, mode, ...(again ? { idempotency_key: again.key } : {}) } });
+        if (again && (out.status === 200 || out.code === 'actor.idempotency.conflict')) {
+            const first = await retries.firstRetry(s, requester, again.id);
+            if (first) return res.redirect(303, `/chat/${first.id}`);
+        }
         if (out.code) return home(req, res, { status: out.status === 503 || out.status === 429 ? out.status : 422, form: { text, mode, problem: out.detail } });
         return res.redirect(303, `/chat/${out.task.id}`);
     });
@@ -801,6 +849,8 @@ ${raw(foldBlock({
         'actor.budget.day_spent': 'You have used today\'s free allowance. It comes back at midnight UTC. Add your own model key at /chat/model, and Actor runs on it without charging the allowance.',
         'actor.capacity.spent': 'Actor has used today\'s free capacity across everyone. It resets at midnight UTC.',
         acting: 'That step was stopped mid-action, so it cannot be forked. Pick an earlier saved step.',
+        'actor.skill.not_runnable': 'This run\'s skill is not offered any more as it was when the run started, so a fork of it cannot start. Start it again from Skills.',
+        'actor.skill.unavailable': 'The skills catalogue could not be read, so a fork of this skill run cannot start right now. Try again in a moment.',
     }[code] || 'That fork could not start. Try again in a moment.');
 
     r.get('/tasks/:id/fork', async (req, res) => {
@@ -1271,8 +1321,10 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
     });
 
     r.get('/tasks/:id', async (req, res) => {
-        const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
-        const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
+        const read = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
+        const mine = Boolean(read && signedIn(req) && read.requester === requesterOf(req));
+        // Its owner looking again at a hand-off Actor stopped following: where the Codes task stands now (engine.js).
+        const row = mine && engine && typeof engine.refreshHandoff === 'function' ? await engine.refreshHandoff(read, requesterOf(req)).catch(() => read) : read;
         if (!row) {
             return taskGone(req, res);
         }
@@ -1310,6 +1362,12 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         } : null;
         // The acting card (stage V2-9) says the task is waiting once; the box under it must not say it again.
         const actingCard = Boolean(question && question.kind === 'acting');
+        // A stopped skill run is offered again only while its skill is offered as it was (skills.rerunnable, the rule
+        // the retry route keeps); a catalogue that cannot be read offers no Try again rather than a false one.
+        let rerun = { ok: true };
+        if (row.state === 'failed' || row.state === 'cancelled') {
+            try { rerun = await skills.rerunnable(s, row, row.requester); } catch (err) { rerun = { ok: false, why: 'The skills catalogue could not be read, so this run cannot start again right now.' }; }
+        }
         const answerProblem = req.query.answer === 'gone' ? 'That question is no longer waiting for an answer. The task may have finished or been restarted; ask again.' : null;
         const assumeProblem = req.query.assume === 'gone' ? 'Those assumptions could not be changed: the task is no longer running.' : null;
         // A step edit's outcome (plan 247), said inside the open steps form the person sent it from.
@@ -1320,15 +1378,31 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
         const desk = !shared && open ? store.deskFrom(events) : null;
         const look = shared ? null : looks.get(row.id);
         const parentRow = row.parent_id ? await store.getTask(s, row.parent_id) : null;
-        const parentTask = parentRow && parentRow.requester === row.requester ? parentRow : null;
+        // A reader it was shared with sees the run it follows only when they may open it: a private parent's words never
+        // show on its shared follow-up (nor its compare link, its owner's page).
+        const parentTask = parentRow && parentRow.requester === row.requester
+            && (!shared || (sharing ? await sharing.canView(req.viewer, parentRow.id).catch(() => false) : false)) ? parentRow : null;
         const follows = !shared && t.state === 'succeeded' ? await store.followUps(s, row) : [];
         // The saved steps (stage V2-9) and the runs this one can be compared with. A running task has no fork dialog.
         const saved = !shared && !open && checkpointsOn ? await checkpoints.list(row.id) : [];
+        // This run's own reads and actions (plan 18, AW-06), from its newest checkpoint, once it is not running.
+        // An action the checkpoint holds as started is settled by the task's own event log, as boot recovery settles
+        // it (store.actionOutcomes); a log that cannot be read settles nothing.
+        const account = !shared && !live && checkpointsOn
+            ? await checkpoints.last(row.id).then(async (cp) => {
+                if (!cp || !cp.state) return null;
+                const calls = Array.isArray(cp.state.acting) ? cp.state.acting.filter((a) => a && typeof a === 'object' && a.call_id != null) : [];
+                const outcomes = calls.length ? await store.actionOutcomes(s, row.id, calls).catch(() => new Map()) : new Map();
+                return sessionAccount(cp.state.seen, row.id, { acting: cp.state.acting, partial: seenPartial(cp.state), outcomes });
+            }, () => ({ unreadable: true }))
+            : null;
         const forks = shared || row.state === 'queued' ? [] : await store.forks(s, row);
         const others = !shared && !open && (row.state === 'succeeded' || row.state === 'failed')
             ? await store.recentSucceeded(s, row.requester, row.id, 4) : [];
         // A saved step that cannot be read hides the card (the POST says why); it never offers an older step instead.
-        const pickup = shared ? null : await pickUp(row, events).catch(() => null);
+        // A skill run whose skill is not offered as it was any more is not picked up either (plan 127): its Resume and
+        // Fork would start the old instructions, which createTask refuses.
+        const pickup = shared || !rerun.ok ? null : await pickUp(row, events).catch(() => null);
         const pickupChoice = pickup && req.query.pickup === 'again' ? await pickUpChoice(row, pickup, req.query).catch(() => null) : null;
         const pickupAgain = pickupChoice && !pickupChoice.problem && pickupChoice.again.length
             ? { from: pickupChoice.from, step: pickupChoice.step, placement: pickupChoice.placement, tools: pickupChoice.again } : null;
@@ -1360,7 +1434,7 @@ ${existing ? html`<div class="notice" role="status">Already offered ${time(exist
 <header class="task-head">
 <p class="task-status"><span class="pill pill-${pill.cls}">${pill.text}</span>${kind ? html`<span class="chip">${kind}</span>` : ''}<span class="chip">${MODE_LABEL[t.mode]}</span><span class="chip" id="task-cost">${t.cost ? usd(t.cost.usd) : '$0'} of ${usd(t.budget.per_task_usd)}</span>${time(t.created_at)}</p>
 ${parentTask ? html`<p class="follows-on">${row.fork_of_step != null
-            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a> · ${compareLink(row, parentTask)}`
+            ? html`Forked from step ${row.fork_of_step} of <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>${shared ? '' : html` · ${compareLink(row, parentTask)}`}`
             : html`Following up on <a href="/tasks/${parentTask.id}">${parentTask.task.length > 90 ? `${parentTask.task.slice(0, 89)}…` : parentTask.task}</a>`}</p>` : ''}
 <h1 class="task-text">${row.task}</h1>
 </header>
@@ -1370,11 +1444,12 @@ ${answerProblem ? notice(answerProblem, 'warn') : ''}
 ${assumeProblem ? notice(assumeProblem, 'warn') : ''}
 ${forkProblem ? notice(forkProblem, 'warn') : ''}
 ${question ? questionCard(row, question) : ''}
-${outcome(t, row, { acting: actingCard })}
+${outcome(t, row, { acting: actingCard, rerun })}
 ${skillDraft ? require('./skill-draft-card').card(row.via.slice(6), skillDraft) : ''}
 ${!shared && t.state === 'succeeded' ? benchBlock(row, offer) : ''}
 ${!shared && t.state === 'succeeded' ? followBlock(row, follows, followProblem) : ''}
 ${pickup ? pickUpCard(row, { ...pickup, problem: pickupProblem, again: pickupAgain }) : ''}
+${!shared ? sessionAccountBlock(account) : ''}
 ${!shared ? savedStepsBlock(row, saved, spans) : ''}
 ${!shared ? relatedRunsBlock(row, { forks, others }) : ''}
 ${stepsNotice && !(open && stepsEditable) ? notice(stepsNotice.text, stepsNotice.tone) : ''}
@@ -1520,17 +1595,18 @@ ${problem ? html`<p class="notice warn" role="alert">${problem}</p>` : ''}
     }
 
     /** The outcome card: the first thing under the task. */
-    function outcome(t, row, { acting = false } = {}) {
+    function outcome(t, row, { acting = false, rerun = { ok: true } } = {}) {
         // Work handed to the person's machine that Actor did not see end: its state first, then what Actor answered.
         if (t.state === 'succeeded' && handoffs.isUnfinished(t.result)) {
             return html`<section class="outcome outcome-wait" role="status"><h2>Not finished</h2><p>${handoffs.words(t.result.handoff)} Actor has stopped following it here.</p><div class="outcome-actions"><a class="sc-btn sc-primary" href="${t.result.handoff.url}" target="_blank" rel="noopener">Follow it on OpenVibe.Codes</a></div></section>${resultBlock(t.result, t)}`;
         }
         if (t.state === 'succeeded') return resultBlock(t.result, t);
-        const again = html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
+        const again = !rerun.ok ? html`<p>${rerun.why}</p>` : html`<form method="post" action="/tasks" class="inline"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}"><button class="sc-btn sc-primary" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>`;
         if (t.state === 'failed') {
             // An action that may or may not have happened (plan AW-06): the retry waits for the person to say they
             // checked it, so a second payment or message is never one tap away. A stop known to be clear keeps one tap.
-            const retry = recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
+            // A skill run whose skill is no longer offered as it was gets no Try again at all, checked or not.
+            const retry = rerun.ok && recoveryUnsure(t.error) ? html`<form method="post" action="/tasks" class="retry-check"><input type="hidden" name="task" value="${row.task}"><input type="hidden" name="mode" value="best"><input type="hidden" name="again" value="${row.id}"><label><input type="checkbox" name="checked" value="1" required> I checked what that action did, and I want it asked again</label><button class="sc-btn" type="submit">Try again in Best mode</button></form> <a class="sc-btn" href="/#task">New task</a>` : again;
             return html`<section class="outcome outcome-bad" role="status"><h2>Actor couldn't finish this</h2><p>${friendlyError(t.error)}</p><div class="outcome-actions">${retry}</div>${t.error ? html`<p class="muted small">Code <code>${t.error.code}</code></p>` : ''}</section>`;
         }
         if (t.state === 'cancelled') return html`<section class="outcome" role="status"><h2>Cancelled</h2><p>What was spent before the cancel stays spent.</p><div class="outcome-actions">${again}</div></section>`;
