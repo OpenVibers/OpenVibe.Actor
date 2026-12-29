@@ -14,7 +14,6 @@
 const assert = require('assert');
 const path = require('path');
 const { boot, check, done } = require('./helpers/boot');
-const { statedRates } = require('./helpers/stated-rates');
 const connectors = require('../server/runtime/connectors');
 const { createRegistry } = require('../server/runtime/tools');
 
@@ -669,7 +668,7 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         let n = 0;
         const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
         const models = {
-            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
             async chat(req) {
                 const sys = String((req.messages[0] || {}).content || '');
                 if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
@@ -716,7 +715,7 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         let childCalls = 0;
         const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
         const models = {
-            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
             async chat(req) {
                 const sys = String((req.messages[0] || {}).content || '');
                 if (/You read one task before an agent runs it/.test(sys)) return say(JSON.stringify({ kind: 'answer', deliverable: 'Answer', risk: 'low', ambiguity: 0.1 }));
@@ -771,7 +770,7 @@ const SAME_SITE = { 'sec-fetch-site': 'same-origin' };
         let childCalls = 0;
         const say = (text, tools = []) => ({ message: { role: 'assistant', content: text || null, ...(tools.length ? { tool_calls: tools } : {}) }, text, toolCalls: tools, cost_usd: 0, model: 'fake-1', family: 'fake', provider: 'fake' });
         const models = {
-            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: statedRates(tier) }; },
+            resolve(tier) { return { tier, provider: 'fake', model: `fake-${tier}`, family: 'fake', available: true, rates: {} }; },
             async chat(req) {
                 if (ac.signal.aborted) throw stop();
                 const sys = String((req.messages[0] || {}).content || '');

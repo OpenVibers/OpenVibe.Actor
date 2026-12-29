@@ -16,7 +16,7 @@
  */
 const assert = require('assert');
 const { load } = require('../server/config');
-const { createModels, endOfCall, endOfFailure, AI_PROVIDER } = require('../server/runtime/models');
+const { createModels, endOfCall, endOfFailure } = require('../server/runtime/models');
 const { createLoop } = require('../server/runtime/loop');
 const { receiptOf, RECEIPT_CALLS } = require('../server/tasks/engine');
 
@@ -26,7 +26,6 @@ const SPENT = { error: { code: 'ai.allowance_spent', message: `The free AI allow
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const answer = (model, content) => ({ model, choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3 } });
 const quiet = { warn() {}, log() {}, error() {} };
-const ROUTER_PRICE = 0.001;
 
 function stand(reply) {
     const calls = [];
@@ -38,16 +37,7 @@ function stand(reply) {
         if (u.includes('/api/v1/allowed-keys/')) return json(200, { subject, providers: ['anthropic'] });
         return reply({ url: u, headers: opts.headers || {}, body });
     };
-    const real = createModels({ config: load(env), fetchImpl, log: quiet });
-    // A capped run sends a call only on a stated price (Actor #859), and no card here prices OpenVibe.AI's router. This
-    // stand-in OpenVibe.AI states one price for the router route, both to the loop's pricing of the next call and to the
-    // admission models.chat asks right before it sends; every other route is priced as before.
-    const stated = (route) => (route && route.provider === AI_PROVIDER && route.available !== false && route.estimate == null
-        ? { ...route, estimate: ROUTER_PRICE, free: false } : route);
-    const models = Object.create(real);
-    models.estimateCall = async (args) => stated(await real.estimateCall(args));
-    models.withAdmission = (admit, fn) => real.withAdmission(typeof admit === 'function' ? (route) => admit(stated(route)) : admit, fn);
-    return { calls, models };
+    return { calls, models: createModels({ config: load(env), fetchImpl, log: quiet }) };
 }
 
 const results = [];

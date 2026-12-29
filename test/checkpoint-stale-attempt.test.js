@@ -11,7 +11,6 @@ const crypto = require('crypto');
 const { createCheckpoints } = require('../server/runtime/checkpoints');
 const { createLoop } = require('../server/runtime/loop');
 const configLib = require('../server/config');
-const { statedRates } = require('./helpers/stated-rates');
 const store = require('../server/tasks/store');
 const { testDb } = require('./helpers/db');
 const { createStore } = require('../server/db');
@@ -29,8 +28,7 @@ const reply = ({ text = '', tools = [] } = {}) => ({
 function models(script) {
     let n = 0;
     return {
-        // A stated card per tier: the run has a budget, and a capped run sends a call only on a stated price.
-        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true, rates: statedRates(tier) }; },
+        resolve(tier) { return { tier, provider: 'fake', model: 'fake-1', family: 'fake', available: true }; },
         async chat(req) {
             if (req.tier === 'fast') return reply({ text: JSON.stringify({ kind: 'answer', risk: 'low', facts: { given: [], lookup: ['the address'], derive: [] }, assumptions: [], steps: [{ goal: 'Look it up' }, { goal: 'Answer' }] }) });
             return reply(script[Math.min(n++, script.length - 1)]);

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — a fixed tier stays fixed across a restart (item 98)
+
+- **Restore keeps the tier the person fixed:** a checkpoint already saved `fixedTier`, but restoring it set it back to
+  false, so a run whose tier was fixed (a fork's tier pick) came back after a restart free to change tier. It now
+  comes back fixed. Test: `test/checkpoint-migration.test.js`.
+- **What a person sees changes when that tier is gone:** a fixed tier that is not available on this server any more
+  (after a restart, or a fork to a tier this server has no model for) now fails the task with
+  `actor.model.unavailable`, saying which tier and why, instead of continuing on another tier. A fixed tier is also
+  never escalated to another tier: a stalled step may only try another tool, and a failed check gets no tier rung.
+  Test: `test/fixed-tier-resume.test.js`.
+
 ## Unreleased — an input says what it did, in desk.v1 (plan 47)
 
 - **Desk receipts on `computer_input`:** every mouse or keyboard step an agent sends now answers a
@@ -282,21 +293,6 @@
   as told. On the page, a refresh drawn before a later Remove no longer draws the removed message back, and "You told
   it" shows once a run reads a message from the queue. Tests: `test/actor-you-queue.test.js`,
   `test/actor-you-queue-chrome.test.js`.
-
-## Unreleased — a capped task sends a call only on a stated price (item 98)
-
-- **Unknown is not an estimate, missing is not free:** every model call of a task's run is admitted on the price its
-  route states. A typed rate card's input and output price (and its per-call fee, when it names one) is a price; a
-  missing card or field is unknown, never $0 and never a tier's default; an explicit 0 is a real zero (a model on the
-  operator's own hardware, the person's own computer). A call at an unknown price is not sent, whatever is left of the
-  budget: a call OpenVibe.AI prices only after it (its router, a person's own key) is unknown here until AI states a
-  bounded price for it, and a runtime or compatible endpoint is unknown until both its prices are typed. A run refused
-  this way with nothing written fails with `actor.budget.exceeded` and says the price is unknown; with an answer already
-  written, that answer is delivered. A line said before a tool call ("Let me look that up", or a question the person has
-  answered since, kept across a restart) is not an answer: it is never delivered as one. A route this server cannot send at all (OpenVibe.AI not configured, no model for
-  the tier) is not a price question: it fails as `actor.model.unavailable` in its own words, and nothing is sent. An
-  answer-room retry is admitted on its own price. Self-hosted: set both
-  `ACTOR_RUNTIME_INPUT_USD_PER_MTOK` and `…_OUTPUT_…` (`selfhost-init` writes 0 for both).
 
 ## Unreleased — a run's own reads and actions on its page (plan 18, AW-06)
 
