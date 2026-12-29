@@ -121,7 +121,9 @@ const TABLES = [
             // That the person set the turn's level for its conversation (migration 0108), so a yes's access is not theirs.
             'level_chosen',
             // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
-            'follows_note'],
+            'follows_note',
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0111).
+            'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
     // reason that outlives them. The `*` row (everyone's daily ceiling) does not match `user:usr_…` and stays — it is

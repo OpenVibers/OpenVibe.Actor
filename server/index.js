@@ -68,7 +68,7 @@ async function start() {
     // ACTOR_EVENTS_SECRET). The consumer itself is mounted in server/app.js.
     const subscriptions = require('./events-consumer').startSubscriptions({ config, port: config.port, secret: config.events.secrets[0] || '',
         topics: [...(config.chat.asks ? ['chat.message.created'] : []), ...(ctx.fabric.enabled ? require('./fabric/sources').TOPICS : [])] });
-    const extra = [() => { if (subscriptions) subscriptions.stop(); }];
+    const extra = [() => { if (subscriptions) subscriptions.stop(); }, ctx.engine.startReportJobs()];
     if (ctx.fabric.enabled && !config.drill) {
         extra.push(require('./utils/jobs').every('actor-fabric-time', 1000, () => ctx.fabric.tick(), { initialDelayMs: 1000, log: console }));
         // The work the Sources create is claimed and performed here; launch/input submit a task and return at once.
