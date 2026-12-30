@@ -286,6 +286,19 @@ async function until(fn) {
         assert.equal((await t.get(image, { as: other })).status, 404, 'and its file is refused to a share viewer');
         assert.equal((await t.get(image, { as: bea })).status, 200, 'while the owner still opens it');
 
+        // A name or a progress line that carries a token is still shown, with the token redacted (PR #863 on #846).
+        const token = 'ghp_' + 'Q'.repeat(36);
+        await t.ctx.day.event(id, { kind: 'output', step: 'tool_result', tool: 'computer_browser',
+            [WATCHING]: { surface: 'page', label: 'Settings ' + token, detail: '' } });
+        assert.equal(await looking(), 'Settings [redacted]', 'the Now card names the page without its token');
+        await t.ctx.day.event(id, { kind: 'output', step: 'text', text: 'Copied ' + token + ' into the form.' });
+        const shown = await t.ctx.day.journalPage(owner, '', 100);
+        assert.ok(shown.some((j) => j.looking_at === 'Settings [redacted]'), 'the journal keeps the redacted name');
+        assert.ok(shown.some((j) => j.text === 'Copied [redacted] into the form.'), 'the progress line is redacted');
+        assert.ok(!JSON.stringify(shown).includes(token) && !JSON.stringify(await t.ctx.day.now(owner)).includes(token));
+        assert.ok(!JSON.stringify(await t.ctx.s.db.many('SELECT text FROM actor_day_journal WHERE task_id=$1', [id])).includes(token),
+            'the stored progress line holds no token');
+
         // End by pausing (cancels the parked run): the named steps stay in the owner's journal.
         await api(bea, '/pause', {});
         const kept = (await t.ctx.day.journalPage(owner, '', 100)).find((j) => j.looking_at === editor);
