@@ -1,23 +1,24 @@
 'use strict';
 /**
- * Shots for Actor v2 stage V2-9 (not run by test/run.js): the fork dialog, the resumed-task event on the page, and the
+ * Shots for Actor v2 stage V2-9 (a design tool, not a test; moved out of test/ on 2026-12-30): the fork dialog, the resumed-task event on the page, and the
  * two-run compare at 390 and 1280 px in dark and light, with the compare chips (Answer, Steps, Cost) picked on a
  * phone. Also checks 320 px for sideways scroll and fails loudly.
  *
- *   node test/durable-shots.js [/path/to/outdir]
+ *   node scripts/durable-shots.js [/path/to/outdir]
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { boot } = require('./helpers/boot');
+const { boot } = require('../test/helpers/boot');
 const store = require('../server/tasks/store');
 const trace = require('../server/runtime/trace');
 
-let playwright;
-try { playwright = require('playwright'); } catch { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); }
-const { chromium } = playwright;
+// Playwright's driver (playwright-core, a devDependency) on the Chrome openvibe-shared/browser-harness finds (CHROME_BIN).
+const { chromium } = require('playwright-core');
+const CHROME = require('openvibe-shared/browser-harness').findChrome();
+if (!CHROME) throw new Error('no Chrome found: set CHROME_BIN');
 
-const OUT = process.argv[2] || path.join('/home/workstation/openvibe/research-2026-10-30', 'actor-v2-9-shots');
+const OUT = process.argv[2] || path.join(require('os').tmpdir(), 'actor-v2-9-shots');
 const KEY = crypto.randomBytes(32).toString('hex');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const WIDTHS = [[320, 568], [390, 844], [1280, 800]];
@@ -89,7 +90,7 @@ const THEMES = ['dark', 'light'];
         for (const option of ['Run it again', 'It happened, go on', 'Stop the task']) if (!pages.acting.includes(option)) throw new Error(`acting card option missing: ${option}`);
         process.stdout.write(`pages rendered for ${a.id}, ${b.id} and ${actingId}\n`);
 
-        const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome' });
+        const browser = await chromium.launch({ executablePath: CHROME });
         const heights = {};
         const problems = [];
         try {

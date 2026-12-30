@@ -1,10 +1,10 @@
 "use strict";
 /**
- * Shots for Actor v2 stage V2-11 (not run by test/run.js): /connections (add, check, pick tools) and a run whose
+ * Shots for Actor v2 stage V2-11 (a design tool, not a test; moved out of test/ on 2026-12-30): /connections (add, check, pick tools) and a run whose
  * evidence chip names an MCP tool, at 390 and 1280 px in dark and light. Also checks 320 px for sideways scroll and
  * fails loudly.
  *
- *   node test/connections-shots.js [/path/to/outdir]
+ *   node scripts/connections-shots.js [/path/to/outdir]
  */
 const fs = require("fs");
 const os = require("os");
@@ -12,14 +12,15 @@ const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 const https = require("https");
-const { boot } = require("./helpers/boot");
+const { boot } = require("../test/helpers/boot");
 const { aliasOf } = require("../server/connections/service");
 
-let playwright;
-try { playwright = require("playwright"); } catch { playwright = require(process.env.PLAYWRIGHT_MODULE || "/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright"); }
-const { chromium } = playwright;
+// Playwright's driver (playwright-core, a devDependency) on the Chrome openvibe-shared/browser-harness finds (CHROME_BIN).
+const { chromium } = require("playwright-core");
+const CHROME = require("openvibe-shared/browser-harness").findChrome();
+if (!CHROME) throw new Error("no Chrome found: set CHROME_BIN");
 
-const OUT = process.argv[2] || path.join("/home/workstation/openvibe/research-2026-10-30", "actor-v2-11-shots");
+const OUT = process.argv[2] || path.join(os.tmpdir(), "actor-v2-11-shots");
 const SAME = { "sec-fetch-site": "same-origin" };
 const WIDTHS = [[320, 568], [390, 844], [1280, 800]];
 const THEMES = ["dark", "light"];
@@ -91,7 +92,7 @@ function fakeMcp() {
         if (!/My notes/.test(connections)) throw new Error("the connections page does not show the server");
         process.stdout.write(`pages rendered for ${row.id}\n`);
 
-        const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || "/usr/bin/google-chrome" });
+        const browser = await chromium.launch({ executablePath: CHROME });
         const heights = {};
         const problems = [];
         try {

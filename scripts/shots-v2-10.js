@@ -1,19 +1,21 @@
 'use strict';
-// Shots for Actor v2 stage V2-10 (not run by test/run.js): the Trace fold closed and open, and the Bench offer
-// confirmation, at 390 and 1280 px in dark and light. Usage: node test/shots-v2-10.js <outdir>
+// Shots for Actor v2 stage V2-10 (a design tool, not a test; moved out of test/ on 2026-12-30): the Trace fold closed and open, and the Bench offer
+// confirmation, at 390 and 1280 px in dark and light. Usage: node scripts/shots-v2-10.js <outdir>
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { boot } = require('./helpers/boot');
+const { boot } = require('../test/helpers/boot');
 
-const PLAYWRIGHT = '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright';
-const CHROME = '/usr/bin/google-chrome';
+// Playwright's driver (playwright-core, a devDependency) on the Chrome openvibe-shared/browser-harness finds (CHROME_BIN).
+const { chromium } = require('playwright-core');
+const CHROME = require('openvibe-shared/browser-harness').findChrome();
+if (!CHROME) throw new Error('no Chrome found: set CHROME_BIN');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 const toolCall = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 
 (async () => {
     const out = process.argv[2];
-    if (!out) throw new Error('usage: node test/shots-v2-10.js <outdir>');
+    if (!out) throw new Error('usage: node scripts/shots-v2-10.js <outdir>');
     fs.mkdirSync(out, { recursive: true });
     const t = await boot();
     const kim = t.network.addUser('kim');
@@ -69,7 +71,6 @@ const toolCall = (id, name, args) => ({ id, type: 'function', function: { name, 
     await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${proxy.address().port}`;
 
-    const { chromium } = require(PLAYWRIGHT);
     const browser = await chromium.launch({ executablePath: CHROME });
     const heights = {};
     for (const [width, scheme] of [[320, 'dark'], [320, 'light'], [390, 'dark'], [390, 'light'], [1280, 'dark'], [1280, 'light']]) {

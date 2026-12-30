@@ -1,11 +1,16 @@
 'use strict';
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const { boot, done } = require('./helpers/boot');
-let playwright;
-try { playwright = require('playwright'); } catch { try { playwright = require('/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); } catch {} }
-if (!playwright || !fs.existsSync('/usr/bin/google-chrome') || process.env.OV_SKIP_BROWSER === '1') { process.stdout.write('Chrome not available; server state and API tests remain required.\n'); process.exit(0); }
+// /you in real Chrome at 390 and 1280 px, dark and light: the status bar, the Brain and Lanes sheets, a goal added from
+// a lane, no sideways scroll, the bar tucking away on the way down, and a pending Ask answered through the page.
+// Skipped without Chrome or with OV_SKIP_BROWSER=1; OV_REQUIRE_BROWSER=1 makes a missing Chrome an error.
+const assert=require('assert');
+const fs=require('fs');
+const path=require('path');
+const {boot,done}=require('./helpers/boot');
+const chrome=require('./helpers/chrome');
+chrome.needChrome('actor-page-chrome');
+const REFUSED=/Content Security Policy|Refused to|Uncaught/i;
+// Two frames: the page's scroll handler (requestAnimationFrame) has seen where the page is.
+const frames='new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))';
 (async()=>{
     const t=await boot();
     t.config.baseUrl=t.base;
@@ -21,65 +26,61 @@ if (!playwright || !fs.existsSync('/usr/bin/google-chrome') || process.env.OV_SK
         await t.ctx.s.db.query("INSERT INTO actor_day_journal(id,actor_id,goal_id,owner,text,cost_usd,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)",[t.ctx.s.newId('ajr'),a.id,goal.id,a.owner,'Comparing three remote design roles with your experience.',0.04,t.ctx.s.iso()]);
         await t.ctx.s.db.query('INSERT INTO actor_day_usage(actor_id,goal_id,owner,day,usd) VALUES($1,$2,$3,$4,$5)',[a.id,goal.id,a.owner,t.ctx.s.iso().slice(0,10),0.04]);
         await t.ctx.day.tell(a.owner,'Focus on teams that offer flexible hours.');
-        browser=await playwright.chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+        browser=await chrome.launch();
         const out=process.env.ACTOR_SCREENSHOT_DIR;
         if(out)fs.mkdirSync(out,{recursive:true});
         for(const [width,scheme] of [[390,'dark'],[390,'light'],[1280,'dark'],[1280,'light']]){
-            const context=await browser.newContext({viewport:{width,height:900},colorScheme:scheme,deviceScaleFactor:1,isMobile:width<700,hasTouch:width<700});
-            const [name,...rest]=t.signIn(user).split('=');
-            await context.addCookies([{name,value:rest.join('='),url:t.base}]);
-            const page=await context.newPage(), errors=[];
-            page.setDefaultTimeout(10000);
-            page.setDefaultNavigationTimeout(30000); // the first /you on a fresh server minifies the shared files (5 to 13 s)
-            page.on('response',async r=>{if(r.url().includes('/api/v1/me/actor') && r.status()>=400) process.stderr.write('Actor API '+r.status()+' '+await r.text()+'\n');});
-            page.on('pageerror',e=>errors.push(e.message));
-            page.on('console',m=>{if(m.type()==='error'&&/Content Security Policy|Refused to|Uncaught/i.test(m.text()))errors.push(m.text());});
-            const response=await page.goto(t.base+'/you',{waitUntil:'load'});
-            assert.equal(response.status(),200,await page.locator('body').innerText());
-            assert.ok(await page.locator('#ay-now').count(),'Actor page missing: '+page.url()+' '+(await page.locator('body').innerText()).slice(0,500));
-            await page.waitForFunction(()=>Boolean(window.OpenVibeThemeLoader));
-            await page.evaluate(s=>window.OpenVibeThemeLoader.apply(s==='light'?'daylight':'vibe'),scheme);
-            await page.waitForSelector('#ay-now');
-            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,'no horizontal scroll');
-            assert.equal(await page.locator('.ay-state').textContent(),'Working');
+            const page=await chrome.tab(browser,{base:t.base,width,height:900,scheme,cookies:[chrome.cookie(t.signIn(user))]});
+            const apiErrors=[];
+            page.on('Network.responseReceived',p=>{if(p.response.url.includes('/api/v1/me/actor')&&p.response.status>=400)apiErrors.push(p.response.status+' '+p.response.url);});
+            // The first /you on a fresh server minifies the shared files (5 to 13 s).
+            const status=await page.open('/you',{maxMs:30000});
+            assert.equal(status,200,await page.innerText('body'));
+            assert.ok(await page.count('#ay-now'),'Actor page missing: '+await page.url()+' '+String(await page.innerText('body')).slice(0,500));
+            await page.until('Boolean(window.OpenVibeThemeLoader)',{timeout:30000});
+            await page.evaluate(`window.OpenVibeThemeLoader.apply(${JSON.stringify(scheme==='light'?'daylight':'vibe')})`);
+            await page.waitFor('#ay-now');
+            assert.equal(await page.scrollWidth(),width,'no horizontal scroll at '+width+' '+scheme);
+            assert.equal(await page.text('.ay-state'),'Working');
             // The model is under More in the status bar (it was a chip on a row of its own).
-            await page.locator('.ay-more > summary').click();
-            await page.locator('[data-ovk-sheet="#ay-brain"]').click();
-            await page.waitForSelector('#ay-brain[open]');
-            assert.ok(!(await page.locator('#ay-brain').innerText()).includes('Uncensored'));
-            await page.locator('#ay-brain [data-ovk-close]').click();
-            await page.locator('[data-ovk-sheet="#ay-lanes"]').click();
-            await page.waitForSelector('#ay-lanes[open]');
-            assert.equal(await page.locator('[data-lane]').count(),6);
-            await page.locator('[data-lane="watch_deals"]').click();
-            await page.waitForSelector('#ay-goal-editor[open]');
-            await page.locator('#ay-goal-form [name=text]').fill('Watch the price of a desk lamp');
-            await page.locator('#ay-goal-form button[type=submit], #ay-goal-form button:not([type])').first().click();
-            await page.waitForFunction(()=>!document.getElementById('ay-goal-editor').open,null,{timeout:10000}).catch(async err=>{throw new Error(err.message+' Notice: '+await page.locator('#ay-notice').textContent()+' Invalid: '+await page.locator('#ay-goal-form :invalid').evaluateAll(ns=>ns.map(n=>n.name+':'+n.validationMessage).join(';')));});
-            await page.waitForFunction(()=>document.getElementById('ay-goals').textContent.includes('Watch the price of a desk lamp'));
-            await page.evaluate(()=>window.scrollTo(0,0));
-            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,'no overflow after updating goals');
-            if(out)await page.screenshot({path:path.join(out,'actor-'+width+'-'+scheme+'.png'),fullPage:true});
-            await page.locator('.ay-more > summary').click();
-            await page.locator('[data-ovk-sheet="#ay-brain"]').click();
-            await page.waitForSelector('#ay-brain[open]');
-            await page.locator('#ay-brain [data-ovk-close]').click();
+            await page.click('.ay-more > summary');
+            await page.click('[data-ovk-sheet="#ay-brain"]');
+            await page.waitFor('#ay-brain[open]');
+            assert.ok(!(await page.innerText('#ay-brain')).includes('Uncensored'));
+            await page.click('#ay-brain [data-ovk-close]');
+            await page.click('[data-ovk-sheet="#ay-lanes"]');
+            await page.waitFor('#ay-lanes[open]');
+            assert.equal(await page.count('[data-lane]'),6);
+            await page.click('[data-lane="watch_deals"]');
+            await page.waitFor('#ay-goal-editor[open]');
+            await page.fill('#ay-goal-form [name=text]','Watch the price of a desk lamp');
+            await page.click('#ay-goal-form button[type=submit], #ay-goal-form button:not([type])');
+            await page.until("!document.getElementById('ay-goal-editor').open",{what:'the goal editor to close'}).catch(async err=>{throw new Error(err.message+' Notice: '+await page.text('#ay-notice')+' Invalid: '+await page.evaluate("[...document.querySelectorAll('#ay-goal-form :invalid')].map(n=>n.name+':'+n.validationMessage).join(';')"));});
+            await page.until("document.getElementById('ay-goals').textContent.includes('Watch the price of a desk lamp')");
+            await page.evaluate('window.scrollTo(0,0)');
+            assert.equal(await page.scrollWidth(),width,'no overflow after updating goals at '+width+' '+scheme);
+            if(out)await page.screenshot(path.join(out,'actor-'+width+'-'+scheme+'.png'),{fullPage:true});
+            await page.click('.ay-more > summary');
+            await page.click('[data-ovk-sheet="#ay-brain"]');
+            await page.waitFor('#ay-brain[open]');
+            await page.click('#ay-brain [data-ovk-close]');
             // The status bar tucks away while scrolling down and comes back on the way up (the owner, 11-15: it sat over
             // the card under it and cut "Add earnings").
-            const room=await page.evaluate(()=>document.documentElement.scrollHeight-innerHeight);
+            const room=await page.evaluate('document.documentElement.scrollHeight-innerHeight');
             if(room>300){
-                await page.evaluate(()=>window.scrollTo(0,0));
-                await page.waitForTimeout(100);
-                await page.evaluate(()=>window.scrollTo(0,Math.min(600,document.documentElement.scrollHeight-innerHeight)));
-                await page.waitForFunction(()=>document.querySelector('.ay-bar').classList.contains('is-tucked'),null,{timeout:3000});
-                await page.evaluate(()=>window.scrollBy(0,-200));
-                await page.waitForFunction(()=>!document.querySelector('.ay-bar').classList.contains('is-tucked'),null,{timeout:3000});
-                await page.evaluate(()=>window.scrollTo(0,0));
+                await page.evaluate('window.scrollTo(0,0)');
+                await page.evaluate(frames);
+                await page.evaluate('window.scrollTo(0,Math.min(600,document.documentElement.scrollHeight-innerHeight))');
+                await page.until("document.querySelector('.ay-bar').classList.contains('is-tucked')",{timeout:3000,what:'the bar to tuck away'});
+                await page.evaluate('window.scrollBy(0,-200)');
+                await page.until("!document.querySelector('.ay-bar').classList.contains('is-tucked')",{timeout:3000,what:'the bar to come back'});
+                await page.evaluate('window.scrollTo(0,0)');
             }
             const added=(await t.ctx.day.goals(a.owner)).find(g=>g.text==='Watch the price of a desk lamp');
             await t.ctx.day.removeGoal(a.owner,added.id);
-            assert.deepEqual(errors,[]);
-            await context.close();
+            if(apiErrors.length)process.stderr.write('Actor API '+apiErrors.join('; ')+'\n');
+            assert.deepEqual(page.errors(REFUSED),[]);
+            await page.close();
         }
         // A real pending Ask, answered by the page through the scoped API.
         const calls=[];
@@ -92,12 +93,12 @@ if (!playwright || !fs.existsSync('/usr/bin/google-chrome') || process.env.OV_SK
         };
         const actualAnswer=t.ctx.day.answer;
         t.ctx.day.answer=async(owner,id,body)=>{calls.push({owner,id,text:body.text});return{answered:true};};
-        const c=await browser.newContext({viewport:{width:390,height:900}});
-        const [name,...rest]=t.signIn(user).split('=');await c.addCookies([{name,value:rest.join('='),url:t.base}]);
-        const pg=await c.newPage();await pg.goto(t.base+'/you');await pg.locator('[data-answer="ask_test"][data-text="Berlin"]').click();
-        await pg.waitForFunction(()=>!document.querySelector('[data-answer="ask_test"]'));
+        const pg=await chrome.tab(browser,{base:t.base,width:390,height:900,cookies:[chrome.cookie(t.signIn(user))]});
+        await pg.open('/you');
+        await pg.click('[data-answer="ask_test"][data-text="Berlin"]');
+        await pg.until('!document.querySelector(\'[data-answer="ask_test"]\')',{what:'the answered Ask to go'});
         assert.deepEqual(calls,[{owner:a.owner,id:'ask_test',text:'Berlin'}]);
         t.ctx.day.answer=actualAnswer;
-        await c.close();
+        await pg.close();
     }finally{if(browser)await browser.close();await t.close();}
 })().then(()=>done()).catch(e=>{process.stderr.write((e.stack||String(e))+'\n');process.exit(1);});

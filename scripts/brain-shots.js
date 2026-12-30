@@ -2,19 +2,20 @@
 /**
  * Shots of the V2-8 brain on the task page: the one question, the plan's editable assumptions and ledgers, the answer's
  * confidence chips with their Challenge link, the Challenge estimate, and an escalation event. 390 and 1280, dark and
- * light (not run by test/run.js: only *.test.js are). It also checks 320 px for sideways scroll, and fails loudly.
+ * light (a design tool, not a test; moved out of test/ on 2026-12-30). It also checks 320 px for sideways scroll, and fails loudly.
  *
- *   node test/brain-shots.js [/path/to/outdir]
+ *   node scripts/brain-shots.js [/path/to/outdir]
  */
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { boot } = require('./helpers/boot');
+const { boot } = require('../test/helpers/boot');
 const taskStore = require('../server/tasks/store');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
-let playwright;
-try { playwright = require('playwright'); } catch { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); }
-const { chromium } = playwright;
+// Playwright's driver (playwright-core, a devDependency) on the Chrome openvibe-shared/browser-harness finds (CHROME_BIN).
+const { chromium } = require('playwright-core');
+const CHROME = require('openvibe-shared/browser-harness').findChrome();
+if (!CHROME) throw new Error('no Chrome found: set CHROME_BIN');
 
 const OUT = process.argv[2] || path.join(require('os').tmpdir(), 'actor-brain-shots');
 // 320 is a check only (iPhone SE); the design shots are 390 (iPhone 12/13) and 1280 (desktop).
@@ -117,7 +118,7 @@ const iso = () => new Date().toISOString();
         const origin = `http://127.0.0.1:${proxy.address().port}`;
 
         process.stdout.write('proxy up\n');
-        const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome' });
+        const browser = await chromium.launch({ executablePath: CHROME });
         const problems = [];
         const heights = [];
         try {

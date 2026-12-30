@@ -1,9 +1,9 @@
 'use strict';
 /**
- * Shots of /memory for the V2-6 design review: 320, 390 and 1280, dark and light (not run by test/run.js: only
- * *.test.js are).
+ * Shots of /memory for the V2-6 design review: 320, 390 and 1280, dark and light (a design
+ * tool, not a test; moved out of test/ on 2026-12-30).
  *
- *   node test/memory-shots.js [/path/to/outdir]
+ *   node scripts/memory-shots.js [/path/to/outdir]
  *
  * Boots Actor on a temp PGlite database, seeds active, suggested and archived rows (one already used, one from a task),
  * serves the signed-in page, and drives Playwright with the Shared theme objects (Vibe / Vibe Light) so the page is
@@ -12,15 +12,15 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { boot } = require('./helpers/boot');
+const { boot } = require('../test/helpers/boot');
 const memory = require('../server/memory');
 const taskStore = require('../server/tasks/store');
 const personal = require('../server/agents/personal');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
-// Playwright is not an Actor dependency: use the one this workstation keeps for design shots, or PLAYWRIGHT_MODULE.
-let playwright;
-try { playwright = require('playwright'); } catch { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); }
-const { chromium } = playwright;
+// Playwright's driver (playwright-core, a devDependency) on the Chrome openvibe-shared/browser-harness finds (CHROME_BIN).
+const { chromium } = require('playwright-core');
+const CHROME = require('openvibe-shared/browser-harness').findChrome();
+if (!CHROME) throw new Error('no Chrome found: set CHROME_BIN');
 
 const OUT = process.argv[2] || path.join(require('os').tmpdir(), 'actor-memory-shots');
 // Width and a real screen height: the phone page is measured in screens (320 = iPhone SE, 390 = iPhone 12/13).
@@ -72,7 +72,7 @@ const THEMES = ['vibe', 'cloud'];
         await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
         const base = `http://127.0.0.1:${proxy.address().port}`;
 
-        const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome' });
+        const browser = await chromium.launch({ executablePath: CHROME });
         const problems = [];
         const heights = [];
         try {
