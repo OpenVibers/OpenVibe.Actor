@@ -27,6 +27,15 @@ const { expireReviewCopies } = require('../fabric/review-retention');
  * store `user:usr_…` (server/tasks/store.js takes the requester straight from the principal).
  */
 const TABLES = [
+    // The teams a person named on their Actor day and the people they enrolled in them (A10, migration 0110):
+    // enrollment only. A member row names two people: the person enrolled (subject) and the team's owner (team_owner).
+    // The enrolled person's export carries their memberships; the owner's carries the rosters they enrolled. Erasure
+    // deletes both by their own column, before the teams, so the rows a team's cascade would take are counted.
+    { table: 'actor_day_team_members', subject: 'subject', value: (usr) => `user:${usr}`, file: 'day-team-members.json', erase: 'delete',
+        columns: ['team_id', 'subject', 'added_at'], order: 'added_at' },
+    { table: 'actor_day_team_members', subject: 'team_owner', value: (usr) => `user:${usr}`, file: 'day-team-rosters.json', erase: 'delete',
+        columns: ['team_id', 'subject', 'added_at'], order: 'added_at' },
+    { table: 'actor_day_teams', subject: 'owner', value: (usr) => `user:${usr}`, file: 'day-teams.json', erase: 'delete' },
     ...['actor_day_earnings', 'actor_day_asks', 'actor_day_journal', 'actor_day_messages', 'actor_day_usage', 'actor_day_runs', 'actor_day_goals', 'actors'].map((table) => ({
         table, subject: 'owner', value: (usr) => `user:${usr}`, file: table + '.json', erase: 'delete',
     })),
@@ -52,6 +61,9 @@ const TABLES = [
     // shows. Before the tasks, so the rows are counted before the task's cascade would take them.
     { table: 'actor_waits', subject: 'requester', value: (usr) => `user:${usr}`, file: 'waits.json',
         columns: ['id', 'task_id', 'requester', 'step', 'kind', 'until', 'filter', 'deadline_at', 'on_timeout', 'line', 'status', 'created_at', 'updated_at', 'finished_at'] },
+    // The same waits as openvibe-sdk/events holds them (plan 377, ACTOR_WAITS_SDK): whose, which task, the line, until when.
+    { table: 'actor_sdk_waits', subject: 'owner', value: (usr) => `user:${usr}`, file: 'sdk-waits.json', erase: 'delete',
+        columns: ['id', 'owner', 'ref', 'kind', 'deadline_ms', 'line', 'status', 'woken_by', 'created_at', 'updated_at', 'finished_at'] },
     // The triggers they made in a conversation (plan §12 A-4): the schedule or event source, the agent and task,
     // and the card's last result. owner is the bare usr_… subject. Their runs hang on it and go with a cascade.
     { table: 'actor_triggers', subject: 'owner', value: (usr) => usr, file: 'triggers.json',
@@ -112,7 +124,9 @@ const TABLES = [
             // That the person set the turn's level for its conversation (migration 0108), so a yes's access is not theirs.
             'level_chosen',
             // That the turn came after one an approval started (migration 0109): who may read it on a shared chat.
-            'follows_note'],
+            'follows_note',
+            // Whether the task's session report to OpenVibe.Report is still due, and how often it was tried (0111).
+            'report_due_at', 'report_attempts'],
     },
     // The person's own per-UTC-day spend accounting. Deleted: nothing in Actor keeps a person's spend record for a
     // reason that outlives them. The `*` row (everyone's daily ceiling) does not match `user:usr_…` and stays — it is

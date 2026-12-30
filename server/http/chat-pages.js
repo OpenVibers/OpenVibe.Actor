@@ -1526,8 +1526,14 @@ ${runsSaved ? html`<p class="cm-ok" role="status">Saved. Your next task runs on 
         let done = null;
         if (open && move === 'wake') done = await waits.wakeByPerson(open.id, requesterOf(req));
         else if (open && move === 'cancel') done = await waits.cancel(open.id, requesterOf(req));
-        if (wantsJson) return res.status(done ? 202 : 409).json(done ? { ok: true } : { error: open ? 'Say wake or cancel.' : 'It is not waiting any more.' });
-        return res.redirect(303, `/chat/${row.id}#t-${row.id}`);
+        if (!wantsJson) return res.redirect(303, `/chat/${row.id}#t-${row.id}`);
+        if (done) return res.status(202).json({ ok: true });
+        // A move that was said but changed nothing: the wait ended first (past its deadline only the deadline ends it).
+        const said = open && (move === 'wake' || move === 'cancel');
+        const after = said ? await waits.get(open.id) : null;
+        const error = !open ? 'It is not waiting any more.' : !said ? 'Say wake or cancel.'
+            : after && after.status === 'timed_out' ? 'The wait had already reached its deadline, so it ended there.' : 'It is not waiting any more.';
+        return res.status(409).json({ error });
     });
 
     // A routine's card moves (plan §12 A-4): only the turn's requester, only same-origin, only a trigger this turn made.

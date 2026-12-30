@@ -66,7 +66,9 @@ const BOOST = /<script src="\/shared\/boost\.js\?v=[0-9a-f]{12}" data-main="#mai
         assert.ok(ways.length >= 5, 'the engines list the ways');
         ways.forEach((k) => assert.ok(r.text.includes(`id="way-${k}"`), `${k} listed with its anchor`));
         assert.ok(r.text.includes('href="/api/v1/agent-systems"'), 'the catalog for apps');
-        assert.ok(!r.text.includes('/home/') && !r.text.includes('/mnt/'), 'no local filesystem path on the page');
+        // Spelled in parts, so this file does not itself name a home folder (test/no-developer-home-paths.test.js).
+        const local = ['/' + 'home/', '/' + 'Users/', '/mnt/'];
+        assert.ok(local.every((prefix) => !r.text.includes(prefix)), 'no local filesystem path on the page');
     });
 
     await t.close();

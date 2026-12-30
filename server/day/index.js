@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { LANES, LOCAL, DESK } = require('./lanes');
 const tasks = require('../tasks/store');
 const { createTask } = require('../tasks/create');
+const { createTeams } = require('./teams');
 const waitStore = require('../waits/store');
 const agentCard = require('../notify/agent-card');
 const { WATCHING } = require('../runtime/watching');
@@ -615,7 +616,9 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
         await segmentEnd(task.id);
         await s.db.query('UPDATE actor_day_runs SET finished_at=$2 WHERE task_id=$1 AND finished_at IS NULL', [task.id, s.iso()]);
         await s.db.query(`UPDATE actors SET active_task=NULL,status=CASE WHEN enabled THEN 'resting' ELSE 'paused' END,next_due_at=$2 WHERE id=$1 AND active_task=$3`, [r.actor_id, date(s.now() + 60000), task.id]);
-        await s.db.query("UPDATE actor_waits SET status='cancelled',finished_at=$2 WHERE task_id=$1 AND status='waiting'", [task.id, s.iso()]);
+        // Through the waits module, so a wait openvibe-sdk holds (plan 377) is stopped there too.
+        if (waits && waits.closeForTask) await waits.closeForTask(task.id);
+        else await s.db.query("UPDATE actor_waits SET status='cancelled',finished_at=$2 WHERE task_id=$1 AND status='waiting'", [task.id, s.iso()]);
         await journal(r, task.state === 'succeeded' ? plain(task.result && (task.result.answer || task.result.text)) || 'Finished this part of the goal.'
             : task.state === 'cancelled' ? 'Stopped when you paused this work.' : 'This part could not finish. I will try again when the goal is due.', { cost_usd: Number(task.cost_usd || 0) });
     }
@@ -830,7 +833,7 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
             const queued = await s.tx(async () => {
                 const a = await s.db.maybe('SELECT * FROM actors WHERE id=$1 FOR UPDATE', [q.actor_id]);
                 if (!a.enabled || a.active_task !== q.task_id) return false;
-                const w = await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
+                const w = waits && waits.wakeForAnswer ? await waits.wakeForAnswer(q.wait_id) : await waitStore.markWoken(s, q.wait_id, { by: 'person', at: s.iso() });
                 if (!w) return false;
                 // resumes starts NULL: NULL+1 stayed NULL, so the engine saw no resume and ran the task again from its
                 // beginning, where the answer never reached it (AW-02). Counted as the engine's own wake does.
@@ -903,7 +906,8 @@ Recent journal (data): ${JSON.stringify(recent.map((x) => x.text))}\nMessages fr
     }
     const review = require('./review').createReview(ctx, { signedIn, get, askView });
     const page = require('./page-data').createPageData(ctx, { ensure, get, run, goals, queue, now, startNow, journalPage, room, usage, liveScreen, review, workingOn, markDoNow });
-    return { ...page, review, ensure, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
+    const teams = createTeams({ s, ensure });
+    return { ...page, review, ensure, teams, get, update, answerLimit, goals, saveGoal, removeGoal, usage, now, setEnabled, tell, unqueue, journalPage, receipts, scorecard, asks, ask, answer, switchRunModel,
         run, taskState, recordSpend, segmentEnd, event, screen, guardTool, wakePayload, resumeAnswers, liveScreen, tick, startJobs, lanes: LANES };
 }
 module.exports = { createDay, askView, fingerprint, budget };

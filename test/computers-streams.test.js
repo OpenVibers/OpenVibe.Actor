@@ -31,8 +31,8 @@ function fakeBot() {
         if (u.host === 'tools.test') return reply(200, { tools: [] });
         if (u.pathname === '/api/v1/machines') {
             return reply(200, { machines: [
-                { id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/home/me'] }, screen: null, waiting: 0 } },
-                { id: MAC, name: 'mac', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/home/me'] }, screen: null, waiting: 0 } },
+                { id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/data/me'] }, screen: null, waiting: 0 } },
+                { id: MAC, name: 'mac', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/data/me'] }, screen: null, waiting: 0 } },
             ] });
         }
         if (body && body.kind === 'desk.stream') {

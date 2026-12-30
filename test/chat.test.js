@@ -250,6 +250,36 @@ const LOC = /^\/chat\/(tsk_[0-9A-HJKMNP-TV-Z]{26})#t-\1$/;
             }
         });
 
+        await check('a parked turn past its deadline (ACTOR_WAITS_SDK on): Wake now ends it at the deadline, and the answer says so', async () => {
+            const last = (await s.db.maybe('SELECT id FROM tasks WHERE requester = $1 ORDER BY id DESC LIMIT 1', [`user:${kim.subject}`])).id;
+            await s.db.query("UPDATE tasks SET state = 'running' WHERE id = $1", [last]);
+            let clock = Date.now();
+            const told = [];
+            const stub = {
+                resumeWithEvent: async (id) => { told.push(['wake', id]); },
+                resumeWithNotice: async (id, n) => { told.push(['notice', id, n]); },
+                notifyWaitTimeout: async (w) => { told.push(['told', w.task_id]); },
+                failTask: async (id) => { told.push(['fail', id]); },
+            };
+            const before = t.ctx.waits;
+            t.ctx.waits = require('../server/waits').createWaits({ s, config: { waits: { ...t.config.waits, sdk: true } }, log: { warn() {}, log() {} }, now: () => clock, engine: stub });
+            try {
+                const w = await t.ctx.waits.create({ taskId: last, requester: `user:${kim.subject}`, source: 'time', seconds: 900, line: 'waiting a quarter hour' });
+                assert.ok(await s.db.maybe('SELECT 1 FROM actor_sdk_waits WHERE id = $1', [w.id]), 'the SDK holds it');
+                clock += 901_000;
+                const late = await t.get(`/chat/${last}/wait`, { as: kim, form: { do: 'wake' }, headers: { ...SAME, accept: 'application/json' } });
+                assert.strictEqual(late.status, 409);
+                assert.strictEqual(late.json().error, 'The wait had already reached its deadline, so it ended there.', 'not "Say wake or cancel."');
+                assert.strictEqual((await t.ctx.waits.get(w.id)).status, 'timed_out');
+                assert.deepStrictEqual(told.map((x) => x[0]), ['told', 'notice'], 'on_timeout ask decided, once; Wake now resumed nothing');
+                const unknown = await t.get(`/chat/${last}/wait`, { as: kim, form: { do: 'nap' }, headers: { ...SAME, accept: 'application/json' } });
+                assert.strictEqual(unknown.json().error, 'It is not waiting any more.');
+            } finally {
+                t.ctx.waits = before;
+                await s.db.query("UPDATE tasks SET state = 'succeeded' WHERE id = $1", [last]);
+            }
+        });
+
         await check('a working turn: the composer steers it and Stop is its own button; the screen waits for a picture', async () => {
             const last = (await s.db.maybe('SELECT id FROM tasks WHERE requester = $1 ORDER BY id DESC LIMIT 1', [`user:${kim.subject}`])).id;
             await s.db.query("UPDATE tasks SET state = 'running' WHERE id = $1", [last]);

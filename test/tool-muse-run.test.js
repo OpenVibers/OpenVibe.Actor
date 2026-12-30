@@ -72,8 +72,8 @@ const ctxFor = (fetchImpl, extra = {}) => ({
         const tricky = museRun.buildArgv({ prompt: '--disable-sandbox' });
         assert.strictEqual(tricky[tricky.length - 1], '--disable-sandbox');
         assert.strictEqual(tricky[tricky.length - 2], '--');
-        const full = museRun.buildArgv({ prompt: 'go', cwd: '/home/ada/notes', model: 'muse-spark-1.3', effort: 'low', resume: SESSION });
-        assert.deepStrictEqual(full.slice(12, 20), ['--workspace', '/home/ada/notes', '--model', 'muse-spark-1.3', '--reasoning-effort', 'low', '--session-id', SESSION]);
+        const full = museRun.buildArgv({ prompt: 'go', cwd: '/data/ada/notes', model: 'muse-spark-1.3', effort: 'low', resume: SESSION });
+        assert.deepStrictEqual(full.slice(12, 20), ['--workspace', '/data/ada/notes', '--model', 'muse-spark-1.3', '--reasoning-effort', 'low', '--session-id', SESSION]);
         assert.strictEqual(full[20], '--');
         assert.strictEqual(full[full.length - 1], 'go');
     });
@@ -101,7 +101,7 @@ const ctxFor = (fetchImpl, extra = {}) => ({
 
     await check('a step runs through the computer and answers its text with the session', async () => {
         const bot = fakeBot({ exec: { exit_code: 0, stdout: ENVELOPE, stderr: '', truncated: false, timed_out: false } });
-        const out = await museRun.run({ machine: MACHINE, prompt: 'tidy the notes', cwd: '/home/ada/notes' }, ctxFor(bot.fetchImpl));
+        const out = await museRun.run({ machine: MACHINE, prompt: 'tidy the notes', cwd: '/data/ada/notes' }, ctxFor(bot.fetchImpl));
         assert.strictEqual(out.isError, undefined);
         assert.strictEqual(out.text, 'Renamed three files.');
         assert.strictEqual(out.data.session_id, SESSION);
@@ -109,8 +109,8 @@ const ctxFor = (fetchImpl, extra = {}) => ({
         const exec = bot.calls.find((c) => c.path.endsWith('/commands'));
         assert.deepStrictEqual(exec.body.value.argv.slice(0, 2), ['muse', 'exec']);
         assert.ok(exec.body.value.argv.includes('--contributor-mode') && exec.body.value.argv.includes('off'));
-        assert.strictEqual(exec.body.value.cwd, '/home/ada/notes');
-        assert.ok(exec.body.value.argv.includes('/home/ada/notes'), 'the workspace is the folder');
+        assert.strictEqual(exec.body.value.cwd, '/data/ada/notes');
+        assert.ok(exec.body.value.argv.includes('/data/ada/notes'), 'the workspace is the folder');
     });
 
     await check('a bad prompt, model, effort or session is refused before anything runs', async () => {

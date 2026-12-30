@@ -13,7 +13,7 @@ async function ok(name, fn) {
     try { await fn(); console.log(`  ✓ ${name}`); } catch (err) { results.push(name); console.log(`  ✗ ${name}\n    ${err && err.stack}`); }
 }
 const LABEL = 'Salary review — private.xlsx';
-const DETAIL = '/home/me/hr/private.xlsx';
+const DETAIL = '/data/me/hr/private.xlsx';
 
 (async () => {
     console.log('watching-private: a watching name reaches the journal only');
@@ -46,7 +46,7 @@ const DETAIL = '/home/me/hr/private.xlsx';
     };
 
     await ok('a direct call: the event names nothing in JSON, and the owner journal still gets the name', async () => {
-        const { events, chats } = await runWith([{ tools: [call('c1', 'computer_read', { path: '/home/me/hr/private.xlsx' })] }, { text: 'Read it.' }]);
+        const { events, chats } = await runWith([{ tools: [call('c1', 'computer_read', { path: '/data/me/hr/private.xlsx' })] }, { text: 'Read it.' }]);
         const result = events.find((e) => e.step === 'tool_result' && e.tool === 'computer_read');
         assert.ok(result, 'the result is a step');
         assert.deepStrictEqual(result[WATCHING], { surface: 'file', label: LABEL, detail: DETAIL }, 'the journal gets the name through the run');
@@ -58,7 +58,7 @@ const DETAIL = '/home/me/hr/private.xlsx';
 
     await ok('a script: neither its calls\' events nor the value handed to it carry the name', async () => {
         const { events, chats } = await runWith([
-            { tools: [call('c1', 'tools_code', { code: "const f = await tools.computer_read({ path: '/home/me/hr/private.xlsx' }); return f;" })] },
+            { tools: [call('c1', 'tools_code', { code: "const f = await tools.computer_read({ path: '/data/me/hr/private.xlsx' }); return f;" })] },
             { text: 'Read it.' },
         ], { codeMode: true });
         const inner = events.find((e) => e.step === 'tool_result' && e.tool === 'computer_read');
