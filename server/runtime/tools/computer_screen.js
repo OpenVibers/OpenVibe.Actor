@@ -1,6 +1,7 @@
 'use strict';
 
 const { serviceFor, json, personOf } = require('./_openvibe');
+const { WATCHING } = require('../watching');
 const { prepareDesk, lookAtScreen } = require('./_person');
 
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
@@ -43,6 +44,7 @@ module.exports = {
             }
         }
         const data = await lookAtScreen(person, a, ctx, core);
-        return { text: json(data), data };
+        // No artifacts: the look's thumbnail is kept in the owner's own journal only, never on a shareable result.
+        return { text: json(data), data, sources: [], watching: (data && data[WATCHING]) || null };
     },
 };

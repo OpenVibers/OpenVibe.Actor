@@ -49,6 +49,20 @@ function artifactUrl(config, taskId, id) {
     return `${base}/tasks/${encodeURIComponent(taskId)}/files/${encodeURIComponent(id)}`;
 }
 
+// Journal references can outlive a host rename. Accept only a raster stored on this exact task, and always
+// rebuild the request as a local path; never put a stored origin into an img.
+function journalThumbnailPath(task, thumbnail) {
+    if (!/^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(task) || !thumbnail) return '';
+    if (ID.test(thumbnail.media_id)) return `/api/v1/tasks/${task}/artifacts/${thumbnail.media_id}`;
+    if (typeof thumbnail.url !== 'string' || !INLINE_IMAGE.test(thumbnail.mime)) return '';
+    try {
+        const url = new URL(thumbnail.url, 'https://actor.invalid');
+        const prefix = `/tasks/${task}/files/`;
+        if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash || !url.pathname.startsWith(prefix)) return '';
+        return ID.test(url.pathname.slice(prefix.length)) ? url.pathname : '';
+    } catch { return ''; }
+}
+
 /**
  * One task's artifacts. `save()` keeps to the size limits from config and writes the bytes to Actor's own
  * database; the artifact it answers is what the tool result, the event and the task result carry.
@@ -131,6 +145,17 @@ async function findArtifact(db, taskId, id) {
 }
 
 /**
+ * Whether an artifact is the picture of a Day journal row (a look at the owner's screen, item 16): the owner's alone,
+ * never opened by a person the task is shared with, even one who learns its id.
+ */
+async function isJournalPicture(db, taskId, id) {
+    if (!db || typeof db.maybe !== 'function' || !ID.test(String(id || ''))) return false;
+    const row = await db.maybe(`SELECT 1 AS hit FROM actor_day_journal WHERE task_id = $1
+        AND (thumbnail->>'media_id' = $2 OR right(thumbnail->>'url', length($2) + 7) = '/files/' || $2) LIMIT 1`, [taskId, id]);
+    return Boolean(row);
+}
+
+/**
  * The bytes of one artifact, as the answer to a request for it: the file's own type, never sniffed, in a sandbox with
  * nothing allowed to load, and a download unless it is a raster image (which a browser may show in place).
  */
@@ -146,6 +171,6 @@ function sendArtifact(res, row) {
 }
 
 module.exports = {
-    createArtifactStore, findArtifact, artifactUrl, sendArtifact,
+    createArtifactStore, findArtifact, artifactUrl, sendArtifact, journalThumbnailPath, isJournalPicture,
     MAX_ARTIFACTS, NAME, ID, KINDS, personOf,
 };

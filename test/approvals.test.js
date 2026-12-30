@@ -128,7 +128,7 @@ const SAME = { 'sec-fetch-site': 'same-origin' };
             const owner = `user:${ada.subject}`;
             const helper = (await contacts.create(t.ctx.s, t.config, owner, { name: 'Tidy helper', level: 'ask' })).row;
             const ask = await approvals.request(t.ctx.s, { owner, agentId: helper.id, kind: 'actor.action',
-                summary: 'Run "rm -rf /tmp/old build" on your computer', payload: { argv: ['rm', '-rf', '/tmp/old build'], machine: 'dev_x', cwd: '/home/ada' } });
+                summary: 'Run "rm -rf /tmp/old build" on your computer', payload: { argv: ['rm', '-rf', '/tmp/old build'], machine: 'dev_x', cwd: '/data/ada' } });
             const one = await t.get(`/me/approvals/${ask.id}`, { as: ada });
             assert.strictEqual(one.status, 200, one.text);
             assert.match(one.text, /class="pa-caution"[^>]*>This deletes something\. It cannot be undone\./, 'the floor first, in words');

@@ -53,6 +53,10 @@ const CODE_MODE = require('./code-mode');
 const BATCH = require('./computer-batch');
 const { contextView } = require('./context-edit');
 const { toolCallKey } = require('./tool-call-key');
+const { WATCHING } = require('./watching');
+// A tool_result's watching name (item 16) for the owner's Day journal: under its symbol, so the event store, the
+// stream, a script and a shared page never see it (JSON.stringify skips symbol keys); a secret result names nothing.
+const watchingField = (out) => (!out.secret && out.watching ? { [WATCHING]: out.watching } : {});
 const levels = require('../agents/levels');
 const { RECEIPT_CALL } = require('./models');
 // The note of the call that wrote a result's text (runtime/models.js noteReceipt), or null.
@@ -563,7 +567,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input, text: o.text, data: o.data, sources: o.sources, artifacts: o.artifacts, refs: o.refs, secret: o.secret === true, error: !!o.isError });
             used.push(item.id);
             noteSeen(state, { call_id: callId, step: state.calls, tool: name, kind: 'read', outcome: o.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: o.secret ? '[redacted]' : clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy, ...(o.refused ? { refused_connector: o.refused } : {}) });
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: callId, full_output: o.secret ? '[redacted]' : o.text, ui_sources: o.secret ? [] : o.sources, text: o.secret ? '[redacted]' : clip(o.text, 600), is_error: !!o.isError, seen_by: state.seenBy, ...watchingField(o), ...(o.refused ? { refused_connector: o.refused } : {}) });
             if (o.isError) return { ok: false, error: clip(o.text, 400) };
             if (o.secret === true) return { ok: true, value: '[a secret: it is not handed to a script]' };
             let value = o.data != null ? o.data : o.text;
@@ -1112,7 +1116,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             // A batch's steps were each noted as they ran; the batch itself is not one more action.
             if (p.name !== BATCH.NAME) noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: p.call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...watchingField(out), ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             // A refused work_list is no progress, but it is the run's own list, not a tool that is down: the model
             // corrects the list and calls it again, so it is never marked down nor named as the tool to replace.
             if (out.isError) { errorResults += 1; if (p.name !== WORK_LIST.function.name) { lastTool = p.name; noteFailure(state, p.name, out.text); } } else okResults += 1;
@@ -1773,7 +1777,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, name, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
-            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: eventId, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
+            await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: eventId, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...watchingField(out), ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
             await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: !(out && out.isError), errorCode: out && out.isError ? 'actor.tool.failed' : null, step: state.calls });
             note(name, !(out && out.isError));
         };

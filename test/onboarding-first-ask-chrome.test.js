@@ -7,63 +7,44 @@
 // at 390px and 1280px in Shared's Paper and Vibe themes (each asserted as painted, not just requested), with a fresh
 // person per combination.
 //
-// Provisioning: Actor's package has no Playwright dependency, so this file is REQUIRED only in the provisioned
-// `onboarding-browser` CI job (Playwright + Chromium installed there, ACTOR_BROWSER_REQUIRED=1): a missing browser
-// there exits 1. Everywhere else a missing browser prints the runner's skip line, `<label>: skipped (<why>)`
-// (openvibe-shared/test-runner), so the file is listed as SKIPPED (○), never counted as passed.
+// Runs wherever there is a Chrome (openvibe-shared/browser-harness through test/helpers/chrome.js): skipped without
+// one or with OV_SKIP_BROWSER=1, and an error without one under OV_REQUIRE_BROWSER=1 (the onboarding-browser CI job).
 const assert = require('assert');
 const crypto = require('crypto');
-const fs = require('fs');
 const { boot, done } = require('./helpers/boot');
 const { assertAnswerReached } = require('./helpers/ask-answer');
-let playwright;
-try { playwright = require('playwright'); } catch { try { playwright = require('/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); } catch {} }
-const bundledChrome = playwright ? playwright.chromium.executablePath() : null;
-const chromePath = [process.env.CHROME_BIN, '/usr/bin/google-chrome', bundledChrome].find((p) => p && fs.existsSync(p)) || null;
-if (!playwright || !chromePath || process.env.OV_SKIP_BROWSER === '1') {
-    const why = process.env.OV_SKIP_BROWSER === '1' ? 'OV_SKIP_BROWSER=1' : !playwright ? 'playwright is not installed' : 'no Chrome binary (CHROME_BIN unset, no /usr/bin/google-chrome, no Playwright browser)';
-    if (process.env.ACTOR_BROWSER_REQUIRED === '1') { process.stderr.write(`onboarding-first-ask-chrome: REQUIRED browser run unavailable (${why})\n`); process.exit(1); }
-    process.stdout.write(`onboarding-first-ask-chrome: skipped (${why}; the onboarding-browser CI job provisions Playwright + Chrome and requires this run)\n`);
-    process.exit(0);
-}
+const chrome = require('./helpers/chrome');
+chrome.needChrome('onboarding-first-ask-chrome');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const SAME = { 'sec-fetch-site': 'same-origin' };
+const REFUSED = /Content Security Policy|Refused to|Uncaught/i;
 async function until(fn, what) {
-    const deadline = Date.now() + 15000;
-    for (;;) { const v = await fn(); if (v) return v; if (Date.now() > deadline) throw new Error('timed out waiting for ' + what); await new Promise((r) => setTimeout(r, 50)); }
+    return chrome.eventually(async () => { const v = await fn(); if (!v) throw new Error('timed out waiting for ' + what); return v; }, { timeout: 15000 });
 }
 // The theme as Shared painted it: the stored choice is the current theme, on the root, in its mode and colours.
 // Requesting a theme is not enough (an earlier version asked for Daylight in the light cells and never checked).
-function themeState(base, theme) {
+function themeStorage(theme) {
     const at = Date.now();
-    return { cookies: [], origins: [{ origin: new URL(base).origin, localStorage: [
-        { name: 'ov_theme', value: JSON.stringify({ id: theme.id, variables: theme.variables, at }) },
-        { name: 'ov_display', value: JSON.stringify({ seasonal: 'off', scheme: 'manual', at }) },
-    ] }] };
+    return { ov_theme: JSON.stringify({ id: theme.id, variables: theme.variables, at }), ov_display: JSON.stringify({ seasonal: 'off', scheme: 'manual', at }) };
 }
 async function painted(page, theme, label) {
     const want = { id: theme.id, mode: theme.mode, bg: theme.variables['--bg-primary'] };
-    const read = () => page.evaluate(() => { const root = document.documentElement; return {
+    const read = () => page.evaluate(`(() => { const root = document.documentElement; return {
         id: typeof window.OpenVibeThemeLoader?.getCurrent === 'function' ? window.OpenVibeThemeLoader.getCurrent() : null,
         root: root.getAttribute('data-theme'), mode: root.getAttribute('data-theme-mode'),
-        bg: getComputedStyle(root).getPropertyValue('--bg-primary').trim() }; });
+        bg: getComputedStyle(root).getPropertyValue('--bg-primary').trim() }; })()`);
     const ok = (p) => p.id === want.id && p.root === want.id && p.mode === want.mode && p.bg === want.bg;
-    await page.waitForFunction(({ id, mode, bg }) => { const root = document.documentElement;
-        return window.OpenVibeThemeLoader?.getCurrent?.() === id && root.getAttribute('data-theme') === id
-            && root.getAttribute('data-theme-mode') === mode && getComputedStyle(root).getPropertyValue('--bg-primary').trim() === bg; },
-    want, { timeout: 15000 }).catch(() => {});
-    const got = await read();
+    const got = await chrome.eventually(async () => { const p = await read(); if (!ok(p)) throw new Error('not painted yet'); return p; }, { timeout: 15000 }).catch(read);
     assert.ok(ok(got), `${label}: Shared painted ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
 }
 // A click lands only once the page's scripts have attached their handlers; until then it is a no-op in the sheet.
 // Retry on the observable outcome, bounded, instead of waiting for a load event the shared scripts delay.
 async function clickUntil(click, done, what) {
-    for (let i = 0; i < 6; i++) {
+    await chrome.eventually(async () => {
         if (await done()) return;
-        await click().catch(() => {});
-        await new Promise((r) => setTimeout(r, 700));
-    }
-    if (!(await done())) throw new Error('timed out clicking until ' + what);
+        await click();
+        await chrome.eventually(async () => { if (!(await done())) throw new Error('timed out clicking until ' + what); }, { timeout: 1500 });
+    }, { timeout: 20000 });
 }
 (async () => {
     const notices = [];
@@ -80,57 +61,51 @@ async function clickUntil(click, done, what) {
         const cell = `${width}px ${themeId}`;
         const bea = t.network.addUser(`onb${width}${themeId}`);
         const owner = 'user:' + bea.subject;
-        const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme.mode, deviceScaleFactor: 1, isMobile: width < 700, hasTouch: width < 700,
-            storageState: themeState(t.base, theme) });
+        const page = await chrome.tab(browser, { base: t.base, width, height: 900, scheme: theme.mode, storage: themeStorage(theme),
+            cookies: [chrome.cookie(t.signIn(bea)), { name: 'ov_theme_id', value: theme.id }] });
         try {
-            const [name, ...rest] = t.signIn(bea).split('=');
-            await context.addCookies([{ name, value: rest.join('='), url: t.base }, { name: 'ov_theme_id', value: theme.id, url: t.base }]);
-            const page = await context.newPage(), errors = [];
-            page.setDefaultTimeout(60000);
-            page.on('pageerror', (e) => errors.push(e.message));
-            page.on('console', (m) => { if (m.type() === 'error' && /Content Security Policy|Refused to|Uncaught/i.test(m.text())) errors.push(m.text()); });
-            await page.goto(t.base + '/you', { waitUntil: 'commit', timeout: 60000 });
-            await page.waitForSelector('#ay-now', { timeout: 60000, state: 'attached' });
-            await page.waitForFunction(() => Boolean(window.OpenVibeThemeLoader), null, { timeout: 60000 });
+            await page.open('/you', { maxMs: 60000 });
+            await page.waitFor('#ay-now', { timeout: 60000 });
+            await page.until('Boolean(window.OpenVibeThemeLoader)', { timeout: 60000 });
             await painted(page, theme, cell);
-            assert.ok(await page.locator('#ay-now').count(), 'the Actor page loads for a fresh person');
-            assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width, `no horizontal overflow at ${cell}`);
+            assert.ok(await page.count('#ay-now'), 'the Actor page loads for a fresh person');
+            assert.ok(await page.scrollWidth() <= width, `no horizontal overflow at ${cell}`);
             assert.equal((await api(bea)).json().brain, 'auto', 'a fresh Actor starts on Auto');
 
             // Brain: pick the catalogue model from the sheet the Model button opens.
-            const brainOpen = () => page.evaluate(() => document.getElementById('ay-brain')?.open === true);
-            await clickUntil(async () => { await page.locator('.ay-more > summary').click(); await page.locator('[data-ovk-sheet="#ay-brain"]').click(); }, brainOpen, 'the Brain sheet opens');
-            const brainButton = page.locator(`#ay-brain [data-brain="${MODEL}"]`);
-            assert.ok(await brainButton.count(), 'the catalogue model is offered in the Brain sheet');
-            assert.ok((await brainButton.innerText()).includes('$0.42/hour of work'), 'its price is named where it is picked');
-            await clickUntil(() => brainButton.click(), async () => (await api(bea)).json().brain === MODEL, 'the catalogue model is picked');
-            await page.waitForFunction(() => !document.getElementById('ay-brain').open);
+            const brainOpen = () => page.evaluate("document.getElementById('ay-brain')?.open === true");
+            await clickUntil(async () => { await page.click('.ay-more > summary'); await page.click('[data-ovk-sheet="#ay-brain"]'); }, brainOpen, 'the Brain sheet opens');
+            const brainButton = `#ay-brain [data-brain="${MODEL}"]`;
+            assert.ok(await page.count(brainButton), 'the catalogue model is offered in the Brain sheet');
+            assert.ok((await page.innerText(brainButton)).includes('$0.42/hour of work'), 'its price is named where it is picked');
+            await clickUntil(() => page.click(brainButton), async () => (await api(bea)).json().brain === MODEL, 'the catalogue model is picked');
+            await page.until("!document.getElementById('ay-brain').open", { what: 'the Brain sheet to close' });
 
             // First goal from a starter, in the browser.
-            await clickUntil(() => page.locator('.ay-starter[data-lane="brief_me"]').click(),
-                () => page.evaluate(() => document.getElementById('ay-goal-editor')?.open === true), 'the goal editor opens');
-            await page.locator('#ay-goal-form [name=text]').fill('Brief me on ferry prices');
-            await page.locator('#ay-goal-form [name=start]').fill('0');
-            await page.locator('#ay-goal-form [name=end]').fill('24');
-            await page.locator('#ay-goal-form button[type=submit], #ay-goal-form button:not([type])').first().click();
-            await page.waitForFunction(() => !document.getElementById('ay-goal-editor').open);
-            await page.waitForFunction(() => document.getElementById('ay-goals').textContent.includes('Brief me on ferry prices'));
+            await clickUntil(() => page.click('.ay-starter[data-lane="brief_me"]'),
+                () => page.evaluate("document.getElementById('ay-goal-editor')?.open === true"), 'the goal editor opens');
+            await page.fill('#ay-goal-form [name=text]', 'Brief me on ferry prices');
+            await page.fill('#ay-goal-form [name=start]', '0');
+            await page.fill('#ay-goal-form [name=end]', '24');
+            await page.click('#ay-goal-form button[type=submit], #ay-goal-form button:not([type])');
+            await page.until("!document.getElementById('ay-goal-editor').open", { what: 'the goal editor to close' });
+            await page.until("document.getElementById('ay-goals').textContent.includes('Brief me on ferry prices')", { what: 'the new goal on the page' });
             const goal = (await api(bea, '/goals')).json().find((g) => g.text === 'Brief me on ferry prices');
             assert.ok(goal, 'the goal the browser created is the goal the API holds');
 
             // That goal's own model, from the same sheet.
-            await clickUntil(async () => { await page.locator('.ay-more > summary').click(); await page.locator('[data-ovk-sheet="#ay-brain"]').click(); }, brainOpen, 'the Brain sheet reopens');
-            await page.locator('#ay-brain-goal').selectOption(goal.id);
-            await clickUntil(() => page.locator('#ay-brain [data-brain="auto"]').click(),
+            await clickUntil(async () => { await page.click('.ay-more > summary'); await page.click('[data-ovk-sheet="#ay-brain"]'); }, brainOpen, 'the Brain sheet reopens');
+            await page.select('#ay-brain-goal', goal.id);
+            await clickUntil(() => page.click('#ay-brain [data-brain="auto"]'),
                 async () => { const g = (await api(bea, '/goals')).json().find((x) => x.id === goal.id); return !!g && g.brain_override === 'auto'; }, 'the goal model is picked');
-            await page.waitForFunction(() => !document.getElementById('ay-brain').open);
+            await page.until("!document.getElementById('ay-brain').open", { what: 'the Brain sheet to close' });
 
             // Another person cannot touch either choice.
             assert.equal((await api(other, '/goals/' + goal.id, { brain_override: 'openvibe' }, 'PATCH')).status, 404);
             assert.notEqual((await api(other)).json().brain, MODEL, 'the catalogue pick is that person\'s alone');
 
             // Resume in the browser, then the first real run asks its first question.
-            await clickUntil(() => page.locator('[data-action="resume"]').click(),
+            await clickUntil(() => page.click('[data-action="resume"]'),
                 async () => (await api(bea)).json().enabled === true, 'the Actor resumes');
             t.providers.reset(); t.providers.state.smart = 'tool';
             t.providers.state.script = [{ content: 'I need your preferred city.', tool_calls: [{ id: 'ask_1', type: 'function', function: {
@@ -143,10 +118,10 @@ async function clickUntil(click, done, what) {
             // answer resumes that run instead of waiting for the next day tick.
             const parked = await t.ctx.s.db.maybe('SELECT wait_id FROM actor_day_asks WHERE id=$1', [ask.id]);
             await until(async () => { const w = await t.ctx.waits.get(parked.wait_id); return w && w.remaining_ms != null; }, 'the run parks on its Ask');
-            await page.reload({ waitUntil: 'commit', timeout: 60000 });
-            await page.waitForSelector(`[data-answer="${ask.id}"][data-text="Berlin"]`, { timeout: 60000, state: 'attached' });
+            await page.open('/you', { maxMs: 60000 });
+            await page.waitFor(`[data-answer="${ask.id}"][data-text="Berlin"]`, { timeout: 60000 });
             await painted(page, theme, cell + ' (the Ask)');
-            await clickUntil(() => page.locator(`[data-answer="${ask.id}"][data-text="Berlin"]`).click(),
+            await clickUntil(() => page.click(`[data-answer="${ask.id}"][data-text="Berlin"]`),
                 async () => (await t.ctx.day.asks(owner)).length === 0, 'the Ask is answered');
             const end = await t.waitFor(ids[0]);
             assert.equal(end.state, 'succeeded', end.error_detail);
@@ -159,11 +134,11 @@ async function clickUntil(click, done, what) {
             const journal = (await api(bea, '/journal')).json();
             assert.ok(journal.items.some((x) => x.task_id === ids[0] && x.goal_id === goal.id), 'the journal keeps the first run under its goal');
             assert.equal((await t.ctx.day.asks(owner)).length, 0, 'the answered Ask is gone');
-            assert.deepEqual(errors, []);
-        } finally { await context.close(); }
+            assert.deepEqual(page.errors(REFUSED), []);
+        } finally { await page.close(); }
     }
     try {
-        browser = await playwright.chromium.launch({ executablePath: chromePath, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+        browser = await chrome.launch();
         for (const [width, themeId] of [[390, 'vibe'], [390, 'paper'], [1280, 'vibe'], [1280, 'paper']]) await onboard(width, themeId);
     } finally { if (browser) await browser.close(); await t.close(); }
 })().then(() => done()).catch((e) => { process.stderr.write((e.stack || String(e)) + '\n'); process.exit(1); });

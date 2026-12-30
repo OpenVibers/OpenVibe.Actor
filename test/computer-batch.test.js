@@ -125,16 +125,16 @@ const toolMessage = (models, id) => {
 const read = { tool: 'computer_browser', input: { machine: MACHINE, action: 'read' } };
 const open = { tool: 'computer_browser', input: { machine: MACHINE, action: 'open', url: 'https://example.com/' } };
 const click = { tool: 'computer_browser', input: { machine: MACHINE, action: 'click', text: 'Next' } };
-const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } };
+const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/data' } };
 
 (async () => {
     console.log('computer-batch: computer steps in one turn, each through the gate and its checkpoint');
 
     await ok('reordered inputs inside a computer batch share the repeat limit', async () => {
         const h = harness({ steps: [
-            { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } },
-            { tool: 'computer_list', input: { path: '/home', machine: MACHINE } },
-            { tool: 'computer_list', input: { machine: MACHINE, path: '/home' } },
+            { tool: 'computer_list', input: { machine: MACHINE, path: '/data' } },
+            { tool: 'computer_list', input: { path: '/data', machine: MACHINE } },
+            { tool: 'computer_list', input: { machine: MACHINE, path: '/data' } },
         ] });
         await h.loop.run({ ...h.base, task: 'List my folders.' });
         assert.strictEqual(h.ran.length, 2);
@@ -185,13 +185,13 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
 
     await ok('a run rule that denies a step stops the batch there; a step outside the computer tools runs nothing', async () => {
         // A rule on the step's input: the tool stays offered, and this one call is denied at the gate.
-        const runPolicy = { settings: {}, site: [], person: [{ match: { tool: 'computer_list', args: { path: '/home' } }, decision: 'deny', why: 'no listing /home' }] };
+        const runPolicy = { settings: {}, site: [], person: [{ match: { tool: 'computer_list', args: { path: '/data' } }, decision: 'deny', why: 'no listing /data' }] };
         const ruled = harness({ steps: [read, list, open] });
         await ruled.loop.run({ ...ruled.base, task: 'Look on my computer.', runPolicy });
         assert.deepStrictEqual(ruled.ran.map((r) => r.input.action), ['read'], 'denied at step 2; step 3 never ran');
         const ruledSaid = JSON.parse(toolMessage(ruled.models, 'c1').result);
         assert.match(ruledSaid.stopped, /stopped at step 2: steps 3 to 3 did not run/);
-        assert.match(ruledSaid.steps[1].result, /not run: no listing \/home/);
+        assert.match(ruledSaid.steps[1].result, /not run: no listing \/data/);
         const outside = harness({ steps: [read, { tool: 'weather_now', input: { place: 'Oslo' } }] });
         await outside.loop.run({ ...outside.base, task: 'Look on my computer.' });
         assert.deepStrictEqual(outside.ran, [], 'one bad step: no step runs');
@@ -279,10 +279,10 @@ const list = { tool: 'computer_list', input: { machine: MACHINE, path: '/home' }
         // computer_list only reads (no acts flag), as computer_read and computer_screen do. Turn 1 reads directly, turn 2
         // is a batch of two reads: a direct read gets no started mark, and neither does a batch of reads.
         const tmp = { tool: 'computer_list', input: { machine: MACHINE, path: '/tmp' } };
-        const docs = { tool: 'computer_list', input: { machine: MACHINE, path: '/home/docs' } };
+        const docs = { tool: 'computer_list', input: { machine: MACHINE, path: '/data/docs' } };
         const first = harness({ tools: [call('c0', tmp.tool, tmp.input)], later: [[call('c1', 'computer_batch', { steps: [list, docs] })]] });
         await first.loop.run({ ...first.base, task: 'List my folders on my computer.' });
-        assert.deepStrictEqual(first.ran.map((r) => r.input.path), ['/tmp', '/home', '/home/docs']);
+        assert.deepStrictEqual(first.ran.map((r) => r.input.path), ['/tmp', '/data', '/data/docs']);
         assert.deepStrictEqual(first.saves.filter((x) => x.acting && x.acting.length).map((x) => x.acting.map((a) => a.tool)), [], 'no checkpoint marks a read as an action that may have happened');
         // A restart while step 2 of the batch read: the newest checkpoint is the one after turn 1, so the resume asks
         // nobody about an action and goes on from there, as after a direct read.

@@ -82,13 +82,13 @@ function standIns() {
     await check('rules: the last match wins, a site rule is final, args are globs and risk comes from the connector', async () => {
         const reg = standIns();
         const tool = reg.get('computer_run');
-        const call = { tool, args: { argv: ['git', 'status'], cwd: '/home/kim/site' } };
+        const call = { tool, args: { argv: ['git', 'status'], cwd: '/data/kim/site' } };
         assert.strictEqual(runPolicy.riskOf(tool), 'writes');
         assert.strictEqual(runPolicy.riskOf(reg.get('search_web')), 'reads');
         assert.strictEqual(runPolicy.riskOf({ name: 'x', acts: true }), 'writes');
         const person = [
             { match: { risk: 'writes' }, decision: 'ask', why: 'ask before changes' },
-            { match: { tool: 'computer_*', args: { cwd: '/home/kim/*' } }, decision: 'allow', why: 'my own folders' },
+            { match: { tool: 'computer_*', args: { cwd: '/data/kim/*' } }, decision: 'allow', why: 'my own folders' },
         ];
         assert.deepStrictEqual(runPolicy.decide(policy({}, [], person), call), { decision: 'allow', why: 'my own folders', source: 'person', index: 1 });
         assert.strictEqual(runPolicy.decide(policy({}, [], person), { tool, args: { cwd: '/etc' } }).decision, 'ask', 'the args rule does not match, so the earlier one decides');
@@ -110,7 +110,7 @@ function standIns() {
         const out = await reg.run('computer_run', { cwd: '/etc/nginx' }, { requester: ME, runPolicy: p });
         assert.match(note(out), /not run: never in \/etc/);
         assert.deepStrictEqual(globalThis.__ran, []);
-        const fine = await reg.run('computer_run', { cwd: '/home/kim' }, { requester: ME, runPolicy: p });
+        const fine = await reg.run('computer_run', { cwd: '/data/kim' }, { requester: ME, runPolicy: p });
         assert.strictEqual(fine.isError, false, note(fine));
     });
 

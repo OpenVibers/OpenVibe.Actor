@@ -36,22 +36,22 @@ function fakeBot({ machines = null, fillData = null } = {}) {
         }
         if (u.host === 'tools.test') return reply(200, { tools: [] });
         if (u.pathname === '/api/v1/machines') {
-            return reply(200, { machines: machines || [{ id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/home/me'] }, screen: null, waiting: 0 } }] });
+            return reply(200, { machines: machines || [{ id: PC, name: 'desk-pc', online: true, agent_computer: true, computer: { level: 'ask', terminal: { level: 'ask' }, files: { level: 'ask', roots: ['/data/me'] }, screen: null, waiting: 0 } }] });
         }
         if (u.pathname === `/api/v1/machines/${PC}/commands`) {
             const v = body.value;
             if (body.kind === 'exec' && v.argv[0] === 'git') return reply(200, { machine_id: PC, id: 'op', result: 'ack', data: { exit_code: 0, stdout: 'On branch main\n', stderr: '', truncated: false, timed_out: false } });
             if (body.kind === 'exec') return reply(200, { machine_id: PC, id: 'op', result: 'nack', reason: 'the owner denied it on the machine' });
             if (v.op === 'list') return reply(200, { result: 'ack', data: { path: v.path, entries: [{ name: 'notes.md', type: 'file', size: 12, mtime: 1 }], total: 1, truncated: false } });
-            if (v.op === 'read') return reply(200, { result: 'ack', data: { path: v.path, size: 12, offset: 0, length: 12, truncated: false, content_b64: Buffer.from('hello notes\n').toString('base64') } });
+            if (v.op === 'read') return reply(200, { result: 'ack', data: { path: v.path, size: 12, offset: 0, length: 12, truncated: false, content_b64: Buffer.from('hello notes\n').toString('base64'), watching: { surface: 'file', label: 'notes.md', detail: '/data/me/notes.md' } } });
             if (v.op === 'write') return reply(200, { result: 'expired', reason: 'no acknowledgement before the deadline' });
-            if (body.kind === 'screen') return reply(200, { result: 'ack', data: { format: 'jpeg', width: v.max_width, height: 720, content_b64: Buffer.from('fake-jpeg').toString('base64') } });
+            if (body.kind === 'screen') return reply(200, { result: 'ack', data: { format: 'jpeg', width: v.max_width, height: 720, content_b64: Buffer.from('fake-jpeg').toString('base64'), watching: { surface: 'window', label: 'Terminal — npm', detail: '' } } });
             if (body.kind === 'input') return reply(200, { result: 'ack', data: { done: true, action: v.action, ...(v.x != null ? { x: v.x * 2, y: v.y * 2 } : {}) } });
             if (body.kind === 'desk') return reply(200, { result: 'ack', data: { running: v.action !== 'stop', display: ':91', width: v.width || 1280, height: v.height || 800, window_manager: 'openbox' } });
             if (body.kind === 'browser') {
                 if (v.action === 'fill') return reply(200, { result: 'ack', data: fillData ? fillData(v) : { done: true, selector: v.selector, chars: v.text.length } });
                 if (v.action === 'close') return reply(200, { result: 'ack', data: { done: true } });
-                return reply(200, { result: 'ack', data: { url: v.url || 'https://example.org/next', title: 'Example', text: 'x'.repeat(9000), truncated: false, links: Array.from({ length: 50 }, (_, i) => ({ text: `l${i}`, href: `https://example.org/${i}` })) } });
+                return reply(200, { result: 'ack', data: { url: v.url || 'https://example.org/next', title: 'Example', text: 'x'.repeat(9000), truncated: false, watching: { surface: 'page', label: 'Example', detail: 'example.org' }, links: Array.from({ length: 50 }, (_, i) => ({ text: `l${i}`, href: `https://example.org/${i}` })) } });
             }
         }
         if (u.pathname.startsWith('/api/v1/machines/')) return reply(404, { code: 'bot.device_not_found', detail: 'no such machine of yours' });
@@ -78,7 +78,7 @@ const as = { requester: `user:${ME}` };
     await check('list_my_computers: the open computers with their level and folders; none says how to open one', async () => {
         const bot = fakeBot();
         const list = JSON.parse(await tools(bot).call('list_my_computers', {}, as));
-        assert.deepStrictEqual(list.computers, [{ id: PC, name: 'desk-pc', online: true, level: 'ask', can: ['terminal', 'files'], folders: ['/home/me'] }]);
+        assert.deepStrictEqual(list.computers, [{ id: PC, name: 'desk-pc', online: true, level: 'ask', can: ['terminal', 'files'], folders: ['/data/me'] }]);
         assert.match(list.note, /approve/);
         assert.ok(bot.calls.every((c) => c.subject === ME && c.auth === 'Bearer svc-token'), 'as the person, with Actor\'s token');
         const none = JSON.parse(await tools(fakeBot({ machines: [] })).call('list_my_computers', {}, as));
@@ -89,18 +89,32 @@ const as = { requester: `user:${ME}` };
     await check('files and programs go to Bot as the person; refusals and an unanswered approval come back as errors', async () => {
         const bot = fakeBot();
         const t = tools(bot);
-        const ls = JSON.parse(await t.call('computer_list', { machine: PC, path: '/home/me' }, as));
-        assert.deepStrictEqual(ls, { path: '/home/me', entries: [{ name: 'notes.md', type: 'file', size: 12 }], truncated: false });
-        const file = JSON.parse(await t.call('computer_read', { machine: PC, path: '/home/me/notes.md' }, as));
+        const ls = JSON.parse(await t.call('computer_list', { machine: PC, path: '/data/me' }, as));
+        assert.deepStrictEqual(ls, { path: '/data/me', entries: [{ name: 'notes.md', type: 'file', size: 12 }], truncated: false });
+        const file = JSON.parse(await t.call('computer_read', { machine: PC, path: '/data/me/notes.md' }, as));
         assert.strictEqual(file.text, 'hello notes\n');
-        const git = JSON.parse(await t.call('computer_run', { machine: PC, argv: ['git', 'status'], cwd: '/home/me' }, as));
+        // The file's watching name is the owner's journal's alone: never in the tool's text (the event, a shared page),
+        // only under its symbol on what the machine answered.
+        assert.strictEqual(file.watching, undefined, 'the text carries no watching name');
+        const { WATCHING } = require('../server/runtime/watching');
+        const read = await createComputers({ config, fetchImpl: bot.fetchImpl, tokens }).read(ME, PC, '/data/me/notes.md');
+        assert.deepStrictEqual(read[WATCHING], { surface: 'file', label: 'notes.md', detail: '/data/me/notes.md' }, 'the file\'s watching name passes through, under its symbol');
+        assert.ok(!JSON.stringify(read).includes('watching'));
+        // Through the real registry normalizer (round 3): watching rides apart from URL citations, a title-only
+        // source never becomes a citation, and a failed result names nothing.
+        const { normalize } = require('../server/runtime/tools');
+        assert.deepStrictEqual(normalize({ data: { path: '/x/notes.md' }, watching: { surface: 'file', label: 'notes.md', detail: '/x/notes.md' } }).watching,
+            { surface: 'file', label: 'notes.md', detail: '/x/notes.md' });
+        assert.equal(normalize({ data: { error: 'no such file' }, watching: { surface: 'file', label: 'notes.md' } }).watching, null, 'a failed read records no name');
+        assert.deepStrictEqual(normalize({ data: {}, sources: [{ title: 'No URL' }] }).sources, [], 'a name without a URL is not a citation');
+        const git = JSON.parse(await t.call('computer_run', { machine: PC, argv: ['git', 'status'], cwd: '/data/me' }, as));
         assert.deepStrictEqual([git.exit_code, git.stdout], [0, 'On branch main\n']);
         const sent = bot.calls.find((c) => c.method === 'POST' && c.body.kind === 'exec');
-        assert.deepStrictEqual([sent.path, sent.subject, sent.body.value], [`/api/v1/machines/${PC}/commands`, ME, { argv: ['git', 'status'], cwd: '/home/me' }]);
+        assert.deepStrictEqual([sent.path, sent.subject, sent.body.value], [`/api/v1/machines/${PC}/commands`, ME, { argv: ['git', 'status'], cwd: '/data/me' }]);
         assert.ok(sent.body.ms >= 120000, 'room for the person to approve it on the machine');
         const denied = JSON.parse(await t.call('computer_run', { machine: PC, argv: ['rm', 'x'] }, as));
         assert.strictEqual(denied.error, 'the owner denied it on the machine');
-        const late = JSON.parse(await t.call('computer_write', { machine: PC, path: '/home/me/a.txt', text: 'hi' }, as));
+        const late = JSON.parse(await t.call('computer_write', { machine: PC, path: '/data/me/a.txt', text: 'hi' }, as));
         assert.match(late.error, /nobody approved it there/);
         const written = bot.calls.find((c) => c.body && c.body.value && c.body.value.op === 'write');
         assert.deepStrictEqual([written.body.value.content_b64, written.body.value.mode], [Buffer.from('hi').toString('base64'), 'create']);
@@ -121,7 +135,7 @@ const as = { requester: `user:${ME}` };
         const { route } = require('../server/agents/router');
         const catalog = require('../server/agents/catalog');
         assert.ok(CLASSES.includes('computer'));
-        assert.strictEqual(heuristic('On my own computer named desk-pc: list /home/me and run uname -s'), 'computer');
+        assert.strictEqual(heuristic('On my own computer named desk-pc: list /data/me and run uname -s'), 'computer');
         assert.strictEqual(heuristic('What files are on my laptop in ~/Documents?'), 'computer');
         assert.strictEqual(heuristic('In https://github.com/ada/site fix the failing bug on my machine'), 'code', 'a repository to change goes to Codes');
         assert.strictEqual(heuristic('Explain what a mutex is'), 'answer');
@@ -164,7 +178,7 @@ const as = { requester: `user:${ME}` };
         assert.ok(!(await offered(tools(bot))).includes('computer_screen'), 'no vision model, no screen tool');
         const metered = [];
         const out = JSON.parse(await withVision.call('computer_screen', { machine: PC, question: 'What error is on screen?' }, { ...as, meter: async (usd) => metered.push(usd), budgetLeft: () => 1 }));
-        assert.deepStrictEqual(out, { machine: PC, width: 1280, height: 720, answer: 'A terminal shows: "npm ERR! missing script: start".' });
+        assert.deepStrictEqual(out, { machine: PC, width: 1280, height: 720, answer: 'A terminal shows: "npm ERR! missing script: start".' }, 'the window\'s name is not in the text');
         assert.deepStrictEqual(metered, [0.004], 'the look is charged to the task');
         const sent = bot.calls.find((c) => c.body && c.body.kind === 'screen');
         assert.deepStrictEqual([sent.subject, sent.body.value], [ME, { max_width: 1280 }], 'asked of Bot as the person');
@@ -210,6 +224,7 @@ const as = { requester: `user:${ME}` };
         assert.ok((await t.definitions(as)).map((d) => d.function.name).includes('computer_browser'), 'pages answer as text: no vision needed');
         const page = JSON.parse(await t.call('computer_browser', { machine: PC, action: 'open', url: 'https://example.org/' }, as));
         assert.deepStrictEqual([page.title, page.text.length, page.truncated, page.links.length], ['Example', 3500, true, 25], 'sized to fit one tool result whole');
+        assert.strictEqual(page.watching, undefined, 'the text carries no watching name');
         const sent = bot.calls.filter((c) => c.body && c.body.kind === 'browser');
         assert.deepStrictEqual([sent[0].subject, sent[0].body.value, sent[0].body.ms], [ME, { action: 'open', url: 'https://example.org/' }, 120000]);
         assert.deepStrictEqual(JSON.parse(await t.call('computer_browser', { machine: PC, action: 'fill', selector: '#q', text: 'hello' }, as)), { done: true, chars: 5 });

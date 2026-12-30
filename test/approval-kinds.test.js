@@ -73,7 +73,7 @@ const SAMPLE = {
     computer_input: { machine: 'dev_x', action: 'type', text: 'hello' },
     computer_run: { machine: 'dev_x', argv: ['git', 'status'] },
     computer_write: { machine: 'dev_x', path: '/tmp/a.txt', text: 'hi' },
-    computer_copy_file: { from: 'dev_x', from_path: '/home/me/a.pdf', to: 'dev_y', to_path: '/home/me/a.pdf' },
+    computer_copy_file: { from: 'dev_x', from_path: '/data/me/a.pdf', to: 'dev_y', to_path: '/data/me/a.pdf' },
     hand_to_person: { text: 'look at this' },
     learn_from_person: { machine: 'any', what: 'Post a clip to X' },
     notify_phone: { title: 'Ready', text: 'Your report is ready' },
