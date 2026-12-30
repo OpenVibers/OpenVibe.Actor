@@ -6,3 +6,6 @@ data
 test
 docs
 *.md
+# design-shot tools: they need test/ and dev packages, which the image leaves out
+scripts/*-shots.js
+scripts/shots-*.js

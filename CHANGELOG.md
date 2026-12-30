@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — every browser check runs wherever there is a Chrome
+
+- **No test loads a browser library from a developer's folder:** `test/actor-page-chrome.test.js`,
+  `test/onboarding-first-ask-chrome.test.js` and `test/share-gate-chrome.test.js` loaded Playwright from one
+  workstation's home folder and skipped everywhere else, CI included. They now drive the Chrome on the machine through
+  `openvibe-shared/browser-harness` (`test/helpers/chrome.js`: real clicks and taps, `eventually()` instead of fixed
+  waits), with the same checks. `OV_SKIP_BROWSER=1` skips on purpose; `OV_REQUIRE_BROWSER=1`, now set in every CI
+  lane, makes a missing Chrome a failure. The onboarding-browser job no longer installs Playwright.
+- **Design-shot tools moved to `scripts/`:** `brain-shots.js`, `connections-shots.js`, `durable-shots.js`,
+  `memory-shots.js` and `shots-v2-10.js` were last changed on 2026-10-30 and nothing runs them; they find
+  `playwright-core` and the machine's Chrome now, and write to the temp folder by default.
+- **Guard:** `test/no-developer-home-paths.test.js` fails when any file under `test/` names a home folder; sample
+  paths in the computer tests use `/data/…` instead.
+
 ## Unreleased — a fixed tier stays fixed across a restart (item 98)
 
 - **Restore keeps the tier the person fixed:** a checkpoint already saved `fixedTier`, but restoring it set it back to
