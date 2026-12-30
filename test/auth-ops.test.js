@@ -126,7 +126,9 @@ const cookieJar = (res) => res.headers.getSetCookie().map((c) => c.split(';')[0]
             // openvibe-shared 4.184.0 moved the bar's links into the first HTML (frame.serverNav, inside
             // #navbar-mount), so the no-JavaScript navigation is that server nav, not a <noscript> block.
             assert.match(r.text, /<div id="navbar-mount"><nav class="openvibe-navbar"[^>]*data-ov-server-nav="true"/, `${p}: the server-rendered navbar is in the first HTML`);
-            assert.match(r.text, /<a data-ov-nav-link="true" href="[^"]+">/, `${p}: the bar's links are in the first HTML`);
+            // openvibe-shared 4.579.0 (#1413) gives each link the bar's own foreground inline (style after href), so
+            // the link is matched up to its label, whatever attributes follow the href.
+            assert.match(r.text, /<a data-ov-nav-link="true" href="[^"]+"[^>]*>[^<]+<\/a>/, `${p}: the bar's links are in the first HTML`);
             assert.match(r.text, /<footer id="ov-footer"/);
             assert.match(r.text, /<main id="main"/);
         }
