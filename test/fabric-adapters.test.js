@@ -203,11 +203,18 @@ function test(name, fn) { return Promise.resolve(fn()).then(() => { count++; con
         await a.handlers(OWNER, AGENT2).reply(legacy, { idempotency_key: work.key });
         assert.equal(calls[2].body.key, `${AGENT2}:${work.key}`, 'the second agent is scoped separately');
         assert.notEqual(calls[2].body.key, calls[0].body.key, 'independent agents do not collide');
-        // Only the canonical channel id form is honoured; spellings Number() would forgive are dropped.
+        // Only the canonical channel id form is honoured; spellings Number() would forgive are dropped, for good and
+        // with a reason (so the drain drops and logs them): not listened to, or listened to but naming no room.
         const before = calls.length;
         for (const scope of ['channel:042', 'channel:4.2e1', 'channel:+42', 'channel:0', 'channel: 42']) {
-            await a.handlers(OWNER, AGENT).reply({ ...work.payload, source_scope: scope }, { idempotency_key: work.key });
+            await assert.rejects(a.handlers(OWNER, AGENT).reply({ ...work.payload, source_scope: scope }, { idempotency_key: work.key }),
+                err => err.permanent === true && err.reason === 'source_no_longer_listens', scope);
             assert.equal(calls.length, before, `non-canonical scope "${scope}" sends nothing`);
+            e.s.sources.chat.scopes.push(scope);
+            await assert.rejects(a.handlers(OWNER, AGENT).reply({ ...work.payload, source_scope: scope }, { idempotency_key: work.key }),
+                err => err.permanent === true && err.reason === undefined, scope);
+            e.s.sources.chat.scopes.pop();
+            assert.equal(calls.length, before, `listened non-canonical scope "${scope}" sends nothing`);
         }
         // And Mail, through its real client, validates against its own contract.
         const mailHttp = fakeHttp();

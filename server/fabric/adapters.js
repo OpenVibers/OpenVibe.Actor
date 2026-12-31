@@ -352,7 +352,15 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
         async reply(payload, { idempotency_key: workKey, reply_delivery: delivery } = {}) {
             const state = await snapshot(owner, agentId);
             const source = sourceOf(state, payload.source);
-            if (!source || (delivery && delivery.kind !== source.kind)) return;
+            // The owner may remove, narrow or replace the Source between the claim and this send: nothing is sent then,
+            // and the reply is dropped as source_no_longer_listens (logged), never settled as delivered.
+            if (!source || !Array.isArray(source.scopes) || !source.scopes.includes(payload.source_scope)
+                || (delivery && delivery.kind !== source.kind)) {
+                throw Object.assign(new Error(source ? 'the source no longer listens in this conversation' : 'the source was removed'),
+                    { permanent: true, reason: 'source_no_longer_listens' });
+            }
+            // Turned off in that gap: nothing is sent, and the reply waits as the claim holds it (no try is counted).
+            if (!source.enabled) throw Object.assign(new Error('the source is turned off'), { held: true });
             // Preserve the existing Chat wire key; the same bounded work key also fits Mail.
             const key = replyTransportKey(agentId, String(workKey || payload.key || ''));
             const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);
@@ -369,7 +377,7 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                         if (Number.isSafeInteger(channelUserId) && channelUserId > 0) room = { type: 'channel', channel_user_id: channelUserId };
                     }
                 }
-                if (!room) return;
+                if (!room) throw refusal({ status: 422 }, 'The conversation names no Chat room', 'chat');
                 const out = await chat.post({ key, room, text: text() });
                 if (!out || !out.ok) throw refusal(out, 'Chat did not accept the reply', 'chat');
                 return;

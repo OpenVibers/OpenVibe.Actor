@@ -82,8 +82,9 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
             return structuredClone(result ?? null);
         });
         // Only after the drop committed: a rolled-back transaction lost nothing. The owner is not logged.
+        // The reason is the engine's own (delivery_failed, source_no_longer_listens, destination_cannot_receive).
         for (const l of lost) {
-            try { log.warn(`[Actor] fabric reply dropped (delivery_failed): agent ${agent}, work ${l.work_id}, after ${l.attempts} tries, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
+            try { log.warn(`[Actor] fabric reply dropped (${l.reason}): agent ${agent}, work ${l.work_id}, after ${l.attempts} ${l.attempts === 1 ? 'try' : 'tries'}, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
         }
         return out;
     }
@@ -144,8 +145,10 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
             const expired = Object.entries(state.tickets || {}).filter(([id, ticket]) => ticket.state === 'ended'
                 && Date.parse(state.meta?.[id]?.created_at || '') < cutoff).map(([id]) => id);
             for (const id of expired) await this.deleteTicket(owner, agent, id);
-            const readsGone = await this.expireReads(owner, agent);
-            if (expired.length || readsGone) row = await current();
+            await this.expireReads(owner, agent);
+            // Read again even when nothing was pruned: a command may have committed while the cleanup ran (the owner
+            // turning a Source off, say), and a reply handler must never act on the copy read before it.
+            row = await current();
             if (!row) throw Object.assign(new Error('Fabric not found'), { status: 404 });
             // Concurrent pruning may return "nothing deleted" even though our earlier copy is stale.
             const captured = typeof row.state === 'string' ? JSON.parse(row.state) : row.state;
@@ -307,6 +310,11 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
                     await transact(owner, agent, engine => engine.settle({ ...receipt, assignment_failure: result.assignment_failure }));
                 } else await this.command(owner, agent, 'settle', receipt);
             } catch (err) {
+                // A reply whose Source was turned off after the claim was not sent: it goes back to wait, as the claim holds it.
+                if (work.kind === 'reply' && err && err.held && !err.permanent) {
+                    await transact(owner, agent, engine => engine.settle({ id: work.id, claim: work.claim, ok: false, held: true }));
+                    return true;
+                }
                 // A handler that marked its refusal permanent (a destination that will not take this
                 // reply) drops the work now instead of riding the doubling retry schedule forever.
                 const permanent_reason = work.kind === 'reply' && err && err.permanent
