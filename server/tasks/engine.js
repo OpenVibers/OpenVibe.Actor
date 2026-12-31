@@ -837,7 +837,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // A standing permission the person gave for this exact kind and target (plan HO1) is read here: it lets the
         // step go on, and it never covers the floor.
         // `level` is a child's own node level (plan 246): it can only lower the run's, and one that cannot be read is 'ask'.
-        const askForApproval = async ({ kind, summary, payload, stored = null, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null, level = null }) => {
+        const askForApproval = async ({ kind, summary, payload, stored = null, category = null, act = 'act', recipientKnown = null, agent = LOOP_AGENT, target = null, spendStep = false, rule = null, level = null, stranger = false }) => {
             const stepLevel = level == null ? taskLevel : levels.LEVELS.includes(level) ? levels.minLevel(taskLevel, level) : 'ask';
             const categories = levels.classify({ category, summary, payload, recipientKnown });
             // HO7: money is the person's own. Before a tip reaches them, its recipient is resolved (a person
@@ -850,7 +850,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             }
             const rules = taskAgent ? await allows.list(s, row.requester, taskAgent.id) : [];
             const scopedTarget = kind === 'device.notify' && taskAgent ? taskAgent.name : target;
-            const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule });
+            const decision = await levels.decide({ level: stepLevel, categories, act, models, summary, payload, signal, allow: { kind, target: scopedTarget, rules }, rule, stranger });
             if (!decision.ask) return { asked: false, decision };
             // `stored` is what the request keeps beyond what was decided on (a frozen hand-off note): never part of the decision.
             const asking = { owner: row.requester, agentId: taskAgent ? taskAgent.id : null, taskId: id, kind, summary: money ? money.summary : summary, payload: money ? money.payload : (stored || payload), target: scopedTarget };
@@ -1024,18 +1024,33 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         };
         // `carry` is a fitted hand-off note ({ text, receipt }): the request freezes it, beside the task but outside what the
         // decision reads, so approving starts exactly that note with the work and declining or expiry carries nothing.
+        /**
+         * A Feed request's task (fabric/feed-review.js) holds a stranger's words, which the floor's word list cannot read.
+         * It asks once on the approvals page, at every level: the Feed page's approve only named the repositories. The task
+         * the owner's yes there started (agents/approvals.js decide) does not ask again for that. A lookup that fails asks.
+         */
+        const strangersWords = async () => {
+            if (row.via !== require('../fabric/feed-review').VIA) return false;
+            try {
+                return !(await s.db.maybe("SELECT 1 FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task' AND state = 'approved'", [id, row.requester]));
+            } catch (err) {
+                log.warn && log.warn('[Actor] feed task approval not read (it asks):', id, (err && err.message) || err);
+                return true;
+            }
+        };
         const askBeforeCodesTask = async (agentId, cls, carry = null) => {
             const repo = codesRepoIn(row.task);
             if (!taskAgent) return null;
+            const stranger = await strangersWords();
             const where = repo || 'a new private repository';
-            const summary = `Start a coding task on your machine in ${where}`;
+            const summary = stranger ? `Start a coding task on your machine in ${where}, from a Feed post someone else wrote` : `Start a coding task on your machine in ${where}`;
             // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
             // scratchRepo), so the level has nothing of theirs to ask about. The always-ask floor still does: words
             // that delete or pay never reach their machine unasked, at any level, with or without a repository.
-            if (!repo && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
+            if (!repo && !stranger && !levels.floorFor(levels.classify({ summary, payload: { task: row.task } })).length) return null;
             const frozen = carry && carry.receipt && carry.receipt.state === 'offered' ? { text: carry.text, receipt: carry.receipt } : null;
             const asked = await askForApproval({
-                kind: 'codes.task', summary,
+                kind: 'codes.task', summary, stranger,
                 payload: { task: row.task }, ...(frozen ? { stored: { task: row.task, handoff_note: frozen } } : {}), act: 'edit', agent: agentId,
                 target: repo ? require('../agents/actions').repoTarget(repo) : null,
             });

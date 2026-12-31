@@ -359,10 +359,10 @@ ${f.task_id ? feedRuns(f)
         : html`<form method="post" action="/me/feed-requests/${f.agent_id}/${f.id}/approve">
 <label class="pa-wide">Repositories <span class="pa-hint">One https address per line, at most ${String(feedReview.MAX_REPOS)}. Each gets its own task.${f.suggested.length ? ' Filled in from the request: check each one is yours.' : ''}</span>
 <textarea name="repos" rows="2" maxlength="2000" placeholder="https://github.com/you/project" autocomplete="off" required>${f.suggested.join('\n')}</textarea></label>
-<div class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve and start it</button></div></form>`}</li>`)}</ul>`
+<div class="pa-actions"><button type="submit" class="pa-btn pa-primary">Approve</button></div></form>`}</li>`)}</ul>`
         : raw(kit.empty({ icon: 'inbox', title: 'No Feed requests', text: from ? 'Nothing more on this page.' : 'Requests from the Feed sites your agents take in appear here.' }))}
 ${from || more ? html`<p class="pa-actions">${from ? html`<a class="pa-link" href="/me/feed-requests${from > FEED_PAGE ? `?from=${String(from - FEED_PAGE)}` : ''}">Newer requests</a> ` : ''}${more ? html`<a class="pa-link" href="/me/feed-requests?from=${String(from + FEED_PAGE)}">Older requests</a>` : ''}</p>` : ''}
-<p class="pa-hint">Approving starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown, in each repository you name. Someone else wrote them: read them first. Take over stops the agent's task, so you can carry on yourself.</p>`, status);
+<p class="pa-hint">Approving asks you once more on your approvals page, then starts a coding task on your own machine through <a href="https://openvibe.codes/run">OpenVibe.Codes</a> with the words shown, in each repository you name. Someone else wrote them: read them first. Take over stops the agent's task, so you can carry on yourself.</p>`, status);
     };
     r.get('/me/feed-requests', async (req, res, next) => {
         if (!ctx.fabric || !ctx.fabric.enabled) return next();

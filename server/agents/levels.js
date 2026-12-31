@@ -10,7 +10,7 @@
  *
  *   LEVELS, RANK, maxLevel(...)
  *   classify({ summary, payload, category, recipientKnown }) → ['money' | 'password' | 'delete' | 'new_recipient']
- *   decide({ level, categories, act, models, summary, payload, signal, allow }) → { ask, floor?, reason, reviewer? }
+ *   decide({ level, categories, act, models, summary, payload, signal, allow, stranger }) → { ask, floor?, reason, reviewer? }
  *
  * `allow` is the person's standing permission for one exact step (plan HO1): { kind, target, rules }. A rule that
  * covers this kind and this target lets the step go on at any level. The floor is checked first and is never
@@ -85,9 +85,12 @@ const floorFor = (categories) => (Array.isArray(categories) ? categories : []).f
  * anything else for an outward action. Returns { ask, floor, reason } — and for approve-for-me whose reviewer approves,
  * { ask: false, reviewer }. Never returns ask=false for a floor category.
  */
-async function decide({ level = 'ask', categories = [], act = 'act', models = null, summary = '', payload = null, signal = null, allow = null, rule = null } = {}) {
+async function decide({ level = 'ask', categories = [], act = 'act', models = null, summary = '', payload = null, signal = null, allow = null, rule = null, stranger = false } = {}) {
     const floored = floorFor(categories);
     if (floored.length) return { ask: true, floor: floored[0], categories: floored, reason: `Always asks before ${floored.join(', ')} at every level.` };
+    // Words someone else wrote (a Feed post): the floor's word list cannot read them, since a payment or a deletion said
+    // in other words ("settle the balance") matches none of it. So they ask at every level, and nothing allows them away.
+    if (stranger === true) return { ask: true, stranger: true, reason: 'Someone else wrote these words, so they always ask: a payment or a deletion can be said in words Actor does not catch.' };
     const ruled = rule && (rule.decision === 'allow' || rule.decision === 'ask') ? rule : null;
     // The owner's rule for everyone (plan 11c) is final: nothing the person allowed covers it.
     if (ruled && ruled.source === 'site') {
