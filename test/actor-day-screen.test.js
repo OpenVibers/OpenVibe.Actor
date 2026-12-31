@@ -138,7 +138,8 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             const start = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.kind === 'approve_action'));
             await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [start.id])).remaining_ms != null);
             assert.equal((await api('/asks/' + start.id + '/answer', { text: 'Approve' })).status, 200, 'the desk start is approved');
-            const ask = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.kind === 'sign_in'));
+            const ask = await until(async () => (await t.ctx.day.asks(owner)).find((q) => q.id !== start.id));
+            assert.equal(ask.kind, 'sign_in');
             assert.equal(sessions.get(user.subject).task_id, id, 'the handed-over screen is this task\'s own session');
             await until(async () => (await t.ctx.s.db.maybe('SELECT w.remaining_ms FROM actor_waits w JOIN actor_day_asks q ON q.wait_id=w.id WHERE q.id=$1', [ask.id])).remaining_ms != null);
             calls.length = 0; used.length = 0; ends.length = 0; act = null;
@@ -184,6 +185,7 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         r = await api('/asks/' + ask.id + '/answer', { text: 'Done. ' + 'x'.repeat(3000) });
         assert.equal(r.status, 200, r.text);
         assert.equal(r.json().answered.screen, 'closed');
+        assert.match(r.json().answered.note, /already closed/);
         assert.equal(r.json().answered.note, note, 'only what became of the screen is said');
         assert.equal(r.json().answered.text, undefined, 'a sign-in answer keeps no words');
         assert.deepEqual(calls, [], 'a closed screen is not saved or taken back');
@@ -206,8 +208,7 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
         assert.deepEqual(await t.ctx.s.db.maybe('SELECT state,resumes FROM tasks WHERE id=$1', [id]), before, 'a late answer cannot restart the task');
         assert.deepEqual(await wake(ask.id), woken);
 
-        // A question's answer is the person's own words for the task. Too long to give whole: the cut is said to the task
-        // and to the person, and the event fits what the run reads. One that fits (912 characters) reaches it whole.
+        // A question's answer is the person's own words for the task (a sign-in answer keeps none, above).
         async function question() {
             t.providers.reset();
             t.providers.state.script = [{ content: 'One question.', tool_calls: [{ id: 'q', type: 'function', function: {
@@ -223,6 +224,7 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             r = await api('/asks/' + q.id + '/answer', { text: 'Done. ' + 'x'.repeat(3000) });
             assert.equal(r.status, 200, r.text);
             await t.waitFor(qid);
+            // Too long to give whole: the cut is said to the task and to the person, and the event fits what the run reads.
             const payload = (await t.ctx.day.wakePayload(qid)).event.payload;
             assert.ok(JSON.stringify(payload).length <= 2000, 'the event fits the run’s room');
             const cut = payload.latest.text_cut;
@@ -233,6 +235,7 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             assert.ok(resumedWith(`you have its first ${cut.shown} of 3006 characters`), 'the woken task is told its answer was cut');
             await settled();
         }
+        // A 912-character answer fits what the woken task reads, so it reaches it whole and uncut.
         const whole = ('Done. ' + 'y'.repeat(1000)).slice(0, 904) + ' the-end';
         assert.equal(whole.length, 912);
         {
@@ -257,7 +260,8 @@ async function clickAnswer(answerBody, { refreshFails = false } = {}) {
             assert.equal((await api('/computer/input', { kind: 'input', value: { action: 'type', text: 'x' } })).status, 409);
             assert.equal((await t.get('/api/v1/me/actor/computer/still', { as: user })).status, 404, 'no picture of it');
             assert.equal((await api('/page')).json().session_id, null);
-            r = await api('/asks/' + ask.id + '/answer', { text: whole });
+            const text = whole;
+            r = await api('/asks/' + ask.id + '/answer', { text });
             assert.equal(r.status, 200, r.text);
             assert.equal(r.json().answered.screen, 'closed');
             assert.equal(r.json().answered.note, note, 'only what became of the screen is said');
