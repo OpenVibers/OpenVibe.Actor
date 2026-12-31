@@ -308,6 +308,11 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
                     await transact(owner, agent, engine => engine.settle({ ...receipt, assignment_failure: result.assignment_failure }));
                 } else await this.command(owner, agent, 'settle', receipt);
             } catch (err) {
+                // A reply whose Source was turned off after the claim was not sent: it goes back to wait, as the claim holds it.
+                if (work.kind === 'reply' && err && err.held && !err.permanent) {
+                    await transact(owner, agent, engine => engine.settle({ id: work.id, claim: work.claim, ok: false, held: true }));
+                    return true;
+                }
                 // A handler that marked its refusal permanent (a destination that will not take this
                 // reply) drops the work now instead of riding the doubling retry schedule forever.
                 const permanent_reason = work.kind === 'reply' && err && err.permanent

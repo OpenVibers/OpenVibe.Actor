@@ -710,7 +710,7 @@ class Engine {
         }
         return null;
     }
-    settle({ id, claim, ok, permanent_reason, assignment_failure, error }) {
+    settle({ id, claim, ok, permanent_reason, assignment_failure, error, held }) {
         const w = this.s.work.find(x => x.id === id);
         assert(w && w.claim === claim, 'Stale work claim');
         if (w.state === 'dropped') return w;
@@ -735,6 +735,10 @@ class Engine {
             // The send that was refused for good is a try too; the stored count stays as it was.
             this.noteLost(w, error, permanent_reason, (w.attempts || 0) + 1);
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
+        } else if (held) {
+            // Nothing was sent (only the drain passes this): the reply waits again without a try, as claim() holds it.
+            assert(w.kind === 'reply', 'Invalid hold');
+            w.state = 'pending';
         } else {
             // A failed settle counts the attempt (an expired lease's attempt is counted when it is
             // reclaimed in claim(), so no dispatch is counted twice for one send).

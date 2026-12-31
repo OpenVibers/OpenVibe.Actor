@@ -359,6 +359,8 @@ function createFabricAdapters({ s, config, fabric, models, ctx: taskCtx = null, 
                 throw Object.assign(new Error(source ? 'the source no longer listens in this conversation' : 'the source was removed'),
                     { permanent: true, reason: 'source_no_longer_listens' });
             }
+            // Turned off in that gap: nothing is sent, and the reply waits as the claim holds it (no try is counted).
+            if (!source.enabled) throw Object.assign(new Error('the source is turned off'), { held: true });
             // Preserve the existing Chat wire key; the same bounded work key also fits Mail.
             const key = replyTransportKey(agentId, String(workKey || payload.key || ''));
             const text = () => delivery ? delivery.text : prepareReply(source.kind, payload.text);

@@ -212,6 +212,33 @@ const A = 'usr_01JZ0000000000000000000AAA';
             });
         }
 
+        await check('a Source turned off after the claim, before the send: nothing is sent, the reply waits without a try and goes out once it is on again', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length, sent = posted.length, logs = t.logs().length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'off', text: 'off' });
+            assert.equal(await drain(meanwhile(configure({ chat: { ...listening.chat, enabled: false } }))), true);
+            assert.equal(posted.length, sent, 'nothing is posted while the Source is off');
+            let w = await row('off');
+            assert.equal(w.state, 'pending', 'the reply is neither marked delivered nor dropped');
+            assert.equal(w.attempts || 0, 0, 'a send that did not happen is not a try');
+            assert.equal(w.last_error, undefined);
+            assert.ok(!t.logs().slice(logs).includes('fabric work failed'), t.logs().slice(logs));
+            assert.equal(await drain({ reply: handler.reply }), false, 'the claim holds it while the Source is off');
+            assert.equal(posted.length, sent);
+            // Only the drain can hold a claim: the command API's settle counts the try as before.
+            await f.command(owner, agent, 'configure', { sources: listening });
+            const api = await f.command(owner, agent, 'claim', { kinds: ['reply'] });
+            await f.command(owner, agent, 'settle', { id: api.id, claim: api.claim, ok: false, held: true });
+            w = await row('off');
+            assert.equal(w.attempts, 1, 'a held flag in a request body is ignored');
+            clock = w.due;
+            assert.equal(await drain({ reply: handler.reply }), true);
+            assert.equal(posted.length, sent + 1, 'the reply goes out once the Source is on again');
+            assert.equal((await row('off')).state, 'done');
+            assert.equal(warnings().length, before);
+        });
+
         await check('a reply to a scope that names no Chat room is dropped as destination_cannot_receive and logged, not marked delivered', async () => {
             await f.command(owner, agent, 'configure', { sources: { chat: { ...listening.chat, scopes: ['global', 'channel:007'] } } });
             await clear();
