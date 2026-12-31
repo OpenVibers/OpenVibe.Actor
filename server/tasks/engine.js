@@ -1052,8 +1052,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             if (yes === 'yes') return null;
             // A task an approval started (its key is the request's own, agents/approvals.js) whose yes cannot be read: asking
             // again would put the same card in front of the owner once more. It ends here instead, plainly, with nothing run.
+            // That card is decided and stays so (approvals.js decide answers 409; its page has no button left), so the
+            // way on is a new task, never the approvals page.
             if (yes === 'unread' && String(row.idem_key || '').startsWith('approval:')) {
-                const detail = 'Your approval for this coding task could not be read just now, so nothing ran on your machine and nothing was asked again. Start it again from your approvals page.';
+                const detail = 'Your approval for this coding task could not be read just now, so nothing ran on your machine and nothing was asked again. That approval stays as you decided it and cannot be used again: to run this work, submit it as a new task.';
                 await emit(id, { kind: 'output', step: 'text', agent: agentId, text: detail, is_error: true });
                 return await setState(id, 'failed', { error_code: 'actor.codes.not_run', error_detail: detail, finished_at: iso() });
             }

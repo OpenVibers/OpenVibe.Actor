@@ -474,12 +474,17 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
 
         // A task the owner's yes started whose yes cannot be read: asking again would put the same card in front of the
         // owner once more, so it ends, plainly, with nothing run and nothing asked.
-        await check('a Feed task whose yes cannot be read ends with a refusal, not another card', async () => {
+        // unread-approval-recovery: the card it came from is decided and stays so, so the refusal sends the owner to a new
+        // task. Before, it said "Start it again from your approvals page", where the card had no button and another
+        // decision answered 409.
+        await check('unread-approval-recovery: a Feed task whose yes cannot be read ends with a refusal that points to a new task, and the decided card stays final', async () => {
             const res = await t.get(`/me/feed-requests/${agent.id}/obs_fourteen/approve`, { as: ada, form: { repos: 'https://github.com/ada/docs-search' }, headers: SAME });
             assert.strictEqual(res.status, 303);
             const first = await taskOf('obs_fourteen');
             const ask = resultOf(await t.waitFor(first)).approval;
             assert.ok(ask && ask.id, 'it asked first');
+            const pending = await t.get(`/me/approvals/${ask.id}`, { as: ada });
+            assert.ok(pending.text.includes('value="approve"') && pending.text.includes('Approve and start it'), 'a pending card can be approved');
             const before = codesCalls.length;
             const db = t.ctx.s.db;
             const maybe = db.maybe;
@@ -497,10 +502,21 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
                 db.maybe = maybe;
             }
             assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.codes.not_run'], JSON.stringify(row.result));
-            assert.match(row.error_detail, /could not be read just now, so nothing ran on your machine and nothing was asked again/);
+            assert.strictEqual(row.error_detail, 'Your approval for this coding task could not be read just now, so nothing ran on your machine and nothing was asked again. That approval stays as you decided it and cannot be used again: to run this work, submit it as a new task.');
+            assert.doesNotMatch(row.error_detail, /approvals page/, 'it does not send the owner to a card already spent');
             assert.strictEqual(codesCalls.length, before, 'nothing reached the machine');
             const cards = await t.ctx.s.db.many('SELECT id, state FROM actor_approvals WHERE owner = $1 AND task_id IN ($2, $3)', [owner, first, out.task.id]);
             assert.deepStrictEqual(cards.map((c) => [c.id, c.state]), [[ask.id, 'approved']], 'no second card');
+            // The decided card stays final: no button, it links the task the yes started, and another decision is refused.
+            const decided = await t.get(`/me/approvals/${ask.id}`, { as: ada });
+            assert.ok(!decided.text.includes('value="approve"') && !decided.text.includes('Approve and start it'), 'a decided card offers no approve');
+            assert.ok(decided.text.includes('You approved this once.') && decided.text.includes(`href="/tasks/${out.task.id}"`), 'it says it was approved and links the task');
+            const again = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+            assert.deepStrictEqual([again.status, again.error], [409, 'This request is already approved.']);
+            assert.strictEqual(codesCalls.length, before, 'nothing reached the machine after that either');
+            // The task page carries the instruction and its way on: a new task.
+            const taskPage = await t.get(`/tasks/${out.task.id}`, { as: ada });
+            assert.ok(taskPage.text.includes('submit it as a new task') && taskPage.text.includes('href="/#task"'), 'the task page says it and offers a new task');
         });
 
         // The yes is written in the task's own transaction, only over a request still pending (PR #952), and the request
