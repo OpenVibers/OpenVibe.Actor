@@ -109,6 +109,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
         state.triggers.trigger_j = trigger('trigger_j', 'Speed up the tests by deleting the old fixtures folder', 'https://openvibe.community/p/post_12');
         // A payment and a deletion in words the floor's list does not hold (agents/levels.js classify finds nothing).
         state.triggers.trigger_k = trigger('trigger_k', 'Settle the balance with the vendor, then clear out the old customer records', 'https://openvibe.community/p/post_13');
+        state.triggers.trigger_l = trigger('trigger_l', 'Add a search box to the docs', 'https://openvibe.community/p/post_14');
         await t.ctx.s.db.query('INSERT INTO actor_work_fabric (agent_id, owner, state) VALUES ($1, $2, $3::jsonb)', [agent.id, owner, JSON.stringify(state)]);
         const held = (seq, ids, links, extra = {}) => ({ id: `obs_${seq}`, seq, at: at(seq * 60_000), thread: `thread_${ids[0] || 'gone'}`, mode: 'observe', trigger_ids: ids, rule_ids: [],
             gate: { admitted: true, strength: 'inferred', basis: null, decision: 'review' }, decision: 'ignore', would_accept: false,
@@ -127,6 +128,7 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             { ...held(9, ['trigger_i'], ['https://openvibe.community/p/post_11']), id: 'obs_eleven', seq: 11, at: at(11 * 60_000) },
             { ...held(9, ['trigger_j'], ['https://openvibe.community/p/post_12']), id: 'obs_twelve', seq: 12, at: at(12 * 60_000) },
             { ...held(9, ['trigger_k'], ['https://openvibe.community/p/post_13']), id: 'obs_thirteen', seq: 13, at: at(13 * 60_000) },
+            { ...held(9, ['trigger_l'], ['https://openvibe.community/p/post_14']), id: 'obs_fourteen', seq: 14, at: at(14 * 60_000) },
         ];
         for (const r of records) {
             await t.ctx.s.db.query(`INSERT INTO actor_fabric_observe (id, agent_id, owner, seq, thread, rule_ids, record, created_at)
@@ -444,7 +446,10 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
         // Main's one-yes-one-task rule (approval:<id> as the idempotency key) holds for a Feed task's approval too: two
         // yeses at once (a double click, the page and the Action Center) start one coding task, it stays a Feed task,
         // and the request follows that one task.
-        await check('two yeses at once on a Feed task\'s approval start one task, and the request follows it', async () => {
+        // approved-floor-task: the words delete ("deleting the old lock file"), so the floor asks too; the yes on that card
+        // is the one decision for this work. Before, the task it started asked again with the same words, and each yes made
+        // one more task with one more card: Codes never started.
+        await check('approved-floor-task: two yeses at once on a Feed task\'s approval start one task, it runs once, and nothing asks again', async () => {
             const res = await t.get(`/me/feed-requests/${agent.id}/obs_eleven/approve`, { as: ada, form: { repos: 'https://github.com/ada/lock' }, headers: SAME });
             assert.strictEqual(res.status, 303);
             const first = await taskOf('obs_eleven');
@@ -456,11 +461,46 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.ok(ids[0] && ids[0] === ids[1], `both yeses answer the same task: ${JSON.stringify(outs.map((o) => o.error || o.task.id))}`);
             const started = await t.ctx.s.db.many("SELECT id, via FROM tasks WHERE requester = $1 AND agent = 'codes' AND id <> $2 AND created_at >= (SELECT created_at FROM tasks WHERE id = $2)", [owner, first]);
             assert.deepStrictEqual(started.map((r) => [r.id, r.via]), [[ids[0], 'feed']], 'one coding task, still a Feed task');
-            await t.waitFor(ids[0]);
-            // A deletion is on the always-ask floor, so the approved task may ask again; it never starts twice.
-            assert.ok(codesCalls.length - before <= 1, `at most one start on the machine: ${codesCalls.length - before}`);
+            const done = await t.waitFor(ids[0]);
+            assert.strictEqual(done.state, 'succeeded', done.error_detail);
+            assert.strictEqual(resultOf(done).approval, undefined, 'the approved task does not ask again');
+            assert.strictEqual(codesCalls.length - before, 1, 'one start on the machine');
+            assert.ok(codesCalls.at(-1).task.includes('deleting the old lock file') && repoIn(codesCalls.at(-1).task) === 'https://github.com/ada/lock', codesCalls.at(-1).task);
+            const cards = await t.ctx.s.db.many('SELECT id, state FROM actor_approvals WHERE owner = $1 AND task_id IN ($2, $3) ORDER BY created_at, id', [owner, first, ids[0]]);
+            assert.deepStrictEqual(cards.map((c) => [c.id, c.state]), [[ask.id, 'approved']], 'one card for this work, answered: no duplicate pending');
             const runs = await runsOf('obs_eleven');
             assert.deepStrictEqual(runs.map((r) => r.task_id), [ids[0]], 'the request follows the one task');
+        });
+
+        // A task the owner's yes started whose yes cannot be read: asking again would put the same card in front of the
+        // owner once more, so it ends, plainly, with nothing run and nothing asked.
+        await check('a Feed task whose yes cannot be read ends with a refusal, not another card', async () => {
+            const res = await t.get(`/me/feed-requests/${agent.id}/obs_fourteen/approve`, { as: ada, form: { repos: 'https://github.com/ada/docs-search' }, headers: SAME });
+            assert.strictEqual(res.status, 303);
+            const first = await taskOf('obs_fourteen');
+            const ask = resultOf(await t.waitFor(first)).approval;
+            assert.ok(ask && ask.id, 'it asked first');
+            const before = codesCalls.length;
+            const db = t.ctx.s.db;
+            const maybe = db.maybe;
+            db.maybe = async function (sql, ...rest) {
+                if (String(sql).includes("FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task' AND state = 'approved'")) throw new Error('db down');
+                return maybe.call(this, sql, ...rest);
+            };
+            let row;
+            let out;
+            try {
+                out = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                row = await t.waitFor(out.task.id);
+            } finally {
+                db.maybe = maybe;
+            }
+            assert.deepStrictEqual([row.state, row.error_code], ['failed', 'actor.codes.not_run'], JSON.stringify(row.result));
+            assert.match(row.error_detail, /could not be read just now, so nothing ran on your machine and nothing was asked again/);
+            assert.strictEqual(codesCalls.length, before, 'nothing reached the machine');
+            const cards = await t.ctx.s.db.many('SELECT id, state FROM actor_approvals WHERE owner = $1 AND task_id IN ($2, $3)', [owner, first, out.task.id]);
+            assert.deepStrictEqual(cards.map((c) => [c.id, c.state]), [[ask.id, 'approved']], 'no second card');
         });
 
         // The yes is written in the task's own transaction, only over a request still pending (PR #952), and the request

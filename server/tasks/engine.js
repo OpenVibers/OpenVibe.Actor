@@ -1025,23 +1025,42 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // `carry` is a fitted hand-off note ({ text, receipt }): the request freezes it, beside the task but outside what the
         // decision reads, so approving starts exactly that note with the work and declining or expiry carries nothing.
         /**
-         * A Feed request's task (fabric/feed-review.js) holds a stranger's words, which the floor's word list cannot read.
-         * It asks once on the approvals page, at every level: the Feed page's approve only named the repositories. The task
-         * the owner's yes there started (agents/approvals.js decide) does not ask again for that. A lookup that fails asks.
+         * The owner's yes that started this very task (agents/approvals.js decide writes result_task_id in the task's own
+         * insert, over a request still pending): 'yes' when it approved exactly this work (the same words, the same
+         * repository), 'none' when no such yes exists, 'unread' when it could not be read. That yes is the decision the
+         * always-ask floor and a Feed request's stranger check ask for, given on the card that showed these words: the task
+         * it started does not ask again for the same work. Asking again made a new task with the same words on each yes,
+         * and the owner's decision never ended (a Feed post "deleting the old lock file" asked forever, Codes never started).
          */
-        const strangersWords = async () => {
-            if (row.via !== require('../fabric/feed-review').VIA) return false;
+        const yesForThisWork = async () => {
             try {
-                return !(await s.db.maybe("SELECT 1 FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task' AND state = 'approved'", [id, row.requester]));
+                const yes = await s.db.maybe("SELECT payload, summary, target FROM actor_approvals WHERE result_task_id = $1 AND owner = $2 AND kind = 'codes.task' AND state = 'approved' ORDER BY decided_at, id LIMIT 1", [id, row.requester]);
+                if (!yes) return 'none';
+                const repo = codesRepoIn(row.task);
+                const target = repo ? allows.exact(require('../agents/actions').repoTarget(repo)) : null;
+                const same = approvals.codesWork(store.parseJson(yes.payload), yes.summary) === row.task && (yes.target || null) === (target || null);
+                return same ? 'yes' : 'none';
             } catch (err) {
-                log.warn && log.warn('[Actor] feed task approval not read (it asks):', id, (err && err.message) || err);
-                return true;
+                log.warn && log.warn('[Actor] the yes for this coding task not read:', id, (err && err.message) || err);
+                return 'unread';
             }
         };
         const askBeforeCodesTask = async (agentId, cls, carry = null) => {
             const repo = codesRepoIn(row.task);
             if (!taskAgent) return null;
-            const stranger = await strangersWords();
+            const yes = await yesForThisWork();
+            if (yes === 'yes') return null;
+            // A task an approval started (its key is the request's own, agents/approvals.js) whose yes cannot be read: asking
+            // again would put the same card in front of the owner once more. It ends here instead, plainly, with nothing run.
+            if (yes === 'unread' && String(row.idem_key || '').startsWith('approval:')) {
+                const detail = 'Your approval for this coding task could not be read just now, so nothing ran on your machine and nothing was asked again. Start it again from your approvals page.';
+                await emit(id, { kind: 'output', step: 'text', agent: agentId, text: detail, is_error: true });
+                return await setState(id, 'failed', { error_code: 'actor.codes.not_run', error_detail: detail, finished_at: iso() });
+            }
+            // A Feed request's task (fabric/feed-review.js) holds a stranger's words, which the floor's word list cannot read:
+            // it asks once on the approvals page, at every level (the Feed page's approve only named the repositories). A
+            // lookup of the yes that failed asks too.
+            const stranger = row.via === require('../fabric/feed-review').VIA;
             const where = repo || 'a new private repository';
             const summary = stranger ? `Start a coding task on your machine in ${where}, from a Feed post someone else wrote` : `Start a coding task on your machine in ${where}`;
             // No repository named: Codes makes a private one of the person's own for the work (agents/codes.js
@@ -1703,8 +1722,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 // and for the always-ask floor; auto-edits lets the edit through, full access skips the gate, and
                 // approve-for-me asks a reviewer of another family first.
                 // A coding task the person approved with an earlier run's note (agents/approvals.js): exactly the note they
-                // approved, frozen in the request, goes with it; nothing is read again from the stopped run. When the
-                // always-ask floor asks again, the new request freezes the same note, so approving it still carries it.
+                // approved, frozen in the request, goes with it; nothing is read again from the stopped run. That yes is not
+                // asked again (askBeforeCodesTask, yesForThisWork), so the note it approved is the note that goes.
                 const carry = agentId === 'codes' && config.handoffNotes === true && row.agent === 'codes' ? handoffNotes.frozen(store.parseJson(row.handoff_note)) : null;
                 if (agentId === 'codes') {
                     const paused = await askBeforeCodesTask(agentId, cls, carry);
