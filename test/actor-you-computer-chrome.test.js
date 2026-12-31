@@ -96,6 +96,16 @@ const problem = (status, detail) => ({ status, contentType: 'application/problem
 
             // 4. With a computer: the Computer tab brings the card back, the computer is picked and saved, once for a double press.
             machines = [{ id: STUDIO, name: 'Studio PC', system: 'Linux', online: true, roles: ['desks.host'] }];
+            // Returning from Add opens the picker, but does not replace the saved placement.
+            await page.goto(t.base + '/you?machine=' + STUDIO, { waitUntil: 'domcontentloaded' });
+            await page.evaluate(s => window.OpenVibeThemeLoader.apply(s === 'light' ? 'daylight' : 'vibe'), scheme);
+            await page.locator('.ay-tabs a[href="#ay-computer"]').click();
+            await pickerSettled();
+            assert.ok(await place('link').locator('input').isChecked(), where + 'Your computer is preselected');
+            assert.ok(await picker.isVisible(), where + 'picker is visible after Add');
+            assert.ok(await picker.locator('input[type=radio][value="' + STUDIO + '"]').isChecked(), where + 'returned machine is checked');
+            assert.deepEqual(await saved(), { kind: 'openvibe' }, where + 'no change without Save');
+            await noSideways('on Add return');
             await page.goto(t.base + '/you', { waitUntil: 'domcontentloaded' });
             await page.evaluate(s => window.OpenVibeThemeLoader.apply(s === 'light' ? 'daylight' : 'vibe'), scheme);
             await page.locator('.ay-tabs a[href="#ay-computer"]').click();
