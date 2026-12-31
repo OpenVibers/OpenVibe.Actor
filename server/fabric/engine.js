@@ -59,7 +59,7 @@ class Engine {
         for (const id of Object.keys(this.s.review_only)) if (!Number.isFinite(this.s.review_until[id])) this.s.review_until[id] = this.now + FEED_REVIEW_RETENTION_MS;
         // The held requests this command removed, with why (not stored): service.js trims their SQL audit rows too.
         this.droppedReview = new Map();
-        // Replies this command dropped as delivery_failed, for the service's warning after commit. Never stored.
+        // Replies this command dropped (out of tries, or refused for good), for the service's warning after commit. Never stored.
         this.lost = [];
     }
     /** The Trigger ids among these that only the owner may take further (the Feed); no assessor or worker reads them. */
@@ -146,8 +146,8 @@ class Engine {
         }
         return [...drop];
     }
-    noteLost(w, lastError) {
-        this.lost.push({ work_id: w.id, kind: w.kind, attempts: w.attempts || 0, last_error: clip(lastError, 160) || 'delivery_failed' });
+    noteLost(w, lastError, reason = 'delivery_failed', attempts = w.attempts || 0) {
+        this.lost.push({ work_id: w.id, kind: w.kind, reason, attempts, last_error: clip(lastError, 160) || reason });
     }
     id(kind) { return `${kind}_${++this.s.seq}`; }
     iso() { return new Date(this.now).toISOString(); }
@@ -682,7 +682,12 @@ class Engine {
             if (pending.some(earlier => earlier.conversation === w.conversation && this.s.work.indexOf(earlier) < this.s.work.indexOf(w))) continue;
             if (w.kind === 'reply') {
                 const source = this.s.sources[w.payload.source];
-                if (!source || !source.scopes.includes(w.payload.source_scope)) { w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue; }
+                if (!source || !source.scopes.includes(w.payload.source_scope)) {
+                    // A send whose lease expired went out (claim counts it below too), so it is a try in the log line.
+                    this.noteLost(w, source ? 'the source no longer listens in this conversation' : 'the source was removed', 'source_no_longer_listens',
+                        (w.attempts || 0) + (w.state === 'running' ? 1 : 0));
+                    w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue;
+                }
                 if (!source.enabled) continue;
                 // Reclaiming an expired lease accounts that dispatch now: it happened (a crash after
                 // send, before settle, still sent) even though no settle counted it. Rows stored by
@@ -705,7 +710,7 @@ class Engine {
         }
         return null;
     }
-    settle({ id, claim, ok, permanent_reason, assignment_failure, error }) {
+    settle({ id, claim, ok, permanent_reason, assignment_failure, error, held }) {
         const w = this.s.work.find(x => x.id === id);
         assert(w && w.claim === claim, 'Stale work claim');
         if (w.state === 'dropped') return w;
@@ -727,7 +732,13 @@ class Engine {
             if (['route', 'assess'].includes(w.kind)) this.delivered({ evaluation: w.payload.evaluation.id });
         } else if (permanent_reason) {
             assert(w.kind === 'reply' && ['source_no_longer_listens', 'destination_cannot_receive'].includes(permanent_reason), 'Invalid permanent drop');
+            // The send that was refused for good is a try too; the stored count stays as it was.
+            this.noteLost(w, error, permanent_reason, (w.attempts || 0) + 1);
             w.state = 'dropped'; w.reason = permanent_reason; w.finished_at = this.now;
+        } else if (held) {
+            // Nothing was sent (only the drain passes this): the reply waits again without a try, as claim() holds it.
+            assert(w.kind === 'reply', 'Invalid hold');
+            w.state = 'pending';
         } else {
             // A failed settle counts the attempt (an expired lease's attempt is counted when it is
             // reclaimed in claim(), so no dispatch is counted twice for one send).
