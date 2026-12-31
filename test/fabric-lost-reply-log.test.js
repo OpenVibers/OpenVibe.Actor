@@ -239,6 +239,61 @@ const A = 'usr_01JZ0000000000000000000AAA';
             assert.equal(warnings().length, before);
         });
 
+        // fabric-lost-reply-log::off-during-snapshot — the handler's own snapshot reads the row, then prunes expired
+        // reads. A change the owner commits while that cleanup runs (nothing to prune) must still be what the handler sees.
+        const duringSnapshot = (change) => ({ reply: async (...args) => {
+            const original = f.expireReads;
+            f.expireReads = async function (...a) { f.expireReads = original; await change(); return original.apply(this, a); };
+            try { return await handler.reply(...args); } finally { f.expireReads = original; }
+        } });
+        await check('a Source turned off while the handler reads it (off-during-snapshot): nothing is sent, the reply waits without a try', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length, sent = posted.length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'snapoff', text: 'snapoff' });
+            assert.equal(await drain(duringSnapshot(configure({ chat: { ...listening.chat, enabled: false } }))), true);
+            assert.equal(posted.length, sent, 'nothing is posted from the copy read before the Source was turned off');
+            const w = await row('snapoff');
+            assert.equal(w.state, 'pending', 'the reply is not marked delivered');
+            assert.equal(w.attempts || 0, 0, 'a send that did not happen is not a try');
+            // Turned on again: the next drain sends it once.
+            await f.command(owner, agent, 'configure', { sources: listening });
+            assert.equal(await drain({ reply: handler.reply }), true);
+            assert.equal(posted.length, sent + 1);
+            assert.equal((await row('snapoff')).state, 'done');
+            assert.equal(warnings().length, before);
+        });
+        await check('off-during-snapshot: an unchanged Source sends once; one turned on again during the read sends once', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length, sent = posted.length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'snapsame', text: 'same' });
+            assert.equal(await drain(duringSnapshot(async () => {})), true);
+            assert.equal(posted.length, sent + 1);
+            assert.equal((await row('snapsame')).state, 'done');
+            // Off when the reply is claimed? It is held; so claim while on, then off and on again around the read.
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'snapback', text: 'back' });
+            const off = configure({ chat: { ...listening.chat, enabled: false } }), on = configure(listening);
+            assert.equal(await drain(duringSnapshot(async () => { await off(); await on(); })), true);
+            assert.equal(posted.length, sent + 2);
+            assert.equal((await row('snapback')).state, 'done');
+            assert.equal(warnings().length, before);
+        });
+        await check('off-during-snapshot: a Source removed while the handler reads it drops the reply with one warning', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length, sent = posted.length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'snapgone', text: 'gone' });
+            assert.equal(await drain(duringSnapshot(configure({}))), true);
+            assert.equal(posted.length, sent);
+            const w = await row('snapgone');
+            assert.equal(w.state, 'dropped'); assert.equal(w.reason, 'source_no_longer_listens');
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('(source_no_longer_listens)') && lines[0].includes(`work ${w.id},`), lines[0]);
+            await f.command(owner, agent, 'configure', { sources: listening });
+        });
+
         await check('a reply to a scope that names no Chat room is dropped as destination_cannot_receive and logged, not marked delivered', async () => {
             await f.command(owner, agent, 'configure', { sources: { chat: { ...listening.chat, scopes: ['global', 'channel:007'] } } });
             await clear();

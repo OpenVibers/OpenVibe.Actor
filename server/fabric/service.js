@@ -145,8 +145,10 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
             const expired = Object.entries(state.tickets || {}).filter(([id, ticket]) => ticket.state === 'ended'
                 && Date.parse(state.meta?.[id]?.created_at || '') < cutoff).map(([id]) => id);
             for (const id of expired) await this.deleteTicket(owner, agent, id);
-            const readsGone = await this.expireReads(owner, agent);
-            if (expired.length || readsGone) row = await current();
+            await this.expireReads(owner, agent);
+            // Read again even when nothing was pruned: a command may have committed while the cleanup ran (the owner
+            // turning a Source off, say), and a reply handler must never act on the copy read before it.
+            row = await current();
             if (!row) throw Object.assign(new Error('Fabric not found'), { status: 404 });
             // Concurrent pruning may return "nothing deleted" even though our earlier copy is stale.
             const captured = typeof row.state === 'string' ? JSON.parse(row.state) : row.state;
