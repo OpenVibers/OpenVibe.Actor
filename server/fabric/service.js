@@ -82,8 +82,9 @@ function createFabric({ s, enabled = false, readMail, readFeed, log = console, v
             return structuredClone(result ?? null);
         });
         // Only after the drop committed: a rolled-back transaction lost nothing. The owner is not logged.
+        // The reason is the engine's own (delivery_failed, source_no_longer_listens, destination_cannot_receive).
         for (const l of lost) {
-            try { log.warn(`[Actor] fabric reply dropped (delivery_failed): agent ${agent}, work ${l.work_id}, after ${l.attempts} tries, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
+            try { log.warn(`[Actor] fabric reply dropped (${l.reason}): agent ${agent}, work ${l.work_id}, after ${l.attempts} ${l.attempts === 1 ? 'try' : 'tries'}, last error: ${l.last_error}`); } catch { /* a log sink must not fail the command */ }
         }
         return out;
     }

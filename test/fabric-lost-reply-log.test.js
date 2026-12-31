@@ -1,6 +1,8 @@
 'use strict';
-// A reply the fabric drain gives up on (delivery_failed) leaves one warning in the log with the agent, the work id
-// and the last error, so an operator can see the lost reply. The owner is never in that line.
+// A reply the fabric drain gives up on (delivery_failed), one a destination refused for good
+// (destination_cannot_receive) and one whose Source stopped listening (source_no_longer_listens) each leave one
+// warning in the log with the agent, the work id and the last error, so an operator can see the lost reply.
+// The owner is never in that line.
 const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
 const contacts = require('../server/agents/contacts');
@@ -102,6 +104,61 @@ const A = 'usr_01JZ0000000000000000000AAA';
             const lines = warnings().slice(before);
             assert.equal(lines.length, 1, lines.join('\n'));
             assert.ok(lines[0].includes(`work ${w.id},`) && lines[0].endsWith('last error: delivery_failed'), lines[0]);
+        });
+
+        await check('a reply a destination refuses for good is logged once, with the reason and the refusal', async () => {
+            const before = warnings().length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'refused', text: 'no' });
+            const refuse = async () => { throw Object.assign(new Error('chat.room_closed\n(403)'), { permanent: true }); };
+            assert.equal(await f.drain(owner, agent, { reply: refuse }), true);
+            const w = await row('refused');
+            assert.equal(w.state, 'dropped'); assert.equal(w.reason, 'destination_cannot_receive');
+            assert.equal(w.attempts || 0, 0, 'the stored count is unchanged');
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('fabric reply dropped (destination_cannot_receive): '), lines[0]);
+            assert.ok(lines[0].includes(`agent ${agent}`) && lines[0].includes(`work ${w.id},`), lines[0]);
+            assert.ok(lines[0].includes('after 1 try,'), lines[0]);
+            assert.ok(lines[0].endsWith('last error: chat.room_closed (403)'), lines[0]);
+            assert.ok(!lines[0].includes(A), 'the owner is not in the log line');
+            // A late settle of the same claim (a retry of the refusal, or a late success) does not log it again.
+            await f.command(owner, agent, 'settle', { id: w.id, claim: w.claim, ok: false, permanent_reason: 'destination_cannot_receive' });
+            await f.command(owner, agent, 'settle', { id: w.id, claim: w.claim, ok: true });
+            assert.equal((await row('refused')).state, 'dropped');
+            assert.equal(warnings().length, before + 1);
+        });
+
+        await check('a permanent drop through the command API is logged with its reason, never with words from the body', async () => {
+            const before = warnings().length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'api', text: 'api' });
+            const w = await f.command(owner, agent, 'claim', { kinds: ['reply'] });
+            await f.command(owner, agent, 'settle', { id: w.id, claim: w.claim, ok: false, permanent_reason: 'source_no_longer_listens', error: 'planted words' });
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('(source_no_longer_listens)') && lines[0].includes(`work ${w.id},`), lines[0]);
+            assert.ok(lines[0].endsWith('last error: source_no_longer_listens'), lines[0]);
+            assert.ok(!t.logs().includes('planted words'), 'a request body cannot write into the log');
+        });
+
+        await check('a reply whose Source stopped listening is logged once when the drain drops it, even with two drains at once', async () => {
+            const before = warnings().length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'gone', text: 'gone' });
+            // The owner narrows the Source while the reply waits.
+            await f.command(owner, agent, 'configure', { sources: { chat: { kind: 'chat', enabled: true, self: 'bot', scopes: ['elsewhere'], mentions: ['actor'] } } });
+            const never = async () => assert.fail('a reply to a conversation the Source left is never sent');
+            const both = await Promise.all([f.drain(owner, agent, { reply: never }), f.drain(owner, agent, { reply: never })]);
+            assert.deepEqual(both, [false, false]);
+            const w = await row('gone');
+            assert.equal(w.state, 'dropped'); assert.equal(w.reason, 'source_no_longer_listens');
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('fabric reply dropped (source_no_longer_listens): '), lines[0]);
+            assert.ok(lines[0].includes(`agent ${agent}`) && lines[0].includes(`work ${w.id},`), lines[0]);
+            assert.ok(lines[0].includes('after 0 tries,'), lines[0]);
+            assert.ok(lines[0].endsWith('last error: the source no longer listens in this conversation'), lines[0]);
+            assert.ok(!lines[0].includes(A), 'the owner is not in the log line');
+            assert.equal(await f.drain(owner, agent, { reply: never }), false);
+            assert.equal(warnings().length, before + 1, 'a later drain does not log it again');
         });
     } finally { await t.close(); }
     done();
