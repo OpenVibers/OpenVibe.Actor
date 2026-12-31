@@ -96,7 +96,7 @@ const reply = (kind, status) => ({ ok: status < 400, status, json: async () => (
             const out = kind === 'chat' ? chatBodies : mailBodies;
             const f = { async snapshot() {
                 return { state: {
-                    sources: { source: { kind, mail_agent: 'helper' } }, tickets: { t: { trigger_id: 'r' } },
+                    sources: { source: { kind, mail_agent: 'helper', scopes: [kind === 'mail' ? 'inbox:1' : 'global'] } }, tickets: { t: { trigger_id: 'r' } },
                     triggers: { r: { read_pointer: 'http://mail.test/messages/message_1', actor: { id: 'own@example.test' } } },
                 } };
             } };

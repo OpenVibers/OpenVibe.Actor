@@ -683,7 +683,9 @@ class Engine {
             if (w.kind === 'reply') {
                 const source = this.s.sources[w.payload.source];
                 if (!source || !source.scopes.includes(w.payload.source_scope)) {
-                    this.noteLost(w, source ? 'the source no longer listens in this conversation' : 'the source was removed', 'source_no_longer_listens');
+                    // A send whose lease expired went out (claim counts it below too), so it is a try in the log line.
+                    this.noteLost(w, source ? 'the source no longer listens in this conversation' : 'the source was removed', 'source_no_longer_listens',
+                        (w.attempts || 0) + (w.state === 'running' ? 1 : 0));
                     w.state = 'dropped'; w.reason = 'source_no_longer_listens'; w.finished_at = this.now; continue;
                 }
                 if (!source.enabled) continue;

@@ -11,7 +11,10 @@ const { MAX_DELIVERY_ATTEMPTS } = require('../server/fabric/engine');
 const A = 'usr_01JZ0000000000000000000AAA';
 (async () => {
     let clock = Date.parse('2026-12-24T12:00:00Z');
-    const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' }, now: () => clock });
+    // The real reply handler sends through this stand-in Chat; every send it is asked for is kept.
+    const posted = [];
+    const chat = { enabled: true, deliverEnabled: true, deliver: async () => ({ ok: true }), post: async (body) => { posted.push(body); return { ok: true, status: 200 }; } };
+    const t = await boot({ env: { ACTOR_WORK_FABRIC: '1' }, now: () => clock, chatClient: chat });
     try {
         const s = t.ctx.s, f = t.ctx.fabric, owner = `user:${A}`;
         const alice = t.network.addUser('alice'); alice.subject = A;
@@ -159,6 +162,97 @@ const A = 'usr_01JZ0000000000000000000AAA';
             assert.ok(!lines[0].includes(A), 'the owner is not in the log line');
             assert.equal(await f.drain(owner, agent, { reply: never }), false);
             assert.equal(warnings().length, before + 1, 'a later drain does not log it again');
+        });
+
+        // The real reply handler reads the Source again after the claim committed. The owner can change it in between.
+        const listening = { chat: { kind: 'chat', enabled: true, self: 'bot', scopes: ['global'], mentions: ['actor'] } };
+        const handler = t.ctx.fabricAdapters.handlers(owner, agent);
+        const meanwhile = (change) => ({ reply: async (...args) => { await change(); return handler.reply(...args); } });
+        // As the production pump does: the claim stores the exact text and kind before the first send.
+        const prepared = (kind, text) => text;
+        const drain = (handlers) => f.drain(owner, agent, handlers, prepared);
+        // Each check below starts on an empty reply queue: one left waiting would hold the next in its conversation.
+        const clear = async () => {
+            for (let w; (w = await f.command(owner, agent, 'claim', { kinds: ['reply'] })); ) {
+                await f.command(owner, agent, 'settle', { id: w.id, claim: w.claim, ok: false, permanent_reason: 'destination_cannot_receive' });
+            }
+        };
+        const configure = (sources) => () => f.command(owner, agent, 'configure', { sources });
+        // A stored Source of another kind under the same id (as fabric-reply-keys.test.js stores one).
+        const replace = async () => {
+            const stored = await s.db.one('SELECT state FROM actor_work_fabric WHERE agent_id = $1 AND owner = $2', [agent, owner]);
+            const state = typeof stored.state === 'string' ? JSON.parse(stored.state) : stored.state;
+            state.sources.chat = { kind: 'mail', enabled: true, mail_agent: 'helper', scopes: ['global'] };
+            await s.db.query('UPDATE actor_work_fabric SET state = $3::jsonb WHERE agent_id = $1 AND owner = $2', [agent, owner, JSON.stringify(state)]);
+        };
+        for (const [name, change] of [
+            ['narrowed to another conversation', configure({ chat: { ...listening.chat, scopes: ['elsewhere'] } })],
+            ['removed', configure({})],
+            ['replaced by a Source of another kind', replace],
+        ]) {
+            await check(`a Source ${name} after the claim, before the send: nothing is sent, the reply is dropped and logged once`, async () => {
+                await f.command(owner, agent, 'configure', { sources: listening });
+                await clear();
+                const before = warnings().length, sent = posted.length;
+                const key = 'late-' + name.split(' ')[0];
+                await worker.command('reply', { conversation: 'global', source: 'chat', key, text: 'late' });
+                assert.equal(await drain(meanwhile(change)), true);
+                assert.equal(posted.length, sent, 'nothing is posted to a conversation the Source no longer listens in');
+                const w = await row(key);
+                assert.equal(w.state, 'dropped', 'the reply is not marked delivered');
+                assert.equal(w.reason, 'source_no_longer_listens');
+                const lines = warnings().slice(before);
+                assert.equal(lines.length, 1, lines.join('\n'));
+                assert.ok(lines[0].includes('fabric reply dropped (source_no_longer_listens): ') && lines[0].includes(`work ${w.id},`), lines[0]);
+                assert.ok(lines[0].includes('after 1 try,'), lines[0]);
+                assert.ok(!lines[0].includes(A), 'the owner is not in the log line');
+                await f.command(owner, agent, 'configure', { sources: listening });
+                assert.equal(await drain({ reply: handler.reply }), false, 'a dropped reply is not sent later');
+                assert.equal(warnings().length, before + 1);
+            });
+        }
+
+        await check('a reply to a scope that names no Chat room is dropped as destination_cannot_receive and logged, not marked delivered', async () => {
+            await f.command(owner, agent, 'configure', { sources: { chat: { ...listening.chat, scopes: ['global', 'channel:007'] } } });
+            await clear();
+            const before = warnings().length, sent = posted.length;
+            await worker.command('reply', { conversation: 'channel:007', source: 'chat', key: 'noroom', text: 'nowhere' });
+            assert.equal(await drain({ reply: handler.reply }), true);
+            assert.equal(posted.length, sent);
+            const w = await row('noroom');
+            assert.equal(w.state, 'dropped'); assert.equal(w.reason, 'destination_cannot_receive');
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('(destination_cannot_receive)') && lines[0].includes(`work ${w.id},`), lines[0]);
+            await f.command(owner, agent, 'configure', { sources: listening });
+        });
+
+        await check('a Source still listening: the real handler sends and the reply is done, with no warning', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length, sent = posted.length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'fine', text: 'fine' });
+            assert.equal(await drain({ reply: handler.reply }), true);
+            assert.equal(posted.length, sent + 1);
+            assert.equal((await row('fine')).state, 'done');
+            assert.equal(warnings().length, before);
+        });
+
+        await check('a send whose lease expired counts as a try when the narrowed Source then drops the reply', async () => {
+            await f.command(owner, agent, 'configure', { sources: listening });
+            await clear();
+            const before = warnings().length;
+            await worker.command('reply', { conversation: 'global', source: 'chat', key: 'inflight', text: 'inflight' });
+            assert.ok(await f.command(owner, agent, 'claim', { kinds: ['reply'] }), 'the send is in flight');
+            clock += 30001; // the worker stopped before it settled
+            await f.command(owner, agent, 'configure', { sources: { chat: { ...listening.chat, scopes: ['elsewhere'] } } });
+            assert.equal(await drain({ reply: async () => assert.fail('never sent again') }), false);
+            const w = await row('inflight');
+            assert.equal(w.state, 'dropped'); assert.equal(w.reason, 'source_no_longer_listens');
+            const lines = warnings().slice(before);
+            assert.equal(lines.length, 1, lines.join('\n'));
+            assert.ok(lines[0].includes('after 1 try,'), lines[0]);
+            await f.command(owner, agent, 'configure', { sources: listening });
         });
     } finally { await t.close(); }
     done();
