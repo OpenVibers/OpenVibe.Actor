@@ -201,7 +201,8 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
             // The event's payload goes to the run as untrusted data (the loop marks it); the row keeps only the
             // event's name and id, never its body.
             const payload = event && event.payload ? { event_id: String(event.event_id || ''), event_type: String(event.event_type || ''), at: String(event.at || ''), payload: event.payload } : null;
-            await engine.resumeWithEvent(wait.task_id, { event: payload, notice: notice || `The wait is over: ${wait.line}.` });
+            // It names the wait that ended: the woken attempt goes on only from the step paused on it (plan 18, AW-06).
+            await engine.resumeWithEvent(wait.task_id, { event: payload, notice: notice || `The wait is over: ${wait.line}.`, wait_id: wait.id });
         }
     }
 
@@ -238,7 +239,7 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
 
     async function resumeCancelled(row) {
         if (engine && typeof engine.resumeWithNotice === 'function') {
-            await engine.resumeWithNotice(row.task_id, `The person cancelled the wait: ${row.line}. Continue without it.`);
+            await engine.resumeWithNotice(row.task_id, `The person cancelled the wait: ${row.line}. Continue without it.`, row.id);
         }
     }
 
@@ -282,7 +283,7 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
     async function wakeByPerson(id, by = null) {
         const resume = async (row) => {
             if (engine && typeof engine.resumeWithEvent === 'function') {
-                await engine.resumeWithEvent(row.task_id, { event: null, notice: 'The person woke this task: the wait is over with no event. Check the state yourself (for example read the task status) before you answer.' });
+                await engine.resumeWithEvent(row.task_id, { event: null, notice: 'The person woke this task: the wait is over with no event. Check the state yourself (for example read the task status) before you answer.', wait_id: row.id });
             }
         };
         const held = await heldBySdk(id);
@@ -377,13 +378,13 @@ function createWaits({ s, config, log = console, now = () => Date.now(), events 
         if (w.on_timeout === 'retry') {
             const retried = await store.bumpRetry(s, w.id);
             if (retried && Number(retried.retries) <= 1) {
-                await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Try that step again.`);
+                await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Try that step again.`, w.id);
                 return;
             }
         }
         // 'ask': the person is told and the run continues; the model may ask them the usual way.
         if (typeof engine.notifyWaitTimeout === 'function') await engine.notifyWaitTimeout(w);
-        await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Tell the person what is missing, or finish with what you have.`);
+        await engine.resumeWithNotice(w.task_id, `The wait for "${w.line}" timed out. Tell the person what is missing, or finish with what you have.`, w.id);
     }
 
     /** The wall clock the task had left when it parked (milliseconds), or null when it never parked. */
