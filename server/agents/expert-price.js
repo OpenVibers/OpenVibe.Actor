@@ -239,15 +239,44 @@ function pricesOf(ctx) {
  * prices, with `shown` rounded up the way Actor's own pages show it. null means no price is known (off, Exchange unread or
  * failed, nothing it may use is priced, or the version is retired and takes no new run). null is never free and never $0.
  */
-async function priceWire(ctx, doc) {
+async function priceWire(ctx, doc, { fresh = false } = {}) {
     const prices = pricesOf(ctx);
     if (!prices || !doc || !(Number(doc.version) >= 1)) return null;
     // Only a published version takes a new run (blueprints.get gives a version its own state): a retired one has no price.
     if (doc.state && doc.state !== 'published') return null;
-    const p = await prices.perRun(doc).catch(() => null);
+    const p = await prices.perRun(doc, { fresh }).catch(() => null);
     if (!p || (p.usd == null && p.free !== true)) return null;
     return { version: Number(doc.version), usd: p.usd, shown: p.usd == null ? null : dollars(p.usd), currency: 'USD',
         free: p.free === true, turns: p.turns, model: p.model || null };
 }
 
-module.exports = { createExpertPrices, choicesOf, priceOf, ownChoicesOf, ownOf, slugOfModel, dollars, pricesOf, priceWire, TURNS, MAX_AGE_MS, OWN_TTL_MS };
+/**
+ * The price a yes is held to (plan 254): a run of DOC read fresh, so a catalog past its ten minutes waits for the read
+ * replacing it; null when off, Exchange unread, nothing it may use priced, or DOC not published. The install screen and
+ * the update screen read it when they show the yes and again right before they act on it.
+ */
+async function heldPrice(ctx, doc) {
+    const prices = pricesOf(ctx);
+    return prices && doc && doc.state === 'published' ? prices.perRun(doc, { fresh: true }).catch(() => null) : null;
+}
+
+/**
+ * The price a screen showed, as its form carries it: `none`, `free` (the allowance only), or the dollars shown with
+ * `+free` when the allowance can run it too. A yes counts only for the price its screen named (plan 254).
+ */
+function priceKey(p) {
+    if (!p) return 'none';
+    if (p.usd == null) return 'free';
+    return `${dollars(p.usd).slice(1)}${p.free ? '+free' : ''}`;
+}
+
+/**
+ * Whether SAID, the price an API caller says yes to, is NOW, the price as read again (priceWire, fresh): the same version,
+ * the same shown dollars and the same allowance, or both none. Anything else (a word, another version) is not a yes to it.
+ */
+function samePrice(said, now) {
+    if (said == null || now == null) return said == null && now == null;
+    return typeof said === 'object' && Number(said.version) === now.version && (said.shown === undefined ? null : said.shown) === now.shown && (said.free === true) === now.free;
+}
+
+module.exports = { createExpertPrices, choicesOf, priceOf, ownChoicesOf, ownOf, slugOfModel, dollars, pricesOf, priceWire, heldPrice, priceKey, samePrice, TURNS, MAX_AGE_MS, OWN_TTL_MS };

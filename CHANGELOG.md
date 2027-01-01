@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — taking an installed Expert's update at the price shown
+
+- **An update says what it costs, and the yes holds to it (plan 254):** `/me/agents/:id/update` (linked from the
+  waiting line on the agent's Trust tab) shows the version that waits, what it may do with the new asks marked New, and
+  that version's price a run (the same words as its Expert page). The form carries the version and the price; both are
+  read again right before the move, and a newer version published since, a price that moved or a price that could not
+  be read shows the screen again as it is now, with nothing moved. `GET /api/v1/agents/:id/install` adds
+  `pending_price`; `POST /api/v1/agents/:id/install/update` takes `price` (that object) and answers
+  `409 actor.blueprint.price_changed` with the price as it is now when it is not the one carried. With
+  `ACTOR_EXPERT_PRICES` off (the default) nothing is priced and a yes carries none, as before.
+- **A newer version still waits after a yes to an older one:** `blueprints.update` now keeps the newest published
+  version pending when it moves an agent to an older one, as an install does, so a version published while the yes was
+  read is never forgotten. Test: `test/expert-update-price.test.js`.
+
 ## Unreleased — a deleted memory takes the diary written from it too
 
 - **Forget means forgotten, for the diary too:** deleting a note (on `/memory`, on an agent's page, by the token API)

@@ -67,7 +67,7 @@ const routines = require('../teach/routines');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
-const { priceWire } = require('../agents/expert-price');
+const { priceWire, samePrice } = require('../agents/expert-price');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const USER_ID = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -467,15 +467,38 @@ function createApi(ctx) {
         res.set('Location', `/api/v1/agents/${out.agent.id}`);
         res.status(201).json({ agent: contacts.wire(out.agent), install: blueprints.installWire(out.install) });
     }));
+    // A version of an install's Expert with its own state (its row): a retired one has no price a run.
+    const versionDoc = async (inst, version) => {
+        const v = await blueprints.versionOf(s, inst.blueprint_id, version);
+        return v && v.doc ? { ...v.doc, state: v.state || v.doc.state } : null;
+    };
     r.get('/agents/:id/install', principal.requireCapability('actor.agent.manage'), personOnly, limits.reads('actor.agent.manage'), bpRoute(async (req, res) => {
         const inst = await blueprints.installOf(s, req.principal.requester, req.params.id);
         if (!inst) return problem(req, res, 404, 'actor.install.not_found', 'That agent was not made from a blueprint.');
-        res.json(blueprints.installWire(inst));
+        // The price a run of the version that waits (plan 254), the one a yes to it is held to; null when none is known.
+        const pendingPrice = inst.pending == null ? null : await priceWire(ctx, await versionDoc(inst, Number(inst.pending)));
+        res.json({ ...blueprints.installWire(inst), pending_price: pendingPrice });
     }));
+    // The yes is held to the version it names (or the one pending now) and to its price a run: `price` is pending_price as
+    // GET gave it, read again here. A price that moved, or one known now that the yes did not carry, moves nothing (409,
+    // with the price as it is now). With prices off, or none known, a yes carries none.
     r.post('/agents/:id/install/update', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), bpRoute(async (req, res) => {
-        const inst = await blueprints.update(s, config, req.principal.requester, req.params.id, req.body || {});
+        const body = req.body || {};
+        const inst = await blueprints.installOf(s, req.principal.requester, req.params.id);
         if (!inst) return problem(req, res, 404, 'actor.install.not_found', 'That agent was not made from a blueprint.');
-        res.json(blueprints.installWire(inst));
+        const target = body.version != null ? Number(body.version) : inst.pending == null ? null : Number(inst.pending);
+        if (!Number.isInteger(target)) return problem(req, res, 409, 'actor.blueprint.no_update', 'There is no newer version to take.');
+        const doc = await versionDoc(inst, target);
+        if (!doc) return problem(req, res, 404, 'actor.blueprint.not_found', 'No such version.');
+        const now = await priceWire(ctx, doc, { fresh: true });
+        if (!samePrice(body.price, now)) {
+            const words = now ? (now.shown ? `Version ${target} costs about ${now.shown} a run now` : `Version ${target} runs on your free allowance`) : `The price of version ${target} could not be checked just now`;
+            return problem(req, res, 409, 'actor.blueprint.price_changed', `${words}: say yes to that price to update.`, { price: now, version: target });
+        }
+        // The version checked, never one that became pending since.
+        const moved = await blueprints.update(s, config, req.principal.requester, req.params.id, { ...body, version: target });
+        if (!moved) return problem(req, res, 404, 'actor.install.not_found', 'That agent was not made from a blueprint.');
+        res.json(blueprints.installWire(moved));
     }));
 
     // ── Agents as contacts (A-1) ─────────────────────────────
