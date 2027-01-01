@@ -180,6 +180,13 @@ function sessionAccount(seen, taskId, { acting = [], partial = false, outcomes =
     return { total, attempts, inherited, unknown, unsettled, unclear: split.unknown.length, partial: partial === true };
 }
 
+/** The waits a parked step paused on (loop.js: `wait_ids`, then `wait_id`), each once; [] when it is not parked. */
+function parkedWaitIds(parked) {
+    if (!parked || typeof parked.wait_id !== 'string') return [];
+    const ids = Array.isArray(parked.wait_ids) ? parked.wait_ids.filter((w) => typeof w === 'string') : [];
+    return [...new Set([...ids, parked.wait_id])];
+}
+
 /** The loop's state as a checkpoint. `spent` is what the task has spent so far (the loop does not know the budget). */
 function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
     if (!state) return null;
@@ -200,6 +207,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         dayMessageIds: clone(state.dayMessageIds || []),
         answered: state.answered === true,
         parked_wait_id: typeof state.parked?.wait_id === 'string' ? state.parked.wait_id : null,
+        // Every wait the step paused on, the one above last (plan 18, AW-06): a wake of any of them goes on from here.
+        parked_wait_ids: parkedWaitIds(state.parked),
         // A day run's call that parked for approval: the sealed input an approved resume executes in place (the model's
         // own copy of the call keeps only safe metadata).
         parked_call: state.parked?.call && typeof state.parked.call === 'object' ? clone(state.parked.call) : null,

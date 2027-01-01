@@ -9,6 +9,8 @@
  * Two waits in a row: the pause on A was saved, nothing from A's wake on was. Wake B finds A's pause as the newest step;
  * its wake names B, so it stops instead of going back to A ("second-wait"). With B saved it resumes. A pause whose step
  * could not be read back is said as unchecked, never as a stop that the wake (finding it saved) would not make.
+ *
+ * One turn that pauses on two waits (ACTOR_WAIT_PER_TASK=2) saves both in its step: the wake of either goes on ("both-waits").
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -214,6 +216,41 @@ async function wakeTwice(t, person, after = null) {
         process.stdout.write('  ✓ a pause that could not be read back is said as unchecked, and resumes when it was saved\n');
     } finally {
         await t.close();
+    }
+
+    // both-waits: with two waits open per task (ACTOR_WAIT_PER_TASK=2), one turn pauses on both and its step is saved.
+    // The first wait ends first: that wake goes on from the saved step. Before, the step named only the last wait, so
+    // the wake of the first was taken for a lost pause and the task stopped, saying its place could not be saved.
+    const two = await boot({ env: { ACTOR_CHECKPOINT_KEY: KEY, ACTOR_WAIT_PER_TASK: '2' } });
+    try {
+        two.config.loop.selfReflections = 0;
+        const cai = two.network.addUser('cai');
+        const waitOn = (id, repo, line) => ({ id, type: 'function', function: { name: 'wait_for', arguments: JSON.stringify({ source: 'codes', repo, seconds: 3600, on_timeout: 'ask', line }) } });
+        two.providers.reset();
+        two.providers.state.smart = 'tool';
+        two.providers.state.script = [
+            script()[0],
+            { content: 'Waiting for both coding tasks.', tool_calls: [waitOn('call_2', REPO, LINE), waitOn('call_3', 'OpenVibers/OpenVibe.Chat', LINE_B)] },
+        ];
+        const created = await two.get('/api/v1/tasks', { as: cai, json: { task: 'Start two coding tasks and wait for both.', mode: 'balanced' }, headers: SAME });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.json().id;
+        await parkedWait(two, id);
+        const both = await two.ctx.waits.listForTask(id);
+        assert.strictEqual(both.filter((w) => w.status === 'waiting').length, 2, 'the turn paused on both waits');
+        const first = both.find((w) => w.line === LINE);
+        const newest = (await two.ctx.checkpoints.last(id)).state;
+        assert.notStrictEqual(newest.parked_wait_id, first.id, 'the saved step names the other wait last');
+        await two.ctx.waits.wakeByPerson(first.id);
+        const ended = await two.waitFor(id, ['succeeded', 'failed', 'cancelled']);
+        const said = await texts(two, id);
+        assert.ok(!said.some((x) => x.startsWith(NOT_SAVED) || x.startsWith(UNCHECKED)), 'nothing was said about an unsaved place');
+        assert.strictEqual(ended.state, 'succeeded', `the wake of the first wait went on from the saved step (${ended.error_code || ''}: ${ended.error_detail || ''})`);
+        assert.strictEqual(said.filter((x) => /^Picked up after a restart/.test(x)).length, 1, 'it picked up where it paused');
+        assert.deepStrictEqual([...(newest.parked_wait_ids || [])].sort(), both.map((w) => w.id).sort(), 'the saved step named both waits');
+        process.stdout.write('  ✓ both-waits: one turn paused on two waits, and the wake of either goes on from the saved step\n');
+    } finally {
+        await two.close();
     }
     done();
 })().catch((err) => { process.stdout.write('wait-park-unsaved failed: ' + ((err && err.stack) || err) + '\n'); process.exit(1); });

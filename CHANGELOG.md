@@ -12,7 +12,9 @@
   a second wait whose pause was lost stops too, instead of going back to the saved pause on the first wait. A pause
   whose step could not be read back to check it is said as unchecked ("If it was not, it will stop…"), not as a stop
   the wake, finding it saved, would not make. Day runs already refused an unsaved pause and are unchanged; a step saved
-  before checkpoints named their wait resumes as it did. Test: `test/wait-park-unsaved.test.js`.
+  before checkpoints named their wait resumes as it did. A turn that waits on more than one thing at once (with
+  `ACTOR_WAIT_PER_TASK` above 1) saves every wait in its step (`parked_wait_ids`), so the wake of any of them goes on
+  from it, not only the wake of the last one. Test: `test/wait-park-unsaved.test.js`.
 
 ## Unreleased — a deleted memory takes the diary written from it too
 

@@ -1089,7 +1089,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const out = results[i++];
             // A tool that parks the run (plan A2): the wait is written and the loop stops here.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
-            if (out && out.park) state.parked = { ...out.park, ...(ctx.day ? { call: { id: String(p.call.id), tool: p.name, args: p.args, wait_id: out.park.wait_id } } : {}) };
+            // Every wait this turn paused on is kept (plan 18, AW-06): with more than one open per task
+            // (ACTOR_WAIT_PER_TASK), whichever ends first ends the pause, and its wake goes on from this step.
+            if (out && out.park) {
+                const paused = state.parked && Array.isArray(state.parked.wait_ids) ? state.parked.wait_ids : [];
+                const waitIds = typeof out.park.wait_id === 'string' ? [...paused, out.park.wait_id] : paused;
+                state.parked = { ...out.park, wait_ids: waitIds, ...(ctx.day ? { call: { id: String(p.call.id), tool: p.name, args: p.args, wait_id: out.park.wait_id } } : {}) };
+            }
             // A call held for the person's approval did not run: once approved it runs in place (runParkedCall), and that is its first.
             if (out && out.park && out.park.held && p.key) state.counts.set(p.key, Math.max(0, (state.counts.get(p.key) || 1) - 1));
             const calledArgs = eventArgs(p.name, p.args);

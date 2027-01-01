@@ -119,16 +119,20 @@ const PARK_UNCHECKED = 'Actor could not check that its place was saved while it 
 
 /**
  * A run woken from a wait (`wake`, the engine's wake payload) whose newest step is not the pause on that wait (plan 18,
- * AW-06): it holds no wait (it was saved before the turn that paused), or it holds an earlier wait than the one that
- * woke it (`wake.wait_id`: the pause on the later wait was never saved). Either way going on from it would run again
- * what came after it. A step from before checkpoints named their wait (no parked_wait_id field at all) proves nothing
- * either way and resumes as it did; so does a wake that names no wait.
+ * AW-06): it holds no wait (it was saved before the turn that paused), or none of the waits it paused on is the one
+ * that woke it (`wake.wait_id`: the pause on the later wait was never saved). Either way going on from it would run
+ * again what came after it. One turn may pause on more than one wait (ACTOR_WAIT_PER_TASK above 1): the step names
+ * them all (parked_wait_ids), and a wake of any of them goes on from it. A step saved before it named them all names
+ * only the last (parked_wait_id). A step from before checkpoints named their wait (no parked_wait_id field at all)
+ * proves nothing either way and resumes as it did; so does a wake that names no wait.
  */
 function pausedBefore(state, wake) {
     if (!wake || !state || typeof state !== 'object') return false;
     if (!Object.prototype.hasOwnProperty.call(state, 'parked_wait_id')) return false;
     if (state.parked_wait_id == null) return true;
-    return typeof wake.wait_id === 'string' && wake.wait_id !== '' && state.parked_wait_id !== wake.wait_id;
+    if (typeof wake.wait_id !== 'string' || wake.wait_id === '') return false;
+    const paused = Array.isArray(state.parked_wait_ids) ? state.parked_wait_ids : [state.parked_wait_id];
+    return !paused.includes(wake.wait_id);
 }
 const RECEIPT_RUNGS = ['machine', 'plan', 'key', 'allowance', 'credits'];
 function receiptOf(calls) {
