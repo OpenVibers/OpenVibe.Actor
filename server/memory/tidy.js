@@ -323,10 +323,12 @@ async function record(s, { owner, agentId, runId, applied, now = Date.now() }) {
 }
 
 /** The diary entry of a night. */
-async function writeDiary(s, { owner, agentId, text, now = Date.now() }) {
+async function writeDiary(s, { owner, agentId, text, noteIds = [], now = Date.now() }) {
     const at = new Date(now).toISOString();
-    return await s.db.maybe('INSERT INTO actor_memory_diary (id, owner, agent_id, text, created_at) VALUES ($1,$2,$3,$4,$5) RETURNING *',
-        [s.newId('dia'), owner, agentId, text, at]);
+    // The notes it was written from: deleting one of them deletes this entry (memory.forget).
+    const ids = [...new Set((noteIds || []).map(String).filter(Boolean))];
+    return await s.db.maybe('INSERT INTO actor_memory_diary (id, owner, agent_id, text, created_at, note_ids) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *',
+        [s.newId('dia'), owner, agentId, text, at, JSON.stringify(ids)]);
 }
 
 /**
@@ -397,7 +399,7 @@ async function runNight(ctx, { owner, now = Date.now() } = {}) {
             [runId, owner, agent.id, nightOf(now), out.diary,
                 JSON.stringify(out.applied.map((c) => ({ kind: c.kind, note_ids: c.note_ids, result_id: c.result_id || null }))),
                 asked.model, asked.latency_class, asked.cost_usd, new Date(now).toISOString()]);
-            if (out.diary) await writeDiary(s, { owner, agentId: agent.id, text: out.diary, now });
+            if (out.diary) await writeDiary(s, { owner, agentId: agent.id, text: out.diary, noteIds: due.notes.map((x) => x.id), now });
             const changes = await record(s, { owner, agentId: agent.id, runId, applied: out.applied, now });
             return { runId, applied: out.applied.length, refused: out.refused.length, changes, out };
         });

@@ -152,10 +152,12 @@ async function add(s, { owner, agentId = null, text, kind = 'fact', source = 'pe
         if (agentId) {
             const count = Number(await s.db.value('SELECT count(*) FROM actor_agent_memory WHERE agent_id = $1', [agentId]));
             if (count >= MAX_PER_AGENT) {
-                const oldest = await s.db.maybe("SELECT id FROM actor_agent_memory WHERE agent_id = $1 AND origin = 'agent' ORDER BY created_order LIMIT 1", [agentId]);
+                const oldest = await s.db.maybe("SELECT id, agent_id, created_at FROM actor_agent_memory WHERE agent_id = $1 AND origin = 'agent' ORDER BY created_order LIMIT 1", [agentId]);
                 if (!oldest) return { limit: true, error: 'This agent\'s memory is full of notes you wrote; delete one first.' };
                 await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1', [oldest.id]);
+                // A note let go of is deleted like any other: what the tidy kept of it, and the diary written from it, go too.
                 await scrubTraces(s, owner, [oldest.id]);
+                await scrubDiaries(s, owner, [oldest]);
             }
         } else {
             const count = Number(await s.db.value('SELECT count(*) FROM actor_agent_memory WHERE owner = $1 AND agent_id IS NULL', [owner]));
@@ -265,6 +267,26 @@ async function scrubTraces(s, owner, ids) {
 }
 
 /**
+ * The diary entries a night wrote from these notes go too, and the night's copy of them (actor_memory_tidy_runs.diary):
+ * a diary retells its notes, so it is in the export only as long as they are. An entry names the notes it was written
+ * from (migrations/0113); one that does not (an older release wrote it) goes when a deleted note of its agent is older
+ * than it. `agentId` is "Forget everything": every entry of that agent goes. Returns how many entries went.
+ */
+async function scrubDiaries(s, owner, gone, { agentId = null } = {}) {
+    const notes = (gone || []).filter((r) => r && r.id).map((r) => ({ id: String(r.id), agent_id: r.agent_id == null ? null : String(r.agent_id), created_at: String(r.created_at || '') }));
+    if (!notes.length && !agentId) return 0;
+    const rows = await s.db.many(`WITH gone AS (SELECT * FROM jsonb_to_recordset($2::jsonb) AS g(id text, agent_id text, created_at text)),
+        d AS (DELETE FROM actor_memory_diary x WHERE x.owner = $1 AND (x.agent_id = $3::text OR EXISTS (SELECT 1 FROM gone g WHERE
+                CASE WHEN jsonb_typeof(x.note_ids) = 'array' THEN x.note_ids ? g.id ELSE x.agent_id = g.agent_id AND x.created_at >= g.created_at END))
+              RETURNING x.id, x.agent_id, x.created_at),
+        n AS (UPDATE actor_memory_tidy_runs r SET diary = NULL WHERE r.owner = $1 AND r.diary IS NOT NULL
+                AND (r.agent_id = $3::text OR EXISTS (SELECT 1 FROM d WHERE d.agent_id = r.agent_id AND d.created_at = r.created_at))
+              RETURNING r.id)
+        SELECT (SELECT count(*) FROM d)::int AS entries, (SELECT count(*) FROM n)::int AS nights`, [owner, JSON.stringify(notes), agentId]);
+    return rows.length ? rows[0].entries : 0;
+}
+
+/**
  * Delete notes, and what the tidy kept of them: one note (`id`), or every note of one agent (`agentId` alone, its
  * "Forget everything"). Every deletion a person asks for goes through here: /memory, the agent's page and the API.
  * Returns the ids that were deleted.
@@ -277,19 +299,33 @@ async function forget(s, owner, { id = null, agentId = null } = {}) {
         // The agent's lock first, as the night's tidy takes it (server/memory/tidy.js applyProposal): a merge the night
         // makes while this waits is committed before this deletes, so Forget everything deletes it too.
         if (agentId) await s.db.maybe('SELECT id FROM actor_agents WHERE id = $1 AND owner = $2 FOR UPDATE', [agentId, owner]);
-        const gone = (await s.db.many(`DELETE FROM actor_agent_memory WHERE owner = $1 AND ($2::text IS NULL OR id = $2) AND ($3::text IS NULL OR agent_id = $3)
-            RETURNING id`, [owner, id, agentId])).map((r) => r.id);
+        const rows = await s.db.many(`DELETE FROM actor_agent_memory WHERE owner = $1 AND ($2::text IS NULL OR id = $2) AND ($3::text IS NULL OR agent_id = $3)
+            RETURNING id, agent_id, created_at`, [owner, id, agentId]);
+        const gone = rows.map((r) => r.id);
         await scrubTraces(s, owner, gone);
+        await scrubDiaries(s, owner, rows, { agentId: id == null ? agentId : null });
         return gone;
     });
 }
 
 /**
  * The cleaning migrations/0106_actor_memory_forgotten.sql did once, again: the previous release deletes notes without
- * clearing these words, while it runs beside this one during a deploy or after a rollback. Run by the tidy's jobs
- * (server/memory/tidy.js startJobs); returns how many changes it cleaned.
+ * clearing these words, nor the diary written from them, while it runs beside this one during a deploy or after a
+ * rollback. A diary entry that names a note that is no longer there goes, with the night's copy of it; the note a merge
+ * made and an undo then removed is not a deletion by the person, so it takes no diary. (An entry with no note list
+ * cannot say which notes it came from once they are gone: those are judged when a note is deleted, in scrubDiaries.)
+ * Run by the tidy's jobs (server/memory/tidy.js startJobs); returns how many changes and diary entries it cleaned.
  */
 async function scrubForgotten(s) {
+    const diaries = await s.db.many(`WITH d AS (DELETE FROM actor_memory_diary x WHERE jsonb_typeof(x.note_ids) = 'array'
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(x.note_ids) AS n(id)
+                         WHERE NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = n.id)
+                           AND NOT EXISTS (SELECT 1 FROM actor_memory_changes c WHERE c.owner = x.owner AND c.result_id = n.id AND c.undone_at IS NOT NULL))
+          RETURNING x.owner, x.agent_id, x.created_at),
+        n AS (UPDATE actor_memory_tidy_runs r SET diary = NULL WHERE r.diary IS NOT NULL
+                AND EXISTS (SELECT 1 FROM d WHERE d.owner = r.owner AND d.agent_id = r.agent_id AND d.created_at = r.created_at)
+              RETURNING r.id)
+        SELECT (SELECT count(*) FROM d)::int AS entries, (SELECT count(*) FROM n)::int AS nights`);
     const rows = await s.db.many(`UPDATE actor_memory_changes c SET detail = NULL
          WHERE c.detail IS NOT NULL
            AND ((c.result_id IS NOT NULL AND c.undone_at IS NULL
@@ -297,7 +333,7 @@ async function scrubForgotten(s) {
              OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.note_ids) = 'array' THEN c.note_ids ELSE '[]'::jsonb END) AS n(id)
                          WHERE NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = n.id)))
         RETURNING c.id`);
-    return rows.length;
+    return rows.length + (diaries.length ? diaries[0].entries : 0);
 }
 
 async function remove(s, owner, id) {
@@ -369,6 +405,6 @@ async function recallLocal(s, owner, query, { limit = MAX_RECALL, now = Date.now
 module.exports = {
     KINDS, STATUSES, SOURCES, MAX_TEXT, MAX_PER_AGENT, MAX_PER_PERSON, MAX_RECALL, MEM_ID,
     norm, looksLikeSecret, instructionWidens, whyRefused, luhn,
-    add, get, own, forAgent, forRun, list, edit, decide, remove, forget, scrubTraces, scrubForgotten, recall, pin, unpin, MOVES,
+    add, get, own, forAgent, forRun, list, edit, decide, remove, forget, scrubTraces, scrubDiaries, scrubForgotten, recall, pin, unpin, MOVES,
     setPersonStore, usesPersonStore, rememberForPerson: (...a) => personStore.remember(...a),
 };
