@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — taking an installed Expert's update at the price shown
+
+- **An update says what it costs, and the yes holds to it (plan 254):** `/me/agents/:id/update` (linked from the
+  waiting line on the agent's Trust tab) shows the version that waits, what it may do with the new asks marked New, and
+  that version's price a run (the same words as its Expert page). The form carries the version and the price; both are
+  read again right before the move, and a newer version published since, a price that moved or a price that could not
+  be read shows the screen again as it is now, with nothing moved. With prices on, a price that cannot be read (Exchange
+  down when the screen opens and at the yes) is no quote, never "no price": the screen says so and offers no Update, and
+  no yes moves the agent until a price is read and shown. `GET /api/v1/agents/:id/install` adds `pending_price` and
+  `pending_price_status` (`priced`, `off`, or `unavailable`; null when nothing waits); `POST
+  /api/v1/agents/:id/install/update` takes `price` (that object) and answers `409 actor.blueprint.price_changed` with the
+  price as it is now when it is not the one carried, or `409 actor.blueprint.price_unavailable` when prices are on and none
+  could be read. With `ACTOR_EXPERT_PRICES` off (the default) nothing is priced and a yes carries none, as before.
+- **A newer version still waits after a yes to an older one:** `blueprints.update` now keeps the newest published
+  version pending when it moves an agent to an older one, as an install does, so a version published while the yes was
+  read is never forgotten. Test: `test/expert-update-price.test.js`.
+
 ## Unreleased — a pause that could not be saved says so, and its wake does not go back a step
 
 - **A lost pause is not hidden (plan 18, AW-06):** when a task pauses on a wait and the step it paused on cannot be

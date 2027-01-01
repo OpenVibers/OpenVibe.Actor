@@ -337,6 +337,10 @@ async function update(s, config, owner, agentId, body = {}) {
     const keys = bp.asks(to.doc).map((a) => a.key).filter((k) => agreed.has(k) || !wider.some((w) => w.key === k));
     await s.db.query('UPDATE agent_installs SET version = $2, pending = NULL, agreed = $3::jsonb, updated_at = $4 WHERE agent_id = $1',
         [agentId, target, JSON.stringify(keys), now]);
+    // A version newer than the one taken (published while the yes was read, or a yes to an older one) still waits, as
+    // after an install: read after the move, so a publish on either side of it leaves that one pending (plan 254).
+    await s.db.query(`UPDATE agent_installs SET pending = b.latest FROM agent_blueprints b
+        WHERE agent_installs.agent_id = $1 AND b.id = agent_installs.blueprint_id AND b.latest > agent_installs.version`, [agentId]);
     await applyToAgent(s, owner, agentId, to.doc, inputs);
     return installOf(s, owner, agentId);
 }

@@ -64,7 +64,7 @@ ${got.shared ? '' : html`<p class="pa-hint">${got.own ? 'You made it private, so
 <h3 class="pa-sub">What you said yes to</h3>
 ${words.length ? html`<ul class="pa-notes">${words.map((w) => html`<li><p class="pa-note-text">${w}</p></li>`)}</ul>` : html`<p class="muted">Nothing beyond its instructions.</p>`}
 <p class="pa-hint">It still asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p>
-${got.pending != null && got.pending > got.version ? html`<p class="notice" role="status">Version ${String(got.pending)} is newer and waits for your yes. Until then this agent keeps version ${String(got.version)} and only what you said yes to above.</p>` : ''}
+${got.pending != null && got.pending > got.version ? html`<p class="notice" role="status">Version ${String(got.pending)} is newer and waits for your yes. Until then this agent keeps version ${String(got.version)} and only what you said yes to above. <a href="/me/agents/${got.inst.agent_id}/update">See what is new and its price</a></p>` : ''}
 </section>`;
 }
 

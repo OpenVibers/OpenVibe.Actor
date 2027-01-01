@@ -9,6 +9,8 @@
  *                                 what to try first; Install
  *   GET  /experts/:id/install     signed in: the inputs it needs, everything it may do and its price a run, one yes
  *   POST /experts/:id/install     makes it the person's own agent (blueprints.install) → /me/agents/:id
+ *   GET  /me/agents/:id/update    an installed Expert's waiting version: what is new, all it may do, its price a run, one yes
+ *   POST /me/agents/:id/update    moves the agent to that version (blueprints.update), at that price only
  *
  * The documents come from the store (server/agents/blueprints.js): a private blueprint is 404 here, a link-only one
  * answers to its address and is not listed.
@@ -32,7 +34,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
-const { dollars, pricesOf, priceWire } = require('../agents/expert-price');
+const { dollars, pricesOf, priceWire, heldPrice, pricesOn, priceKey } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -113,16 +115,6 @@ function ownLine(doc, p) {
     const calls = `${p.turns} model calls on ${p.own.model}${p.own.rung === 'key' ? ', which your provider bills to your key' : ''}.`;
     const credits = p.usd != null ? ` On OpenVibe.Exchange credits it is about ${dollars(p.usd)} a run.` : '';
     return html`<p class="ex-check ex-price"><b>${head}</b><small>${calls}${credits}${p.free ? ' Free while your free allowance lasts.' : ''}</small></p>`;
-}
-
-/**
- * The price an install screen showed, as its form carries it: `none`, `free` (the allowance only), or the dollars shown
- * with `+free` when the allowance can run it too. A yes counts only for the price its screen named (plan 254).
- */
-function priceKey(p) {
-    if (!p) return 'none';
-    if (p.usd == null) return 'free';
-    return `${dollars(p.usd).slice(1)}${p.free ? '+free' : ''}`;
 }
 
 /**
@@ -279,7 +271,7 @@ ${doc.memory && doc.memory.remember ? html`<section class="ex-sec"><h2>${raw(gly
     // The price of a run of DOC (the same as on its page), or null: off, Exchange unread, nothing it may use priced, or a
     // retired version (it takes no new run, so its page shows no price either; blueprints.get gives DOC its own state).
     // Fresh: a cached catalog past its ten minutes waits for the read replacing it, so the yes is checked against it.
-    const priceNow = async (doc) => (ctx.expertPrices && doc.state === 'published' ? ctx.expertPrices.perRun(doc, { fresh: true }).catch(() => null) : null);
+    const priceNow = (doc) => heldPrice(ctx, doc);
 
     async function installForm(req, res, row, doc, { error = '', inputs = {}, price } = {}, status = 200) {
         const asks = bp.asks(doc);
@@ -375,6 +367,96 @@ ${price ? priceLine(doc, price) : ''}
             return res.redirect(303, `/me/agents/${out.agent.id}?installed=1`);
         } catch (e) {
             if (e instanceof blueprints.BlueprintError) return installForm(req, res, got.row, got.doc, { error: e.message, inputs, price }, e.status >= 400 && e.status < 500 ? e.status : 422);
+            throw e;
+        }
+    });
+
+    // Take an installed Expert's update (plan 254): the version that waits, what it may do (the new asks said as new)
+    // and its price a run, one yes. The yes holds to that version and that price: both are read again right before the
+    // move, and either one changed shows the screen again as it is now, with nothing moved.
+    r.use('/me/agents/:id/update', express.urlencoded({ extended: false, limit: '8kb' }));
+    async function waiting(req) {
+        const inst = await blueprints.installOf(s, owner(req), req.params.id);
+        if (!inst) return null;
+        const now = Number(inst.version);
+        const pending = inst.pending == null ? null : Number(inst.pending);
+        const from = await blueprints.versionOf(s, inst.blueprint_id, now);
+        const to = pending != null && pending > now ? await blueprints.versionOf(s, inst.blueprint_id, pending) : null;
+        // The version's own state (its row), as blueprints.get gives it: a retired one has no price a run.
+        const doc = to && to.doc && (to.state && to.state !== to.doc.state ? { ...to.doc, state: to.state } : to.doc);
+        return { inst, now, from: from && from.doc, doc: doc || null };
+    }
+    const noInstall = (req, res) => page(req, res, { title: 'No such agent', body: html`<h1>No such agent</h1><p>None of your agents here was installed from an Expert.</p><p><a class="ex-btn" href="/me/agents">Your agents</a></p>` }, 404);
+
+    async function updateForm(req, res, w, { error = '', price } = {}, status = 200) {
+        const back = `/me/agents/${w.inst.agent_id}?tab=trust#expert`;
+        const crumbs = [{ label: 'Your agents', href: '/me/agents' }, { label: 'Update' }];
+        if (!w.doc) {
+            return page(req, res, { title: 'No update waits', crumbs, body: html`<h1>No update waits</h1>${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
+<p>This agent runs version ${String(w.now)}. No newer version waits for your yes.</p><p class="ex-cta"><a class="ex-btn" href="${back}">Back to your agent</a></p>` }, status);
+        }
+        const doc = w.doc;
+        if (price === undefined) price = await priceNow(doc);
+        // Prices on and none read (Exchange down, nothing it may use priced): no quote, so no yes to take. The form carries
+        // `unread`, which no price ever matches, and the screen offers no Update until a price is read (plan 254).
+        const unread = !price && pricesOn(ctx);
+        const fresh = new Set((w.from ? bp.wider(w.from, doc) : bp.asks(doc)).map((a) => a.key));
+        const body = html`<header class="ex-head ex-head--small">${face(doc, 56)}<div class="ex-head-t"><h1>Update ${doc.name}</h1>
+<p class="ex-sum">Your agent runs version ${String(w.now)}. Version ${String(doc.version)} waits for your yes, and nothing of it is used until then.</p>
+<p class="ex-meta">Version ${String(w.now)} to version ${String(doc.version)}</p></div></header>
+${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
+<form class="ex-form" method="post" action="/me/agents/${w.inst.agent_id}/update">${pinField(doc)}<input type="hidden" name="price" value="${unread ? 'unread' : priceKey(price)}">
+<section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What version ${String(doc.version)} may do</span></h2>
+<ul class="ex-list">${bp.asks(doc).map((a) => html`<li>${fresh.has(a.key) ? html`<b>New:</b> ` : ''}${askWords(a)}</li>`)}</ul>
+${fresh.size ? '' : html`<p class="ex-note">Nothing new: it asks for no more than version ${String(w.now)}.</p>`}
+${price ? priceLine(doc, price) : ''}
+${unread ? html`<p class="ex-note ex-unread" role="status">The price of a run of version ${String(doc.version)} could not be read just now, so it cannot be taken yet. Your agent keeps version ${String(w.now)} until a price is read and you say yes to it.</p>` : ''}
+<p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
+${unread ? html`<p class="ex-cta"><a class="ex-btn ex-btn--primary" href="/me/agents/${w.inst.agent_id}/update">Check the price again</a>
+<a class="ex-btn" href="${back}">Back</a></p>` : html`<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Take version ${String(doc.version)} and let it do only what is listed above${price ? ', at the price shown' : ''}</span></label>
+<p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('check', { size: 18 }))}<span>Update</span></button>
+<a class="ex-btn" href="${back}">Back</a></p>`}
+</form>`;
+        page(req, res, { title: `Update ${doc.name}`, crumbs, body }, status);
+    }
+
+    r.get('/me/agents/:id/update', async (req, res) => {
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
+        const w = await waiting(req);
+        if (!w) return noInstall(req, res);
+        return updateForm(req, res, w);
+    });
+
+    r.post('/me/agents/:id/update', async (req, res) => {
+        if (!signed(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(`/me/agents/${req.params.id}/update`)}`);
+        if (!sameOrigin(req, config.baseUrl)) return res.status(403).type('text/plain').send('An update must come from openvibe.actor itself.');
+        const w = await waiting(req);
+        if (!w) return noInstall(req, res);
+        const body = req.body || {};
+        const pin = pinOf(body.version);
+        const back = `/me/agents/${w.inst.agent_id}?tab=trust#expert`;
+        // The same yes sent twice: the first already moved it to the version this one names.
+        if (pin != null && pin === w.now) return res.redirect(303, back);
+        // A yes counts only for the version its screen named: another one published since (or none waiting now) is shown.
+        if (!w.doc || pin !== Number(w.doc.version)) {
+            const why = w.doc ? `Version ${w.doc.version} waits now. Read what it may do and its price, then say yes.` : 'Nothing waits for your yes now.';
+            return updateForm(req, res, w, { error: why }, 409);
+        }
+        const price = await priceNow(w.doc);
+        if (body.agreed !== 'all') return updateForm(req, res, w, { error: 'Say yes to what it may do first.', price }, 422);
+        // Prices on, none read now: a yes is never taken without a quote, whatever the form carried (even `none`).
+        if (!price && pricesOn(ctx)) return updateForm(req, res, w, { error: 'The price could not be checked just now, so nothing was moved.', price }, 409);
+        // Prices off: the key is `none`, as before; a form that carried a price (shown while they were on) is shown again.
+        if (String(body.price || 'none') !== priceKey(price)) {
+            const why = price ? 'The price is not the one you said yes to. Read it, then say yes.' : 'Prices are not shown now. Read what it may do, then say yes.';
+            return updateForm(req, res, w, { error: why, price }, 409);
+        }
+        try {
+            const out = await blueprints.update(s, config, owner(req), w.inst.agent_id, { version: pin, agreed: bp.asks(w.doc).map((a) => a.key) });
+            if (!out) return noInstall(req, res);
+            return res.redirect(303, back);
+        } catch (e) {
+            if (e instanceof blueprints.BlueprintError) return updateForm(req, res, w, { error: e.message, price }, e.status >= 400 && e.status < 500 ? e.status : 422);
             throw e;
         }
     });
