@@ -1038,7 +1038,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 if (!yes) return 'none';
                 const repo = codesRepoIn(row.task);
                 const target = repo ? allows.exact(require('../agents/actions').repoTarget(repo)) : null;
-                const same = approvals.codesWork(store.parseJson(yes.payload), yes.summary) === row.task && (yes.target || null) === (target || null);
+                // The repository is read from the words, so the same words are the same repository. A card that named one
+                // of its own (its target) must name this one; a card that named none (a request made with the work
+                // alone) showed only these words, and its yes covers them.
+                const same = approvals.codesWork(store.parseJson(yes.payload), yes.summary) === row.task && (!yes.target || yes.target === (target || null));
                 return same ? 'yes' : 'none';
             } catch (err) {
                 log.warn && log.warn('[Actor] the yes for this coding task not read:', id, (err && err.message) || err);
