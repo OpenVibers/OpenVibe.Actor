@@ -34,7 +34,7 @@ const { FLOOR_WORDS } = require('./agent-contacts-ui');
 const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { isExpertRequest, expertHostOf } = require('./expert-host');
-const { dollars, pricesOf, priceWire, heldPrice, priceKey } = require('../agents/expert-price');
+const { dollars, pricesOf, priceWire, heldPrice, pricesOn, priceKey } = require('../agents/expert-price');
 
 const ID = /^bp_[A-Za-z0-9_-]{3,40}$/;
 /** A version a form or a link names (a whole number from 1), else null: the latest published. */
@@ -397,20 +397,25 @@ ${price ? priceLine(doc, price) : ''}
         }
         const doc = w.doc;
         if (price === undefined) price = await priceNow(doc);
+        // Prices on and none read (Exchange down, nothing it may use priced): no quote, so no yes to take. The form carries
+        // `unread`, which no price ever matches, and the screen offers no Update until a price is read (plan 254).
+        const unread = !price && pricesOn(ctx);
         const fresh = new Set((w.from ? bp.wider(w.from, doc) : bp.asks(doc)).map((a) => a.key));
         const body = html`<header class="ex-head ex-head--small">${face(doc, 56)}<div class="ex-head-t"><h1>Update ${doc.name}</h1>
 <p class="ex-sum">Your agent runs version ${String(w.now)}. Version ${String(doc.version)} waits for your yes, and nothing of it is used until then.</p>
 <p class="ex-meta">Version ${String(w.now)} to version ${String(doc.version)}</p></div></header>
 ${error ? html`<p class="ex-error" role="alert">${error}</p>` : ''}
-<form class="ex-form" method="post" action="/me/agents/${w.inst.agent_id}/update">${pinField(doc)}<input type="hidden" name="price" value="${priceKey(price)}">
+<form class="ex-form" method="post" action="/me/agents/${w.inst.agent_id}/update">${pinField(doc)}<input type="hidden" name="price" value="${unread ? 'unread' : priceKey(price)}">
 <section class="ex-sec"><h2>${raw(glyphs.svg('key', { size: 18 }))}<span>What version ${String(doc.version)} may do</span></h2>
 <ul class="ex-list">${bp.asks(doc).map((a) => html`<li>${fresh.has(a.key) ? html`<b>New:</b> ` : ''}${askWords(a)}</li>`)}</ul>
 ${fresh.size ? '' : html`<p class="ex-note">Nothing new: it asks for no more than version ${String(w.now)}.</p>`}
 ${price ? priceLine(doc, price) : ''}
+${unread ? html`<p class="ex-note ex-unread" role="status">The price of a run of version ${String(doc.version)} could not be read just now, so it cannot be taken yet. Your agent keeps version ${String(w.now)} until a price is read and you say yes to it.</p>` : ''}
 <p class="ex-note">It always asks you before ${Object.values(FLOOR_WORDS).join(', ')}, or posting as you.</p></section>
-<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Take version ${String(doc.version)} and let it do only what is listed above${price ? ', at the price shown' : ''}</span></label>
+${unread ? html`<p class="ex-cta"><a class="ex-btn ex-btn--primary" href="/me/agents/${w.inst.agent_id}/update">Check the price again</a>
+<a class="ex-btn" href="${back}">Back</a></p>` : html`<label class="ex-agree"><input type="checkbox" name="agreed" value="all" required><span class="ex-switch" aria-hidden="true"></span><span>Take version ${String(doc.version)} and let it do only what is listed above${price ? ', at the price shown' : ''}</span></label>
 <p class="ex-cta"><button class="ex-btn ex-btn--primary" type="submit">${raw(glyphs.svg('check', { size: 18 }))}<span>Update</span></button>
-<a class="ex-btn" href="${back}">Back</a></p>
+<a class="ex-btn" href="${back}">Back</a></p>`}
 </form>`;
         page(req, res, { title: `Update ${doc.name}`, crumbs, body }, status);
     }
@@ -439,8 +444,11 @@ ${price ? priceLine(doc, price) : ''}
         }
         const price = await priceNow(w.doc);
         if (body.agreed !== 'all') return updateForm(req, res, w, { error: 'Say yes to what it may do first.', price }, 422);
+        // Prices on, none read now: a yes is never taken without a quote, whatever the form carried (even `none`).
+        if (!price && pricesOn(ctx)) return updateForm(req, res, w, { error: 'The price could not be checked just now, so nothing was moved.', price }, 409);
+        // Prices off: the key is `none`, as before; a form that carried a price (shown while they were on) is shown again.
         if (String(body.price || 'none') !== priceKey(price)) {
-            const why = price ? 'The price is not the one you said yes to. Read it, then say yes.' : 'The price could not be checked again just now. Say yes again to update without it.';
+            const why = price ? 'The price is not the one you said yes to. Read it, then say yes.' : 'Prices are not shown now. Read what it may do, then say yes.';
             return updateForm(req, res, w, { error: why, price }, 409);
         }
         try {

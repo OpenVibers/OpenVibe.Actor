@@ -67,7 +67,7 @@ const routines = require('../teach/routines');
 const canvases = require('../canvases');
 const skills = require('../skills');
 const bpKit = require('openvibe-sdk/agents/blueprint');
-const { priceWire, samePrice } = require('../agents/expert-price');
+const { priceWire, pricesOn, samePrice } = require('../agents/expert-price');
 
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const USER_ID = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -476,12 +476,16 @@ function createApi(ctx) {
         const inst = await blueprints.installOf(s, req.principal.requester, req.params.id);
         if (!inst) return problem(req, res, 404, 'actor.install.not_found', 'That agent was not made from a blueprint.');
         // The price a run of the version that waits (plan 254), the one a yes to it is held to; null when none is known.
+        // pending_price_status tells the two nulls apart: `off` (prices off, a yes carries none) from `unavailable` (on,
+        // none read just now: no yes is taken until one is); `priced` with a price, null when nothing waits.
         const pendingPrice = inst.pending == null ? null : await priceWire(ctx, await versionDoc(inst, Number(inst.pending)));
-        res.json({ ...blueprints.installWire(inst), pending_price: pendingPrice });
+        const status = inst.pending == null ? null : pendingPrice ? 'priced' : pricesOn(ctx) ? 'unavailable' : 'off';
+        res.json({ ...blueprints.installWire(inst), pending_price: pendingPrice, pending_price_status: status });
     }));
     // The yes is held to the version it names (or the one pending now) and to its price a run: `price` is pending_price as
     // GET gave it, read again here. A price that moved, or one known now that the yes did not carry, moves nothing (409,
-    // with the price as it is now). With prices off, or none known, a yes carries none.
+    // with the price as it is now). With prices off a yes carries none; on, with none read now, nothing moves (409
+    // actor.blueprint.price_unavailable), whatever the yes carried.
     r.post('/agents/:id/install/update', principal.requireCapability('actor.agent.manage'), personOnly, limits.budget('actor.agent.manage'), bpRoute(async (req, res) => {
         const body = req.body || {};
         const inst = await blueprints.installOf(s, req.principal.requester, req.params.id);
@@ -491,8 +495,11 @@ function createApi(ctx) {
         const doc = await versionDoc(inst, target);
         if (!doc) return problem(req, res, 404, 'actor.blueprint.not_found', 'No such version.');
         const now = await priceWire(ctx, doc, { fresh: true });
+        if (!now && pricesOn(ctx)) {
+            return problem(req, res, 409, 'actor.blueprint.price_unavailable', `The price of version ${target} could not be checked just now, so nothing was moved. Try again in a moment.`, { price: null, version: target });
+        }
         if (!samePrice(body.price, now)) {
-            const words = now ? (now.shown ? `Version ${target} costs about ${now.shown} a run now` : `Version ${target} runs on your free allowance`) : `The price of version ${target} could not be checked just now`;
+            const words = now ? (now.shown ? `Version ${target} costs about ${now.shown} a run now` : `Version ${target} runs on your free allowance`) : `Prices are not shown now, so a yes to version ${target} carries none`;
             return problem(req, res, 409, 'actor.blueprint.price_changed', `${words}: say yes to that price to update.`, { price: now, version: target });
         }
         // The version checked, never one that became pending since.

@@ -261,6 +261,15 @@ async function heldPrice(ctx, doc) {
 }
 
 /**
+ * Whether prices are on here (ACTOR_EXPERT_PRICES, or a test's own reader). Off, nothing is priced and a yes carries no
+ * price, as before. On, a yes to an update is held to a price read just now: none read (Exchange down or unread, nothing
+ * it may use priced, a retired version) is not "no price" but no quote, and moves nothing until one is read (plan 254).
+ */
+function pricesOn(ctx) {
+    return Boolean(pricesOf(ctx));
+}
+
+/**
  * The price a screen showed, as its form carries it: `none`, `free` (the allowance only), or the dollars shown with
  * `+free` when the allowance can run it too. A yes counts only for the price its screen named (plan 254).
  */
@@ -279,4 +288,4 @@ function samePrice(said, now) {
     return typeof said === 'object' && Number(said.version) === now.version && (said.shown === undefined ? null : said.shown) === now.shown && (said.free === true) === now.free;
 }
 
-module.exports = { createExpertPrices, choicesOf, priceOf, ownChoicesOf, ownOf, slugOfModel, dollars, pricesOf, priceWire, heldPrice, priceKey, samePrice, TURNS, MAX_AGE_MS, OWN_TTL_MS };
+module.exports = { createExpertPrices, choicesOf, priceOf, ownChoicesOf, ownOf, slugOfModel, dollars, pricesOf, priceWire, heldPrice, pricesOn, priceKey, samePrice, TURNS, MAX_AGE_MS, OWN_TTL_MS };

@@ -36,7 +36,7 @@ const pinnedTo = (text) => (/name="version" value="([^"]*)"/.exec(text) || [])[1
     try {
         // Every agent is installed at version 1 before version 2 is published, so each has version 2 waiting.
         const people = {};
-        for (const name of ['off', 'read', 'rose', 'twice', 'down', 'api', 'newer', 'older']) {
+        for (const name of ['off', 'read', 'rose', 'twice', 'down', 'downapi', 'api', 'newer', 'older']) {
             const u = t.network.addUser(`upd-${name}`);
             const keys = (await blueprints.asks(s, `user:${u.subject}`, ID, { version: 1 })).asks.map((a) => a.key);
             const out = await blueprints.install(s, t.config, `user:${u.subject}`, ID, { version: 1, inputs: { channel: name }, agreed: keys });
@@ -58,6 +58,8 @@ const pinnedTo = (text) => (/name="version" value="([^"]*)"/.exec(text) || [])[1
             const p = people.off;
             const trust = await t.get(`/me/agents/${p.agent}?tab=trust`, { as: p.u });
             assert.ok(trust.text.includes(`<a href="/me/agents/${p.agent}/update">See what is new and its price</a>`), 'the waiting line opens the screen');
+            const api = (await t.get(`/api/v1/agents/${p.agent}/install`, { as: p.u })).json();
+            assert.deepStrictEqual([api.pending_price, api.pending_price_status], [null, 'off'], 'off is said as off, not as a price that could not be read');
             const r = await screen(p);
             assert.strictEqual(r.status, 200, r.text.slice(0, 300));
             assert.ok(r.text.includes('Version 1 to version 2') && r.text.includes('<b>New:</b> Makes clips of your stream'), 'the new ask is said as new');
@@ -111,13 +113,50 @@ const pinnedTo = (text) => (/name="version" value="([^"]*)"/.exec(text) || [])[1
             assert.deepStrictEqual(await version(p), [2, null]);
         });
 
-        await check('Exchange unreachable at the yes: never read as no price; the screen says so and nothing moves', async () => {
+        await check('down-before-screen: Exchange down at the screen and at the yes: no quote, no yes taken; recovered, the price is shown first', async () => {
             const p = people.down;
             t.ctx.expertPrices = down();
-            const r = await yes(p, { price: '0.044' });
-            assert.strictEqual(r.status, 409, r.text.slice(0, 300));
-            assert.ok(r.text.includes('The price could not be checked again just now.') && !r.text.includes('ex-price'));
+            const r = await screen(p);
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            assert.ok(!r.text.includes('ex-price') && r.text.includes('could not be read just now, so it cannot be taken yet'), 'the screen says no price was read');
+            assert.ok(!r.text.includes('<span>Update</span></button>') && r.text.includes('Check the price again'), 'no Update to press without a price');
+            assert.strictEqual(carried(r.text), 'unread', 'never carried as no price');
+            const refused = await yes(p, { price: carried(r.text) });
+            assert.strictEqual(refused.status, 409, refused.text.slice(0, 300));
+            assert.ok(refused.text.includes('The price could not be checked just now, so nothing was moved.'));
+            for (const price of ['none', '0.044']) assert.strictEqual((await yes(p, { price })).status, 409, `a yes carrying ${price} while no price is read`);
+            assert.deepStrictEqual(await version(p), [1, 2], 'still version 1, version 2 still waits');
+            // Exchange back: the yes from the failed screen is shown $0.044 before anything moves.
+            t.ctx.expertPrices = priceOn(CATALOG);
+            const shown = await yes(p, { price: carried(r.text) });
+            assert.strictEqual(shown.status, 409, shown.text.slice(0, 300));
+            assert.ok(shown.text.includes('The price is not the one you said yes to.') && priceBlock(shown.text).includes('$0.044'));
             assert.deepStrictEqual(await version(p), [1, 2]);
+            assert.strictEqual(carried(shown.text), '0.044');
+            assert.strictEqual((await yes(p, { price: carried(shown.text) })).status, 303, 'a yes to the price shown moves it');
+            assert.deepStrictEqual(await version(p), [2, null]);
+        });
+
+        await check('down-before-screen, API: pending_price_status unavailable, and no yes moves it until a price is read', async () => {
+            const p = people.downapi;
+            const call = (method, path, json) => t.get(path, { as: p.u, method, json, headers: SAME });
+            t.ctx.expertPrices = down();
+            const got = (await call('GET', `/api/v1/agents/${p.agent}/install`)).json();
+            assert.deepStrictEqual([got.pending_price, got.pending_price_status], [null, 'unavailable']);
+            for (const body of [{ agreed: [CLIPS], price: got.pending_price }, { agreed: [CLIPS] }]) {
+                const r = await call('POST', `/api/v1/agents/${p.agent}/install/update`, body);
+                assert.strictEqual(r.status, 409, r.text);
+                assert.deepStrictEqual([r.json().code, r.json().price], ['actor.blueprint.price_unavailable', null]);
+            }
+            assert.deepStrictEqual(await version(p), [1, 2], 'null carried against null read moves nothing');
+            t.ctx.expertPrices = priceOn(CATALOG);
+            const stale = await call('POST', `/api/v1/agents/${p.agent}/install/update`, { agreed: [CLIPS], price: null });
+            assert.deepStrictEqual([stale.status, stale.json().code, stale.json().price.shown], [409, 'actor.blueprint.price_changed', '$0.044']);
+            const again = (await call('GET', `/api/v1/agents/${p.agent}/install`)).json();
+            assert.strictEqual(again.pending_price_status, 'priced');
+            const ok = await call('POST', `/api/v1/agents/${p.agent}/install/update`, { agreed: [CLIPS], price: again.pending_price });
+            assert.strictEqual(ok.status, 200, ok.text);
+            assert.deepStrictEqual(await version(p), [2, null]);
         });
 
         await check('API: GET gives the waiting version\'s price; the yes must carry it, read again before the move', async () => {
