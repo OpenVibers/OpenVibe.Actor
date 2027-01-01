@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — a deleted memory takes the diary written from it too
+
+- **Forget means forgotten, for the diary too:** deleting a note (on `/memory`, on an agent's page, by the token API)
+  now also deletes the diary entries the night's tidy wrote from it and clears the night's copy
+  (`actor_memory_tidy_runs.diary`); "Forget everything" takes every entry of that agent, edited or hidden by hand.
+  Before, only the tidy's change notes were cleared, so a diary that retold a deleted note stayed in the account export
+  until the person edited it. A diary entry now names the notes it was written from
+  (`migrations/0113_actor_memory_diary_notes.sql`, one nullable column); an older entry goes when a deleted note of
+  its agent is older than it. Test: `test/memory-forget.test.js`.
+
 ## Unreleased — every browser check runs wherever there is a Chrome
 
 - **No test loads a browser library from a developer's folder:** `test/actor-page-chrome.test.js`,

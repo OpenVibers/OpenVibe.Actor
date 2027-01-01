@@ -237,6 +237,69 @@ function fakeModels() {
             assert.strictEqual(await memory.get(s, own, b), null);
         });
 
+        // A table with no rows of the person is not a file in the export.
+        const exportedFile = async (name) => {
+            const file = (await accountData.create({ db: s.db, log: console }).exportPart(u.subject)).files.find((f) => f.name === name);
+            return file ? JSON.stringify(file.content) : '';
+        };
+        const diaryRows = async (agent) => s.db.many('SELECT id, text, deleted_at FROM actor_memory_diary WHERE owner = $1 AND agent_id = $2', [own, agent.id]);
+        /** One agent with three notes and a night that retells the first in its diary. */
+        const diarised = async (marker) => {
+            const agent = await makeAgent();
+            const ids = [
+                await note(agent, `${marker} the person is allergic to nuts.`),
+                await note(agent, 'The person likes trains.'),
+                await note(agent, 'The person drinks tea.'),
+            ];
+            models.set(() => ({ changes: [], diary: `I learned ${marker} the person is allergic to nuts. They also like trains.` }));
+            await s.db.query('UPDATE actor_memory_tidy SET next_due_at = $1 WHERE owner = $2', [PAST, own]);
+            await tidy.runDue(t.ctx, { now: Date.now() });
+            assert.strictEqual((await tidy.diary(s, own, { agentId: agent.id })).length, 1, 'the night wrote a diary');
+            assert.match((await tidy.lastRun(s, own, { agentId: agent.id })).diary, new RegExp(marker));
+            return { agent, ids };
+        };
+
+        await check('deleting a note the diary was written from takes the diary out of /memory and the export', async () => {
+            const { agent, ids } = await diarised('MARKER-INDIA');
+            assert.match(await exportedFile('agent-diary.json'), /MARKER-INDIA/, 'before: the diary is in the export');
+            assert.match(await exportedFile('agent-memory-nights.json'), /MARKER-INDIA/, 'and the night\'s copy');
+            const later = await note(agent, 'The person reads on Sundays.');
+            assert.ok(await memory.remove(s, own, later));
+            assert.strictEqual((await tidy.diary(s, own, { agentId: agent.id })).length, 1, 'a note the diary was not written from leaves it alone');
+            const del = await t.get(`/memory/${ids[0]}/delete`, { as: u, method: 'POST', form: { tab: 'active' }, headers: SAME });
+            assert.strictEqual(del.status, 303);
+            assert.strictEqual((await diaryRows(agent)).length, 0, 'the diary entry is gone, not only hidden');
+            assert.strictEqual((await tidy.lastRun(s, own, { agentId: agent.id })).diary, null, 'the night keeps no copy');
+            assert.doesNotMatch(await exportedFile('agent-diary.json'), /MARKER-INDIA/);
+            assert.doesNotMatch(await exportedFile('agent-memory-nights.json'), /MARKER-INDIA/);
+            assert.doesNotMatch((await t.get('/memory', { as: u })).text, /MARKER-INDIA/);
+        });
+
+        await check('Forget everything takes every diary entry of the agent, even one edited or deleted by hand', async () => {
+            const { agent } = await diarised('MARKER-JULIET');
+            const [entry] = await tidy.diary(s, own, { agentId: agent.id });
+            assert.ok(!(await tidy.editDiary(s, own, entry.id, 'MARKER-JULIET I learned about nuts. I also learned about trains.')).error);
+            assert.ok(!(await tidy.deleteDiary(s, own, entry.id)).error, 'deleted by hand: hidden, still in the export');
+            assert.match(await exportedFile('agent-diary.json'), /MARKER-JULIET/);
+            const out = await t.get(`/me/agents/${agent.id}/forget`, { as: u, method: 'POST', form: {}, headers: SAME });
+            assert.strictEqual(out.status, 303);
+            assert.strictEqual((await diaryRows(agent)).length, 0);
+            assert.strictEqual((await tidy.lastRun(s, own, { agentId: agent.id })).diary, null);
+            assert.doesNotMatch(await exportedFile('agent-diary.json'), /MARKER-JULIET/);
+        });
+
+        await check('a diary entry an older release wrote (no note list) goes when an older note of its agent is deleted', async () => {
+            const agent = await makeAgent();
+            const gone = await note(agent, 'The person is allergic to nuts.');
+            const born = new Date(Date.now() + 1000).toISOString();
+            const entry = (id, at) => s.db.query('INSERT INTO actor_memory_diary (id, owner, agent_id, text, created_at) VALUES ($1,$2,$3,$4,$5)',
+                [id, own, agent.id, `${id} I learned about nuts. I also learned about trains.`, at]);
+            await entry('dia_prev_after', born);
+            await entry('dia_prev_before', PAST);
+            assert.ok(await memory.remove(s, own, gone));
+            assert.deepStrictEqual((await diaryRows(agent)).map((r) => r.id), ['dia_prev_before'], 'the entry written after the note goes; one written before it stays');
+        });
+
         await check('a note the previous release deleted after the migration ran is cleaned by the sweep', async () => {
             const agent = await makeAgent();
             const kept = await note(agent, 'The person likes trains.');

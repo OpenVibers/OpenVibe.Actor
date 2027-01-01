@@ -142,7 +142,7 @@ const TABLES = [
     // The night's tidy (HO5): the diary their agents wrote, the changes the nights made (with the state each change
     // replaced, so an undo can put it back) and the nights themselves. Before the agents, whose rows they hang on.
     { table: 'actor_memory_diary', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-diary.json',
-        columns: ['id', 'owner', 'agent_id', 'text', 'created_at', 'edited_at', 'deleted_at'] },
+        columns: ['id', 'owner', 'agent_id', 'text', 'created_at', 'edited_at', 'deleted_at', 'note_ids'] },
     { table: 'actor_memory_changes', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-memory-changes.json',
         columns: ['id', 'owner', 'agent_id', 'tidy_run_id', 'kind', 'note_ids', 'result_id', 'detail', 'before_state', 'created_at', 'undone_at'] },
     { table: 'actor_memory_tidy_runs', subject: 'owner', value: (usr) => `user:${usr}`, file: 'agent-memory-nights.json',

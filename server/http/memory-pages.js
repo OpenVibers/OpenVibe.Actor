@@ -199,7 +199,7 @@ ${tidyRow.enabled && tidyRow.next_due_at ? html`<p class="mem-meta">Next night: 
 ${raw(tabs)}
 ${raw(kit.list(open.map((m) => row(m, agents, tab)), { empty: tabTitle(tab) }))}
 ${diaries.length ? html`<section class="mem-diaries" aria-labelledby="h-diary"><h2 id="h-diary">Your agents' diaries</h2>
-<p class="mem-hint">What an agent wrote about what it learned. You can change it or delete it.</p>
+<p class="mem-hint">What an agent wrote about what it learned. You can change it or delete it. If you delete a note, the entries written from it go too.</p>
 <ul class="mem-list">${diaries.map((d) => diaryEntry(d, nameOf(d.agent_id), '/memory'))}</ul></section>` : ''}
 ${changes.length ? html`<section class="mem-changes" aria-labelledby="h-changes"><h2 id="h-changes">What the last nights changed</h2>
 <ul class="mem-list">${changes.map((c) => changeRow(c, nameOf(c.agent_id)))}</ul></section>` : ''}
