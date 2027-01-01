@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — a pinned run keeps its idempotency key (plan 254)
+
+- **`POST /api/v1/me/agents/:id/run` with `blueprint: "bp_…@N"` takes `idempotency_key`** (8 to 128 of
+  `A-Z a-z 0-9 . _ : -`), for Link's `agent run` retrying after a lost reply. The key, for that agent, names one run of
+  that pin with that input: the same request again, or two sent at once, answers 200 with the first run and the version
+  it ran, and starts no second; the same key with another input or pin is `409 actor.idempotency.conflict`; a key that
+  is not one is `422 actor.task.invalid`; nothing runs on either. The match is on the request as sent, not on the prompt
+  made from the agent's notes, so words changed since, or an install moved on since, still return the first run. The
+  replay is answered before the run budget is counted. Without `blueprint` the key is ignored, as before. Test:
+  `test/agent-run-pinned-idempotency.test.js`.
+
 ## Unreleased — taking an installed Expert's update at the price shown
 
 - **An update says what it costs, and the yes holds to it (plan 254):** `/me/agents/:id/update` (linked from the

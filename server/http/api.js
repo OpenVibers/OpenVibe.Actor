@@ -755,27 +755,43 @@ function createApi(ctx) {
     const BLUEPRINT_PIN = /^(bp_[A-Za-z0-9_]{1,64})@([1-9][0-9]{0,5})$/;
     const isWatchRun = (req) => Boolean(req.principal && req.principal.kind === 'app' && req.principal.via === 'service:watch');
     const validWatchKey = (key) => typeof key === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(key);
+    const runDigest = (parts) => crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    const pinOf = (body) => {
+        const m = typeof body.blueprint === 'string' ? BLUEPRINT_PIN.exec(body.blueprint) : null;
+        return m ? { blueprint: m[1], version: Number(m[2]) } : null;
+    };
+    // A pinned run's idempotency (plan 254, Link's `agent run`): the caller's key, for this agent, names one run of
+    // this pin with this input. A retry after a lost reply gets that run back; the same key with another pin or
+    // input is a 409, never a second run. The hash is the request as sent, not the prompt made from today's notes.
+    const pinnedRunKey = (row, body, pin) => ({
+        key: 'pinned-agent:' + runDigest([row.id, body.idempotency_key]),
+        hash: runDigest(['pinned-agent', row.id, `${pin.blueprint}@${pin.version}`, body.input || '']),
+    });
     // Authenticated read-only replay is not a new run. The app's per-address limit still covers this route.
     const replayWatchRun = async (req, res, next) => {
         const body = req.body || {};
-        if (!isWatchRun(req) || !validWatchKey(body.idempotency_key)) return next();
+        const viaWatch = isWatchRun(req);
+        const pin = !viaWatch && body.blueprint != null ? pinOf(body) : null;
+        if (!validWatchKey(body.idempotency_key) || (!viaWatch && !pin)) return next();
         const row = await loadAgent(req, res); if (!row) return;
         // A delivery's identity is its frozen request, not today's agent notes, skills or budget.
-        const digest = (parts) => crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-        const key = 'watch-agent:' + digest([row.id, body.idempotency_key]);
-        const hash = digest(['watch-agent', row.id, body.watch_id, body.trigger_id, body.input || '']);
+        const { key, hash } = viaWatch
+            ? { key: 'watch-agent:' + runDigest([row.id, body.idempotency_key]), hash: runDigest(['watch-agent', row.id, body.watch_id, body.trigger_id, body.input || '']) }
+            : pinnedRunKey(row, body, pin);
         const prior = await replayTask(s, row.owner, key, hash);
         if (prior && prior.code) return problem(req, res, prior.status, prior.code, prior.detail);
         if (prior) {
             res.set('Location', `/api/v1/tasks/${prior.task.id}`);
-            return res.status(200).json(await wireTask(prior.task));
+            return res.status(200).json({ ...(await wireTask(prior.task)), ...(pin ? { blueprint: `${pin.blueprint}@${pin.version}` } : {}) });
         }
-        res.locals.watchRun = { row, key, hash };
+        if (viaWatch) res.locals.watchRun = { row, key, hash };
+        else res.locals.pinnedRun = { row, key, hash };
         next();
     };
     r.post('/me/agents/:id/run', principal.requireCapability('actor.agent.run'), owner, replayWatchRun, limits.budget('actor.agent.run'), async (req, res) => {
         const priorLookup = res.locals.watchRun;
-        const row = priorLookup ? priorLookup.row : await loadAgent(req, res); if (!row) return;
+        const pinnedLookup = res.locals.pinnedRun;
+        const row = priorLookup ? priorLookup.row : pinnedLookup ? pinnedLookup.row : await loadAgent(req, res); if (!row) return;
         const body = req.body || {};
         // Watch wakes an agent at its trigger's level. A person pressing Run now is still origin person.
         const viaWatch = isWatchRun(req);
@@ -801,14 +817,20 @@ function createApi(ctx) {
         // A run asked for by blueprint version (plan 254, Link's `agent run`): that version or nothing.
         let pin = null;
         if (body.blueprint != null) {
-            const m = typeof body.blueprint === 'string' ? BLUEPRINT_PIN.exec(body.blueprint) : null;
-            if (!m) return problem(req, res, 422, 'actor.install.pin', 'blueprint is the installed version, as bp_…@N (GET /api/v1/agents/:id/install).');
-            pin = { blueprint: m[1], version: Number(m[2]) };
+            pin = pinOf(body);
+            if (!pin) return problem(req, res, 422, 'actor.install.pin', 'blueprint is the installed version, as bp_…@N (GET /api/v1/agents/:id/install).');
         }
+        // A pinned run's key is kept (see replayWatchRun): one that is not 8-128 of A-Z a-z 0-9 . _ : - is refused, so a
+        // caller that meant to retry safely never starts runs it believes are keyed.
+        if (pin && !viaWatch && body.idempotency_key != null && !validWatchKey(body.idempotency_key)) {
+            return problem(req, res, 422, 'actor.task.invalid', 'idempotency_key is 8 to 128 of A-Z a-z 0-9 . _ : -');
+        }
+        const pinnedKey = pin && !viaWatch && body.idempotency_key != null ? (pinnedLookup || pinnedRunKey(row, body, pin)) : null;
         const out = await personal.run(ctx, row, body.input || '', {
             pin,
             origin: viaWatch ? 'routine' : 'person',
-            watchDelivery, idempotencyKey: watchDelivery && watchDelivery.key,
+            watchDelivery, idempotencyKey: watchDelivery ? watchDelivery.key : pinnedKey && pinnedKey.key,
+            idempotencyHash: pinnedKey && pinnedKey.hash,
             level: trigger ? trigger.level : null,
             triggerId: trigger ? trigger.id : null,
             goal: trigger ? trigger.goal : null,
