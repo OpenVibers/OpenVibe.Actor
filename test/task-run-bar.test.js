@@ -75,6 +75,14 @@ const bar = (text) => (/<div class="run-bar"[\s\S]*?<\/div>/.exec(text) || [''])
                         await context.addCookies([{ name, value: rest.join('='), url: t.base }]);
                         const page = await context.newPage(), errors = [];
                         page.setDefaultTimeout(10000);
+                        // The layout is measured on a page that holds still. A live event makes the session view under
+                        // How it went follow its newest step (a smooth scroll of the whole page), and a stream that
+                        // fails reloads the page: either one landing between a jump and its measure moved the step off
+                        // (main at 67c438e3 on CI). The stream is answered open and quiet; the live path has its own
+                        // check below.
+                        await page.route(/\/api\/v1\/tasks\/[^/?]+\/events\?/, (route) => route.fulfill({
+                            status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'retry: 600000\n\n',
+                        }));
                         page.on('pageerror', (e) => errors.push(e.message));
                         page.on('console', (m) => { if (m.type() === 'error' && /Content Security Policy|Refused to|Uncaught/i.test(m.text())) errors.push(m.text()); });
                         // The first load builds the page's assets (minified on first request), which can take longer than a step.
