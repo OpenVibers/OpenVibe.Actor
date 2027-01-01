@@ -300,6 +300,38 @@ function fakeModels() {
             assert.deepStrictEqual((await diaryRows(agent)).map((r) => r.id), ['dia_prev_before'], 'the entry written after the note goes; one written before it stays');
         });
 
+        await check('a note the agent\'s full memory lets go of takes the diary written from it too', async () => {
+            const { agent, ids } = await diarised('MARKER-KILO');
+            for (let i = (await memory.forAgent(s, own, agent.id)).length; i < memory.MAX_PER_AGENT; i += 1) await note(agent, `Filler note ${i} about the week.`);
+            assert.strictEqual((await tidy.diary(s, own, { agentId: agent.id })).length, 1, 'a full memory alone leaves the diary');
+            await note(agent, 'The person walks to work.');
+            assert.strictEqual(await memory.get(s, own, ids[0]), null, 'the oldest note went to make room');
+            assert.strictEqual((await diaryRows(agent)).length, 0, 'and the diary written from it');
+            assert.strictEqual((await tidy.lastRun(s, own, { agentId: agent.id })).diary, null, 'and the night\'s copy');
+            assert.doesNotMatch(await exportedFile('agent-diary.json'), /MARKER-KILO/);
+            assert.doesNotMatch(await exportedFile('agent-memory-nights.json'), /MARKER-KILO/);
+        });
+
+        await check('a diary whose note the previous release deleted is cleaned by the sweep; an undone merge keeps its diary', async () => {
+            const { agent, ids } = await diarised('MARKER-LIMA');
+            await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1', [ids[0]]); // the previous release: no diary scrub
+            await memory.scrubTraces(s, own, [ids[0]]);
+            const undone = 'mem_01KPZZZZZZZZZZZZZZZZZZZZZX';
+            await s.db.query(`INSERT INTO actor_memory_changes (id, owner, agent_id, kind, note_ids, result_id, detail, before_state, created_at, undone_at)
+                VALUES ('mch_lima_undone', $1, $2, 'merge', $3::jsonb, $4, NULL, '[]'::jsonb, $5, $5)`, [own, agent.id, JSON.stringify([ids[1]]), undone, s.iso()]);
+            const entry = (id, noteIds) => s.db.query('INSERT INTO actor_memory_diary (id, owner, agent_id, text, created_at, note_ids) VALUES ($1,$2,$3,$4,$5,$6::jsonb)',
+                [id, own, agent.id, `${id} I learned about trains. I also learned about tea.`, s.iso(), noteIds == null ? null : JSON.stringify(noteIds)]);
+            await entry('dia_lima_undone', [undone, ids[1]]);
+            await entry('dia_lima_there', [ids[1], ids[2]]);
+            await entry('dia_lima_legacy', null);
+            assert.ok(await memory.scrubForgotten(s) >= 1);
+            const left = (await diaryRows(agent)).map((r) => r.id).sort();
+            assert.deepStrictEqual(left, ['dia_lima_legacy', 'dia_lima_there', 'dia_lima_undone'], 'only the entry whose note was deleted goes');
+            assert.strictEqual((await tidy.lastRun(s, own, { agentId: agent.id })).diary, null, 'and the night\'s copy of it');
+            assert.doesNotMatch(await exportedFile('agent-diary.json'), /MARKER-LIMA/);
+            assert.doesNotMatch(await exportedFile('agent-memory-nights.json'), /MARKER-LIMA/);
+        });
+
         await check('a note the previous release deleted after the migration ran is cleaned by the sweep', async () => {
             const agent = await makeAgent();
             const kept = await note(agent, 'The person likes trains.');

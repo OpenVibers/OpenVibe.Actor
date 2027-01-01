@@ -8,7 +8,9 @@
   Before, only the tidy's change notes were cleared, so a diary that retold a deleted note stayed in the account export
   until the person edited it. A diary entry now names the notes it was written from
   (`migrations/0113_actor_memory_diary_notes.sql`, one nullable column); an older entry goes when a deleted note of
-  its agent is older than it. Test: `test/memory-forget.test.js`.
+  its agent is older than it. A note a full agent memory lets go of (the oldest, to make room) takes its diary too, and
+  the daily sweep (`memory.scrubForgotten`) deletes an entry that names a note the previous release deleted beside this
+  one, with the night's copy; the note an undone merge removed takes none. Test: `test/memory-forget.test.js`.
 
 ## Unreleased — every browser check runs wherever there is a Chrome
 

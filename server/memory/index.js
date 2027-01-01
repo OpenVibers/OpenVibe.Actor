@@ -152,10 +152,12 @@ async function add(s, { owner, agentId = null, text, kind = 'fact', source = 'pe
         if (agentId) {
             const count = Number(await s.db.value('SELECT count(*) FROM actor_agent_memory WHERE agent_id = $1', [agentId]));
             if (count >= MAX_PER_AGENT) {
-                const oldest = await s.db.maybe("SELECT id FROM actor_agent_memory WHERE agent_id = $1 AND origin = 'agent' ORDER BY created_order LIMIT 1", [agentId]);
+                const oldest = await s.db.maybe("SELECT id, agent_id, created_at FROM actor_agent_memory WHERE agent_id = $1 AND origin = 'agent' ORDER BY created_order LIMIT 1", [agentId]);
                 if (!oldest) return { limit: true, error: 'This agent\'s memory is full of notes you wrote; delete one first.' };
                 await s.db.query('DELETE FROM actor_agent_memory WHERE id = $1', [oldest.id]);
+                // A note let go of is deleted like any other: what the tidy kept of it, and the diary written from it, go too.
                 await scrubTraces(s, owner, [oldest.id]);
+                await scrubDiaries(s, owner, [oldest]);
             }
         } else {
             const count = Number(await s.db.value('SELECT count(*) FROM actor_agent_memory WHERE owner = $1 AND agent_id IS NULL', [owner]));
@@ -308,10 +310,22 @@ async function forget(s, owner, { id = null, agentId = null } = {}) {
 
 /**
  * The cleaning migrations/0106_actor_memory_forgotten.sql did once, again: the previous release deletes notes without
- * clearing these words, while it runs beside this one during a deploy or after a rollback. Run by the tidy's jobs
- * (server/memory/tidy.js startJobs); returns how many changes it cleaned.
+ * clearing these words, nor the diary written from them, while it runs beside this one during a deploy or after a
+ * rollback. A diary entry that names a note that is no longer there goes, with the night's copy of it; the note a merge
+ * made and an undo then removed is not a deletion by the person, so it takes no diary. (An entry with no note list
+ * cannot say which notes it came from once they are gone: those are judged when a note is deleted, in scrubDiaries.)
+ * Run by the tidy's jobs (server/memory/tidy.js startJobs); returns how many changes and diary entries it cleaned.
  */
 async function scrubForgotten(s) {
+    const diaries = await s.db.many(`WITH d AS (DELETE FROM actor_memory_diary x WHERE jsonb_typeof(x.note_ids) = 'array'
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(x.note_ids) AS n(id)
+                         WHERE NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = n.id)
+                           AND NOT EXISTS (SELECT 1 FROM actor_memory_changes c WHERE c.owner = x.owner AND c.result_id = n.id AND c.undone_at IS NOT NULL))
+          RETURNING x.owner, x.agent_id, x.created_at),
+        n AS (UPDATE actor_memory_tidy_runs r SET diary = NULL WHERE r.diary IS NOT NULL
+                AND EXISTS (SELECT 1 FROM d WHERE d.owner = r.owner AND d.agent_id = r.agent_id AND d.created_at = r.created_at)
+              RETURNING r.id)
+        SELECT (SELECT count(*) FROM d)::int AS entries, (SELECT count(*) FROM n)::int AS nights`);
     const rows = await s.db.many(`UPDATE actor_memory_changes c SET detail = NULL
          WHERE c.detail IS NOT NULL
            AND ((c.result_id IS NOT NULL AND c.undone_at IS NULL
@@ -319,7 +333,7 @@ async function scrubForgotten(s) {
              OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.note_ids) = 'array' THEN c.note_ids ELSE '[]'::jsonb END) AS n(id)
                          WHERE NOT EXISTS (SELECT 1 FROM actor_agent_memory m WHERE m.id = n.id)))
         RETURNING c.id`);
-    return rows.length;
+    return rows.length + (diaries.length ? diaries[0].entries : 0);
 }
 
 async function remove(s, owner, id) {
