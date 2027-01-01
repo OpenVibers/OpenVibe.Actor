@@ -165,14 +165,15 @@ const quiet = { warn() {}, log() {}, error() {} };
         assert.deepStrictEqual(callsFor(w3.task_id), [], 'an ended task is not resumed');
     });
 
-    await ok('a database at every other migration (production, a fresh one) takes the SDK waits table on the next start', async () => {
+    await ok('a database at every earlier migration (production, a fresh one) takes the SDK waits table on the next start', async () => {
         // openvibe-sdk's migrate keys on NNNN: a number another migration has, or one below the last applied, stops openDb.
         const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql'));
         const nums = files.map((f) => f.slice(0, 4));
         assert.deepStrictEqual(nums.filter((x, i) => nums.indexOf(x) !== i), [], 'every migration has its own number');
         const mine = files.find((f) => /^\d{4}_actor_sdk_waits\.sql$/.test(f));
         const before = fs.mkdtempSync(path.join(os.tmpdir(), 'actor-migrations-'));
-        for (const f of files) if (f !== mine) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+        // The database as it stood before this one: later migrations come after it on a real start too.
+        for (const f of files) if (f < mine) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
         const prod = await createTestDb({ migrations: before, store: process.env.ACTOR_TEST_STORE || 'pglite', service: 'actor', max: 1 });
         const owner = prod.directUrl ? createDb({ url: prod.directUrl, service: 'actor-test-owner', max: 1 }) : prod.db;
         try {
