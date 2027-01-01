@@ -110,6 +110,20 @@ function parseTurnTools(value) {
  */
 const MAX_RECEIPT_MODELS = 20;
 const RECEIPT_CALLS = 40;
+
+// What the task says when the step it paused on could not be saved (plan 18, AW-06).
+const PARK_UNSAVED = 'Its place could not be saved while it waits. When the wait ends, it will stop and tell you, rather than start again from an earlier step.';
+
+/**
+ * A run woken from a wait (`wake`, the engine's wake payload) whose newest step holds no wait (plan 18, AW-06): that
+ * step was saved before the turn that paused, so the pause itself was never saved. A step from before checkpoints
+ * named their wait (no parked_wait_id field at all) proves nothing either way and resumes as it did.
+ */
+function pausedBefore(state, wake) {
+    if (!wake || !state || typeof state !== 'object') return false;
+    if (!Object.prototype.hasOwnProperty.call(state, 'parked_wait_id')) return false;
+    return state.parked_wait_id == null;
+}
 const RECEIPT_RUNGS = ['machine', 'plan', 'key', 'allowance', 'credits'];
 function receiptOf(calls) {
     const by = {};
@@ -658,6 +672,14 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
+    /**
+     * Whether the step a run paused on holds its wait (plan 18, AW-06). A checkpoint that cannot be read proves nothing,
+     * so it counts as not saved.
+     */
+    async function parkSaved(id, waitId) {
+        try { return (await checkpoints.last(id))?.state?.parked_wait_id === waitId; } catch { return false; }
+    }
+
     // Every state a run writes goes through its own setState below, which names the run's attempt (plan 18, AW-06).
     const setTaskState = setState;
 
@@ -1121,6 +1143,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const why = recoveryDetail(await checkpointGap(row));
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
             }
+            // Woken from a wait whose paused step was never saved (plan 18, AW-06): the newest step is from before
+            // that turn, and going on from it would run the turn again without the wait in it. It stops with the reason,
+            // and what the saved step had started is checked against the task's event log, as at boot.
+            if (resume && pausedBefore(resume.state, wakes.get(id))) {
+                wakes.delete(id);
+                const state = resume.state;
+                const calls = Array.isArray(state.acting) ? state.acting.filter((a) => a && typeof a === 'object' && a.call_id != null) : [];
+                const outcomes = calls.length ? await store.actionOutcomes(s, id, calls).catch(() => new Map()) : new Map();
+                return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: recoveryDetail('unsavedPark', { state, outcomes }), finished_at: iso() });
+            }
             if (refollow) {
                 const sent = await s.db.maybe(`SELECT body->>'input' AS repo FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
                     AND body->>'step' = 'tool_call' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' ORDER BY seq DESC LIMIT 1`, [id]);
@@ -1468,6 +1500,12 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                                 if (checkpoint?.state?.parked_wait_id !== wait.id) {
                                     throw Object.assign(new Error('The Actor could not save its waiting place.'), { code: 'actor.checkpoint.missing' });
                                 }
+                            } else if (checkpoints && checkpoints.enabled && !(await parkSaved(id, wait.id))) {
+                                // The step it paused on was not saved (plan 18, AW-06): the task says so now, and the
+                                // attempt the wait wakes stops with the reason (pausedBefore) instead of going on from
+                                // an earlier step as if nothing had happened since.
+                                log.warn && log.warn('[Actor] the paused step was not saved:', id);
+                                await emit(id, { kind: 'output', step: 'text', agent: agentId, text: PARK_UNSAVED });
                             }
                             await waits.setRemaining(wait.id, left);
                             if (dayRun) await day.waitReady(id, wait.id).catch(() => log.warn('[Actor] an armed ask could not notify yet'));

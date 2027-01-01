@@ -370,7 +370,8 @@ function restore(snap) {
 
 /**
  * Why a stopped task was not continued, in the person's words (plan AW-06). `reason` is 'absent' (no step was saved),
- * 'unreadable' (a saved step exists but does not open), 'fork' (the parent's step a fork that never started would start
+ * 'unreadable' (a saved step exists but does not open), 'unsavedPark' (a wait ended but the step the task paused on was
+ * never saved), 'fork' (the parent's step a fork that never started would start
  * from is gone), 'forkAbsent' (a fork that had started was stopped before it saved a step of its own) or 'capped' (the
  * resume cap: `resumes` already made, `max` allowed).
  *
@@ -392,6 +393,9 @@ const REASONS = {
     // A fork that started and saved no step of its own is not known to be clear: a checkpoint that could not be written
     // does not stop an action (loop.js saveCheckpoint), and a sub-agent's actions save none. So it asks for a check.
     forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from. What it did after it started may have happened.', 'Check that before you fork it again.'],
+    // A wait ended, but the step the task paused on was never saved: its newest step is from before that turn, and going
+    // on from there would run the turn again (engine.js pausedBefore). What that turn did is not known.
+    unsavedPark: ['This task paused to wait, but the step it paused on could not be saved, so when the wait ended it was not started again from an earlier step. What it did just before it paused may have happened.', 'Check that before you ask again.'],
 };
 const NAMES_SHOWN = 4;
 const RECOVERY_MAX = 1000;
