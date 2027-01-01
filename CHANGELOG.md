@@ -8,8 +8,10 @@
   it ran, and starts no second; the same key with another input or pin is `409 actor.idempotency.conflict`; a key that
   is not one is `422 actor.task.invalid`; nothing runs on either. The match is on the request as sent, not on the prompt
   made from the agent's notes, so words changed since, or an install moved on since, still return the first run. The
-  replay is answered before the run budget is counted. Without `blueprint` the key is ignored, as before. Test:
-  `test/agent-run-pinned-idempotency.test.js`.
+  replay is answered before the run budget is counted. Also across midnight UTC: every keyed task creation first locks
+  its (requester, key), before the day's spend rows, so a retry just after midnight waits for a send just before it and
+  answers 200 with that run, instead of counting it in the new day (`429 actor.agent.limit`) or inserting the key twice.
+  Without `blueprint` the key is ignored, as before. Test: `test/agent-run-pinned-idempotency.test.js`.
 
 ## Unreleased — taking an installed Expert's update at the price shown
 

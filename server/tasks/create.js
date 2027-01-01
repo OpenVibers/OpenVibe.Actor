@@ -221,6 +221,14 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     // Check and insert in one transaction under the day's spend-row locks, counting what open tasks may still spend:
     // concurrent creations cannot all pass on the same reading and overrun the person's or the operator's cap.
     const out = await s.tx(async () => {
+        // A keyed creation first takes a lock on (requester, key), before anything that depends on the day: the spend
+        // rows are one day's, so a send just before midnight UTC and its retry just after lock different rows, and
+        // the retry's check below would miss the first send (still uncommitted), wait behind it on the agent's row,
+        // then count it in the new day and refuse (429) or insert the key a second time, instead of answering with it.
+        // Held to commit; no caller runs createTask inside a transaction of its own, so it is always the first lock.
+        if (body.idempotency_key) {
+            await s.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`actor.task.idem\n${principal.requester}\n${body.idempotency_key}`]);
+        }
         const { mine, all } = await store.lockSpendToday(s, principal.requester);
         // Another delivery may have committed between the first lookup and this lock. Its
         // receipt wins even when that run used up the last slot in the person's allowance.
