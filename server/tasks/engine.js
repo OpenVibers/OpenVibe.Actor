@@ -748,7 +748,9 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         // One question, before any tool (stage V2-8): the task waits in needs_you; its clock waits with the person,
         // up to the same 15 minutes a desk hand-off gets. The answer resumes this same run.
         const askPerson = async ({ text, options, questionKind = 'question', tool = null, input = null } = {}) => {
-            const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+            const protectedAction = dayRun && questionKind === 'acting';
+            const clean = protectedAction ? 'The Actor stopped during a tool step. Check what happened before deciding whether to run it again.'
+                : String(text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
             const list = (Array.isArray(options) ? options : []).map((o) => String(o || '').replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 4);
             if (!clean || list.length < 2) return null;
             // The promise is armed before the state flips, so an answer can never arrive before the run waits for it.
@@ -766,7 +768,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             // chooses whether to run it again, believe it happened, or stop. The event itself stays actor.task-event.
             const asked = await emit(id, {
                 kind: 'output', step: 'question', agent: LOOP_AGENT, text: clean, options: list,
-                ...(questionKind === 'acting' ? { question_kind: 'acting', tool: tool || null, input: input || null } : {}),
+                ...(questionKind === 'acting' ? { question_kind: 'acting', tool: protectedAction ? 'tool step' : tool || null, input: protectedAction ? null : input || null } : {}),
             });
             pending.question = asked && asked.seq != null ? asked.seq : null;
             // The person is told before the task says it needs them: a reader that sees the task waiting
@@ -1413,7 +1415,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         runPolicy: policyForRun,
                         // A fork carries its parent's state in the checkpoint, not as a follow-up conversation.
                         context,
-                        emit: (e) => emit(id, { kind: 'output', agent: agentId, ...e }),
+                        emit: (e) => emit(id, { kind: 'output', agent: agentId,
+                            ...(dayRun ? day.safeToolEvent(e) : e) }),
                         // The answer as it is written (plan L55 C2): to the readers that asked, never stored.
                         // The loop streams a model call only while such a reader is there (wanted).
                         delta: typeof stream.delta === 'function' ? Object.assign((d) => stream.delta(id, d), { wanted: () => stream.wants(id) }) : null,
@@ -1459,7 +1462,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                         await loop.close(out && out.state).catch(() => {});
                         // A wake that already came is held for the end of this run: the page is not told it still waits.
                         if (!held.has(id)) await emit(id, { kind: 'output', step: 'text', agent: agentId, text: 'Waiting: ' + (wait ? wait.line : 'for something') + '. Nothing runs until it arrives or the deadline passes.' });
-                        if (wait) await waits.setRemaining(wait.id, left);
+                        if (wait) {
+                            if (dayRun) {
+                                const checkpoint = await checkpoints.last(id);
+                                if (checkpoint?.state?.parked_wait_id !== wait.id) {
+                                    throw Object.assign(new Error('The Actor could not save its waiting place.'), { code: 'actor.checkpoint.missing' });
+                                }
+                            }
+                            await waits.setRemaining(wait.id, left);
+                            if (dayRun) await day.waitReady(id, wait.id).catch(() => log.warn('[Actor] an armed ask could not notify yet'));
+                        }
                         // A goal's ask answered before the run finished parking found no parked run to wake
                         // (resumeAnswers needs remaining_ms): wake it now, past the checkpoint, not at the next tick.
                         if (wait && dayRun) await day.resumeAnswers(id);
@@ -2009,9 +2021,41 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
             return endStopped(id);
         }
         const ac = running.get(id);
-        if (ac) ac.abort('cancelled');
-        else if (day && await day.run(id)) return endStopped(id);
+        if (ac) {
+            ac.abort('cancelled');
+            // A day run can be parking when the Stop (or a Pause) comes: its loop has already returned and nothing reads
+            // the abort again. Once that run is over here, a task it left open on its wait ends stopped, exactly as one
+            // found parked does below, never "running" until the wait's deadline.
+            if (day) settled(id).then(() => stopParked(id)).catch((err) => log.warn && log.warn('[Actor] a parked task could not be stopped:', id, (err && err.message) || err));
+        } else if (day && await day.run(id)) return endStopped(id);
         return store.getTask(s, id);
+    }
+    async function stopParked(id) {
+        const again = running.get(id);
+        if (again) { again.abort('cancelled'); return; }    // woken again meanwhile: that run ends cancelled itself
+        const row = await store.getTask(s, id);
+        if (row && (store.OPEN.includes(row.state) || row.state === 'needs_you') && await day.run(id)) await endStopped(id);
+    }
+
+    /**
+     * A day Ask written but never armed (remaining_ms unset): the process stopped between the guard and the engine's
+     * park. After the parking checkpoint, the wait is armed and the person told, exactly as the park would have; the
+     * parked call runs only when they approve. Before it, true: the task resumes from its last checkpoint, where the
+     * step goes back through the guard and parks on the same Ask (an action behind the guard never ran unapproved).
+     */
+    async function reopenUnarmedAsk(row) {
+        if (!day || !checkpoints || !checkpoints.enabled || !await day.run(row.id)) return false;
+        const q = await day.unarmedAsk(row.id);
+        if (!q) return false;
+        let last = null;
+        try { last = await checkpoints.last(row.id); } catch { last = null; }
+        if (last?.state?.parked_wait_id !== q.wait_id) return true;
+        await day.segmentEnd(row.id);
+        const dayRun = await day.run(row.id);
+        const left = Math.max(1, Math.min(Number(row.timeout_ms) || config.taskTimeoutMs, Number(dayRun.reserved_ms) - Number(dayRun.active_ms)));
+        await waits.setRemaining(q.wait_id, left);
+        await day.waitReady(row.id, q.wait_id).catch(() => log.warn && log.warn('[Actor] an armed ask could not notify yet'));
+        return false;
     }
 
     /**
@@ -2064,8 +2108,10 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         }
         const requeued = [];
         for (const row of rows) {
-            // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline.
-            if (waits && await waits.hasOpenWait(row.id)) continue;
+            // A task that is waiting (plan A2) is not interrupted: it waits for its event or its deadline. A day Ask
+            // whose wait was written but not armed when the process stopped is recovered first, on either side of the
+            // parking checkpoint, so it is never left hidden until its deadline.
+            if (waits && await waits.hasOpenWait(row.id) && !await reopenUnarmedAsk(row)) continue;
             const start = await loadStart(row, { boot: true });
             // A fork that was only ever queued starts from its parent's step as it would have: that is its first
             // start, not a resume, so it is not counted against the resume cap.

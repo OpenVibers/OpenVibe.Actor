@@ -5,7 +5,8 @@
  * receipt per journalled task joining the journal's recorded step costs with the task's measured cost,
  * state and model switches; GET /scorecard rolls the owner's last N UTC days up from the daily ledger.
  * The person switches the model and answers in the gap between the ask and the run parking, the race
- * PostgreSQL CI hit: the run must still resume at once. A charge made just before UTC midnight and
+ * PostgreSQL CI hit: the run must still resume at once. Before its wait is armed the Ask is private and an
+ * answer is refused (the Actor is still saving its place); once armed, an answer before the park returns wakes it. A charge made just before UTC midnight and
  * journalled just after stays on the day it was charged. Pruning the older task (the real store.prune,
  * which SETs its journal rows' task_id NULL and deletes its run row) keeps its run, switch and spend in
  * the scorecard, and must not fold it into a null-ID receipt ahead of the live ones or end cursor
@@ -46,26 +47,37 @@ const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
         t.providers.state.script = [{ content: 'I need your preferred city.', tool_calls: [{ id: 'ask_1', type: 'function', function: {
             name: 'ask_person', arguments: JSON.stringify({ kind: 'answer_question', text: 'Which city should I research?', options: ['Paris', 'Berlin'] }),
         } }] }];
-        // The person switches and answers after the ask exists but before the run has parked (no remaining_ms yet):
-        // the order PostgreSQL CI produced. Hooked once, at the engine's own park, so the order is certain.
+        // The person switches and answers after the ask exists but before the run has parked: the order PostgreSQL
+        // CI produced. Hooked once, at the engine's own park, so the order is certain. Before the wait is armed (no
+        // remaining_ms yet) the Ask is not listed and an answer to it is refused, so nothing is decided on an Ask the
+        // engine could still lose; the answer right after arming, before the engine's park returns, must wake the run.
         const waits = t.ctx.waits;
         const setRemaining = waits.setRemaining;
         let early = null;
         waits.setRemaining = async (waitId, ms) => {
             waits.setRemaining = setRemaining;
             const wait = await waits.get(waitId);
-            const ask = (await t.ctx.day.asks(owner))[0];
+            const row = await t.ctx.s.db.maybe('SELECT id FROM actor_day_asks WHERE wait_id=$1', [waitId]);
+            const listed = await t.ctx.day.asks(owner);
             const switched = await api(bea, `/runs/${wait.task_id}/model`, { model: 'openvibe' });
+            const refused = await api(bea, '/asks/' + row.id + '/answer', { text: 'Berlin' });
+            const stored = await t.ctx.s.db.maybe('SELECT answered FROM actor_day_asks WHERE id=$1', [row.id]);
+            const armed = await setRemaining(waitId, ms);
+            const ask = (await t.ctx.day.asks(owner))[0];
             const answered = await api(bea, '/asks/' + ask.id + '/answer', { text: 'Berlin' });
-            early = { parked: wait.remaining_ms != null, switched, answered };
-            return setRemaining(waitId, ms);
+            early = { parked: wait.remaining_ms != null, listed, switched, refused, stored, same: ask.id === row.id, answered };
+            return armed;
         };
         const [id] = await t.ctx.day.tick();
         assert.ok(id, 'a due goal starts a task');
         const end = await t.waitFor(id);
         assert.ok(early, 'the run parked on its ask');
         assert.equal(early.parked, false, 'the answer came before the run had parked');
+        assert.deepStrictEqual(early.listed, [], 'an Ask whose wait is not armed yet is private');
         assert.equal(early.switched.status, 200, early.switched.text);
+        assert.equal(early.refused.status, 409, 'an answer before the wait is armed is refused: ' + early.refused.text);
+        assert.equal(early.stored.answered, null, 'the refused answer was not stored');
+        assert.ok(early.same, 'the armed Ask is the one the run wrote');
         assert.equal(early.answered.status, 200, early.answered.text);
         assert.equal(end.state, 'succeeded', end.error_detail);
         const measured = Number(end.cost_usd);

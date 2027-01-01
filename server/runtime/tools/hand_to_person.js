@@ -4,6 +4,7 @@ const { serviceFor, json, personOf } = require('./_openvibe');
 const { handToPerson, PERSON_WAIT_MS, PERSON_POLL_MS } = require('./_person');
 const driving = require('../../agents/driving');
 
+const DAY_LINK_STEP = 'Your Actor needs you to finish one step on its desk.';
 const machine = { type: 'string', description: 'the machine id (dev_…) from list_my_computers' };
 // A guided hand-off (plan item 24): the one field the person should use on your browser's page, outlined for them with why.
 const field = {
@@ -38,14 +39,15 @@ module.exports = {
         // A desk on a desk host (an OpenVibe.Run session) is not the person's to take over yet.
         const desks = ctx.state && ctx.state.desks;
         const target = input.machine === 'any' && desks ? desks.placed : input.machine;
+        // A day run on an OpenVibe computer hands over its attached desk-host session (an OpenVibe.Run session).
+        const dayRun = ctx.day ? await ctx.day.run(ctx.taskId) : null;
+        const host = dayRun?.computer.kind === 'openvibe' || Boolean(core.pcs.isSession && core.pcs.isSession(target));
         // A field is outlined and checked only on a desk on the person's own computer (Link's guide). A desk host has no
         // guide: refused before the person is called, so a hand-back there is never taken for a field that was ready.
-        if (guidedOn(ctx) && input.field != null && core.pcs.isSession && core.pcs.isSession(target)) {
+        if (guidedOn(ctx) && input.field != null && host) {
             return { text: json({ error: 'field is for a desk on the person\'s own computer: a desk host cannot outline or check it. Hand the step over without field, then look at the field yourself before you go on.' }), isError: true };
         }
-        if (ctx.day && core.pcs.isSession && core.pcs.isSession(target)) {
-            return ctx.day.ask(ctx.taskId, { kind: 'sign_in', text: input.what, options: ['Sign in on its screen', 'Done'], session_id: target.slice(4) });
-        }
+        if (ctx.day && host) return ctx.day.handoff(ctx.taskId, target, desks, ctx.signal);
         if (core.pcs.isSession && core.pcs.isSession(target)) {
             // A Run desk's Ask: the viewer takes the session's lease and says so in Actor's driving marker. Wait for the
             // person to take over and hand back, then let the agent look again. No note is passed in a tool result.
@@ -61,8 +63,10 @@ module.exports = {
             }
             return { text: json({ done: false, note: took ? 'The person was still using the desk when the wait ended: tell them what is left.' : 'The person did not take the desk in time: tell them in your answer what is left for them to do.' }), data: { done: false } };
         }
+        // A day run's journal and notices are not a prompt log: the person reads a fixed line, never the model's words.
         const { field: asked, ...plain } = input || {};
-        const data = await handToPerson(person, guidedOn(ctx) && asked != null ? { ...plain, field: asked } : plain, ctx, core);
+        const sent = ctx.day ? { ...plain, what: DAY_LINK_STEP } : plain;
+        const data = await handToPerson(person, guidedOn(ctx) && asked != null ? { ...sent, field: asked } : sent, ctx, core);
         return { text: json(data), data };
     },
 };

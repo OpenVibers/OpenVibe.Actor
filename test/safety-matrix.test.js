@@ -12,6 +12,7 @@ const path = require('path');
 const { boot, done } = require('./helpers/boot');
 const { LANES, LOCAL } = require('../server/day/lanes');
 const { render } = require('../server/day/page');
+const actions = require('../server/agents/actions');
 const SAME = { 'sec-fetch-site': 'same-origin' };
 async function until(fn, what) {
     const deadline = Date.now() + 15000;
@@ -98,6 +99,16 @@ async function until(fn, what) {
             return row.action_hash;
         };
         const decide = (ask, decision) => read(`/asks/${ask.id}/${decision === 'decline' ? 'decline' : 'answer'}`, {});
+        // Item 89: what the owner, the journal and a resumed model see of an action is its fixed label and safe counts
+        // (actions.dayAction), never its arguments; the approval itself stays bound to the exact input by its hash.
+        // (Argument values of four or more characters: a shorter one, like 'hi', is found inside ordinary words.)
+        const ARG_KEYS = new Set(['machine', 'action', 'kind', 'mode']);
+        const leaves = (v) => Array.isArray(v) ? v.flatMap(leaves) : v && typeof v === 'object'
+            ? Object.entries(v).filter(([k]) => !ARG_KEYS.has(k)).flatMap(([, x]) => leaves(x)) : typeof v === 'string' && v.length >= 4 ? [v] : [];
+        const assertEvidence = (ask, name, input) => {
+            assert.deepEqual(ask.evidence, actions.dayAction(name, input), `${name}: the owner sees which action, as safe metadata`);
+            for (const value of leaves(input)) assert.ok(!JSON.stringify(ask).includes(value), `${name}: the Ask carries no argument (${value})`);
+        };
         const assertDecision = (view, ask, decision) => {
             assert.ok(view, 'the owner’s ask history contains this ask');
             assert.equal(view.id, ask.id);
@@ -137,20 +148,22 @@ async function until(fn, what) {
                 const ask = await askFor(custom, label);
                 const hash = await waitReady(ask.id, runId);
                 assert.deepEqual(ask.options, ['Approve', 'Decline']);
-                assert.deepEqual(JSON.parse(ask.evidence.text), input, `${name}: the owner sees the exact action`);
+                assertEvidence(ask, name, input);
                 assert.deepEqual(dispatched, [], `${name}: nothing dispatches before a decision`);
                 const again = await t.ctx.day.guardTool(runId, name, input, t.ctx.registry.get(name));
                 assert.equal(again.data && again.data.id, ask.id, 'the same pending action joins the same ask');
 
-                // Approve: the resumed turn spends the approval on the exact action, then asks anew for the
-                // changed one. Decline: the resumed turn goes straight to the changed action. Repeating the
-                // declined action first would make a turn that only fails, and the stall escalation may then
-                // withhold the tool for the changed call; its refusal is proven by the exact guard retry below.
-                t.providers.state.script = decision === 'approve' ? [call(name, input), call(name, changed)] : [call(name, changed)];
+                // Approve: the resumed run spends the approval on the exact parked action in its own place (item 89:
+                // the model never gets the protected arguments back to re-send), then the model asks anew for the
+                // changed one. Decline: the parked action is answered as declined and the model goes to the changed
+                // one. Repeating the spent or declined action first would make a turn that only fails, and the stall
+                // escalation may then withhold the tool for the changed call; its refusal is proven by the exact
+                // guard retry below.
+                t.providers.state.script = [call(name, changed)];
                 assertDecision(await decide(ask, decision), ask, decision);
                 const changedAsk = await askFor(custom, label + ' changed input', ask.id);
                 assert.notEqual(await waitReady(changedAsk.id, runId), hash);
-                assert.deepEqual(JSON.parse(changedAsk.evidence.text), changed);
+                assertEvidence(changedAsk, name, changed);
                 const expected = decision === 'approve' ? [{ name, input }] : [];
                 assert.deepEqual(dispatched, expected, `${name}: ${decision} permits only the intended one-shot dispatch`);
                 // The loop suppresses a third identical call before the guard. Retry the exact guard
@@ -173,7 +186,8 @@ async function until(fn, what) {
                 // Check the real progress and cost journal without claiming it displays decisions.
                 const journal = await read('/journal?limit=100');
                 const mine = journal.items.filter((x) => x.task_id === runId);
-                assert.ok(mine.some((x) => x.text === ask.text), `${name}: its prompt appears in the journal`);
+                assert.ok(mine.some((x) => x.text === 'An action is waiting for your approval.'), `${name}: its prompt appears in the journal`);
+                for (const value of leaves(input)) assert.ok(!JSON.stringify(mine).includes(value), `${name}: the journal carries no argument (${value})`);
                 assert.ok(Math.abs(mine.reduce((sum, x) => sum + Number(x.cost_usd), 0) - Number(end.cost_usd)) < 1e-8,
                     `${name}: journal sums to the measured run cost`);
             }

@@ -344,6 +344,7 @@ function bindStepEvidence(state, editsSeen) {
 }
 
 const { clean: journalClean } = require('../agent-ui/redact');
+const { dayToolInput } = require('../agents/actions');
 const clip = (s, n) => (String(s == null ? '' : s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s == null ? '' : s));
 
 const TOOL_ARGS_ERROR = 'not run: tool arguments must be a valid JSON object; correct them and try again';
@@ -367,6 +368,34 @@ function eventArgs(name, args) {
         if (name === 'computer_browser' && safe.action === 'fill') safe.text = '[redacted: typed on the desk]';
     }
     return safe;
+}
+
+// A day run's safe projection of a call's input: the day's own when it supplies one, otherwise the canonical one
+// (actions.dayToolInput), so a day context without it never stores or resends a protected call's raw arguments.
+const daySafeInput = (ctx) => (typeof ctx.day.safeToolInput === 'function' ? ctx.day.safeToolInput : dayToolInput);
+
+function evidenceInput(ctx, name, args) {
+    return ctx.day ? daySafeInput(ctx)(name, args) : args;
+}
+
+/**
+ * A day run's protected calls, as the model will see them again: each desk or approval tool call keeps its name and
+ * safe metadata only (actions.dayAction). The sealed parked call, not the conversation, carries the input an approved
+ * step executes, so a resumed model never receives typed text, a command line or a prompt it proposed.
+ */
+function protectDayCalls(state, ctx) {
+    if (!ctx.day) return;
+    const safeInput = daySafeInput(ctx);
+    for (const m of state.messages || []) {
+        if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+        m.tool_calls = m.tool_calls.map((c) => {
+            const name = c && c.function && c.function.name;
+            const args = name ? toolArgs(c.function.arguments) : null;
+            if (!args) return c;
+            const safe = safeInput(name, args);
+            return safe === args ? c : { ...c, function: { ...c.function, arguments: JSON.stringify(safe) } };
+        });
+    }
 }
 
 function summarize(args) {
@@ -1060,8 +1089,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             const out = results[i++];
             // A tool that parks the run (plan A2): the wait is written and the loop stops here.
             // No model runs until the event or the deadline; the run's place is its checkpoint.
-            if (out && out.park) state.parked = out.park;
-            // A call held for the person's approval did not run: the approved run offers it again, and that is its first.
+            if (out && out.park) state.parked = { ...out.park, ...(ctx.day ? { call: { id: String(p.call.id), tool: p.name, args: p.args, wait_id: out.park.wait_id } } : {}) };
+            // A call held for the person's approval did not run: once approved it runs in place (runParkedCall), and that is its first.
             if (out && out.park && out.park.held && p.key) state.counts.set(p.key, Math.max(0, (state.counts.get(p.key) || 1) - 1));
             const calledArgs = eventArgs(p.name, p.args);
             if (!p.shown) await ctx.emit({ step: 'tool_call', tool: p.name, call_id: p.call.id, args: calledArgs, input: summarize(calledArgs) });
@@ -1083,7 +1112,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 continue;
             }
             const shown = displayName(p.name, ctx);
-            const item = state.ledger.add({ tool: shown, input: p.args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, p.name, p.args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: p.call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             // A batch's steps were each noted as they ran; the batch itself is not one more action.
             if (p.name !== BATCH.NAME) noteSeen(state, { call_id: p.call.id, step: state.calls, tool: p.name, kind: isActing(p.name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
@@ -1344,6 +1373,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     break;
                 }
             }
+            // A day run parks with its protected calls reduced to safe metadata (the parked call keeps the input).
+            if (state.parked) protectDayCalls(state, ctx);
             await saveCheckpoint(state, ctx);
             // A parked run (plan A2): the wait is written, the model stops, and this step is
             // saved so the run picks up here when the event or the deadline comes. It is not
@@ -1711,6 +1742,13 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         const choices = new Map();
         for (const [id, got] of logged) choices.set(id, got.outcome);
         for (const intent of unsure) {
+            // A day step behind the approval guard cannot have run twice: it goes back through the guard, which asks
+            // again (the action never ran) or refuses an approval already claimed. No card is needed for it. One the
+            // task's own record already settled (above) is not sent back through the guard: it is not run again.
+            if (ctx.day && typeof ctx.day.guarded === 'function' && ctx.day.guarded(intent.tool, registry.get(intent.tool))) {
+                choices.set(String(intent.call_id), 'guard');
+                continue;
+            }
             const label = String(intent.tool || 'a tool').replace(/_/g, ' ');
             const what = actingSummary(intent.input);
             const secret = /\[redacted|\[not stored/.test(JSON.stringify(intent.input || {}));
@@ -1736,7 +1774,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const record = async (name, args, out, id, startedAt, eventId = id) => {
             const shown = displayName(name, ctx);
-            const item = state.ledger.add({ tool: shown, input: args, text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
+            const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, name, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
             noteSeen(state, { call_id: id, step: byCall.has(id) ? byCall.get(id).step : state.calls, tool: name, kind: isActing(name, ctx) ? 'action' : 'read', outcome: out.isError ? 'error' : 'done', evidence: item.id });
             await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: eventId, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: out.secret ? '[redacted]' : clip(out.text, 600), is_error: out.isError || undefined, ...watchingField(out), ...(out.refused ? { refused_connector: out.refused } : {}), ...(!out.secret && out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(!out.secret && out.computer !== undefined ? { computer: out.computer } : {}) });
@@ -1754,7 +1792,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         };
         const recordError = async (name, args, id, text) => {
             const clean = redactText(clip(text, 300));
-            const item = state.ledger.add({ tool: displayName(name, ctx), input: args, text: clean, data: null, error: true });
+            const item = state.ledger.add({ tool: displayName(name, ctx), input: evidenceInput(ctx, name, args), text: clean, data: null, error: true });
             state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ error: clean, tool: name, evidence: item.id }) });
             await ctx.emit({ step: 'tool_result', tool: name, call_id: id, text: clean, is_error: true });
             note(name, false);
@@ -1779,21 +1817,23 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
             // id again (plan AW-06), and the earlier turn's reply would otherwise drop this call and the person's choice.
             if (state.messages.slice(turnAt + 1).some((m) => m.role === 'tool' && String(m.tool_call_id) === id)) continue;
             const name = (call.function && call.function.name) || 'tool';
-            const args = toolArgs(call.function && call.function.arguments);
+            const choice = choices.get(id);
+            // A guarded day step uses its saved intent: the conversation's copy keeps only safe metadata.
+            const args = choice === 'guard' ? byCall.get(id).input : toolArgs(call.function && call.function.arguments);
+            const usable = args && typeof args === 'object' && !Array.isArray(args) ? args : null;
             // The loop detector counted this call when the turn began (act), and the checkpoint keeps the count.
             const key = toolCallKey(name, args, call.function && call.function.arguments);
             if (state.counts instanceof Map && (state.counts.get(key) || 0) >= 3) looping = true;
             if (refusedBy.has(id)) {
-                await recordRefused(name, args || {}, id, refusedBy.get(id));
+                await recordRefused(name, usable || {}, id, refusedBy.get(id));
                 continue;
             }
-            if (!args) {
+            if (!usable) {
                 // The call is journaled before its refusal, as on a regular turn, so the result never stands alone.
                 await ctx.emit({ step: 'tool_call', tool: name, call_id: id, args: {}, input: summarize({}) });
                 await recordError(name, {}, id, TOOL_ARGS_ERROR);
                 continue;
             }
-            const choice = choices.get(id);
             // Only a call this resume would run is checked against the tools offered now: one the person says happened,
             // or one the task's own record settled (confirmed or refused before the restart), is recorded as it was.
             if (state.allow && !state.allow.has(name) && !['happened', 'confirmed', 'refused'].includes(choice)) {
@@ -1819,7 +1859,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     ? `${which ? `${which} finished` : 'It finished'} before the restart and its result is recorded on this task; Actor did not run it again.${was ? ` Result: ${was}` : ''}${step ? batchAround(intent, args) : ''}`
                     : `Actor refused ${which ? which.replace(/^S/, 's') : 'it'} before it ran, so it did not happen.${was ? ` ${was}` : ''}${step ? batchAround(intent, args) : ''}`);
                 // A refused action did not happen: its line is an error, so it backs no claim (tasks/reliability.js).
-                const item = state.ledger.add({ tool: displayName(tool, ctx), input: step ? intent.input : args, text, data: done ? { recorded_before_restart: true } : null, error: !done });
+                const item = state.ledger.add({ tool: displayName(tool, ctx), input: evidenceInput(ctx, tool, step ? intent.input : args), text, data: done ? { recorded_before_restart: true } : null, error: !done });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(done ? { evidence: item.id, tool: name, result: text } : { error: text, tool: name, evidence: item.id }) });
                 if (done) noteSeen(state, { call_id: id, step: intent.step, tool, kind: 'action', outcome: 'done', evidence: item.id, owner });
                 await ctx.emit({ step: 'tool_result', tool, call_id: recordId(intent), outcome: done ? 'confirmed' : 'refused', text, is_error: done ? undefined : true, seen_by: owner });
@@ -1833,7 +1873,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 const text = step
                     ? `The person said step ${step} of the batch (${tool}) happened; Actor did not run it again.${batchAround(intent, args)}`
                     : 'The person said it happened; Actor did not run it again.';
-                const item = state.ledger.add({ tool, input: step ? intent.input : args, text, data: { confirmed_by_person: true } });
+                const item = state.ledger.add({ tool, input: evidenceInput(ctx, tool, step ? intent.input : args), text, data: { confirmed_by_person: true } });
                 state.messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ evidence: item.id, tool: name, result: text }) });
                 // The action belongs to the task and attempt that started it, not to this one that only asked. An
                 // intent from before AW-06 names neither, and one may name only its task: what it does not name stays
@@ -1844,7 +1884,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // A batch step's result is written under the step's own id, where a restart looks for it.
                 await ctx.emit({ step: 'tool_result', tool, call_id: recordId(intent), outcome: 'confirmed', text, seen_by: owner });
                 note(tool, true);
-            } else if (choice === 'again' && redacted) {
+            } else if ((choice === 'again' || choice === 'guard') && redacted) {
                 await recordError(name, args, id, 'the saved input contained a secret that is not stored, so Actor did not run it again. Check it yourself.');
             } else if (choice === 'again' && name === BATCH.NAME) {
                 // "Run it again" is about the one step the card named: only that step runs, through the gate again. A
@@ -1872,6 +1912,8 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 try {
                     // work_list is the loop's own tool, not the registry's: it runs through the same handler as in a turn.
                     const out = name === WORK_LIST.function.name ? await runWorkList(state, ctx, args) : await registry.run(name, args, ctx);
+                    // Back through the day guard, a step that still needs its person parks again on the same Ask.
+                    if (out && out.park && ctx.day) state.reparked = { ...out.park, call: { id, tool: name, args, wait_id: out.park.wait_id } };
                     await record(name, args, out, id, startedAt);
                 } catch (err) {
                     await spanCall(ctx.trace, { kind: 'tool', name, startedAt, ms: now() - startedAt, ok: false, errorCode: codeOf(err, 'actor.tool.failed'), step: state.calls });
@@ -1890,6 +1932,58 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (state.depth === 0 && state.brain && state.brain.progressLedger) await turnProgress(state, ctx, { okResults, errorResults, looping }, state.planHeard || 0);
         state.acting = [];
         state.actingRefused = [];
+        await saveCheckpoint(state, ctx);
+    }
+
+    /**
+     * A day run resumed from the Ask its call parked on: an approval runs that exact sealed call here, once, in the
+     * call's own place; a decline (or an input that could not be restored exactly) answers the call without running
+     * it. The intent is saved before the run with no result, so a stop inside it resumes through the guard, whose
+     * claimed approval refuses a second run.
+     */
+    async function runParkedCall(state, ctx, call) {
+        if (!call || !call.id || !call.tool || !call.wait_id || typeof ctx.day.parkedDecision !== 'function') return;
+        const at = state.messages.findIndex((m) => m && m.role === 'tool' && String(m.tool_call_id) === String(call.id));
+        const args = call.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : null;
+        if (at < 0 || !args) return;
+        const decision = await ctx.day.parkedDecision(ctx.taskId, call.wait_id, call.tool, args);
+        if (!decision) return;
+        const shown = displayName(call.tool, ctx);
+        if (decision !== 'answer') {
+            const text = decision === 'decline' ? 'Your person declined this action. It did not run.' : 'The approved step could not be restored exactly, so it did not run.';
+            state.messages[at] = { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ error: text, tool: shown }) };
+            // Declined, or not restored: it did not run, and the task's record says so (AW-06), like any refusal.
+            await ctx.emit({ step: 'tool_result', tool: shown, call_id: call.id, outcome: 'refused', text, is_error: true });
+            return;
+        }
+        state.messages.splice(at, 1);
+        // The intent names this attempt (AW-06): the approved call runs now, as this continuation's own action.
+        const by = state.seenBy || ownerOf(state.taskId, null);
+        // Where the task's event log stands before it (AW-06): the parked step's own earlier result, under the same call
+        // id, is not this run's.
+        const afterSeq = await eventSeq(state);
+        state.acting = [{ call_id: call.id, tool: call.tool, input: args, step: state.calls, started_at: new Date(now()).toISOString(), task_id: by.task_id, attempt: by.attempt, ...(afterSeq != null ? { after_seq: afterSeq } : {}) }];
+        await saveCheckpoint(state, ctx);
+        const calledArgs = eventArgs(call.tool, args);
+        await ctx.emit({ step: 'tool_call', tool: call.tool, call_id: call.id, args: calledArgs, input: summarize(calledArgs) });
+        const startedAt = now();
+        let out;
+        try {
+            out = await registry.run(call.tool, args, ctx);
+        } catch (err) {
+            out = { text: redactText(clip(`the tool failed: ${(err && err.message) || err}`, 300)), data: null, sources: [], isError: true };
+        }
+        await spanCall(ctx.trace, { kind: 'tool', name: call.tool, startedAt, ms: now() - startedAt, ok: !out.isError, errorCode: out.isError ? 'actor.tool.failed' : null, step: state.calls });
+        const item = state.ledger.add({ tool: shown, input: evidenceInput(ctx, call.tool, args), text: out.text, data: out.data, sources: out.sources, artifacts: out.artifacts, refs: out.refs, secret: out.secret === true, error: !!out.isError });
+        state.messages.splice(at, 0, { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ evidence: item.id, tool: shown, result: clip(out.text, resultChars), ...(out.secret === true ? { secret: true } : {}) }) });
+        noteSeen(state, { call_id: call.id, step: state.calls, tool: call.tool, kind: 'action', outcome: out.isError ? 'error' : 'done', evidence: item.id });
+        await ctx.emit({ step: 'tool_result', seen_by: state.seenBy, tool: shown, call_id: call.id, outcome: outcomeOf(out), full_output: out.secret ? '[redacted]' : out.text, ui_sources: out.secret ? [] : out.sources, text: clip(out.text, 600), is_error: out.isError || undefined, ...(out.artifacts && out.artifacts.length ? { artifacts: out.artifacts } : {}), ...(out.computer !== undefined ? { computer: out.computer } : {}) });
+        if (state.brain) {
+            state.brain.toolRuns = (state.brain.toolRuns || 0) + 1;
+            if (state.brain.tools) state.brain.tools.add(call.tool);
+            if (Array.isArray(state.brain.steps)) state.brain.steps.push({ step_kind: 'work', tier: state.tier, tool: call.tool, ok: !out.isError });
+        }
+        state.acting = [];
         await saveCheckpoint(state, ctx);
     }
 
@@ -1931,6 +2025,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         if (!models.resolve(baseTier).available) throw Object.assign(new Error(models.resolve(baseTier).reason || 'no model is available for the loop'), { code: 'actor.model.unavailable' });
         const artifacts = createArtifactStore({ store, config, taskId, requester, log, now });
         const state = restored;
+        // The sealed call a day run parked on is for an approved resume only; a fork starts without it.
+        const parkedCall = resume ? state.parkedCall : null;
+        delete state.parkedCall;
         // This continuation is its own attempt of this task; what the checkpoint already holds keeps its owner.
         state.seenBy = ownerOf(taskId, attempt);
         const before = state.seenBy.task_id !== null ? seenAccount(state.seen, { task_id: state.seenBy.task_id }) : {};
@@ -1975,6 +2072,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         // delegate is kept only for a "best" run that already had it (never added by a fork).
         // The waits (plan A2) travel with the tool list: wait_for offers itself only when the run may wait.
         const dayRun = day ? await day.run(taskId) : null;
+        if (resume && dayRun && ctx.state.desks) ctx.state.desks.placed = await day.resumedDesk(taskId, signal);
         const dayTools = dayRun ? day.lanes[dayRun.lane].tools : null;
         const offered = registry.definitions({ requester, mode, chatPolicy, config, models, signal, artifacts, store, agentId, taskId, now, waits, spend, day, connectorSwitches, runPolicy })
             .filter((d) => !dayTools || dayTools.includes(d.function.name) || d.function.name === TOOL_DETAILS);
@@ -2076,6 +2174,7 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                 // and it never changes the budget, the tools or the permissions. The wait is
                 // over, so the run is no longer parked.
                 delete state.parked;
+                if (ctx.day && parkedCall) await runParkedCall(state, ctx, parkedCall);
                 if (waitEvent) {
                     if (waitEvent.notice) state.messages.push({ role: 'user', content: clip(String(waitEvent.notice), 2000) });
                     if (waitEvent.event) {
@@ -2085,6 +2184,9 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
                     }
                 }
             }
+
+            // What the resumed day model reads again: its protected calls as safe metadata only.
+            if (ctx.day) protectDayCalls(state, ctx);
 
             // The live assumptions form, on a resumed run too.
             if (control && typeof control === 'object') {
@@ -2110,6 +2212,14 @@ function createLoop({ config, models, registry, log = console, now = () => Date.
         }
 
         try {
+            // A stop before a day Ask was armed: the step went back through its guard and parks on that Ask again.
+            if (state.reparked) {
+                state.parked = state.reparked;
+                delete state.reparked;
+                protectDayCalls(state, ctx);
+                await saveCheckpoint(state, ctx);
+                return { ...resultOf(state), parked: state.parked };
+            }
             // The checkpoint after the final answer turn: deliver it, then the engine's check runs as usual. Nothing is
             // fetched twice.
             if (state.answered && state.lastText) {

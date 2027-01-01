@@ -190,6 +190,14 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
             await page.keyboard.press('Enter');
             assert.equal(await page.locator('.ay-ask').count(), 1, 'the held section does nothing when pressed');
             assert.equal(await page.evaluate(() => document.activeElement.id), 'ay-asks');
+            // An approval's Decline and its Not now both decline it (#863): each is its own control across the refresh.
+            shownAsks = [{ id: 'ap1', kind: 'approve_action', text: 'Ask ap1', options: ['Approve', 'Decline'] }];
+            await refreshed('ay-asks');
+            for (const word of ['Decline', 'Not now']) {
+                await page.locator('.ay-ask').getByRole('button', { name: word, exact: true }).focus();
+                await refreshed('ay-asks');
+                assert.deepEqual(await focusNow(), { id: '', tag: 'BUTTON', text: word, task: null, ask: 'Ask ap1' }, 'the same approval: its own ' + word);
+            }
 
             // The limit Ask (plan 250, #931) follows the same rule: its Raise keeps the keyboard while the offer is the same,
             // and a new offer (another amount) never takes it; beside a stored Ask, Not now stays on the limit Ask.
