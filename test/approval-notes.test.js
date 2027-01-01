@@ -269,6 +269,30 @@ const PRIVATE = /bob@example\.com|Send the invoice|sk-live-|send_email|0\.42/;
             }
         });
 
+        await check('a Feed task\'s yes on a card that named another repository than its words asks once more, and Codes does not start', async () => {
+            // The yes covers the card it was given on: one whose own repository is not the one the words go to is not
+            // that decision, so the task it started asks for this work on a card of its own.
+            t.config.handoffNotes = true;
+            state.asked = [];
+            try {
+                const s = t.ctx.s;
+                const owner = `user:${ada.subject}`;
+                const src = await t.waitFor(await create('Bill the client for November'));
+                await s.db.query("UPDATE tasks SET via = 'feed' WHERE id = $1", [src.id]);
+                const work = 'In https://github.com/octocat/Hello-World, fix the footer in the README.';
+                const ask = await approvals.request(s, { owner, taskId: src.id, kind: 'codes.task', summary: 'Start a coding task on your machine in https://github.com/octocat/Spoon-Knife', payload: { task: work }, target: require('../server/agents/actions').repoTarget('https://github.com/octocat/Spoon-Knife') });
+                state.asked = [];
+                const out = await approvals.decide(t.ctx, owner, ask.id, 'approve');
+                assert.ok(out.task, JSON.stringify(out));
+                await t.waitFor(out.task.id);
+                assert.deepStrictEqual(state.asked.filter((a) => a.task === work), [], 'nothing reached the machine');
+                const again = await s.db.many("SELECT state FROM actor_approvals WHERE owner = $1 AND task_id = $2 AND kind = 'codes.task'", [owner, out.task.id]);
+                assert.deepStrictEqual(again.map((r) => r.state), ['pending'], 'it asks for this work on a card of its own');
+            } finally {
+                t.config.handoffNotes = false;
+            }
+        });
+
         await check('when the approvals behind an approved coding task cannot be read, Codes does not start it', async () => {
             t.config.handoffNotes = true;
             state.asked = [];

@@ -46,7 +46,8 @@
  *                        the note reached it: the delivery is not known
  *   floor-ignores-note   the frozen note never adds an always-ask category: "always allow" reads the same words the
  *                        ask decided on
- *   floor-reask-carries  an approved coding task the floor makes ask again keeps the frozen note in its new request
+ *   floor-yes-carries    the yes on a floor request is its one decision: the task it starts asks nothing more and
+ *                        carries the frozen note to Codes, once
  *   private-inputs       what reached the run with no ledger entry (an attached file, the conversation a follow-up
  *                        continues, a wait's event, a Day run's messages) counts as private from the first step: the
  *                        plan, the next step and every query stay with Actor
@@ -1337,19 +1338,26 @@ function fakeCodes(start) {
             }
         });
 
-        await check('floor-reask-carries', async () => {
-            // A task the floor always asks for: approving it starts a task that asks again, and that ask keeps the note.
+        await check('floor-yes-carries', async () => {
+            // A task the floor always asks for: the yes on its card is the decision. The task it starts asks nothing more
+            // (before, it asked again with the same words, and each yes made one more task that asked), and the note the
+            // person approved goes with it to Codes.
             const task = 'Delete the stale GPU rentals listed at https://rentals.example/ada/old';
             const first = await story(await start(task));
             const a1 = await approvals.get(t.ctx.s, owner, first.result.approval.id);
             const frozen = parse(a1.payload).handoff_note;
             assert.ok(frozen && frozen.text);
+            const before = asked.length;
             const yes1 = await onPage(a1.id);
             assert.strictEqual(yes1.status, 303, yes1.text);
-            const second = await story(/\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes1.headers.get('location'))[1]);
-            assert.ok(second.result.approval, 'the floor asks again');
-            const a2 = await approvals.get(t.ctx.s, owner, second.result.approval.id);
-            assert.deepStrictEqual(parse(a2.payload).handoff_note, handoff.frozen(frozen), 'the second request holds the same frozen note');
+            const nextId = /\/tasks\/(tsk_[0-9A-Z]{26})/.exec(yes1.headers.get('location'))[1];
+            const second = await story(nextId);
+            assert.strictEqual(second.row.state, 'succeeded', second.row.error_detail);
+            assert.strictEqual(second.result.approval, undefined, 'the floor does not ask again after its yes');
+            assert.strictEqual(Number(await t.ctx.s.db.value('SELECT count(*) FROM actor_approvals WHERE owner = $1 AND task_id = $2', [owner, nextId])), 0, 'no second request');
+            assert.strictEqual(asked.length, before + 1, 'Codes is asked once');
+            assert.strictEqual(asked.at(-1).task, task);
+            assert.strictEqual(asked.at(-1).runNote, frozen.text, 'with exactly the note the person approved');
         });
 
         await check('no-repo-floor-carries', async () => {

@@ -227,7 +227,8 @@ async function decide(ctx, owner, id, decision, { idempotent = false, personToke
     const work = codesWork(payload, row.summary);
     if (!work) return { error: 'This request does not say what to start.', status: 422 };
     // The person just approved this exact work, so the thread starts at full access: the engine's approval gate must not
-    // ask again. The always-ask floor still applies (the text may still be a deletion or a payment).
+    // ask again. Nor does the always-ask floor or a Feed request's stranger check: this yes, on the card that showed these
+    // words, is the decision they ask for, and the engine reads it back (engine.js yesForThisWork) for exactly this work.
     // Approved in a conversation (runs-api's approval step): the coding task is that conversation's next turn, so its work
     // shows where the person said yes.
     // An earlier run's note frozen in the request goes with the work exactly as it was asked for (runtime/handoff.js
