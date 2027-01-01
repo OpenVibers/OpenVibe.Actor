@@ -100,7 +100,7 @@ async function replayTask(s, requester, key, hash) {
     return { status: 200, task: prior };
 }
 
-async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, namedEngine = undefined, handoffNote = null }) {
+async function createTask({ s, config, engine, principal, body, webhooks: webhookQueue = null, beforeInsert = null, chatContext = null, afterInsert = null, parentId = null, forkOfStep = null, forkChange = null, assignmentOrigin = null, assignmentLevel = null, triggerId = null, watchDelivery = null, idempotencyHash = null, personToken = null, timezone = null, comparisonId = null, ownMachine = false, modelSource = null, modelName = null, namedEngine = undefined, handoffNote = null }) {
     // `settings` (plan 11c) rides beside the contract body like the turn fields, until Contracts carries it.
     // The engine (server/engines; 11-16) is Actor's own field, like settings: it is not in actor.task-create-request@1.
     const { tools: turnTools, conversation: turnConversation, model: turnModel, tier: turnTier, settings: bodySettings, engine: bodyEngine, ...contractBody } = body || {};
@@ -199,7 +199,7 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     // The source and name in the hash are read off that engine too, as a release before the alignment stored them.
     const idemStored = (idemEngine && idemEngine.kind === 'agent' && idemEngine.model) || turn.model;
     const idemMeta = idemStored && idemStored === turn.model ? modelMeta(turn.model, modelSource, modelName) : { model_source: null, model_name: null };
-    const hash = (watchDelivery && watchDelivery.hash) || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(idemMeta.model_source ? { model_source: idemMeta.model_source } : {}), ...(idemMeta.model_name ? { model_name: idemMeta.model_name } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(idemEngine ? { engine: idemEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
+    const hash = (watchDelivery && watchDelivery.hash) || idempotencyHash || crypto.createHash('sha256').update(JSON.stringify({ task: body.task, mode: body.mode || 'balanced', budget: [perTask, perDay], agent: body.agent || null, ...(body.agent_id ? { agent_id: body.agent_id } : {}), ...(body.level ? { level: body.level } : {}), ...(turn.tools != null ? { tools: turn.tools } : {}), ...(turn.conversation ? { conversation: turn.conversation } : {}), ...(turn.model ? { model: turn.model } : {}), ...(idemMeta.model_source ? { model_source: idemMeta.model_source } : {}), ...(idemMeta.model_name ? { model_name: idemMeta.model_name } : {}), ...(turn.tier ? { tier: turn.tier } : {}), ...(idemEngine ? { engine: idemEngine } : {}), ...(bodySettings ? { settings: askedSettings.value } : {}), ...(webhooks.length ? { webhooks } : {}) })).digest('hex');
     if (body.idempotency_key && !watchDelivery) {
         const prior = await replayTask(s, principal.requester, body.idempotency_key, hash);
         if (prior) return prior;
@@ -221,6 +221,14 @@ async function createTask({ s, config, engine, principal, body, webhooks: webhoo
     // Check and insert in one transaction under the day's spend-row locks, counting what open tasks may still spend:
     // concurrent creations cannot all pass on the same reading and overrun the person's or the operator's cap.
     const out = await s.tx(async () => {
+        // A keyed creation first takes a lock on (requester, key), before anything that depends on the day: the spend
+        // rows are one day's, so a send just before midnight UTC and its retry just after lock different rows, and
+        // the retry's check below would miss the first send (still uncommitted), wait behind it on the agent's row,
+        // then count it in the new day and refuse (429) or insert the key a second time, instead of answering with it.
+        // Held to commit; no caller runs createTask inside a transaction of its own, so it is always the first lock.
+        if (body.idempotency_key) {
+            await s.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`actor.task.idem\n${principal.requester}\n${body.idempotency_key}`]);
+        }
         const { mine, all } = await store.lockSpendToday(s, principal.requester);
         // Another delivery may have committed between the first lookup and this lock. Its
         // receipt wins even when that run used up the last slot in the person's allowance.
