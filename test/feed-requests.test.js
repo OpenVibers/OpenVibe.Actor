@@ -416,6 +416,12 @@ const POSTER = 'usr_01JZ0000000000000000000AAA';
             assert.strictEqual((await t.ctx.s.db.maybe('SELECT task_id FROM actor_feed_approvals WHERE owner = $1 AND agent_id = $3 AND observe_id = $2', [owner, 'obs_8', agent.id])).task_id, next);
             assert.ok((await page()).includes(`href="/tasks/${next}"`));
             assert.strictEqual(loopCalls.length, 0, 'no model read the stranger\'s words');
+            // The yes covers these words (a deletion, on the floor), so the task it started runs on the machine, once, and
+            // is over before the next check counts the machine's starts.
+            const ran = await t.waitFor(next);
+            assert.strictEqual(ran.state, 'succeeded', ran.error_detail);
+            assert.strictEqual(codesCalls.length, before + 1, 'the yes started it on the machine, once');
+            assert.strictEqual(repoIn(codesCalls.at(-1).task), 'https://github.com/ada/floor');
         });
 
         // The floor's word list does not cover a stranger's words: "settle the balance" pays and "clear out" deletes, and
