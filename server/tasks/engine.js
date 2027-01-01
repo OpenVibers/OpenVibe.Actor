@@ -110,6 +110,30 @@ function parseTurnTools(value) {
  */
 const MAX_RECEIPT_MODELS = 20;
 const RECEIPT_CALLS = 40;
+
+// What the task says when the step it paused on could not be saved (plan 18, AW-06).
+const PARK_UNSAVED = 'Its place could not be saved while it waits. When the wait ends, it will stop and tell you, rather than start again from an earlier step.';
+// What it says when the saved step could not be read back to check it: it may well have been saved, and then the wake
+// goes on from it, so no stop is promised.
+const PARK_UNCHECKED = 'Actor could not check that its place was saved while it waits. If it was not, it will stop and tell you when the wait ends, rather than start again from an earlier step.';
+
+/**
+ * A run woken from a wait (`wake`, the engine's wake payload) whose newest step is not the pause on that wait (plan 18,
+ * AW-06): it holds no wait (it was saved before the turn that paused), or none of the waits it paused on is the one
+ * that woke it (`wake.wait_id`: the pause on the later wait was never saved). Either way going on from it would run
+ * again what came after it. One turn may pause on more than one wait (ACTOR_WAIT_PER_TASK above 1): the step names
+ * them all (parked_wait_ids), and a wake of any of them goes on from it. A step saved before it named them all names
+ * only the last (parked_wait_id). A step from before checkpoints named their wait (no parked_wait_id field at all)
+ * proves nothing either way and resumes as it did; so does a wake that names no wait.
+ */
+function pausedBefore(state, wake) {
+    if (!wake || !state || typeof state !== 'object') return false;
+    if (!Object.prototype.hasOwnProperty.call(state, 'parked_wait_id')) return false;
+    if (state.parked_wait_id == null) return true;
+    if (typeof wake.wait_id !== 'string' || wake.wait_id === '') return false;
+    const paused = Array.isArray(state.parked_wait_ids) ? state.parked_wait_ids : [state.parked_wait_id];
+    return !paused.includes(wake.wait_id);
+}
 const RECEIPT_RUNGS = ['machine', 'plan', 'key', 'allowance', 'credits'];
 function receiptOf(calls) {
     const by = {};
@@ -658,6 +682,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
         return null;
     }
 
+    /**
+     * Whether the step a run paused on holds its wait (plan 18, AW-06): true, false, or null when the newest step could
+     * not be read back. That proves nothing either way: the wake decides from what it reads then (pausedBefore).
+     */
+    async function parkSaved(id, waitId) {
+        let last;
+        try { last = await checkpoints.last(id); } catch { return null; }
+        return last?.state?.parked_wait_id === waitId;
+    }
+
     // Every state a run writes goes through its own setState below, which names the run's attempt (plan 18, AW-06).
     const setTaskState = setState;
 
@@ -1121,6 +1155,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                 const why = recoveryDetail(await checkpointGap(row));
                 return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: why, finished_at: iso() });
             }
+            // Woken from a wait whose paused step was never saved (plan 18, AW-06): the newest step is from before
+            // that turn, and going on from it would run the turn again without the wait in it. It stops with the reason,
+            // and what the saved step had started is checked against the task's event log, as at boot.
+            if (resume && pausedBefore(resume.state, wakes.get(id))) {
+                wakes.delete(id);
+                const state = resume.state;
+                const calls = Array.isArray(state.acting) ? state.acting.filter((a) => a && typeof a === 'object' && a.call_id != null) : [];
+                const outcomes = calls.length ? await store.actionOutcomes(s, id, calls).catch(() => new Map()) : new Map();
+                return await setState(id, 'failed', { error_code: 'actor.task.interrupted', error_detail: recoveryDetail('unsavedPark', { state, outcomes }), finished_at: iso() });
+            }
             if (refollow) {
                 const sent = await s.db.maybe(`SELECT body->>'input' AS repo FROM task_events WHERE task_id = $1 AND body->>'kind' = 'output'
                     AND body->>'step' = 'tool_call' AND body->>'tool' = 'codes.task.start' AND body->>'agent' = 'codes' ORDER BY seq DESC LIMIT 1`, [id]);
@@ -1467,6 +1511,16 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
                                 const checkpoint = await checkpoints.last(id);
                                 if (checkpoint?.state?.parked_wait_id !== wait.id) {
                                     throw Object.assign(new Error('The Actor could not save its waiting place.'), { code: 'actor.checkpoint.missing' });
+                                }
+                            } else if (checkpoints && checkpoints.enabled) {
+                                // The step it paused on was not saved (plan 18, AW-06): the task says so now, and the
+                                // attempt the wait wakes stops with the reason (pausedBefore: its wake names this wait)
+                                // instead of going on from an earlier step as if nothing had happened since. A step
+                                // that could not be read back is said as unchecked: the wake may find it saved.
+                                const saved = await parkSaved(id, wait.id);
+                                if (saved !== true) {
+                                    log.warn && log.warn(saved === false ? '[Actor] the paused step was not saved:' : '[Actor] the paused step could not be checked:', id);
+                                    await emit(id, { kind: 'output', step: 'text', agent: agentId, text: saved === false ? PARK_UNSAVED : PARK_UNCHECKED });
                                 }
                             }
                             await waits.setRemaining(wait.id, left);
@@ -2219,7 +2273,8 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     /**
      * A wait ended and the task goes back to the queue (plan A2). The run starts again from its checkpoint; the
      * notice (and the event, as untrusted data) reaches the model through the loop. The task's budget, its
-     * allow-list and its permissions are exactly what they were: a wait never widens anything.
+     * allow-list and its permissions are exactly what they were: a wait never widens anything. The payload names the
+     * wait that ended (`wait_id`), held or not, so the woken attempt can tell its pause was saved (pausedBefore).
      */
     async function resumeWithEvent(taskId, payload) {
         // The wait may end while the run that wrote it is still parking here (an event, "Wake now" or a deadline that
@@ -2245,7 +2300,7 @@ function createEngine({ config, s, adapters, stream, webhooks = null, now = () =
     }
 
     /** The same, with only a notice (a cancelled wait, a deadline that passed). */
-    const resumeWithNotice = (taskId, notice) => resumeWithEvent(taskId, { event: null, notice });
+    const resumeWithNotice = (taskId, notice, waitId = null) => resumeWithEvent(taskId, { event: null, notice, ...(waitId ? { wait_id: String(waitId) } : {}) });
 
     /** A wait that timed out with on_timeout 'fail' ends the task. */
     async function failTask(taskId, code, detail) {

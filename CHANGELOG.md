@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — a pause that could not be saved says so, and its wake does not go back a step
+
+- **A lost pause is not hidden (plan 18, AW-06):** when a task pauses on a wait and the step it paused on cannot be
+  saved (the checkpoint write fails or cannot be read back), the task now says so while it waits: "Its place could not
+  be saved while it waits…". The attempt the wait wakes then stops as interrupted with that reason
+  (`checkpoint-state.js` `unsavedPark`, a "check before you ask again" retry) instead of going on, quietly, from the
+  step saved before the pause, which ran the paused turn again and waited again for what had already happened. What the
+  saved step had started is checked against the task's event log, as at boot. Every wake (an event, "Wake now", a
+  device answer, a cancelled wait, a deadline, also one held until the parking run let go) names the wait that ended, so
+  a second wait whose pause was lost stops too, instead of going back to the saved pause on the first wait. A pause
+  whose step could not be read back to check it is said as unchecked ("If it was not, it will stop…"), not as a stop
+  the wake, finding it saved, would not make. Day runs already refused an unsaved pause and are unchanged; a step saved
+  before checkpoints named their wait resumes as it did. A turn that waits on more than one thing at once (with
+  `ACTOR_WAIT_PER_TASK` above 1) saves every wait in its step (`parked_wait_ids`), so the wake of any of them goes on
+  from it, not only the wake of the last one. Test: `test/wait-park-unsaved.test.js`.
+
 ## Unreleased — a deleted memory takes the diary written from it too
 
 - **Forget means forgotten, for the diary too:** deleting a note (on `/memory`, on an agent's page, by the token API)

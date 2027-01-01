@@ -180,6 +180,13 @@ function sessionAccount(seen, taskId, { acting = [], partial = false, outcomes =
     return { total, attempts, inherited, unknown, unsettled, unclear: split.unknown.length, partial: partial === true };
 }
 
+/** The waits a parked step paused on (loop.js: `wait_ids`, then `wait_id`), each once; [] when it is not parked. */
+function parkedWaitIds(parked) {
+    if (!parked || typeof parked.wait_id !== 'string') return [];
+    const ids = Array.isArray(parked.wait_ids) ? parked.wait_ids.filter((w) => typeof w === 'string') : [];
+    return [...new Set([...ids, parked.wait_id])];
+}
+
 /** The loop's state as a checkpoint. `spent` is what the task has spent so far (the loop does not know the budget). */
 function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
     if (!state) return null;
@@ -200,6 +207,8 @@ function snapshot(state, { spent = 0, now = () => Date.now() } = {}) {
         dayMessageIds: clone(state.dayMessageIds || []),
         answered: state.answered === true,
         parked_wait_id: typeof state.parked?.wait_id === 'string' ? state.parked.wait_id : null,
+        // Every wait the step paused on, the one above last (plan 18, AW-06): a wake of any of them goes on from here.
+        parked_wait_ids: parkedWaitIds(state.parked),
         // A day run's call that parked for approval: the sealed input an approved resume executes in place (the model's
         // own copy of the call keeps only safe metadata).
         parked_call: state.parked?.call && typeof state.parked.call === 'object' ? clone(state.parked.call) : null,
@@ -370,7 +379,8 @@ function restore(snap) {
 
 /**
  * Why a stopped task was not continued, in the person's words (plan AW-06). `reason` is 'absent' (no step was saved),
- * 'unreadable' (a saved step exists but does not open), 'fork' (the parent's step a fork that never started would start
+ * 'unreadable' (a saved step exists but does not open), 'unsavedPark' (a wait ended but the step the task paused on was
+ * never saved), 'fork' (the parent's step a fork that never started would start
  * from is gone), 'forkAbsent' (a fork that had started was stopped before it saved a step of its own) or 'capped' (the
  * resume cap: `resumes` already made, `max` allowed).
  *
@@ -392,6 +402,9 @@ const REASONS = {
     // A fork that started and saved no step of its own is not known to be clear: a checkpoint that could not be written
     // does not stop an action (loop.js saveCheckpoint), and a sub-agent's actions save none. So it asks for a check.
     forkAbsent: ['Actor restarted after this fork had started and before it saved a step of its own, so it was not started over from the step it was forked from. What it did after it started may have happened.', 'Check that before you fork it again.'],
+    // A wait ended, but the step the task paused on was never saved: its newest step is from before that turn, and going
+    // on from there would run the turn again (engine.js pausedBefore). What that turn did is not known.
+    unsavedPark: ['This task paused to wait, but the step it paused on could not be saved, so when the wait ended it was not started again from an earlier step. What it did just before it paused may have happened.', 'Check that before you ask again.'],
 };
 const NAMES_SHOWN = 4;
 const RECOVERY_MAX = 1000;
