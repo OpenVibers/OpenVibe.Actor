@@ -9,10 +9,8 @@ const sharp = require('sharp');
 const h = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const showcase = require('openvibe-shared/showcase');
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
-    console.log('hero-glow-chrome: skipped (no Chrome)');
-    process.exit(0);
-}
+const { browserPart } = require('./helpers/chrome');
+if (!browserPart('hero-glow-chrome', Boolean(h.findChrome()) && process.env.OV_SKIP_BROWSER !== '1')) process.exit(0);
 const root = path.join(__dirname, '..');
 const shared = path.dirname(require.resolve('openvibe-shared/showcase'));
 const css = [

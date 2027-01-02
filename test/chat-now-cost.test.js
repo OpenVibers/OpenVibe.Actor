@@ -9,6 +9,7 @@
  */
 const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const store = require('../server/tasks/store');
 
 const strip = (text) => (/<section class="ct-now"[\s\S]*?<\/section>/.exec(text) || [''])[0];
@@ -54,11 +55,8 @@ const costs = (text) => [...strip(text).matchAll(/<span class="ct-now-cost">([^<
         });
 
         let chromium = null, chrome = null;
-        try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* skipped below */ }
-        if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') {
-            process.stdout.write('chat-now-cost: browser checks skipped (no Chrome; set CHROME_BIN)\n');
-            return done();
-        }
+        try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* counted below */ }
+        if (!browserPart('chat-now-cost', Boolean(chromium && chrome) && process.env.OV_SKIP_BROWSER !== '1', chromium ? undefined : 'playwright-core unavailable')) return done();
         const browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
         try {
             for (const [width, scheme] of [[390, 'dark'], [390, 'light'], [1280, 'dark'], [1280, 'light']]) {
@@ -155,7 +153,7 @@ const costs = (text) => [...strip(text).matchAll(/<span class="ct-now-cost">([^<
             await browser.close();
         }
     } catch (e) {
-        console.error(e);
+        process.stderr.write(((e && e.stack) || String(e)) + '\n');
         process.exit(1);
     }
     done();

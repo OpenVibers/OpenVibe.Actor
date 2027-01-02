@@ -6,20 +6,18 @@
  * empty, nothing scrolls sideways, and the next action clears the error. The failures are the API's own problem+json
  * answers, stood in by the browser, so no state on the server changes.
  *
- * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1.
+ * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1; an error under OV_REQUIRE_BROWSER=1.
  */
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { boot, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const shots = process.env.ACTOR_SCREENSHOT_DIR;
 if (shots) require('node:fs').mkdirSync(shots, { recursive: true });
 
 let chromium = null, chrome = null;
-try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* skipped below */ }
-if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') {
-    process.stdout.write('actor-you-errors-chrome: skipped (no Chrome; set CHROME_BIN)\n');
-    process.exit(0);
-}
+try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* counted below */ }
+if (!browserPart('actor-you-errors-chrome', Boolean(chromium && chrome) && process.env.OV_SKIP_BROWSER !== '1', chromium ? undefined : 'playwright-core unavailable')) process.exit(0);
 
 const problem = (status, detail) => ({ status, contentType: 'application/problem+json', body: JSON.stringify({ type: 'about:blank', title: 'Not done', status, detail }) });
 const inView = (box, vw, vh) => box && box.x >= 0 && box.y >= 0 && box.x + box.width <= vw + 1 && box.y + box.height <= vh + 1;

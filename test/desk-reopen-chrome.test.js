@@ -14,7 +14,8 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('desk-reopen-chrome: skipped (no Chrome; set CHROME_BIN)'); process.exit(0); }
+const { browserPart } = require('./helpers/chrome');
+if (!browserPart('desk-reopen-chrome', Boolean(h.findChrome()) && process.env.OV_SKIP_BROWSER !== '1')) process.exit(0);
 
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
 const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'desks.js'), 'utf8');

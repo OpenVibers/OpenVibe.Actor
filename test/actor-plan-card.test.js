@@ -3,6 +3,7 @@
 // newest plan event; only your own task's plan; at phone and computer widths, dark and light, without sideways scroll.
 const assert = require('assert');
 const { boot, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const { render } = require('../server/day/page');
 
 const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Read the three job boards\nNow 2. Compare roles with your <portfolio>\n\u00b7 3. Write a short list';
@@ -80,10 +81,9 @@ const PLAN = 'Assumptions: Remote roles only; Portfolio is current\n\u2713 1. Re
         assert.doesNotMatch(render({ ...(await t.ctx.day.pageData(a.owner)), plan: data.plan }), /ay-plan/);
 
         // At 390 and 1280 px, dark and light: no sideways scroll, a 44 px link, the step in hand marked.
-        let chromium, findChrome;
-        try { ({ chromium } = require('playwright-core')); ({ findChrome } = require('openvibe-shared/browser-harness')); } catch { /* skipped below */ }
-        const chrome = findChrome && findChrome();
-        if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') { process.stdout.write('actor-plan-card: browser part skipped (no Chrome)\n'); return; }
+        let chromium, chrome;
+        try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* counted below */ }
+        if (!browserPart('actor-plan-card', Boolean(chromium && chrome) && process.env.OV_SKIP_BROWSER !== '1', chromium ? undefined : 'playwright-core unavailable')) return;
         await working(mine);
         browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
         for (const [width, scheme] of [[390, 'dark'], [390, 'light'], [1280, 'dark'], [1280, 'light']]) {

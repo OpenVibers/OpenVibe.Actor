@@ -9,7 +9,8 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('chat-fits-chrome: skipped (no Chrome; set CHROME_BIN)'); process.exit(0); }
+const { browserPart } = require('./helpers/chrome');
+if (!browserPart('chat-fits-chrome', Boolean(h.findChrome()) && process.env.OV_SKIP_BROWSER !== '1')) process.exit(0);
 
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
 const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Actor</title>

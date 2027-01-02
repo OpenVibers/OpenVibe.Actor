@@ -228,9 +228,12 @@ const routineOf = (name, version, save) => ({
 // The two buttons in Chromium: each width and theme gets its own routine, and its Repair and Approve are pressed.
 async function browser(t, { kim: viewer, make, stage, versions }) {
     const { findChrome, launch, openPage, eventually } = require('openvibe-shared/browser-harness');
+    const { browserPart } = require('./helpers/chrome');
     const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
     const chrome = findChrome();
-    if (!chrome || process.env.OV_SKIP_BROWSER === '1') return console.log('  - the browser part skipped (no Chromium)');
+    // Exit here, not by throwing: the caller's finally runs done(), which would answer by the checks' count alone.
+    try { if (!browserPart('teach-routines-page', Boolean(chrome) && process.env.OV_SKIP_BROWSER !== '1')) return; }
+    catch (e) { process.stderr.write(((e && e.stack) || String(e)) + '\n'); process.exit(1); }
     await check('at 390 and 1280 px, light and dark: Repair and Approve are 44 px, not covered, no sideways scroll, and work', async () => {
         t.config.baseUrl = t.base;
         const a = await make('Desk');
