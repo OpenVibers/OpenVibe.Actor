@@ -5,8 +5,8 @@
  *
  * A run is Only me until its owner says otherwise: its page is /chat/:id and its Details page
  * /tasks/:id?view=details. The Share sheet changes just that run; the person's default for new runs lives on /chat
- * ("New runs: Only me"). The one check, canView, guards the page, its turns, its attached files, the evidence and
- * the run's look; every write stays the owner's.
+ * ("New runs: Only me"). The one check, canView, guards the page, its turns, its attached files and the evidence;
+ * the run's last screen picture stays its owner's alone; every write stays the owner's.
  *
  * The SDK owns the model and the rules (the shares row, members, requests, transfers, the log and the delivery
  * queue). This file is the wiring: Network's name lookups and notifications, Events for share.* envelopes, and the

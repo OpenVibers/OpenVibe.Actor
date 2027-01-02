@@ -265,7 +265,8 @@ ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<label for
      * The screen (the owner, 2026-11-01: "it has a display… you should be able to watch it and just chill while you do
      * stuff, and steer it"): while a turn works on a desk or reads a screen, what the agent sees now, refreshed by
      * js/chat.js, and Bot's own page to watch it live and take it over. A finished turn keeps the last picture (for an
-     * hour, in memory: agents/looks.js).
+     * hour, in memory: agents/looks.js). The owner's only: a reader the run was shared with never gets the picture
+     * or its address (the same rule as /tasks/:id/look in pages.js).
      */
     function screenBlock(row, events, open) {
         const desk = open ? store.deskFrom(events) : null;
@@ -929,7 +930,7 @@ ${list}
         // The status of a turn that asked is its owner's: a read-only view never reads it (tasks/approval-follow.js).
         const follow = await approvalFollow.followOf(s, row, readOnly ? null : viewer);
         if (follow) reply = html`${workBlock(row, evs, false, owner)}${approvalBlock(follow, readOnly)}`;
-        else if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
+        else if (row.state === 'succeeded') reply = html`${workBlock(row, evs, false, owner)}${readOnly ? '' : screenBlock(row, evs, false)}${unfinishedBlock(t.result)}${answerBlock(row, t)}`;
         else if (row.state === 'needs_you') reply = html`${workBlock(row, evs, false, owner)}${questionBlock(row, evs, readOnly)}`;
         else if (row.state === 'failed') reply = html`${workBlock(row, evs, false, owner)}${failedBlock(row, t, readOnly, readOnly ? { ok: true } : await rerunOf(row))}`;
         else if (row.state === 'cancelled') reply = html`${workBlock(row, evs, false, owner)}<p class="ct-stopped">Stopped. What it spent before stopping stays spent.</p>`;
@@ -939,7 +940,7 @@ ${list}
             const parked = ctx.waits && typeof ctx.waits.listForTask === 'function' ? (await ctx.waits.listForTask(row.id).catch(() => [])).find((w) => w.status === 'waiting') : null;
             // The desk's own tile is the live picture (See it work, W1): the old separate screen panel stays only for a
             // run that has no desk to stream (a single look), so there is never a second, empty Live box under the card.
-            reply = html`${runCard(row, evs, readOnly)}${deskContext(evs) ? '' : screenBlock(row, evs, true)}${waitBlock(row, parked, readOnly)}`;
+            reply = html`${runCard(row, evs, readOnly)}${deskContext(evs) || readOnly ? '' : screenBlock(row, evs, true)}${waitBlock(row, parked, readOnly)}`;
         }
         // Plan 380: a turn whose run was refused a connector says what the person has left today of every capped one.
         if (!readOnly && !open) {
