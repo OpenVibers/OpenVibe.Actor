@@ -185,6 +185,23 @@ const toolsFor = (bot) => createOpenVibeTools({ config, fetchImpl: bot.fetchImpl
         assert.strictEqual(looks.get(id, Date.now() + looks.KEEP_MS + 1), null);
         assert.strictEqual(looks.put('tsk_x', { content_b64: '' }), false, 'an empty picture is not kept');
     });
+    await check('a person the run is shared with cannot fetch the last screen picture, its owner can', async () => {
+        const looks = require('../server/agents/looks');
+        const dee = t.network.addUser('look-dee');
+        const eve = t.network.addUser('look-eve');
+        const id = t.ctx.s.newId('tsk');
+        await store.insertTask(t.ctx.s, { id, requester: `user:${dee.subject}`, task: 'Check the form', mode: 'balanced', budget_task: 0.05, budget_day: 1, created_at: t.ctx.s.iso() });
+        assert.ok(await t.ctx.sharing.register(`user:${dee.subject}`, id, 'link'), 'the run is shared with whoever holds the link');
+        assert.strictEqual(await t.ctx.sharing.canView({ subject: eve.subject }, id), true, 'eve really may view the shared run');
+        const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6]);
+        assert.ok(looks.put(id, { format: 'jpeg', width: 1280, height: 800, content_b64: jpeg.toString('base64') }));
+        assert.strictEqual((await t.get(`/tasks/${id}/look`, { as: dee })).status, 200, 'its owner still sees the last picture');
+        assert.strictEqual((await t.get(`/tasks/${id}/look`, { as: eve })).status, 404, 'a share viewer never fetches the full-size last picture');
+        assert.strictEqual((await t.get(`/tasks/${id}/look`)).status, 404, 'nor someone signed out');
+        const sharedChat = await t.get(`/chat/${id}`, { as: eve });
+        assert.strictEqual(sharedChat.status, 200, sharedChat.text);
+        assert.ok(!sharedChat.text.includes(`/tasks/${id}/look`), 'the shared chat never hands a share viewer the picture address');
+    });
     await t.close();
     done();
 })();

@@ -1232,8 +1232,7 @@ ${table(['Case', 'Offered', ''], offers.map((o) => [
     r.get('/tasks/:id/look', async (req, res) => {
         const row = TASK_ID.test(req.params.id) ? await store.getTask(s, req.params.id) : null;
         const mine = Boolean(row && signedIn(req) && row.requester === requesterOf(req));
-        const allowed = mine || (row && sharing ? await sharing.canView(req.viewer, row.id).catch(() => false) : false);
-        const look = allowed ? looks.get(row.id) : null;
+        const look = mine ? looks.get(row.id) : null;
         if (!look) return res.status(404).type('text').send('No picture');
         res.setHeader('Cache-Control', 'private, no-store');
         res.type(look.format === 'png' ? 'image/png' : 'image/jpeg').send(look.data);
