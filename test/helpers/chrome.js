@@ -20,15 +20,26 @@ const h = require('openvibe-shared/browser-harness');
 const { eventually, findChrome } = h;
 
 /**
- * Exits 0 with the runner's skip line without Chrome or with OV_SKIP_BROWSER=1. Under OV_REQUIRE_BROWSER=1 either is a
- * failure (exit 1): a lane that requires the browser run never passes without it.
+ * Whether a browser part may run, for a file whose other checks always run (or which needs more than a Chrome
+ * binary, such as Playwright): true when it may. When it may not, a required run (OV_REQUIRE_BROWSER=1 by
+ * default) throws, so the caller's own cleanup runs and the file fails; otherwise the runner's skip line is
+ * printed and false is returned for the caller to stop there. Straight to the streams: boot.js quiets console.log.
  */
-function needChrome(label, { required = process.env.OV_REQUIRE_BROWSER === '1' } = {}) {
-    const why = process.env.OV_SKIP_BROWSER === '1' ? 'OV_SKIP_BROWSER=1' : findChrome() ? null : 'no Chrome; set CHROME_BIN';
-    if (!why) return;
-    // Straight to the streams: test/helpers/boot.js quiets console.log.
-    if (required) { process.stderr.write(`${label}: REQUIRED browser run unavailable (${why}; OV_REQUIRE_BROWSER=1)\n`); process.exit(1); }
-    process.stdout.write(`${label}: skipped (${why})\n`);
+function browserPart(label, available, why, { required = process.env.OV_REQUIRE_BROWSER === '1' } = {}) {
+    if (available) return true;
+    const reason = why || (process.env.OV_SKIP_BROWSER === '1' ? 'OV_SKIP_BROWSER=1' : 'no Chrome; set CHROME_BIN');
+    if (required) throw new Error(`${label}: REQUIRED browser run unavailable (${reason}; a required browser run)`);
+    process.stdout.write(`${label}: skipped (${reason})\n`);
+    return false;
+}
+
+/**
+ * For a file that is nothing but a browser run: exits 0 with the runner's skip line without Chrome or with
+ * OV_SKIP_BROWSER=1. Under OV_REQUIRE_BROWSER=1 either is a failure: a lane that requires the browser run
+ * never passes without it.
+ */
+function needChrome(label, opts) {
+    if (browserPart(label, process.env.OV_SKIP_BROWSER !== '1' && Boolean(findChrome()), undefined, opts)) return;
     process.exit(0);
 }
 
@@ -147,4 +158,4 @@ function cookie(pair) {
     return { name, value: rest.join('=') };
 }
 
-module.exports = { needChrome, launch, tab, cookie, eventually, findChrome };
+module.exports = { needChrome, browserPart, launch, tab, cookie, eventually, findChrome };

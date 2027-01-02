@@ -5,15 +5,12 @@ const { chromium } = require('playwright-core');
 const { findChrome } = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const { createRegistry } = require('../server/runtime/tools');
 const tasks = require('../server/tasks/store');
 
 const chrome = findChrome();
-if (!chrome || process.env.OV_SKIP_BROWSER === '1') {
-    if (process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1') throw Error('Chrome is required for the Actor scroll regression; set CHROME_BIN');
-    process.stdout.write('chat-canvas-scroll-chrome: skipped (no Chrome; set CHROME_BIN)\n');
-    process.exit(0);
-}
+if (!browserPart('chat-canvas-scroll-chrome', Boolean(chrome) && process.env.OV_SKIP_BROWSER !== '1', undefined, { required: process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1' })) process.exit(0);
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const fit = { label: 'Fitting Canvas', items: 0 };

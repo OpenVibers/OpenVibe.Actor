@@ -7,17 +7,14 @@
  * 2. Every message was unread when the page loaded, so "You told it" was hidden. Once a run reads one, the next refresh
  *    shows it there; it must not vanish from the queue into a hidden section.
  *
- * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1.
+ * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1; an error under OV_REQUIRE_BROWSER=1.
  */
 const assert = require('node:assert/strict');
 const { boot, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 
 let chromium = null, chrome = null;
-try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* skipped below */ }
-if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') {
-    process.stdout.write('actor-you-queue-chrome: skipped (no Chrome; set CHROME_BIN)\n');
-    process.exit(0);
-}
+if (!browserPart('actor-you-queue-chrome', Boolean(chromium && chrome) && process.env.OV_SKIP_BROWSER !== '1', chromium ? undefined : 'playwright-core unavailable')) process.exit(0);
 
 (async () => {
     const t = await boot();

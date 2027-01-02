@@ -4,15 +4,10 @@ const assert = require('node:assert/strict');
 const { findChrome, launch, openPage, eventually } = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 
 const chrome = findChrome();
-if (!chrome || process.env.OV_SKIP_BROWSER === '1') {
-    if (process.env.OV_REQUIRE_ACTOR_VERIFY_BROWSER === '1') {
-        throw Error('Chromium is required for Actor page verification; set CHROME_BIN and do not set OV_SKIP_BROWSER');
-    }
-    process.stdout.write('actor-verify-pages-chrome: skipped (Chromium unavailable or disabled; set CHROME_BIN)\n');
-    process.exit(0);
-}
+if (!browserPart('actor-verify-pages-chrome', Boolean(chrome) && process.env.OV_SKIP_BROWSER !== '1', undefined, { required: process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_ACTOR_VERIFY_BROWSER === '1' })) process.exit(0);
 
 const people = [
     { key: 'lea', name: 'Lea’s Actor', goal: 'Find remote design roles that fit my portfolio',

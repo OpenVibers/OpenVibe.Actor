@@ -9,13 +9,11 @@ const { chromium } = require('playwright-core');
 const { findChrome } = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const tasks = require('../server/tasks/store');
 
 const chrome = findChrome();
-if (!chrome || process.env.OV_SKIP_BROWSER === '1') {
-    process.stdout.write('desk-take-page-chrome: skipped (no Chrome; set CHROME_BIN)\n');
-    process.exit(0);
-}
+if (!browserPart('desk-take-page-chrome', Boolean(chrome) && process.env.OV_SKIP_BROWSER !== '1')) process.exit(0);
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const MACHINE = 'dev_01JZ0000000000000000000000';

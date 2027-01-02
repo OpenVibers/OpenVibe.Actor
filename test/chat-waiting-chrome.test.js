@@ -5,18 +5,14 @@ const { chromium } = require('playwright-core');
 const { findChrome } = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const store = require('../server/tasks/store');
 const personal = require('../server/agents/personal');
 const approvals = require('../server/agents/approvals');
 const spend = require('../server/agents/spend');
 
 const chrome = findChrome();
-if (!chrome || process.env.OV_SKIP_BROWSER === '1') {
-    // Both Actor product CI jobs set this flag; an unavailable browser is a failure there.
-    if (process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1') throw Error('Chrome is required for the Actor panel regression; set CHROME_BIN');
-    console.log('chat-waiting-chrome: skipped (no Chrome; set CHROME_BIN)');
-    process.exit(0);
-}
+if (!browserPart('chat-waiting-chrome', Boolean(chrome) && process.env.OV_SKIP_BROWSER !== '1', undefined, { required: process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1' })) process.exit(0);
 const COMPOSE = '#cc-composer textarea:visible, #cc-composer [contenteditable="true"]:visible, .ac-messenger textarea:visible, .ac-messenger [contenteditable="true"]:visible';
 const PAGED = [2, 6, 12, 25];
 const PANEL = '[data-ct-panels]';

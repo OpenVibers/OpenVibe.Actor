@@ -11,7 +11,8 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('chat-session-chrome: skipped (no Chrome; set CHROME_BIN)'); process.exit(0); }
+const { browserPart } = require('./helpers/chrome');
+if (!browserPart('chat-session-chrome', Boolean(h.findChrome()) && process.env.OV_SKIP_BROWSER !== '1')) process.exit(0);
 const SITE = path.join(__dirname, '..');
 
 let serveSession = true;

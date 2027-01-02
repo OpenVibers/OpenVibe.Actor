@@ -9,6 +9,7 @@
  */
 const assert = require('node:assert/strict');
 const { boot, check, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 const store = require('../server/tasks/store');
 
 const STEPS = ['Find the three cheapest flights', 'Check each airline\'s bag rules', 'Add the bag fees', 'Compare the totals',
@@ -59,11 +60,8 @@ const bar = (text) => (/<div class="run-bar"[\s\S]*?<\/div>/.exec(text) || [''])
         });
 
         let chromium = null, chrome = null;
-        try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* skipped below */ }
-        if (!chromium || !chrome || process.env.OV_SKIP_BROWSER === '1') {
-            process.stdout.write('task-run-bar: browser checks skipped (no Chrome; set CHROME_BIN)\n');
-            return;
-        }
+        try { chromium = require('playwright-core').chromium; chrome = require('openvibe-shared/browser-harness').findChrome(); } catch { /* counted below */ }
+        if (!browserPart('task-run-bar', Boolean(chromium && chrome) && process.env.OV_SKIP_BROWSER !== '1', chromium ? undefined : 'playwright-core unavailable')) return;
         const browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
         try {
             for (const [width, scheme] of [[390, 'dark'], [390, 'light'], [1280, 'dark'], [1280, 'light']]) {

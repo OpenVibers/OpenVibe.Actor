@@ -16,13 +16,10 @@ const assert = require('assert');
 const { findChrome } = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { boot, check, done } = require('./helpers/boot');
+const { browserPart } = require('./helpers/chrome');
 
 const CHROME = findChrome();
-if (!CHROME || process.env.OV_SKIP_BROWSER === '1') {
-    if (process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1') throw Error('Chrome is required for the compare scroll regression; set CHROME_BIN');
-    console.log('compare-scroll-chrome: skipped (no Chrome; set CHROME_BIN)');
-    process.exit(0);
-}
+if (!browserPart('compare-scroll-chrome', Boolean(CHROME) && process.env.OV_SKIP_BROWSER !== '1', undefined, { required: process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_ACTOR_SCROLL_BROWSER === '1' })) process.exit(0);
 const { chromium } = require('playwright-core');
 
 const SAME = { 'sec-fetch-site': 'same-origin' };
